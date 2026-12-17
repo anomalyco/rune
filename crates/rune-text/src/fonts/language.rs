@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use super::collection::{FamilyId, FontCollection as Collection};
 use super::locale::{FallbackKey, Language, Script};
 
-use crate::TextSystem;
+use super::FontState;
 
 static CHOSEN: Mutex<Option<Language>> = Mutex::new(None);
 /// Counts changes to `CHOSEN`, so a text system notices one with an atomic load.
@@ -240,16 +240,16 @@ pub(crate) fn paragraph_languages(
     let default = paragraph_languages_into(text, chosen, &mut overrides);
     (default, overrides)
 }
-impl TextSystem {
+impl FontState {
     /// The language this text system shapes in.
-    pub fn language(&self) -> Option<Language> {
+    pub(crate) fn language(&self) -> Option<Language> {
         self.language
     }
 
     /// The active language tag for this text system: [`set_language`]'s latest choice when it
     /// changed since this text system last shaped, else [`Self::language`].
     #[doc(hidden)]
-    pub fn current_language(&self) -> Option<Language> {
+    pub(crate) fn current_language(&self) -> Option<Language> {
         if !self.isolated && epoch() != self.language_epoch {
             current_epoch_and_choice().1
         } else {
@@ -259,7 +259,7 @@ impl TextSystem {
 
     /// Shapes in `language` from now on, dropping layouts shaped in another. False, dropping
     /// nothing, when it already does.
-    pub fn set_language(&mut self, language: Option<Language>) -> bool {
+    pub(crate) fn set_language(&mut self, language: Option<Language>) -> bool {
         if self.language == language {
             return false;
         }

@@ -15,13 +15,13 @@ use std::sync::atomic::Ordering;
 
 use rune_core::tok::TextStyle;
 
-use super::fonts::families::measure_scope;
-pub(crate) use super::fonts::families::measure_scope::note_fonts;
-pub use super::fonts::families::measure_scope::{
+use super::fonts::measure_scope;
+pub(crate) use super::fonts::measure_scope::note_fonts;
+pub use super::fonts::measure_scope::{
     FamiliesGuard, FontsGuard, with_families, with_fonts,
 };
 #[cfg(test)]
-use super::fonts::families::measure_scope::{
+use super::fonts::measure_scope::{
     GLOBAL_EPOCH, OVERRIDE, THREAD_FONTS, combine_face_epoch, with_global, with_state,
 };
 use super::{TextMeasurer, TextSystem};

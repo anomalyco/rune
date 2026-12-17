@@ -8,11 +8,11 @@ use super::tests::make_test_font;
 
 fn register_font(ts: &mut TextSystem, bytes: Vec<u8>) {
     crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         crate::fonts::blob::FontBlob::from_vec(bytes),
     );
-    ts.fallbacks.clear_color_family_cache();
+    ts.font_state.fallbacks.clear_color_family_cache();
 }
 
 fn layout_run_families(ts: &TextSystem, text: &str, layout: &crate::BrokenParagraph) -> Vec<(String, String)> {
@@ -162,29 +162,29 @@ fn monospace_only_symbol_fallback_does_not_loop_or_load_math() {
     let mono_sym = make_test_font("MonoSymFallback", &[' ', '⌤'], false);
     let mut ts = TextSystem::new_local(&[], ("Inter", "IBM Plex Mono"));
     register_font(&mut ts, mono_sym);
-    ts.fallbacks.symbols = true;
-    ts.symbol_families.push("MonoSymFallback");
+    ts.font_state.fallbacks.symbols = true;
+    ts.font_state.symbol_families.push("MonoSymFallback");
 
     let style = TextStyle::new(14.0, 400.0);
     let _ = ts.layout_rich("Press ⌤ and ⇥", &[], style, 1.0, None);
-    assert!(ts.fallbacks.asked.is_empty(), "covered monospace fallback must not query platform fallback: {:?}", ts.fallbacks.asked);
-    assert!(ts.math.is_none(), "keyboard symbol covered by symbol/sans fallback must not load math");
+    assert!(ts.font_state.fallbacks.asked.is_empty(), "covered monospace fallback must not query platform fallback: {:?}", ts.font_state.fallbacks.asked);
+    assert!(ts.font_state.math.is_none(), "keyboard symbol covered by symbol/sans fallback must not load math");
 
     let cov_ids = ts.keyboard_coverage_ids(false);
     let mut cov = super::coverage::FamilyCoverage::from_ids(cov_ids, crate::fonts::locale::Attributes::default());
-    assert!(cov.covers(&ts.fonts, '⌤'), "keyboard_coverage_ids must include loaded monospace symbol fallback");
-    assert!(cov.covers(&ts.fonts, '⇥'), "keyboard_coverage_ids must include Inter for ⇥");
+    assert!(cov.covers(&ts.font_state.fonts, '⌤'), "keyboard_coverage_ids must include loaded monospace symbol fallback");
+    assert!(cov.covers(&ts.font_state.fonts, '⇥'), "keyboard_coverage_ids must include Inter for ⇥");
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_plain_arrows_and_non_sf_key_symbols_do_not_eagerly_load_symbol_families() {
     let mut ts = TextSystem::new_local(&[], ("Inter", "IBM Plex Mono"));
-    assert!(!ts.fallbacks.symbols);
+    assert!(!ts.font_state.fallbacks.symbols);
     let style = TextStyle::new(14.0, 400.0);
     let runs = shaped_run_families(&mut ts, "A → B ← C ↑ D ↓ E ↖ F ↘ ⇥ ↩ ↵", &[], style);
     assert!(
-        !ts.fallbacks.symbols,
+        !ts.font_state.fallbacks.symbols,
         "plain arrows and Inter-covered non-SF symbols must not eagerly load SYMBOL_FAMILIES on frame 0",
     );
     assert!(runs.iter().all(|(_, fam)| fam == "Inter"), "expected all glyphs in Inter: {runs:?}");
@@ -227,7 +227,7 @@ fn macos_shapes_keyboard_symbols_with_sf_pro_across_prose_and_inline_code() {
         assert_eq!(prose.iter().find(|(s, _)| s.contains(arrow)).unwrap().1, "Inter");
         assert_eq!(inline_mono.iter().find(|(s, _)| s.contains(arrow)).unwrap().1, "NarrowMono");
     }
-    assert!(ts.fallbacks.asked.is_empty(), "covered keyboard symbols must not ask per-char CoreText fallback: {:?}", ts.fallbacks.asked);
-    assert!(ts.emoji.is_none(), "keyboard symbols must not load Apple Color Emoji");
-    assert!(ts.math.is_none(), "keyboard symbols must not load STIX Two Math");
+    assert!(ts.font_state.fallbacks.asked.is_empty(), "covered keyboard symbols must not ask per-char CoreText fallback: {:?}", ts.font_state.fallbacks.asked);
+    assert!(ts.font_state.emoji.is_none(), "keyboard symbols must not load Apple Color Emoji");
+    assert!(ts.font_state.math.is_none(), "keyboard symbols must not load STIX Two Math");
 }

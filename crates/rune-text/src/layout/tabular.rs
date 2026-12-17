@@ -395,7 +395,7 @@ impl TextSystem {
             *slot = None;
             return self.layout_live(text, style, scale);
         }
-        let Some(key) = TabularKey::from_text(text, style, scale, self.family_features_hash) else {
+        let Some(key) = TabularKey::from_text(text, style, scale, self.font_state.family_features_hash) else {
             *slot = None;
             return self.layout_live(text, style, scale);
         };

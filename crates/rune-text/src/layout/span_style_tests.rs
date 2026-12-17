@@ -334,7 +334,7 @@ fn script_fallback_precedence_after_own_family_and_before_symbol_and_mono_fallba
 
     // Competing font placed into symbol_families (simulating OS symbol/mono-script fallback).
     register_test_font(&mut ts, make_test_font("Sys Competing", &hebr_all, false));
-    ts.symbol_families.push("Sys Competing");
+    ts.font_state.symbol_families.push("Sys Competing");
 
     register_test_font(&mut ts, make_test_font("App Hebrew Primary", &hebr_a, false));
     register_test_font(&mut ts, make_test_font("App Hebrew Backup", &hebr_b, false));

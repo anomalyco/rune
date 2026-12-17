@@ -798,14 +798,14 @@ fn layout_grid_spec_no_wrap_fast_path_matches_general_parley_path() {
 fn load_installed_caches_named_family_lists_across_rows() {
     let mut ts = TextSystem::default();
     let style = TextStyle { family: Family::Named("RuneMissingPerfFontA, RuneMissingPerfFontB"), ..TextStyle::new(14.0, 400.0) };
-    let base_parses = ts.installed_list_parses;
+    let base_parses = ts.font_state.installed_list_parses;
     for k in 0..8 {
         let line = format!("row {k} with repeated named family list");
         let input = TextInput::plain(&line, &[], style);
         let layout = ts.layout_grid_spec(&input, 1.0, None, Alignment::Start);
         assert_eq!(layout.len(), 1);
     }
-    assert_eq!(ts.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
+    assert_eq!(ts.font_state.installed_list_parses - base_parses, 1, "repeated Family::Named list must be parsed once");
 }
 
 #[test]

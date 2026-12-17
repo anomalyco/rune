@@ -427,8 +427,8 @@ impl TextSystem {
         if verified_default_faces.iter().any(|vf| crate::fonts::platform_face::is_blob(vf.blob_id)) { return; }
 
         let config = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
-            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.language),
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
+            byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.font_state.language),
         );
         let hint = lookup_edit_hint(text);
         let model_id = hint.map(|h| h.model_id);
@@ -542,14 +542,14 @@ impl TextSystem {
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
             || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.style.size <= 0.0
-            || !self.script_fallbacks.is_empty()
+            || !self.font_state.script_fallbacks.is_empty()
             || (matches!(spec.style.family, Family::Mono | Family::SystemMono) && !text.is_ascii())
         {
             return None;
         }
-        let base_lang = spec.language.or(self.language);
+        let base_lang = spec.language.or(self.font_state.language);
         let cfg = IncrementalConfigKey::build(
-            self.shaped_epoch, self.family_features_hash, spec, scale, base,
+            self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
             byte_order, no_wrap_analysis, allow_keyboard_route, base_lang,
         );
         let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
@@ -622,7 +622,7 @@ impl TextSystem {
                 verified_faces: Some(&slot.verified_default_faces),
             };
             self.engine_scratch.shaper.ascii_font_hint = slot.default_span.ascii_font_hint;
-            let res = self.engine_scratch.try_shape_incremental(&self.fonts, &params);
+            let res = self.engine_scratch.try_shape_incremental(&self.font_state.fonts, &params);
             self.engine_scratch.shaper.ascii_font_hint = None;
             res?
         };
@@ -680,8 +680,8 @@ impl TextSystem {
         let window_has_notdef = s1.window_has_notdef;
         // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
         drop(s1);
-        if !self.has_unresolved_fallback && window_has_notdef {
-            self.has_unresolved_fallback = true;
+        if !self.font_state.has_unresolved_fallback && window_has_notdef {
+            self.font_state.has_unresolved_fallback = true;
         }
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id, plain_single,

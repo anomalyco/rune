@@ -1,5 +1,11 @@
 use super::*;
 
+impl crate::TextSystem {
+    fn mask_snapshot(&self, stamp: u64) -> Snapshot {
+        self.raster.mask_snapshot(&self.atlas, &self.font_state.fonts, stamp)
+    }
+}
+
 static ICON: Icon = Icon {
     name: "corner",
     view: 16.0,
@@ -35,7 +41,7 @@ fn a_saved_icon_is_placed_texel_for_texel() {
     let cache = decode(&first.mask_snapshot(7).encode(), Some(7)).expect("this build's cache");
     assert_eq!(cache.len(), ASKS.len());
     let mut second = TextSystem::default();
-    second.masks.offered = Some(Arc::new(cache));
+    second.raster.masks.offered = Some(Arc::new(cache));
     assert_eq!(slots(&mut second), drawn);
     // And what the second launch saves still holds them (they are its masks in use).
     let again = decode(&second.mask_snapshot(7).encode(), Some(7)).expect("this build's cache");
@@ -51,7 +57,7 @@ fn a_cached_icon_is_not_drawn_again() {
     let mut cache = decode(&first.mask_snapshot(7).encode(), Some(7)).expect("this build's cache");
     cache.data.fill(0x5a);
     let mut second = TextSystem::default();
-    second.masks.offered = Some(Arc::new(cache));
+    second.raster.masks.offered = Some(Arc::new(cache));
     let placed = slots(&mut second);
     for (placed, drawn) in placed.iter().zip(&drawn) {
         assert_eq!(placed.len(), drawn.len());
@@ -77,7 +83,7 @@ fn another_builds_icons_are_drawn_afresh() {
     cache.data.fill(0x5a);
     for entry in cache.entries.values_mut() { entry.w -= 1; }
     let mut second = TextSystem::default();
-    second.masks.offered = Some(Arc::new(cache));
+    second.raster.masks.offered = Some(Arc::new(cache));
     assert_eq!(slots(&mut second), drawn);
 }
 
@@ -110,7 +116,7 @@ fn saved_icons_keep_distinct_stroke_scales_apart() {
     assert_eq!(cache.len(), 2);
 
     let mut second = TextSystem::default();
-    second.masks.offered = Some(Arc::new(cache));
+    second.raster.masks.offered = Some(Arc::new(cache));
     assert_eq!(read_slot(&mut second, 0.5), half);
     assert_eq!(read_slot(&mut second, 2.0), two);
 }
@@ -225,8 +231,8 @@ fn offered_mask_cache_releases_after_settle_and_rest() {
 
     // A later window opened post-boot starts cleanly with no offered snapshot and draws identically.
     let mut late = TextSystem::default();
-    late.masks.offered = slot.get();
-    assert!(late.masks.offered.is_none());
+    late.raster.masks.offered = slot.get();
+    assert!(late.raster.masks.offered.is_none());
     assert_eq!(slots(&mut late), drawn);
 
     // Arc::ptr_eq guard: a settled window never discards a newer offer() placed in the slot.
@@ -380,20 +386,20 @@ fn trim_masks_retires_unreferenced_font_hashes_and_preserves_live_ones() {
     let layout = ts.layout_rich("Live glyphs", &[], style, 1.0, None);
     let mut quads = Vec::new();
     ts.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
-    assert!(!ts.masks.font_hashes.is_empty(), "live Windfoil glyphs record their font hash");
+    assert!(!ts.raster.masks.font_hashes.is_empty(), "live Windfoil glyphs record their font hash");
 
-    let live_ids: Vec<u64> = ts.masks.font_hashes.keys().copied().collect();
+    let live_ids: Vec<u64> = ts.raster.masks.font_hashes.keys().copied().collect();
     let stale_id = 0xDEAD_BEEF_u64;
-    ts.masks.font_hashes.insert(stale_id, 1234);
+    ts.raster.masks.font_hashes.insert(stale_id, 1234);
 
     ts.trim_masks(true);
     assert!(
-        !ts.masks.font_hashes.contains_key(&stale_id),
+        !ts.raster.masks.font_hashes.contains_key(&stale_id),
         "unreferenced font hash must be retired from masks.font_hashes on trim_masks",
     );
     for id in &live_ids {
         assert!(
-            ts.masks.font_hashes.contains_key(id) && ts.mask_font_blob(*id).is_some(),
+            ts.raster.masks.font_hashes.contains_key(id) && ts.mask_font_blob(*id).is_some(),
             "font hash and collection blob referenced by live atlas masks/outlines must be preserved",
         );
     }
@@ -402,7 +408,7 @@ fn trim_masks_retires_unreferenced_font_hashes_and_preserves_live_ones() {
     ts.atlas.map.clear();
     ts.atlas.outlines.release();
     ts.trim_masks(true);
-    assert!(ts.masks.font_hashes.is_empty(), "all unreferenced font hashes retire once atlas & outlines clear");
+    assert!(ts.raster.masks.font_hashes.is_empty(), "all unreferenced font hashes retire once atlas & outlines clear");
 }
 
 #[test]
@@ -410,18 +416,18 @@ fn trim_masks_prunes_evicted_icon_keys_and_preserves_live_ones() {
     let mut ts = TextSystem::default();
     let _ = slots(&mut ts);
     assert_eq!(ts.atlas.icons.len(), ASKS.len());
-    assert_eq!(ts.masks.icons.len(), ASKS.len());
+    assert_eq!(ts.raster.masks.icons.len(), ASKS.len());
 
     // Simulate an in-flight background save (`Saving::Writing`) while evicting two of the three
     // atlas icon entries: pruning must drop only evicted keys even when `masks.fonts` is empty.
-    ts.masks.saving = Saving::Writing { done: Arc::new(AtomicBool::new(false)), placed: 1 };
+    ts.raster.masks.saving = Saving::Writing { done: Arc::new(AtomicBool::new(false)), placed: 1 };
     let live_key = *ts.atlas.icons.keys().next().expect("at least one live icon key");
     ts.atlas.icons.retain(|k, _| *k == live_key);
     assert_eq!(ts.atlas.icons.len(), 1);
 
     ts.trim_masks(false);
-    assert_eq!(ts.masks.icons.len(), 1, "evicted icon keys must be pruned from masks.icons");
-    assert!(ts.masks.icons.contains_key(&live_key), "live atlas icon key must be preserved");
+    assert_eq!(ts.raster.masks.icons.len(), 1, "evicted icon keys must be pruned from masks.icons");
+    assert!(ts.raster.masks.icons.contains_key(&live_key), "live atlas icon key must be preserved");
 
     // Inflate `masks.icons` capacity with stale keys and verify `trim_masks` shrinks it back down.
     let dummy_stable = StableKey::icon(&ICON, 16, 0);
@@ -431,13 +437,13 @@ fn trim_masks_prunes_evicted_icon_keys_and_preserves_live_ones() {
             size: 16 + i,
             stroke_scale: 0,
         };
-        ts.masks.icons.insert(stale, dummy_stable);
+        ts.raster.masks.icons.insert(stale, dummy_stable);
     }
-    assert!(ts.masks.icons.capacity() >= 128);
+    assert!(ts.raster.masks.icons.capacity() >= 128);
     ts.atlas.icons.clear();
     ts.trim_masks(true);
-    assert!(ts.masks.icons.is_empty());
-    assert!(ts.masks.icons.capacity() <= 32, "masks.icons capacity must shrink after pruning");
+    assert!(ts.raster.masks.icons.is_empty());
+    assert!(ts.raster.masks.icons.capacity() <= 32, "masks.icons capacity must shrink after pruning");
 }
 
 #[test]
@@ -544,33 +550,33 @@ fn rest_evicts_unshown_color_glyph_and_retires_its_font_hash_in_same_pass() {
     let mut ts = TextSystem::default();
     let stale_id = 0x1001_u64;
     let active_id = 0x1002_u64;
-    ts.masks.font_hashes.insert(stale_id, 10);
-    ts.masks.font_hashes.insert(active_id, 20);
+    ts.raster.masks.font_hashes.insert(stale_id, 10);
+    ts.raster.masks.font_hashes.insert(active_id, 20);
 
     let stale_px = rune_image::pixels::Pixels::new();
     stale_px.set(1, 1, vec![3, 4, 5, 255]);
     let active_px = rune_image::pixels::Pixels::new();
     active_px.set(2, 2, vec![9; 16]);
-    ts.color_pixels = vec![stale_px, active_px];
-    ts.color_used = vec![false, true];
+    ts.raster.color_pixels = vec![stale_px, active_px];
+    ts.raster.color_used = vec![false, true];
     let stale_key = GlyphKey::new(stale_id, 0, 100, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
     let active_key = GlyphKey::new(active_id, 0, 101, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
-    ts.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
-    ts.color_glyphs.insert(active_key, ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 2, h: 2 });
-    ts.color_bytes = 1024 * 512 * 4 + 16;
+    ts.raster.color_glyphs.insert(stale_key, ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    ts.raster.color_glyphs.insert(active_key, ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 2, h: 2 });
+    ts.raster.color_bytes = 1024 * 512 * 4 + 16;
 
     // Active trim_unused() preserves live colour slots without renumbering.
     ts.trim_unused();
-    assert_eq!(ts.color_pixels.len(), 2);
-    assert!(ts.masks.font_hashes.contains_key(&stale_id));
+    assert_eq!(ts.raster.color_pixels.len(), 2);
+    assert!(ts.raster.masks.font_hashes.contains_key(&stale_id));
 
     // Single idle rest() pass evicts the unshown burst AND retires its font hash.
     ts.rest();
-    assert!(!ts.color_glyphs.contains_key(&stale_key));
-    assert!(ts.color_glyphs.contains_key(&active_key));
-    assert_eq!(ts.color_bytes, 16);
-    assert!(!ts.masks.font_hashes.contains_key(&stale_id), "evicted colour glyph font hash must retire on same rest()");
-    assert!(ts.masks.font_hashes.contains_key(&active_id), "active colour glyph font hash must stay resident");
+    assert!(!ts.raster.color_glyphs.contains_key(&stale_key));
+    assert!(ts.raster.color_glyphs.contains_key(&active_key));
+    assert_eq!(ts.raster.color_bytes, 16);
+    assert!(!ts.raster.masks.font_hashes.contains_key(&stale_id), "evicted colour glyph font hash must retire on same rest()");
+    assert!(ts.raster.masks.font_hashes.contains_key(&active_id), "active colour glyph font hash must stay resident");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -635,11 +641,11 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
         let mut gpu_mask_count = 0usize;
         for (key, residency) in ts.atlas.map.iter() {
             if key.apple() & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY
-                || !ts.masks.font_hashes.contains_key(&key.font)
+                || !ts.raster.masks.font_hashes.contains_key(&key.font)
             {
                 continue;
             }
-            let stable = StableKey::of(key, ts.masks.font_hashes[&key.font]);
+            let stable = StableKey::of(key, ts.raster.masks.font_hashes[&key.font]);
             expected_keys.push(stable);
             match *residency {
                 Residency::Blank => sync_items.push((*key, Item::Blank)),
@@ -676,7 +682,7 @@ fn item_gpu_mask_encodes_bit_identically_to_synchronous_reconstruct_gpu_mask() {
             rebuild: None,
             gpu_coords: FxHashMap::default(),
             apple_pipeline: None,
-            fonts: ts.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
+            fonts: ts.raster.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.font_state.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
             earlier: None,
         };
         let sync_bytes = sync_snap.encode();
@@ -791,7 +797,7 @@ fn gpu_mask_scratch_wraps_cleanly_on_overflow_and_matches_full_store() {
             .map
             .iter()
             .filter_map(|(k, r)| match *r {
-                Residency::GpuMask(g) if ts.masks.font_hashes.contains_key(&k.font) => Some((*k, g)),
+                Residency::GpuMask(g) if ts.raster.masks.font_hashes.contains_key(&k.font) => Some((*k, g)),
                 _ => None,
             })
             .collect();
@@ -803,7 +809,7 @@ fn gpu_mask_scratch_wraps_cleanly_on_overflow_and_matches_full_store() {
         for &(key, g) in &entries {
             let blob = ts.mask_font_blob(key.font).expect("retained font blob");
             let coords: &[i16] = ts
-                .outline_coords
+                .raster.outline_coords
                 .get(&(key.font, key.index(), key.coords))
                 .map_or(&[], |c| c.as_ref());
             let apple_pipeline =
@@ -838,7 +844,7 @@ fn gpu_mask_scratch_wraps_cleanly_on_overflow_and_matches_full_store() {
         for &(key, g) in entries.iter().take(5) {
             let blob = ts.mask_font_blob(key.font).expect("retained font blob");
             let coords: &[i16] = ts
-                .outline_coords
+                .raster.outline_coords
                 .get(&(key.font, key.index(), key.coords))
                 .map_or(&[], |c| c.as_ref());
             let apple_pipeline =
@@ -866,7 +872,7 @@ fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruct
 
     let ts = promoted_gpu_text_system(FontSmoothing::WindfoilChromium, "AB", 15.0);
     let mut entries = ts.atlas.map.iter().filter_map(|(k, r)| match *r {
-        Residency::GpuMask(g) if ts.masks.font_hashes.contains_key(&k.font) => Some((
+        Residency::GpuMask(g) if ts.raster.masks.font_hashes.contains_key(&k.font) => Some((
             *k,
             Mask {
                 w: u32::from(g.w),
@@ -899,9 +905,9 @@ fn snapshot_encode_skips_duplicate_and_out_of_range_gpu_masks_before_reconstruct
         fills: Vec::new(),
         store: None,
         rebuild: None,
-        gpu_coords: ts.outline_coords.clone(),
+        gpu_coords: ts.raster.outline_coords.clone(),
         apple_pipeline: None,
-        fonts: ts.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
+        fonts: ts.raster.masks.font_hashes.iter().filter_map(|(&id, &hash)| ts.font_state.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash))))).collect(),
         earlier: None,
     };
 
@@ -950,7 +956,7 @@ fn mask_cache_skips_and_self_heals_poisoned_all_zero_nonempty_masks() {
             let start = (u32::from(g.y) + row) as usize * ATLAS_SIZE as usize + usize::from(g.x);
             ts.atlas.data[start..start + usize::from(g.w)].fill(0);
         }
-        let poison_stable = StableKey::of(&poison_key, ts.masks.font_hashes[&poison_key.font]);
+        let poison_stable = StableKey::of(&poison_key, ts.raster.masks.font_hashes[&poison_key.font]);
         let decoded = decode(&ts.mask_snapshot(101).encode(), Some(101)).expect("healed cache");
         assert!(!decoded.entries.contains_key(&poison_stable) && !decoded.is_empty());
     }
@@ -973,7 +979,7 @@ fn mask_cache_skips_and_self_heals_poisoned_all_zero_nonempty_masks() {
     let victim = *poisoned.entries.values().find(|e| e.w > 0 && e.h > 0).expect("non-empty");
     poisoned.data[victim.range()].fill(0);
     let mut fresh = TextSystem::default();
-    fresh.masks.offered = Some(Arc::new(poisoned));
+    fresh.raster.masks.offered = Some(Arc::new(poisoned));
     layout_sample(&mut fresh, FontSmoothing::WindfoilChromium);
     for r in fresh.atlas.map.values() {
         if let Residency::Uploaded(g) = *r && g.w > 0 && g.h > 0 {
@@ -1005,12 +1011,12 @@ fn replaced_font_blob_stays_resolvable_until_atlas_reset() {
     assert!(!quads.is_empty());
 
     let old_id = *ts
-        .masks
+        .raster.masks
         .font_hashes
         .keys()
         .next()
         .expect("live Windfoil glyph recorded font_id");
-    assert!(ts.fonts.blob_by_id(old_id).is_some());
+    assert!(ts.font_state.fonts.blob_by_id(old_id).is_some());
     assert!(ts.mask_font_blob(old_id).is_some());
 
     // Replace the registered Inter Regular face with a fresh FontBlob (same family/weight/style,
@@ -1019,8 +1025,8 @@ fn replaced_font_blob_stays_resolvable_until_atlas_reset() {
     let new_id = replacement.id();
     assert_ne!(new_id, old_id);
     let replaced = crate::fonts::face_weights::replace_blob_with(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         replacement,
         &[],
     );
@@ -1028,14 +1034,14 @@ fn replaced_font_blob_stays_resolvable_until_atlas_reset() {
 
     // While live atlas masks still reference `old_id`, `blob_by_id` / `mask_font_blob` must
     // keep resolving `old_id` (even across `trim_masks`).
-    assert_eq!(ts.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
+    assert_eq!(ts.font_state.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
     assert_eq!(ts.mask_font_blob(old_id).map(|b| b.id()), Some(old_id));
     ts.trim_masks(true);
-    assert_eq!(ts.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
+    assert_eq!(ts.font_state.fonts.blob_by_id(old_id).map(|b| b.id()), Some(old_id));
 
     // Once the atlas resets (`release_masks`), retired blobs are pruned cleanly while the new blob remains.
     ts.release_masks();
-    assert!(ts.fonts.blob_by_id(old_id).is_none());
+    assert!(ts.font_state.fonts.blob_by_id(old_id).is_none());
     assert!(ts.mask_font_blob(old_id).is_none());
-    assert_eq!(ts.fonts.blob_by_id(new_id).map(|b| b.id()), Some(new_id));
+    assert_eq!(ts.font_state.fonts.blob_by_id(new_id).map(|b| b.id()), Some(new_id));
 }

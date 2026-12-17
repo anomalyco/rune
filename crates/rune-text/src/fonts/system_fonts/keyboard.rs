@@ -11,7 +11,8 @@ use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::collection::FamilyId;
 
-use crate::{TextSystem, family_list};
+use crate::family_list;
+use crate::fonts::FontState;
 
 #[cfg(target_vendor = "apple")]
 use super::SLOT_FALLBACK_FAMILIES;
@@ -25,7 +26,7 @@ pub(super) fn prefers_apple_ui_symbol(ch: char) -> bool {
 }
 use super::coverage::push_named_ids;
 
-impl TextSystem {
+impl FontState {
     /// Whether family `id`'s default (or first) face is marked fixed-pitch in its `post` or `OS/2`
     /// table, cached per `FamilyId` and read through `source_cache`.
     pub(super) fn is_monospace_family(&mut self, id: FamilyId) -> bool {
@@ -56,7 +57,7 @@ impl TextSystem {
     /// Apple's UI system font (`.SF NS` / `.SF UI`) first on Apple platforms, then proportional
     /// `sans` families (plus bundled `Inter` when `sans` was set to a monospace face), then
     /// non-emoji proportional `symbol_families`.
-    pub(crate) fn keyboard_family_ids(&mut self) -> Vec<FamilyId> {
+    pub(crate) fn keyboard_family_ids(&mut self, slot: (&str, &str)) -> Vec<FamilyId> {
         let mut out = Vec::new();
 
         #[cfg(target_vendor = "apple")]
@@ -75,7 +76,7 @@ impl TextSystem {
 
         let sans_candidates: Vec<FamilyId> = {
             let system = self.system_mono.as_deref().unwrap_or_default();
-            let list = family_list(&self.sans, system, self.sans.as_str());
+            let list = family_list(slot.0, system, slot.0);
             let mut ids = Vec::new();
             for entry in list {
                 if let FontFamilyName::Named(name) = entry
@@ -125,7 +126,7 @@ impl TextSystem {
     /// last-resort families such as `DejaVu Sans Mono` or `Menlo`) also count as covered because
     /// `Route::Keyboard` chains the run's base stack after `keyboard_families`, preventing a
     /// repeated `TextStage::SystemFallback` loop on every shape call.
-    pub(super) fn keyboard_coverage_ids(&mut self, prefer_apple_ui: bool) -> Vec<FamilyId> {
+    pub(crate) fn keyboard_coverage_ids(&mut self, slot: (&str, &str), prefer_apple_ui: bool) -> Vec<FamilyId> {
         #[cfg(target_vendor = "apple")]
         if prefer_apple_ui && !self.fallbacks.symbols {
             #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -150,7 +151,7 @@ impl TextSystem {
         #[cfg(not(target_vendor = "apple"))]
         let _ = prefer_apple_ui;
 
-        let mut out = self.keyboard_family_ids();
+        let mut out = self.keyboard_family_ids(slot);
         if self.fallbacks.symbols {
             let mut extra = Vec::new();
             let names = self
@@ -169,8 +170,8 @@ impl TextSystem {
     }
 
     /// Resolved family names for `Route::Keyboard`, in shaping order.
-    pub(crate) fn keyboard_family_names(&mut self) -> Vec<String> {
-        self.keyboard_family_ids()
+    pub(crate) fn keyboard_family_names(&mut self, slot: (&str, &str)) -> Vec<String> {
+        self.keyboard_family_ids(slot)
             .into_iter()
             .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()

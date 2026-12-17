@@ -163,7 +163,7 @@ fn resolve_blob_scale(blob: &(impl BlobBytes + ?Sized), index: u32) -> Option<(f
     None
 }
 
-impl crate::TextSystem {
+impl super::FontState {
     /// Computes coalesced `(byte_range, scaled_pt_size)` overrides for shaped fallback runs
     /// resolved to a font with a recorded non-unit optical scale factor.
     #[inline]
@@ -171,6 +171,7 @@ impl crate::TextSystem {
     #[cfg(not(any(windows, test)))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
+        _slot: (&str, &str),
         _layout: &impl ShapedLayoutRuns,
         _text: &str,
         _layout_scale: f32,
@@ -195,6 +196,7 @@ impl crate::TextSystem {
     #[cfg(any(windows, test))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
+        slot: (&str, &str),
         layout: &impl ShapedLayoutRuns,
         text: &str,
         layout_scale: f32,
@@ -267,6 +269,7 @@ impl crate::TextSystem {
             for w in cuts.windows(2) {
                 let sub = w[0]..w[1];
                 if self.is_explicit_family_at(
+                    slot,
                     sub.start,
                     text,
                     &family_key,
@@ -299,6 +302,7 @@ impl crate::TextSystem {
     #[cfg(any(windows, test))]
     fn is_explicit_family_at(
         &mut self,
+        slot: (&str, &str),
         at: usize,
         text: &str,
         family_key: &str,
@@ -352,35 +356,35 @@ impl crate::TextSystem {
         let explicit = match span_fam {
             Some(crate::SpanFamily::Named(list)) => {
                 matches_list(&self.fonts, &self.family_aliases, crate::named_list(list.as_str(), system), family_key)
-                    || matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.sans.as_str(), system, self.sans.as_str()), family_key)
+                    || matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.0, system, slot.0), family_key)
             }
             Some(crate::SpanFamily::Sans) => {
-                matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.sans.as_str(), system, self.sans.as_str()), family_key)
+                matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.0, system, slot.0), family_key)
             }
             Some(crate::SpanFamily::Mono) => {
-                matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.mono.as_str(), system, self.sans.as_str()), family_key)
+                matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.1, system, slot.0), family_key)
             }
             Some(crate::SpanFamily::SystemMono) => {
                 system.iter().any(|n| matches_name(&self.fonts, &self.family_aliases, n, family_key))
-                    || matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.mono.as_str(), system, self.sans.as_str()), family_key)
+                    || matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.1, system, slot.0), family_key)
             }
             None if mono_spans.get(at).is_some() => {
-                matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.mono.as_str(), system, self.sans.as_str()), family_key)
+                matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.1, system, slot.0), family_key)
             }
             None => match base_family {
                 rune_core::tok::Family::Named(list) => {
                     matches_list(&self.fonts, &self.family_aliases, crate::named_list(list, system), family_key)
-                        || matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.sans.as_str(), system, self.sans.as_str()), family_key)
+                        || matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.0, system, slot.0), family_key)
                 }
                 rune_core::tok::Family::Sans => {
-                    matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.sans.as_str(), system, self.sans.as_str()), family_key)
+                    matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.0, system, slot.0), family_key)
                 }
                 rune_core::tok::Family::Mono => {
-                    matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.mono.as_str(), system, self.sans.as_str()), family_key)
+                    matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.1, system, slot.0), family_key)
                 }
                 rune_core::tok::Family::SystemMono => {
                     system.iter().any(|n| matches_name(&self.fonts, &self.family_aliases, n, family_key))
-                        || matches_list(&self.fonts, &self.family_aliases, crate::family_list(self.mono.as_str(), system, self.sans.as_str()), family_key)
+                        || matches_list(&self.fonts, &self.family_aliases, crate::family_list(slot.1, system, slot.0), family_key)
                 }
             },
         };

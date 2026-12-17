@@ -3,6 +3,7 @@
 mod config;
 pub(crate) mod epochs;
 mod fonts;
+mod forward;
 mod frame;
 mod icons;
 mod pipelines;

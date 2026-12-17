@@ -96,7 +96,7 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     let mono_blob = blobs::load_blob(&mono_path).expect("bundled IBMPlexMono-Regular.ttf");
     let epoch_before = ts.shaped_epoch;
 
-    ts.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily {
         name: "IBM Plex Mono".to_owned(),
         entries: vec![(mono_path.clone(), mono_blob)],
     });
@@ -110,8 +110,8 @@ fn async_fallback_arrival_registers_preloaded_blobs_bumps_epoch_and_clears_ready
     assert_ne!(ts.shaped_epoch, epoch_before, "follow must invalidate shaped layouts");
     assert_ne!(ts.emit_key(), emit_before, "follow must advance emit_key so PaintKeep and grid caches invalidate");
     assert!(!ts.async_fallbacks_ready());
-    assert!(ts.fonts.family_id("IBM Plex Mono").is_some());
-    assert!(ts.font_files.contains_key(&mono_path));
+    assert!(ts.font_state.fonts.family_id("IBM Plex Mono").is_some());
+    assert!(ts.font_state.font_files.contains_key(&mono_path));
 
     // Second follow with no new arrivals must be a no-op (no redraw loop).
     assert!(!ts.follow_async_fallbacks());
@@ -123,7 +123,7 @@ fn empty_non_deferred_async_result_does_not_trigger_spurious_relayout() {
     ts.set_async_fallback_waker(Some(Arc::new(|| {})));
     let epoch_before = ts.shaped_epoch;
 
-    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
         entries: Vec::new(),
         #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
         msyh_entries: Vec::new(),
@@ -172,7 +172,7 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     std::fs::write(dir.join("msyh.ttf"), &msyh_bytes).expect("write synthetic CJK fixture");
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
-    ts.fallbacks.windows_fast.test_fonts_dir = Some(dir.clone());
+    ts.font_state.fallbacks.windows_fast.test_fonts_dir = Some(dir.clone());
     let (tx, rx) = mpsc::channel();
     ts.set_async_fallback_waker(Some(Arc::new(move || {
         tx.send(()).ok();
@@ -181,17 +181,17 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     let style = TextStyle::new(14.0, 400.0);
     // Frame 0: uncached CJK dispatches off-thread and returns immediately without loading CJK files synchronously.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
-    assert!(ts.fallbacks.cjk_families.is_empty(), "uncached CJK must resolve off-thread");
+    assert!(ts.font_state.fallbacks.cjk_families.is_empty(), "uncached CJK must resolve off-thread");
 
     // Wait for the background worker to finish loading the fixture font and fire the wake callback.
     rx.recv_timeout(Duration::from_secs(5))
         .expect("background fallback worker must wake caller once CJK lookup finishes");
     assert!(ts.async_fallbacks_ready());
 
-    let files_before = ts.font_files.len();
+    let files_before = ts.font_state.font_files.len();
     assert!(ts.follow_async_fallbacks(), "arrived CJK fixture must register and trigger relayout");
-    assert!(ts.font_files.len() > files_before);
-    assert!(!ts.fallbacks.cjk_families.is_empty());
+    assert!(ts.font_state.font_files.len() > files_before);
+    assert!(!ts.font_state.fallbacks.cjk_families.is_empty());
     assert!(!ts.async_fallbacks_ready());
 
     // Frame 1: laying out the same CJK text must not re-dispatch a second background job.
@@ -452,7 +452,7 @@ fn sync_cjk_fallback_registration_advances_text_epoch_and_invalidates_notdef_lay
         let later = ts.layout_rich("中文测试", &[], style, 1.0, None);
         let (_, later_notdef) = count_notdef_glyphs(&later);
 
-        if later_notdef == 0 && !ts.fallbacks.cjk_families.is_empty() {
+        if later_notdef == 0 && !ts.font_state.fallbacks.cjk_families.is_empty() {
             assert!(
                 ts.text_epoch() > epoch_before,
                 "synchronous CJK fallback registration must advance text_epoch via drop_shaped()",
@@ -511,20 +511,20 @@ fn linux_prewarm_cached_hit_cjk_registration_invalidates_earlier_notdef_layout()
 
     // Pre-seed the exact early-frame state: `"字体修复issue"` shaped with `.notdef` before CJK
     // families were registered in this `TextSystem`, without touching process-global switches.
-    ts.fallbacks.cjk.push(Some("zh-CN".to_owned()));
-    ts.fallbacks.cjk.push(None);
-    ts.fallbacks.asked.extend("字体修复".chars());
+    ts.font_state.fallbacks.cjk.push(Some("zh-CN".to_owned()));
+    ts.font_state.fallbacks.cjk.push(None);
+    ts.font_state.fallbacks.asked.extend("字体修复".chars());
     let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
     let (early_total, early_notdef) = count_notdef_glyphs(&early);
     assert_eq!((early_total, early_notdef), (9, 4));
-    assert!(ts.fallbacks.cjk_families.is_empty());
+    assert!(ts.font_state.fallbacks.cjk_families.is_empty());
 
     let epoch_before = ts.text_epoch();
     // Reset per-instance CJK query state so laying out a later CJK string with async fallbacks
     // STILL enabled takes the synchronous `try_cached_fallback_entries` cache-hit branch.
-    ts.fallbacks.cjk.clear();
+    ts.font_state.fallbacks.cjk.clear();
     let later = ts.layout_rich("中文测试", &[], style, 1.0, None);
-    if !ts.fallbacks.cjk_families.is_empty() {
+    if !ts.font_state.fallbacks.cjk_families.is_empty() {
         assert!(
             ts.text_epoch() > epoch_before,
             "synchronous cached-hit CJK registration must advance text_epoch via drop_shaped()",
@@ -557,9 +557,9 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
 
     let style = TextStyle::new(14.0, 400.0);
     // Pre-seed the exact early-frame state without mutating process-global system font flags.
-    ts.fallbacks.cjk.push(Some("zh-CN".to_owned()));
-    ts.fallbacks.cjk.push(None);
-    ts.fallbacks.asked.extend("字体修复".chars());
+    ts.font_state.fallbacks.cjk.push(Some("zh-CN".to_owned()));
+    ts.font_state.fallbacks.cjk.push(None);
+    ts.font_state.fallbacks.asked.extend("字体修复".chars());
     let early = ts.layout_rich("字体修复issue", &[], style, 1.0, None);
     assert_eq!(count_notdef_glyphs(&early), (9, 4));
 
@@ -575,7 +575,11 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
     let epoch0 = ts.text_epoch();
     let emit0 = ts.emit_key();
     assert!(
-        ts.apply_cached_cjk_entries(entries.clone()),
+        {
+            let changed = ts.font_state.apply_cached_cjk_entries(entries.clone());
+            ts.flush_font_effects();
+            changed
+        },
         "first synchronous cached-hit CJK registration must report change",
     );
     assert!(ts.text_epoch() > epoch0, "synchronous CJK registration must advance text_epoch");
@@ -590,7 +594,9 @@ fn apply_cached_cjk_entries_invalidates_notdef_layout_and_is_idempotent() {
 
     // Repeating registration with already-loaded entries must not spuriously bump text_epoch.
     let epoch1 = ts.text_epoch();
-    assert!(!ts.apply_cached_cjk_entries(entries));
+    let changed = ts.font_state.apply_cached_cjk_entries(entries);
+    ts.flush_font_effects();
+    assert!(!changed);
     assert_eq!(ts.text_epoch(), epoch1);
 }
 
@@ -604,12 +610,12 @@ fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
     });
     ts.set_async_fallback_waker(Some(Arc::clone(&waker)));
 
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::Math));
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
-    ts.fallbacks.async_load.mark_script_pending(0);
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::Math));
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
+    ts.font_state.fallbacks.async_load.mark_script_pending(0);
 
-    let inbox = Arc::downgrade(ts.fallbacks.async_load.inbox.as_ref().expect("inbox initialized"));
+    let inbox = Arc::downgrade(ts.font_state.fallbacks.async_load.inbox.as_ref().expect("inbox initialized"));
     for job in [
         super::FallbackJob::Math,
         super::FallbackJob::SystemMono,
@@ -631,10 +637,10 @@ fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
     assert!(ts.async_fallbacks_ready());
     let _ = ts.follow_async_fallbacks();
     assert!(!ts.async_fallbacks_ready());
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::Math));
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
-    assert!(!ts.fallbacks.async_load.is_script_pending(0));
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::Math));
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
+    assert!(!ts.font_state.fallbacks.async_load.is_script_pending(0));
 }
 
 #[test]
@@ -645,37 +651,37 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
 
     let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
     let mono_blob = blobs::load_blob(&mono_path).expect("bundled IBMPlexMono-Regular.ttf");
-    let files_before = ts.font_files.len();
+    let files_before = ts.font_state.font_files.len();
     let epoch_before = ts.shaped_epoch;
 
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::Math));
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
-    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
-    ts.fallbacks.async_load.mark_script_pending(0);
-    step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(MsyhWeights::REGULAR));
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::Math));
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
+    assert!(ts.font_state.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
+    ts.font_state.fallbacks.async_load.mark_script_pending(0);
+    step_msyh(&mut ts.font_state.fallbacks.windows_fast.msyh, MsyhEvent::Enqueue(MsyhWeights::REGULAR));
     step_segoe(
-        &mut ts.fallbacks.windows_fast.segoe,
+        &mut ts.font_state.fallbacks.windows_fast.segoe,
         SegoeEvent::Enqueue { styles: SegoeStyles::REGULAR, with_text_symbols: true },
     );
 
-    ts.fallbacks.async_load.push_for_test(FallbackResult::Math {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Math {
         entries: vec![(mono_path.clone(), mono_blob.clone())],
     });
-    ts.fallbacks.async_load.push_for_test(FallbackResult::SystemMono {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::SystemMono {
         preferred_family: Some("IBM Plex Mono".to_owned()),
         entries: vec![(mono_path.clone(), mono_blob.clone())],
     });
-    ts.fallbacks.async_load.push_for_test(FallbackResult::Script {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Script {
         index: 0,
         entries: vec![(mono_path.clone(), mono_blob.clone())],
         mono_entries: Some(Vec::new().into_boxed_slice()),
     });
-    ts.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::Cjk(Box::new(CjkResult {
         entries: vec![(mono_path.clone(), mono_blob.clone())],
         msyh_entries: vec![(mono_path.clone(), mono_blob.clone())],
         msyh_weights: MsyhWeights::REGULAR,
     })));
-    ts.fallbacks.async_load.push_for_test(FallbackResult::MissingChars(Box::new(MissingCharsResult {
+    ts.font_state.fallbacks.async_load.push_for_test(FallbackResult::MissingChars(Box::new(MissingCharsResult {
         entries: vec![(mono_path.clone(), mono_blob.clone())],
         windows_text_entries: None,
         windows_text_symbols_checked: true,
@@ -686,21 +692,21 @@ fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_regi
     assert!(ts.async_fallbacks_ready());
     assert!(!ts.follow_async_fallbacks(), "disabled system fonts must skip font registration");
     assert!(!ts.async_fallbacks_ready());
-    assert_eq!(ts.font_files.len(), files_before, "disabled system fonts must not register arrived blobs");
+    assert_eq!(ts.font_state.font_files.len(), files_before, "disabled system fonts must not register arrived blobs");
     assert_eq!(ts.shaped_epoch, epoch_before, "disabled system fonts must not advance shaped_epoch");
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::Math));
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
-    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
-    assert!(!ts.fallbacks.async_load.is_script_pending(0));
-    assert_eq!(ts.fallbacks.windows_fast.msyh, MsyhState::Idle);
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::Math));
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
+    assert!(!ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
+    assert!(!ts.font_state.fallbacks.async_load.is_script_pending(0));
+    assert_eq!(ts.font_state.fallbacks.windows_fast.msyh, MsyhState::Idle);
     assert_eq!(
-        step_msyh(&mut ts.fallbacks.windows_fast.msyh, MsyhEvent::Request(MsyhWeights::REGULAR)),
+        step_msyh(&mut ts.font_state.fallbacks.windows_fast.msyh, MsyhEvent::Request(MsyhWeights::REGULAR)),
         MsyhEffect::Load(MsyhWeights::REGULAR),
     );
-    assert_eq!(ts.fallbacks.windows_fast.segoe, SegoeState::Idle);
+    assert_eq!(ts.font_state.fallbacks.windows_fast.segoe, SegoeState::Idle);
     assert_eq!(
         step_segoe(
-            &mut ts.fallbacks.windows_fast.segoe,
+            &mut ts.font_state.fallbacks.windows_fast.segoe,
             SegoeEvent::Request {
                 styles: SegoeStyles::REGULAR,
                 needs_text_symbols: true,

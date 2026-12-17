@@ -299,7 +299,7 @@ impl TextSystem {
                 &mut state,
                 crate::fonts::lazy_pua::LazyPuaEvent::Register(&config.lazy_pua_fonts),
             );
-            text.local_lazy_pua = Some(Box::new(state));
+            text.font_state.local_lazy_pua = Some(Box::new(state));
         }
         text.load_installed(&config.sans);
         text.load_installed(&config.mono);
@@ -325,55 +325,21 @@ impl TextSystem {
     /// registered family names in registration order without mutating process-wide measurement or
     /// epoch state.
     pub fn add_static_font_bytes(&mut self, bytes: &'static [u8]) -> Vec<String> {
-        let Some(blob) = crate::fonts::woff2::normalize_static_font(bytes) else {
-            return Vec::new();
-        };
-        self.register_local_blob(blob)
+        let names = self.font_state.add_static_font_bytes((&self.sans, &self.mono), bytes);
+        self.flush_font_effects();
+        names
     }
 
     fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
-        let Some(arc) =
-            crate::fonts::woff2::decode_if_woff2(bytes, crate::fonts::full_faces::MAX_FONT_BYTES)
-        else {
-            return Vec::new();
-        };
-        self.register_local_blob(Blob::from_arc_slice(arc))
-    }
-
-    fn register_local_blob(&mut self, blob: Blob) -> Vec<String> {
-        let ids = face_weights::register_blob_normalized(
-            &mut self.fonts,
-            &mut self.family_aliases,
-            blob,
-        );
-        let mut names = Vec::with_capacity(ids.len());
-        for id in ids {
-            if !self.fallbacks.own_families.contains(&id) {
-                self.fallbacks.own_families.push(id);
-            }
-            if let Some(name) = self.fonts.family_name(id) {
-                let owned = name.to_string();
-                if !names.contains(&owned) {
-                    names.push(owned);
-                }
-            }
-        }
-        if !names.is_empty() {
-            if let Some(shared) = &self.shared_fonts {
-                shared.bump_mutation_epoch();
-            }
-            self.fallbacks.clear_color_family_cache();
-            self.sync_cjk_fallbacks();
-            self.drop_shaped();
-            self.sync_fonts_gauge();
-        }
+        let names = self.font_state.add_font_bytes_inner((&self.sans, &self.mono), bytes);
+        self.flush_font_effects();
         names
     }
 
     /// Whether this `TextSystem` was built isolated via [`Self::with_config`].
     #[inline]
     pub fn is_isolated(&self) -> bool {
-        self.isolated
+        self.font_state.isolated
     }
 
     /// Whether OS system-font discovery is permitted for this `TextSystem` instance.
@@ -384,9 +350,6 @@ impl TextSystem {
 
     #[inline]
     pub(crate) fn allows_system_fonts(&self) -> bool {
-        match self.system_fonts {
-            Some(false) => false,
-            Some(true) | None => crate::system_fonts_enabled(),
-        }
+        self.font_state.allows_system_fonts()
     }
 }

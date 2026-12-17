@@ -15,8 +15,9 @@ use crate::fonts::locale::Attributes;
 ))]
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
-use crate::layout::shape_styles::ActiveFamilyIdCache;
-use crate::{TextSystem, family_list, named_list};
+use crate::fonts::FontState;
+use crate::fonts::state::ActiveFamilyIdCache;
+use crate::{family_list, named_list};
 
 use super::{emoji_family_list, reader_has_color_table};
 
@@ -147,7 +148,7 @@ fn set_active_family_ids(
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Whether family `id`'s default (or first) face carries a colour glyph table (`COLR`, `CBDT`
     /// or `sbix`), cached per `FamilyId` and read through `source_cache`.
     pub(super) fn is_color_family(&mut self, id: FamilyId) -> bool {
@@ -172,7 +173,7 @@ impl TextSystem {
     /// `FamilyId`s of colour fonts explicitly selected by name in the active stack for `family`
     /// (or the mono-span stack when `mono_span` is true), in shaping order and excluding
     /// `symbol_families`, `math`, and `mono_scripts`.
-    fn selected_color_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+    fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
         use rune_core::tok::Family;
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
@@ -189,8 +190,8 @@ impl TextSystem {
         if !mono_span && let Family::Named(list) = family {
             push_named_only(named_list(list, system));
         }
-        let primary = if mono { &self.mono } else { &self.sans };
-        push_named_only(family_list(primary, system, &self.sans));
+        let primary = if mono { slot.1 } else { slot.0 };
+        push_named_only(family_list(primary, system, slot.0));
         candidates.retain(|&id| self.is_color_family(id));
         candidates
     }
@@ -198,19 +199,19 @@ impl TextSystem {
     /// `FamilyId`s resolved from the app's opt-in `preferred_emoji` setting, lazily loading any
     /// installed system font it names on first emoji encounter. Empty when `preferred_emoji` is
     /// `None` or resolves to no registered family.
-    fn preferred_emoji_family_ids(&mut self) -> Vec<FamilyId> {
+    fn preferred_emoji_family_ids(&mut self, slot: (&str, &str)) -> Vec<FamilyId> {
         let Some(list) = self.preferred_emoji.clone() else {
             return Vec::new();
         };
-        self.load_installed_emoji(&list);
+        self.load_installed_emoji(slot, &list);
         let mut ids = Vec::new();
         push_family_ids(&self.fonts, &self.family_aliases, emoji_family_list(&list), &mut ids);
         ids
     }
 
     /// Resolved family names for the app's opt-in `preferred_emoji` setting, in shaping order.
-    pub(crate) fn preferred_emoji_family_names(&mut self) -> Vec<String> {
-        let ids = self.preferred_emoji_family_ids();
+    pub(crate) fn preferred_emoji_family_names(&mut self, slot: (&str, &str)) -> Vec<String> {
+        let ids = self.preferred_emoji_family_ids(slot);
         ids.into_iter()
             .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
@@ -218,8 +219,8 @@ impl TextSystem {
 
     /// Family names of colour fonts explicitly selected by name in the active stack for `family`
     /// (or the mono-span stack when `mono_span` is true), in shaping order.
-    pub(crate) fn selected_color_family_names(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Vec<String> {
-        let ids = self.selected_color_family_ids(family, mono_span);
+    pub(crate) fn selected_color_family_names(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<String> {
+        let ids = self.selected_color_family_ids(slot, family, mono_span);
         ids.into_iter()
             .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
             .collect()
@@ -229,19 +230,19 @@ impl TextSystem {
     /// `mono_span` is true): primary families, optional `mono_scripts`, non-emoji
     /// `symbol_families`, and already-loaded `math`. Cached in [`ActiveFamilyIdCache`] for O(1)
     /// hits.
-    pub(crate) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
-        if let Some(cached) = get_active_family_ids(self.synced_active_family_ids(), family, mono_span) {
+    pub(crate) fn active_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
+        self.sync_active_ids(slot);
+        if let Some(cached) = get_active_family_ids(&self.active_ids, family, mono_span) {
             return cached;
         }
-        let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, mono_span, true));
-        self.with_active_family_ids_mut(|cache| {
-            set_active_family_ids(cache, family, mono_span, Rc::clone(&ids));
-        });
+        let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(slot, family, mono_span, true));
+        set_active_family_ids(&mut self.active_ids, family, mono_span, Rc::clone(&ids));
         ids
     }
 
     fn active_family_ids_inner(
         &mut self,
+        slot: (&str, &str),
         family: rune_core::tok::Family,
         mono_span: bool,
         include_symbols: bool,
@@ -253,7 +254,7 @@ impl TextSystem {
         let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let push_tail = |collection: &Collection, primary: &str, extra: &[&'static str], ids: &mut Vec<FamilyId>| {
-            push_family_ids(collection, aliases, family_list(primary, system, self.sans.as_str()), ids);
+            push_family_ids(collection, aliases, family_list(primary, system, slot.0), ids);
             push_named_ids(collection, aliases, extra.iter().copied(), ids);
             push_named_ids(collection, aliases, lazy_pua.iter().map(String::as_str), ids);
             if include_symbols {
@@ -265,29 +266,29 @@ impl TextSystem {
             }
         };
         match family {
-            _ if mono_span => push_tail(collection, &self.mono, mono_scripts, &mut ids),
-            rune_core::tok::Family::Sans => push_tail(collection, &self.sans, &[], &mut ids),
-            rune_core::tok::Family::Mono => push_tail(collection, &self.mono, mono_scripts, &mut ids),
+            _ if mono_span => push_tail(collection, slot.1, mono_scripts, &mut ids),
+            rune_core::tok::Family::Sans => push_tail(collection, slot.0, &[], &mut ids),
+            rune_core::tok::Family::Mono => push_tail(collection, slot.1, mono_scripts, &mut ids),
             rune_core::tok::Family::Named(list) => {
                 push_family_ids(collection, aliases, named_list(list, system), &mut ids);
-                push_tail(collection, &self.sans, &[], &mut ids);
+                push_tail(collection, slot.0, &[], &mut ids);
             }
             rune_core::tok::Family::SystemMono => {
                 push_named_ids(collection, aliases, system.iter().map(String::as_str), &mut ids);
-                push_tail(collection, &self.mono, mono_scripts, &mut ids);
+                push_tail(collection, slot.1, mono_scripts, &mut ids);
             }
         }
         ids
     }
 
     /// Active non-emoji `FamilyId`s for an inline [`crate::SpanFamily`].
-    pub(super) fn span_family_ids(&mut self, family: &crate::SpanFamily) -> Rc<[FamilyId]> {
+    pub(super) fn span_family_ids(&mut self, slot: (&str, &str), family: &crate::SpanFamily) -> Rc<[FamilyId]> {
         match family {
-            crate::SpanFamily::Sans => self.active_family_ids(rune_core::tok::Family::Sans, false),
-            crate::SpanFamily::Mono => self.active_family_ids(rune_core::tok::Family::Mono, false),
-            crate::SpanFamily::SystemMono => self.active_family_ids(rune_core::tok::Family::SystemMono, false),
+            crate::SpanFamily::Sans => self.active_family_ids(slot, rune_core::tok::Family::Sans, false),
+            crate::SpanFamily::Mono => self.active_family_ids(slot, rune_core::tok::Family::Mono, false),
+            crate::SpanFamily::SystemMono => self.active_family_ids(slot, rune_core::tok::Family::SystemMono, false),
             crate::SpanFamily::Named(list) => {
-                let sans_ids = self.active_family_ids(rune_core::tok::Family::Sans, false);
+                let sans_ids = self.active_family_ids(slot, rune_core::tok::Family::Sans, false);
                 let system = self.system_mono.as_deref().unwrap_or_default();
                 let mut ids = Vec::new();
                 push_family_ids(&self.fonts, &self.family_aliases, named_list(list, system), &mut ids);

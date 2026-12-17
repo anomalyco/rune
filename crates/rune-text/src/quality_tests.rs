@@ -343,24 +343,24 @@ fn colour_budget_retires_unused_scales_without_flushing_active_images() {
     let key = GlyphKey::new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
     let pixels = rune_image::pixels::Pixels::new();
     pixels.set(1, 1, vec![255; 4]);
-    text.color_pixels = vec![pixels.clone(), pixels];
+    text.raster.color_pixels = vec![pixels.clone(), pixels];
     let active = ColorGlyph { index: 2, used: true, left: 0, top: 0, w: 4096, h: 4096 };
-    text.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
+    text.raster.color_glyphs.insert(key, ColorGlyph { index: 1, used: false, ..active });
     let active_key = key.with_glyph(1);
-    text.color_glyphs.insert(active_key, active);
-    text.color_bytes = COLOR_GLYPH_BUDGET + 1;
+    text.raster.color_glyphs.insert(active_key, active);
+    text.raster.color_bytes = COLOR_GLYPH_BUDGET + 1;
     text.begin_frame();
-    assert!(!text.color_glyphs.contains_key(&key));
-    assert_eq!(text.color_pixels.len(), 1);
-    assert_eq!(text.color_glyphs[&active_key].index, 1);
+    assert!(!text.raster.color_glyphs.contains_key(&key));
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_glyphs[&active_key].index, 1);
     assert_eq!(text.color_glyph(1).rgba(), &[255; 4]);
     // An over-budget visible working set is reused, not flushed every frame.
-    text.color_glyphs.get_mut(&active_key).unwrap().used = true;
+    text.raster.color_glyphs.get_mut(&active_key).unwrap().used = true;
     text.begin_frame();
-    assert_eq!(text.color_glyphs.len(), 1);
+    assert_eq!(text.raster.color_glyphs.len(), 1);
     text.begin_frame();
-    assert!(text.color_glyphs.is_empty(), "unused working set can be retired");
-    assert_eq!(text.color_bytes, 0);
+    assert!(text.raster.color_glyphs.is_empty(), "unused working set can be retired");
+    assert_eq!(text.raster.color_bytes, 0);
 }
 
 #[test]

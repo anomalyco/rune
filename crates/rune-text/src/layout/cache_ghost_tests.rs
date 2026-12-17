@@ -12,7 +12,7 @@ use super::{
 use crate::{BrokenParagraph, ParagraphLayout, TextStyle, TextSystem};
 
 fn layout_key(text: &TextSystem, s: &str, style: TextStyle, width: Option<f32>) -> u64 {
-    crate::layout::hash::plain_layout_keys(s, style, 1.0, width, text.family_features_hash).2
+    crate::layout::hash::plain_layout_keys(s, style, 1.0, width, text.font_state.family_features_hash).2
 }
 
 #[test]
@@ -361,7 +361,7 @@ fn probationary_eviction_keeps_l1_cache_shape_index_and_layouts_gauge_exact() {
         style,
         1.0,
         Some(300.0),
-        text.family_features_hash,
+        text.font_state.family_features_hash,
     );
     text.insert_elision(
         0xBEEF,

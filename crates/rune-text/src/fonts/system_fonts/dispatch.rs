@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use crate::fonts::locale::Attributes;
 
-use crate::TextSystem;
+use crate::fonts::FontState;
 use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -178,7 +178,7 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> {
 #[cfg(target_arch = "wasm32")]
 fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { Some((None, Vec::new())) }
 
-impl TextSystem {
+impl FontState {
     pub(super) fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
         if pending { self.has_unresolved_fallback = true; }
@@ -703,7 +703,7 @@ impl TextSystem {
         self.system_mono.as_deref().unwrap_or_default()
     }
 
-    pub(crate) fn load_installed_maybe_async(&mut self, list: &str, emoji_mode: bool) {
+    pub(crate) fn load_installed_maybe_async(&mut self, slot: (&str, &str), list: &str, emoji_mode: bool) {
         if !self.allows_system_fonts() || (!emoji_mode && self.installed_lists.contains(list)) { return; }
         #[cfg(test)]
         if !emoji_mode { self.installed_list_parses = self.installed_list_parses.saturating_add(1); }
@@ -734,7 +734,7 @@ impl TextSystem {
         }
         if !emoji_mode && self.installed_lists.len() < 512 { self.installed_lists.insert(list.to_owned()); }
         if changed {
-            self.sync_cjk_fallbacks();
+            self.sync_cjk_fallbacks(slot);
             self.drop_shaped_if_unresolved();
         }
     }

@@ -23,12 +23,12 @@ fn empty_script_fallback_never_permanently_latches_script_bit() {
         .position(|f| f.script == b"Arab")
         .expect("Arab script entry");
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-    assert_eq!(ts.scripts & (1u64 << arab_idx), 0);
+    assert_eq!(ts.font_state.scripts & (1u64 << arab_idx), 0);
 
     // Failed lookup (zero families returned) must NOT latch the script bit.
     assert!(!ts.register_script_entries(arab_idx, Vec::new()));
     assert_eq!(
-        ts.scripts & (1u64 << arab_idx),
+        ts.font_state.scripts & (1u64 << arab_idx),
         0,
         "empty script load must not permanently latch self.scripts"
     );
@@ -41,7 +41,7 @@ fn empty_script_fallback_never_permanently_latches_script_bit() {
     let entry = (PathBuf::from("test-arabic-fallback.ttf"), Blob::from_vec(arabic_bytes));
     assert!(ts.register_script_entries(arab_idx, vec![entry]));
     assert_ne!(
-        ts.scripts & (1u64 << arab_idx),
+        ts.font_state.scripts & (1u64 << arab_idx),
         0,
         "successful script load should latch self.scripts"
     );

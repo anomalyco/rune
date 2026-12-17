@@ -1,7 +1,8 @@
 //! Select and register CJK and script fallback families in the text system.
 
 use crate::fonts::{aliases::FamilyAliases, language};
-use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script, TextSystem};
+use crate::fonts::FontState;
+use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script};
 
 use super::{css_or_named, slot_resolves};
 #[cfg(test)]
@@ -330,7 +331,7 @@ fn append_unique_fallbacks(collection: &mut Collection, key: FallbackKey, ids: &
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Registers CJK fallback families for all slots: the app's non-primary families, any
     /// CJK-capable `sans` family absent from `mono` (so `Family::Mono` and inline `Span::mono()`
     /// runs inherit it instead of drawing `.notdef`), and any loaded system CJK families not
@@ -338,7 +339,7 @@ impl TextSystem {
     /// bundled family is registered, includes the app's registered families so a host with no
     /// system fonts falls back to a bundled font instead of measuring as zero. Run where the slots
     /// are set.
-    pub(crate) fn sync_cjk_fallbacks(&mut self) {
+    pub(crate) fn sync_cjk_fallbacks(&mut self, slot: (&str, &str)) {
         let collection = &self.fonts;
         let aliases = &self.family_aliases;
         let sans_ids = slot_family_ids(collection, aliases, &self.families.0);
@@ -358,7 +359,7 @@ impl TextSystem {
         for &id in &self.fallbacks.system_cjk {
             if !(sans_ids.contains(&id) && mono_ids.contains(&id)) { push_unique(&mut next, id); }
         }
-        if (!slot_resolves(collection, aliases, &self.sans) || !slot_resolves(collection, aliases, &self.mono))
+        if (!slot_resolves(collection, aliases, slot.0) || !slot_resolves(collection, aliases, slot.1))
             && !self.fallbacks.own_families.iter().any(|id| next.contains(id))
         {
             for &id in &self.fallbacks.own_families { push_unique(&mut next, id); }

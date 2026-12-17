@@ -310,7 +310,7 @@ impl TextSystem {
         let prev_blank_box = prev_ref.blank_box;
         let prev_primary = prev_keyed_ref.primary_face;
         let prev_unclean = prev_keyed_ref.unclean_shaped;
-        let can_mark_clean = self.script_fallbacks.is_empty() && !self.has_measurer();
+        let can_mark_clean = self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
         let waiting_line_h = prev_ref
             .lazy
             .as_deref()
@@ -731,7 +731,7 @@ impl TextSystem {
                 && prev_unclean == old_mid_unclean
                 && !has_stale_unclean_mid
                 && fresh_unclean_epoch.is_none_or(|e| e == self.shaped_epoch)
-                && !self.has_measurer() && self.script_fallbacks.is_empty()
+                && !self.has_measurer() && self.font_state.script_fallbacks.is_empty()
                 && {
                     let (nl, bb) = fallback_retain::expected_blank_metrics(self, style, scale);
                     nl.to_bits() == prev_newline.to_bits() && bb.map(f32::to_bits) == prev_blank_box.map(f32::to_bits)
@@ -768,7 +768,7 @@ impl TextSystem {
                 prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
                 new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,
                 new_mid_has_fw, allow_fw, wrap_edit: (at, t_old, t_new), epoch_start, stamped_epoch,
-                family_features_hash: self.family_features_hash,
+                family_features_hash: self.font_state.family_features_hash,
             },
             &keyed, prev_lazy_rc, verified_lazy_content, probe_ascii, wrap_stage,
         );

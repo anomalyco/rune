@@ -236,7 +236,7 @@ impl TextSystem {
         out: &mut Vec<GlyphQuad>,
         offset: Option<&dyn Fn(&LineView<'_>, u32) -> [f32; 2]>,
     ) {
-        let glide = self.glide;
+        let glide = self.raster.glide;
         let end = line_range.end.min(layout.len());
         let start = line_range.start.min(end);
         if start >= end {
@@ -245,7 +245,7 @@ impl TextSystem {
         let x_band = x_band.filter(|xb| !xb.start.is_nan() && !xb.end.is_nan());
         let mut table = std::mem::take(&mut self.cluster_scratch);
         let mut coords = std::mem::take(&mut self.coords_scratch);
-        let need_bytes = bytes || offset.is_some() || !self.ink_spans.is_empty();
+        let need_bytes = bytes || offset.is_some() || !self.raster.ink_spans.is_empty();
         let mut cursor = 0usize;
         for li in start..end {
             let Some(line) = layout.get(li) else { break };
@@ -264,7 +264,7 @@ impl TextSystem {
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
                 let x_limits = x_band.as_ref().and_then(|xb| {
-                    let fx_pad = match self.glyph_effect {
+                    let fx_pad = match self.raster.glyph_effect {
                         None => 0.0,
                         Some(GlyphEffect::Stroke { width_px }) => width_px.max(0.0) + 4.0,
                         Some(GlyphEffect::Shadow { stroke_px, blur_px }) => {
@@ -290,7 +290,7 @@ impl TextSystem {
                     (at, [glide[0] + dx, glide[1] + dy])
                 };
                 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-                if self.glyph_effect.is_none() && platform {
+                if self.raster.glyph_effect.is_none() && platform {
                     let mut pre_glyphs = glyph_run.positioned_glyphs();
                     let mut pre_reqs: Vec<(u32, f32)> = Vec::new();
                     let mut index = 0usize;
@@ -328,19 +328,19 @@ impl TextSystem {
                     } else {
                         0
                     };
-                    let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
+                    let ink = if self.raster.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
                     let gy = mark_y.next_y(&glyph_run, g);
                     let (at, motion) = position([px, baseline + gy * k], cluster_byte);
                     if offset.is_some() {
-                        self.glide = motion;
+                        self.raster.glide = motion;
                     }
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                 }
             }
             debug_assert!(!need_bytes || gi == table.len());
         }
-        self.glide = glide;
+        self.raster.glide = glide;
         self.cluster_scratch = table;
         self.coords_scratch = coords;
     }

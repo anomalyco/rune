@@ -30,7 +30,7 @@ fn attach_local_on_demand(
     for font in fonts {
         state.register(font);
     }
-    ts.local_on_demand = Some(Box::new(LocalOnDemand {
+    ts.font_state.local_on_demand = Some(Box::new(LocalOnDemand {
         state,
         fetcher: Some(Arc::new(move |url: &str| {
             recorded.lock().unwrap().push(url.to_owned());
@@ -50,7 +50,7 @@ fn complete_local_load(
         fail_local_load(ts, url);
         return false;
     }
-    let Some(local) = ts.local_on_demand.as_deref_mut() else {
+    let Some(local) = ts.font_state.local_on_demand.as_deref_mut() else {
         return false;
     };
     let fb_grew = local.state.mark_loaded(url, families);
@@ -62,7 +62,7 @@ fn complete_local_load(
 }
 
 fn fail_local_load(ts: &mut TextSystem, url: &str) {
-    if let Some(local) = ts.local_on_demand.as_deref_mut() {
+    if let Some(local) = ts.font_state.local_on_demand.as_deref_mut() {
         local.state.mark_failed(url);
     }
 }
@@ -195,7 +195,7 @@ fn registered_lazy_family_stays_unfetched_until_referenced_then_upgrades() {
     assert!(!initial.is_empty());
     assert!(fetched.lock().unwrap().is_empty(), "lazy family must stay unfetched until referenced");
     assert_eq!(
-        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/brand-display.woff2"),
+        ts.font_state.local_on_demand.as_ref().unwrap().state.status_of("fonts/brand-display.woff2"),
         Some(FetchStatus::Idle)
     );
 
@@ -204,7 +204,7 @@ fn registered_lazy_family_stays_unfetched_until_referenced_then_upgrades() {
     assert!(before.iter().all(|(_, f)| f == "Inter"));
     assert_eq!(*fetched.lock().unwrap(), vec!["fonts/brand-display.woff2"]);
     assert_eq!(
-        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/brand-display.woff2"),
+        ts.font_state.local_on_demand.as_ref().unwrap().state.status_of("fonts/brand-display.woff2"),
         Some(FetchStatus::Loading)
     );
 
@@ -437,7 +437,7 @@ fn configured_emoji_family_skips_plain_text_and_fetches_on_emoji() {
         "plain ASCII/Latin shaping must trigger 0 emoji fetches"
     );
     assert_eq!(
-        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
+        ts.font_state.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
         Some(FetchStatus::Idle)
     );
 
@@ -446,7 +446,7 @@ fn configured_emoji_family_skips_plain_text_and_fetches_on_emoji() {
     assert!(!before.is_empty());
     assert_eq!(*fetched.lock().unwrap(), vec!["fonts/app-emoji.woff2"]);
     assert_eq!(
-        ts.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
+        ts.font_state.local_on_demand.as_ref().unwrap().state.status_of("fonts/app-emoji.woff2"),
         Some(FetchStatus::Loading)
     );
 

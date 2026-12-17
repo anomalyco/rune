@@ -180,7 +180,7 @@ impl TextSystem {
         self.follow_script_fonts();
         self.follow_family_features();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
-        let whole = hash::mix_family_features_hash(whole, self.family_features_hash);
+        let whole = hash::mix_family_features_hash(whole, self.font_state.family_features_hash);
         // Lines with no strong character take the element's flow; plaintext resolves each line separately.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
         let whole = if forced.is_none() { whole ^ 0xa54f_f53a_5f1d_36f1 } else { whole };
@@ -483,7 +483,7 @@ impl TextSystem {
         let mut exact_int_y = code_vgap == 0.0 && sorted_widgets.is_empty();
         let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.pills.is_empty() && spec.inline_boxes.is_empty();
         let primary_face = fallback_retain::resolve_layout_primary_face(self, no_pills_or_blocks, style);
-        let (epoch_start, family_features_hash) = (self.shaped_epoch, self.family_features_hash);
+        let (epoch_start, family_features_hash) = (self.shaped_epoch, self.font_state.family_features_hash);
         let prev_primary_matches = prev_poisoned || source.prev().and_then(|p| p.keyed.as_ref()).and_then(|k| k.primary_face) == primary_face;
         let mut unclean_shaped = 0u32;
         let (mut shaped_bytes, mut shaped_count, mut has_shaped_blank) = (0usize, 0usize, false);
@@ -607,7 +607,7 @@ impl TextSystem {
                                 let bc = if let Some(kbc) = kept_base_clean && primary_face.is_some() && prev_primary_matches {
                                     kbc
                                 } else {
-                                    let no_para_overrides = no_pills_or_blocks && ts.script_fallbacks.is_empty();
+                                    let no_para_overrides = no_pills_or_blocks && ts.font_state.script_fallbacks.is_empty();
                                     primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&l, words, pf, no_para_overrides))
                                 };
                                 cached_base_clean = Some(bc);
@@ -663,7 +663,7 @@ impl TextSystem {
                 } else if let Some(kbc) = kept_base_clean && primary_face.is_some() && prev_primary_matches {
                     kbc
                 } else {
-                    let no_para_overrides = no_pills_or_blocks && ts.script_fallbacks.is_empty() && isolates.is_empty()
+                    let no_para_overrides = no_pills_or_blocks && ts.font_state.script_fallbacks.is_empty() && isolates.is_empty()
                         && (layout_spans.is_empty() || spans_in(&layout_spans, a, b, &[], layout_disjoint).next().is_none());
                     primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&layout, words, pf, no_para_overrides))
                 };

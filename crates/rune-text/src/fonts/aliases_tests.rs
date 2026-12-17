@@ -203,20 +203,20 @@ fn localized_zh_cn_family_name_resolves_and_shapes_instead_of_fallback() {
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let added = crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         blob,
     );
     assert_eq!(added.len(), 1);
     let canonical_id = added[0];
 
     // Confirm the underlying fontique 0.12 limitation: only en-US is registered directly.
-    assert_eq!(ts.fonts.family_id("FXZK-FANXRMT"), Some(canonical_id));
-    assert_eq!(ts.fonts.family_id("繁星若梦体"), None);
+    assert_eq!(ts.font_state.fonts.family_id("FXZK-FANXRMT"), Some(canonical_id));
+    assert_eq!(ts.font_state.fonts.family_id("繁星若梦体"), None);
 
     // Alias lookup maps the zh-CN localized name to the exact same canonical FamilyId.
     assert_eq!(
-        ts.family_aliases.resolve_id(&ts.fonts, "繁星若梦体"),
+        ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "繁星若梦体"),
         Some(canonical_id)
     );
 
@@ -266,15 +266,15 @@ fn localized_zh_cn_family_name_resolves_and_shapes_instead_of_fallback() {
     // Bare localized slot without ", Inter" is recognized as resolved (does not ask Latin slot fallback).
     let mut bare_ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     crate::fonts::system_fonts::register_blob(
-        &mut bare_ts.fonts,
-        &mut bare_ts.family_aliases,
+        &mut bare_ts.font_state.fonts,
+        &mut bare_ts.font_state.family_aliases,
         Blob::from_vec(make_fxzk_font()),
     );
     bare_ts.apply_families("繁星若梦体", "ui-monospace");
     assert!(
-        bare_ts.symbol_families.is_empty(),
+        bare_ts.font_state.symbol_families.is_empty(),
         "resolved localized slot must not trigger missing-slot system fallback: {:?}",
-        bare_ts.symbol_families
+        bare_ts.font_state.symbol_families
     );
 }
 
@@ -307,26 +307,26 @@ fn localized_typographic_family_aliases_work_without_aliasing_subfamily_id1_name
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let id = crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(regular),
     )[0];
     crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(heavy),
     );
 
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "Starlight Sans"), Some(id));
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "星光黑体"), Some(id));
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "スターライト"), Some(id));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "Starlight Sans"), Some(id));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "星光黑体"), Some(id));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "スターライト"), Some(id));
     assert_eq!(
-        ts.family_aliases.resolve_id(&ts.fonts, "Starlight Sans Heavy"),
+        ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "Starlight Sans Heavy"),
         None,
         "subfamily-suffixed ID 1 on a face with ID 16 must not alias to the base family"
     );
     assert_eq!(
-        ts.family_aliases.resolve_id(&ts.fonts, "星光黑体 Heavy"),
+        ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "星光黑体 Heavy"),
         None,
         "localized subfamily-suffixed ID 1 must not alias to the base family"
     );
@@ -356,23 +356,23 @@ fn case_insensitive_aliases_and_canonical_name_precedence() {
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let id_a = crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(font_a),
     )[0];
 
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "étoile sans"), Some(id_a));
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "ÉTOILE SANS"), Some(id_a));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "étoile sans"), Some(id_a));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "ÉTOILE SANS"), Some(id_a));
 
     // Once a font whose canonical name is "Étoile Sans" is registered, the canonical name wins.
     let id_b = crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(font_b),
     )[0];
     assert_ne!(id_a, id_b);
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "Étoile Sans"), Some(id_b));
-    assert_eq!(ts.family_aliases.resolve_id(&ts.fonts, "étoile sans"), Some(id_b));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "Étoile Sans"), Some(id_b));
+    assert_eq!(ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "étoile sans"), Some(id_b));
 }
 
 #[test]
@@ -401,8 +401,8 @@ fn ttc_collection_maps_each_face_localized_name_to_its_own_family() {
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let added = crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(ttc),
     );
     assert_eq!(added.len(), 2, "TTC must register both families");
@@ -463,8 +463,8 @@ fn localized_emoji_family_name_resolves_for_preferred_emoji() {
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     crate::fonts::system_fonts::register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(emoji),
     );
     ts.apply_emoji_family(Some("星辰表情"));
@@ -475,7 +475,7 @@ fn localized_emoji_family_name_resolves_for_preferred_emoji() {
         glyphs.iter().any(|(fam, gid)| fam == "Star Emoji" && *gid != 0),
         "localized emoji family name must shape emoji with Star Emoji: {glyphs:?}"
     );
-    assert!(ts.emoji.is_none(), "covered localized emoji family must not load system emoji");
+    assert!(ts.font_state.emoji.is_none(), "covered localized emoji family must not load system emoji");
 }
 
 #[test]

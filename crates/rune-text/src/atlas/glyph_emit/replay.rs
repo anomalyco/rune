@@ -66,8 +66,8 @@ impl TextSystem {
             return;
         }
         if !layout.has_inline_glyphs()
-            || self.glyph_effect.is_some()
-            || self.emit == outline::Emit::Outline
+            || self.raster.glyph_effect.is_some()
+            || self.raster.emit == outline::Emit::Outline
         {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
@@ -102,7 +102,7 @@ impl TextSystem {
                 owner_id,
                 atlas_clock: self.atlas.clock,
                 global_clock: self.atlas.global_clock(),
-                color_epoch: self.color_epoch,
+                color_epoch: self.raster.color_epoch,
                 k_bits,
                 last_k_frame: frame,
                 apple,
@@ -110,8 +110,8 @@ impl TextSystem {
             };
         } else {
             stamp.last_k_frame = frame;
-            if stamp.color_epoch != self.color_epoch {
-                stamp.color_epoch = self.color_epoch;
+            if stamp.color_epoch != self.raster.color_epoch {
+                stamp.color_epoch = self.raster.color_epoch;
                 for slot in masks {
                     if slot.get().state() == MASK_COLOR {
                         slot.set(PackedMask::UNKNOWN);
@@ -137,7 +137,7 @@ impl TextSystem {
                 continue;
             }
             #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-            if self.glyph_effect.is_none() {
+            if self.raster.glyph_effect.is_none() {
                 let mut gi = g_start_u;
                 while gi < g_end_u {
                     let rm_idx = glyphs[gi].run_meta;
@@ -190,7 +190,7 @@ impl TextSystem {
                 } else {
                     [origin[0] + g.pen_x * k, baseline + g.y * k]
                 };
-                let ink = if self.ink_spans.is_empty() {
+                let ink = if self.raster.ink_spans.is_empty() {
                     0
                 } else {
                     self.ink_at(g.byte, &mut cursor)
@@ -203,13 +203,13 @@ impl TextSystem {
                     self.touch_color_glyph(c.index);
                     #[cfg(test)]
                     {
-                        self.color_replays += 1;
+                        self.raster.color_replays += 1;
                     }
-                    out.push(c.quad(at[0], at[1], self.glide, ink, out_byte));
+                    out.push(c.quad(at[0], at[1], self.raster.glide, ink, out_byte));
                     continue;
                 }
-                let ([fx, fy], sub) = place(at, size, self.glide, quarters);
-                let inks = if skia { self.windows.inks() } else { self.apple.inks() };
+                let ([fx, fy], sub) = place(at, size, self.raster.glide, quarters);
+                let inks = if skia { self.raster.windows.inks() } else { self.raster.apple.inks() };
                 let bucket = inks.get(ink as usize).or(inks.first()).copied().unwrap_or(0);
                 if let Some(bs_key) = PackedMask::bucket_sub_key(bucket, sub)
                     && pm.matches_bucket_sub(bs_key)

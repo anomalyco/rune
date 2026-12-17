@@ -393,7 +393,7 @@ impl TextSystem {
             let k = hash::mix_language(k, spec.language);
             hash::byte_ordered(hash::directed(k, base), byte_order)
         });
-        let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
+        let sk = hash::mix_family_features_hash(sk, self.font_state.family_features_hash);
         let sk = if fit { sk ^ justify::KEY } else { sk };
         let k = hash::mix_line_layouts(
             hash::mix_code_block(

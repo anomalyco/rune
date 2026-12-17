@@ -236,7 +236,7 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     }
 
     let mut ts = TextSystem::new_local(&[], ("KeycapTest", "KeycapTest"));
-    register_blob(&mut ts.fonts, &mut ts.family_aliases, Blob::from_vec(font_bytes));
+    register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, Blob::from_vec(font_bytes));
     ts.apply_emoji_family(Some("KeycapTest"));
 
     let text = "1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}";
@@ -394,8 +394,8 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 
     let mut ts = TextSystem::new_local(&[], ("BitmapKeycapTest", "BitmapKeycapTest"));
     register_blob(
-        &mut ts.fonts,
-        &mut ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &mut ts.font_state.family_aliases,
         Blob::from_vec(font_bytes),
     );
     ts.apply_emoji_family(Some("BitmapKeycapTest"));

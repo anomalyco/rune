@@ -629,9 +629,9 @@ fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
     // Seed a colour glyph entry and an animated icon slot.
     let px = rune_image::pixels::Pixels::new();
     px.set(4, 4, vec![255; 64]);
-    text.color_pixels.push(px);
-    text.color_glyphs.insert(key(77), ColorGlyph { index: 1, used: true, left: 0, top: 0, w: 4, h: 4 });
-    text.color_bytes = 64;
+    text.raster.color_pixels.push(px);
+    text.raster.color_glyphs.insert(key(77), ColorGlyph { index: 1, used: true, left: 0, top: 0, w: 4, h: 4 });
+    text.raster.color_bytes = 64;
 
     assert_eq!(text.icon_kind(&ANIM_ICON), IconKind::AnimatedMono);
     assert!(text.has_animated_icons());
@@ -645,9 +645,9 @@ fn text_system_release_masks_frees_caches_and_keeps_compiled_icon_animations() {
     assert!(text.atlas.data.is_empty());
     assert_eq!(text.atlas.glyph_entries(), 0);
     // Next paint invalidates stale inline masks via bumped global_clock.
-    assert!(text.color_glyphs.is_empty());
-    assert!(text.color_pixels.is_empty());
-    assert_eq!(text.color_bytes, 0);
+    assert!(text.raster.color_glyphs.is_empty());
+    assert!(text.raster.color_pixels.is_empty());
+    assert_eq!(text.raster.color_bytes, 0);
     assert!(!text.icon_anim_slots_ready(&ANIM_ICON, (24, 24.0), Facing::Upright, 1));
     // Compiled icon animation and classification stay intact.
     assert!(text.has_animated_icons());

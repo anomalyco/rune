@@ -17,6 +17,9 @@ mod apple_names;
 #[cfg(test)]
 mod apple_names_tests;
 mod async_load;
+pub(crate) use async_load::AsyncWaker;
+#[cfg(test)]
+pub(crate) use async_load::PreloadedFont;
 pub(crate) mod blobs;
 #[cfg(any(target_vendor = "apple", test))]
 mod chinese;
@@ -272,7 +275,7 @@ fn intern(name: &str) -> &'static str {
 /// Font paths (sync) or pre-mapped blobs (cached/async) to register into `TextSystem`.
 pub(super) enum FontSource { Paths(Vec<std::path::PathBuf>), Preloaded(Vec<async_load::PreloadedFont>) }
 
-impl TextSystem {
+impl super::FontState {
     pub(super) fn load_font_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<FamilyId> {
         load_files(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, paths)
     }
@@ -325,13 +328,13 @@ impl TextSystem {
     /// When the sans or mono slot names no family the collection has, loads the system font
     /// its text falls back to, once, so a missing family draws in the system's font, not
     /// nothing (`load_fallbacks` loads nothing for Latin text). Run where the slots are set.
-    pub(crate) fn load_slot_fallbacks(&mut self) {
+    pub(crate) fn load_slot_fallbacks(&mut self, slot: (&str, &str)) {
         if !self.allows_system_fonts() {
             return;
         }
         let collection = &mut self.fonts;
         let aliases = &self.family_aliases;
-        if slot_resolves(collection, aliases, &self.sans) && slot_resolves(collection, aliases, &self.mono) {
+        if slot_resolves(collection, aliases, slot.0) && slot_resolves(collection, aliases, slot.1) {
             return;
         }
         let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
@@ -414,7 +417,7 @@ impl TextSystem {
         self.register_symbol_family_ids(added);
     }
 
-    pub(in crate::fonts) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
+    pub(crate) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
         for id in ids {
             let Some(name) = self.fonts.family_name(id).map(|s| intern(&s)) else { continue };
             // A family's tables are read only until the colour emoji family is known.
@@ -427,10 +430,10 @@ impl TextSystem {
 
     /// Loads the symbol families now, as a text needing them would (tests check what's installed).
     #[cfg(test)]
-    pub(crate) fn load_symbol_fonts(&mut self) {
+    pub(crate) fn load_symbol_fonts(&mut self, slot: (&str, &str)) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &rune_text_types::span::map::SpanMap::empty(), &[], &routes, None);
+        self.load_fallbacks(slot, text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &rune_text_types::span::map::SpanMap::empty(), &[], &routes, None);
     }
 }
 

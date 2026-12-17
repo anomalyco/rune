@@ -276,7 +276,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
     assert_eq!(text.icon_kind_source(&src), IconKind::Mono);
     assert!(text.icon_quad_source(&src, 16, [0.0, 0.0]).is_some());
     assert!(
-        !text.masks.has_icon_key(dyn_key),
+        !text.raster.masks.has_icon_key(dyn_key),
         "dynamic icons must not pollute the cross-launch startup mask cache"
     );
 
@@ -284,7 +284,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
     assert!(text.remove_dynamic_icon(id).is_some());
     assert!(text.dynamic_icon(id).is_none());
     assert!(!text.atlas.has_icon_key(dyn_key));
-    assert!(!text.color_icons.has_dynamic_kind(owned.id()));
+    assert!(!text.raster.color_icons.has_dynamic_kind(owned.id()));
 
     // Independent OwnedIcons with identical markup still receive distinct monotonic cache keys.
     let first = OwnedIcon::from_parts("dup", 16.0, CHECK_BODY);
@@ -316,7 +316,7 @@ fn text_system_dynamic_icons_skip_disk_mask_cache_and_bound_derived_caches() {
         }
     }
     text.begin_frame();
-    assert!(text.color_icons.dynamic_kind_count() <= 1024);
+    assert!(text.raster.color_icons.dynamic_kind_count() <= 1024);
 
     #[cfg(feature = "svg")]
     {

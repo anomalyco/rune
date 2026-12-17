@@ -430,7 +430,7 @@ fn rtl_flip_before_neutral_ascii_row_bails_out() {
     let ascii = Rc::clone(&pl_ltr.lazy.as_deref().expect("lazy").ascii);
     let style_key = pl_ltr.keyed.as_ref().expect("keyed").style_key;
     let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(150.0), NonZeroU8::new(4).unwrap(), false).unwrap();
-    let stamp = WrapCacheStamp::from_ascii_cfg(doc_ltr.len(), style_key, ts.text_epoch(), ts.family_features_hash, &ascii, fw);
+    let stamp = WrapCacheStamp::from_ascii_cfg(doc_ltr.len(), style_key, ts.text_epoch(), ts.font_state.family_features_hash, &ascii, fw);
 
     // Direct RTL entering/forced bail-out must return false without pushing to `out`.
     for (entering, forced) in [(Flow::Rtl, None), (Flow::Ltr, Some(Flow::Rtl))] {

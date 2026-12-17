@@ -182,7 +182,7 @@ mod color_svg {
         assert!((t_half - 2.0).abs() < 0.25, "0.5x color stroke expected ~2px, got {t_half}");
         assert!((t_one - 4.0).abs() < 0.25, "1.0x color stroke expected ~4px, got {t_one}");
         assert!((t_two - 8.0).abs() < 0.25, "2.0x color stroke expected ~8px, got {t_two}");
-        assert_eq!(text.color_icons.image_count(), 3);
+        assert_eq!(text.raster.color_icons.image_count(), 3);
 
         // Cache reuse for identical, near-identical, and sanitized scales.
         let one_sig = p_one.signature();
@@ -190,7 +190,7 @@ mod color_svg {
             let hit = text.color_icon_scaled(&COLOR_EXPLICIT, px, Color::WHITE, false, s).unwrap();
             assert_eq!(hit.signature(), one_sig, "scale {s:?} must hit cached 1.0 color image");
         }
-        assert_eq!(text.color_icons.image_count(), 3);
+        assert_eq!(text.raster.color_icons.image_count(), 3);
 
         // Default stroke-width (omitted, SVG default 1).
         let d_half = vertical_thickness_rgba(text.color_icon_scaled(&COLOR_DEFAULT, px, Color::WHITE, false, 0.5).unwrap(), 0..px as usize);

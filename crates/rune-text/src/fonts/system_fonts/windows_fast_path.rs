@@ -23,7 +23,7 @@ use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::{FamilyId, FontCollection as Collection};
 use crate::fonts::locale::Attributes;
 
-use crate::TextSystem;
+use crate::fonts::FontState;
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::fallback;
 
@@ -334,7 +334,7 @@ pub(super) fn run_windows_missing_chars_job(
     (entries, windows_text_entries, windows_text_symbols, segoe_entries, windows_segoe_styles)
 }
 
-impl TextSystem {
+impl FontState {
     /// Active Windows fast-path fonts directory: `%WINDIR%\Fonts` on Windows (unless overridden by
     /// a test), or `Some(dir)` on non-Windows only when a unit test explicitly installs a
     /// synthetic directory.

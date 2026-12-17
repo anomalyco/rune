@@ -55,23 +55,23 @@ fn mono_span_cjk_resolves_cold_when_sans_covers_cjk_and_mono_does_not() {
     let cjk_sans = make_test_font("Test CJK Sans", &['打', '开', '测', '试'], false);
     let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     assert!(
-        ts.fallbacks.cjk_families.is_empty(),
+        ts.font_state.fallbacks.cjk_families.is_empty(),
         "Latin-only sans and mono must not pollute cjk_families: {:?}",
-        ts.fallbacks.cjk_families
+        ts.font_state.fallbacks.cjk_families
     );
 
     let cjk_id = register_test_font(&mut ts, cjk_sans);
     ts.apply_families("Inter, \"Test CJK Sans\"", "IBM Plex Mono");
     assert!(
-        ts.fallbacks.cjk_families.contains(&cjk_id),
+        ts.font_state.fallbacks.cjk_families.contains(&cjk_id),
         "CJK-capable sans family absent from mono must be registered in cjk_families: {:?}",
-        ts.fallbacks.cjk_families
+        ts.font_state.fallbacks.cjk_families
     );
     assert_eq!(
-        ts.fallbacks.cjk_families.len(),
+        ts.font_state.fallbacks.cjk_families.len(),
         1,
         "Latin-only Inter and IBM Plex Mono must not be added to cjk_families: {:?}",
-        ts.fallbacks.cjk_families
+        ts.font_state.fallbacks.cjk_families
     );
 
     let text = "打开 测试.txt";
@@ -122,10 +122,10 @@ fn mono_span_cjk_triggers_fallback_when_named_sans_covers_cjk() {
     register_test_font(&mut sans_only, cjk_sans.clone());
     let _ = sans_only.layout_rich(text, &[], style, 2.0, None);
     assert!(
-        sans_only.fallbacks.cjk.is_empty() && sans_only.fallbacks.asked.is_empty(),
+        sans_only.font_state.fallbacks.cjk.is_empty() && sans_only.font_state.fallbacks.asked.is_empty(),
         "covered sans paragraph must not query CJK fallback: cjk={:?}, asked={:?}",
-        sans_only.fallbacks.cjk,
-        sans_only.fallbacks.asked
+        sans_only.font_state.fallbacks.cjk,
+        sans_only.font_state.fallbacks.asked
     );
 
     // With Span::mono on "测试.txt": IBM Plex Mono lacks '测'/'试', so CJK fallback must run.
@@ -134,13 +134,13 @@ fn mono_span_cjk_triggers_fallback_when_named_sans_covers_cjk() {
     let spans = [Span::new(mono_start, text.len()).mono()];
     let layout = mixed.layout_rich(text, &spans, style, 2.0, None);
     assert!(
-        !mixed.fallbacks.cjk.is_empty(),
+        !mixed.font_state.fallbacks.cjk.is_empty(),
         "Span::mono CJK must trigger CJK fallback loading even when surrounding sans covers CJK"
     );
     assert!(
-        mixed.fallbacks.asked.contains(&'测') && mixed.fallbacks.asked.contains(&'试'),
+        mixed.font_state.fallbacks.asked.contains(&'测') && mixed.font_state.fallbacks.asked.contains(&'试'),
         "missing mono-span CJK characters must be requested: {:?}",
-        mixed.fallbacks.asked
+        mixed.font_state.fallbacks.asked
     );
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -173,10 +173,10 @@ fn span_style_mono_cjk_triggers_fallback_when_named_sans_covers_cjk() {
     let layout = ts.layout_rich_styled(text, &[], &span_styles, style, 2.0, None, RichLayoutOptions::default());
 
     assert!(
-        !ts.fallbacks.cjk.is_empty() && ts.fallbacks.asked.contains(&'测') && ts.fallbacks.asked.contains(&'试'),
+        !ts.font_state.fallbacks.cjk.is_empty() && ts.font_state.fallbacks.asked.contains(&'测') && ts.font_state.fallbacks.asked.contains(&'试'),
         "SpanFamily::Mono CJK must trigger CJK fallback even when paragraph sans covers CJK: cjk={:?}, asked={:?}",
-        ts.fallbacks.cjk,
-        ts.fallbacks.asked
+        ts.font_state.fallbacks.cjk,
+        ts.font_state.fallbacks.asked
     );
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -206,8 +206,8 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     //    must keep `sys_id` in `cjk_families` and on every CJK FallbackKey script.
     let mut all = Vec::new();
     register_system_cjk_ids(
-        &mut ts.fonts,
-        &ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &ts.font_state.family_aliases,
         vec![sys_id],
         ("System CJK", "IBM Plex Mono"),
         &mut all,
@@ -215,7 +215,7 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     assert_eq!(all, vec![sys_id], "sans-only system CJK family must remain in cjk_families");
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = ts
-            .fonts
+            .font_state.fonts
             .fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![sys_id]);
     }
@@ -223,8 +223,8 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     // 2. Only when a family is in *both* `sans` and `mono` is it excluded from `cjk_families`.
     let mut both = Vec::new();
     register_system_cjk_ids(
-        &mut ts.fonts,
-        &ts.family_aliases,
+        &mut ts.font_state.fonts,
+        &ts.font_state.family_aliases,
         vec![sys_id],
         ("System CJK", "System CJK"),
         &mut both,
@@ -234,14 +234,14 @@ fn system_cjk_matching_sans_slot_stays_registered_for_mono_and_across_switches()
     // 3. `record_system_cjk_ids` remembers `sys_id` in `system_cjk` even if `sync_cjk_fallbacks`
     //    already put it into `cjk_families`, so switching `sans` back to Latin keeps `sys_id`.
     ts.apply_families("System CJK", "IBM Plex Mono");
-    assert!(ts.fallbacks.cjk_families.contains(&sys_id));
-    ts.record_system_cjk_ids(vec![sys_id]);
-    assert!(ts.fallbacks.system_cjk.contains(&sys_id));
+    assert!(ts.font_state.fallbacks.cjk_families.contains(&sys_id));
+    ts.font_state.record_system_cjk_ids(vec![sys_id]);
+    assert!(ts.font_state.fallbacks.system_cjk.contains(&sys_id));
     ts.apply_families("Inter", "IBM Plex Mono");
     assert!(
-        ts.fallbacks.cjk_families.contains(&sys_id),
+        ts.font_state.fallbacks.cjk_families.contains(&sys_id),
         "switching sans back to Latin must retain recorded system_cjk family: {:?}",
-        ts.fallbacks.cjk_families
+        ts.font_state.fallbacks.cjk_families
     );
 }
 

@@ -10,16 +10,14 @@ pub use lines::band_glyphs_exceed;
 pub use lines::certified_run_x_limits;
 pub(super) use lines::first_line_in_band;
 pub use super::place::GLIDE_PHASES;
-pub(crate) use super::place::{
-    DIRECT_WRITE_KEY, Face, SUBPIXEL_BGR_KEY, WINDFOIL_KEY, set_ink_spans,
-};
+pub(crate) use super::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
 #[cfg(test)]
-pub(crate) use super::place::{atlas_quad, place};
+pub(crate) use super::place::{atlas_quad, place, set_ink_spans};
 
 impl TextSystem {
     /// Glyph quads for single-line `text` with its layout box's top-left at `origin` (device px).
     pub fn glyphs(&mut self, text: &str, style: TextStyle, scale: f32, origin: [f32; 2], out: &mut Vec<GlyphQuad>) {
-        self.ink_spans.clear();
+        self.raster.ink_spans.clear();
         let l = self.layout_rich(text, &[], style, scale, None);
         self.glyphs_for_layout(&l, scale, origin, false, out);
     }
@@ -29,7 +27,7 @@ impl TextSystem {
     /// walks step `cursor` in O(1) and jumps fall back to binary search.
     #[inline]
     pub(super) fn ink_at(&self, byte: u32, cursor: &mut usize) -> u32 {
-        let spans = self.ink_spans.as_slice();
+        let spans = self.raster.ink_spans.as_slice();
         if let Some(&(a, b, ink)) = spans.get(*cursor)
             && byte >= a
         {
@@ -50,7 +48,7 @@ impl TextSystem {
     }
 
     fn ink_search(&self, byte: u32, cursor: &mut usize) -> u32 {
-        let spans = self.ink_spans.as_slice();
+        let spans = self.raster.ink_spans.as_slice();
         let i = spans.partition_point(|&(a, _, _)| a <= byte);
         if i == 0 {
             *cursor = 0;
@@ -82,7 +80,7 @@ impl TextSystem {
         for slot in &tpl.slots {
             let f = &tpl.faces[slot.face as usize];
             let baseline = (origin[1] + f.face.baseline * k).round();
-            let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(slot.byte, &mut cursor) };
+            let ink = if self.raster.ink_spans.is_empty() { 0 } else { self.ink_at(slot.byte, &mut cursor) };
             let byte = if bytes { slot.byte } else { 0 };
             let at = if k == 1.0 {
                 [origin[0] + slot.rel + slot.x, baseline + slot.y]
@@ -115,7 +113,7 @@ impl TextSystem {
         let glyphs = run.graphemes[i].2 as usize..run.graphemes[i + 1].2 as usize;
         // `ink_spans` holds the cell's own spans, so byte 0 is the cell's grapheme.
         let mut cursor = 0usize;
-        let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(0, &mut cursor) };
+        let ink = if self.raster.ink_spans.is_empty() { 0 } else { self.ink_at(0, &mut cursor) };
         for g in &run.glyphs[glyphs] {
             let face = &run.faces[g.face as usize];
             let baseline = (origin[1] + face.face.baseline * k).round();

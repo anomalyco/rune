@@ -13,7 +13,8 @@ use crate::atlas::fill::Residency;
 use crate::atlas::place::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
-use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};
+use super::RasterState;
+use crate::{ATLAS_SIZE, Atlas, FontSmoothing, GlyphKey, GlyphQuad, Rasterized};
 
 struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
 
@@ -346,11 +347,13 @@ fn bitmap_or_color_alpha(
     Some((alpha, w, h, at.left, at.top))
 }
 
-impl TextSystem {
+impl RasterState {
     /// Rasterizes (once) and appends one stroked or shadowed glyph mask into `out`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_effect_glyph(
         &mut self,
+        atlas: &mut Atlas,
+        smoothing: FontSmoothing,
         face: &Face,
         coords: &[i16],
         glyph: u32,
@@ -367,7 +370,7 @@ impl TextSystem {
         let ([fx, fy], [subpx, subpy]) = if soft_blur {
             ([at[0].round(), at[1].round()], [0, 0])
         } else {
-            let skia = self.direct_write() || self.smoothing.look().is_some();
+            let skia = self.direct_write(smoothing) || smoothing.look().is_some();
             place(at, font_size, self.glide, skia)
         };
         let key = GlyphKey::new(
@@ -383,9 +386,9 @@ impl TextSystem {
             skew,
             face.bold,
         );
-        if let Some(entry) = self.atlas.map.get(&key) {
+        if let Some(entry) = atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch_mask(a);
+                atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
                 return Placed::Atlas(a, [subpx, subpy]);
             }
@@ -431,7 +434,7 @@ impl TextSystem {
             }
         };
         let placed = match raster {
-            Some((data, w, h, left, top)) => match self.atlas.put(w, h, &data, left, top) {
+            Some((data, w, h, left, top)) => match atlas.put(w, h, &data, left, top) {
                 Some(g) => Rasterized::Placed(g),
                 None => Rasterized::Unplaced,
             },
@@ -439,12 +442,12 @@ impl TextSystem {
         };
         match placed {
             Rasterized::Placed(g) => {
-                self.atlas.map.insert(key, Residency::Uploaded(g));
+                atlas.map.insert(key, Residency::Uploaded(g));
                 out.push(atlas_quad(g, fx, fy, ink, byte));
                 Placed::Atlas(g, [subpx, subpy])
             }
             Rasterized::Empty => {
-                self.atlas.map.insert(key, Residency::Blank);
+                atlas.map.insert(key, Residency::Blank);
                 Placed::Empty([subpx, subpy])
             }
             Rasterized::Unplaced => {
@@ -459,6 +462,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_platform_effect_glyph(
         &mut self,
+        atlas: &mut Atlas,
         face: &Face,
         glyph: u32,
         at: [f32; 2],
@@ -495,15 +499,15 @@ impl TextSystem {
             0,
             false,
         );
-        if let Some(entry) = self.atlas.map.get(&key) {
+        if let Some(entry) = atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch_mask(a);
+                atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
         }
         let Some(image) = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0) else {
-            self.atlas.map.insert(key, Residency::Blank);
+            atlas.map.insert(key, Residency::Blank);
             return Placed::Other;
         };
         let alpha =
@@ -515,12 +519,12 @@ impl TextSystem {
         } else {
             Some((alpha, image.w, image.h, image.left, image.top))
         };
-        match mask.and_then(|(data, w, h, left, top)| self.atlas.put(w, h, &data, left, top)) {
+        match mask.and_then(|(data, w, h, left, top)| atlas.put(w, h, &data, left, top)) {
             Some(a) => {
-                self.atlas.map.insert(key, Residency::Uploaded(a));
+                atlas.map.insert(key, Residency::Uploaded(a));
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
-            None => self.atlas.map.insert(key, Residency::Blank).map(|_| ()).unwrap_or(()),
+            None => atlas.map.insert(key, Residency::Blank).map(|_| ()).unwrap_or(()),
         }
         Placed::Other
     }

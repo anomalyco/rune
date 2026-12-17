@@ -165,7 +165,7 @@ impl TextSystem {
             self.follow_global_epochs();
             let (raw_sk, shape_key, key) = if text.len() <= 64 {
                 if let Some(hit) = self.last_plain_hit.as_deref()
-                    && hit.matches(text, style, scale, max_width, self.family_features_hash)
+                    && hit.matches(text, style, scale, max_width, self.font_state.family_features_hash)
                 {
                     (hit.raw_sk, hit.shape_key, hit.layout_key)
                 } else {
@@ -174,7 +174,7 @@ impl TextSystem {
                         style,
                         scale,
                         max_width,
-                        self.family_features_hash,
+                        self.font_state.family_features_hash,
                     );
                     if let Some(slot) = self.last_plain_hit.as_deref_mut() {
                         slot.update(
@@ -182,7 +182,7 @@ impl TextSystem {
                             style,
                             scale,
                             max_width,
-                            self.family_features_hash,
+                            self.font_state.family_features_hash,
                             raw_sk,
                             shape_key,
                             key,
@@ -193,7 +193,7 @@ impl TextSystem {
                             style,
                             scale,
                             max_width,
-                            self.family_features_hash,
+                            self.font_state.family_features_hash,
                             raw_sk,
                             shape_key,
                             key,
@@ -207,7 +207,7 @@ impl TextSystem {
                     style,
                     scale,
                     max_width,
-                    self.family_features_hash,
+                    self.font_state.family_features_hash,
                 )
             };
             if let Some(l) = self.layouts.get_hit_rc(key, self.generation) {
@@ -383,7 +383,7 @@ impl TextSystem {
         self.follow_on_demand();
         let shape = super::hash::mix_family_features_hash(
             input.fresh_shape_key(1.0),
-            self.family_features_hash,
+            self.font_state.family_features_hash,
         );
         let key =
             super::hash::break_key(shape, None, options.align, None, 0.0, HangingIndent::None);

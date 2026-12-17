@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::TextSystem;
 
 #[test]
 fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
@@ -10,9 +11,9 @@ fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
         .expect("Arab script entry");
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
     ts.set_async_fallback_waker(Some(Arc::new(|| {})));
-    ts.fallbacks.async_load.fail_enqueue = true;
+    ts.font_state.fallbacks.async_load.fail_enqueue = true;
 
-    let resolved = ts.resolve_three_tier(
+    let resolved = ts.font_state.resolve_three_tier(
         None,
         (),
         Option::<()>::None,
@@ -30,15 +31,15 @@ fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
     );
     assert!(!resolved);
     assert!(
-        !ts.fallbacks.async_load.is_script_pending(arab_idx),
+        !ts.font_state.fallbacks.async_load.is_script_pending(arab_idx),
         "failed worker enqueue must roll back the pending script bit"
     );
     assert!(
-        !ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts),
+        !ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts),
         "failed worker enqueue must roll back FallbackSlot::MonoScripts"
     );
 
-    let math_resolved = ts.resolve_three_tier(
+    let math_resolved = ts.font_state.resolve_three_tier(
         Some(FallbackSlot::Math),
         (),
         Option::<()>::None,
@@ -48,7 +49,7 @@ fn failed_async_enqueue_rolls_back_pending_script_and_slot_bits() {
     );
     assert!(!math_resolved);
     assert!(
-        !ts.fallbacks.async_load.is_pending(FallbackSlot::Math),
+        !ts.font_state.fallbacks.async_load.is_pending(FallbackSlot::Math),
         "failed worker enqueue must roll back pending slot state"
     );
 }

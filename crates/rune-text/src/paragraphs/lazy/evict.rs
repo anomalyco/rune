@@ -476,7 +476,7 @@ impl TextSystem {
         let scan_all = laid.height >= SAFE_F32_MONO_LIMIT || keep_rows.0.abs() >= SAFE_F32_MONO_LIMIT;
         let (first_cand, probe_cursor) = {
             let k = laid.keyed.as_ref().expect("checked Some");
-            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+            let wc_stamp = fixed_wrap.filter(|_| has_no_spans).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), k.style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
             let old_wc_ref = wc_stamp.as_ref().and_then(|_| laid.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()).and_then(|wc| wc.try_borrow().ok()));
             let old_wc = old_wc_ref.as_deref().zip(wc_stamp.as_ref());
             let ctx = EvictCtx { content, ascii: &ascii, layout_spans: k.spans.as_deref().unwrap_or(&[]), disjoint_spans: k.disjoint_spans, style_key: k.style_key, by_line: meta.by_line, max_width: laid.max_width, fixed_wrap, floor_fw, group_plan: None, narrow_floor, keep_rows, pinned: &pinned, budget, bounded, started };
@@ -530,7 +530,7 @@ impl TextSystem {
             (std::mem::take(&mut k.shifts), k.exact_int_y, k.style_key, k.disjoint_spans, k.spans.clone().unwrap_or_else(|| Rc::from(&[][..])))
         };
         let mut retired: Vec<Paragraph> = Vec::new();
-        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.family_features_hash, &ascii, fw));
+        let wc_stamp = fixed_wrap.filter(|_| spans_rc.is_empty()).map(|fw| WrapCacheStamp::from_ascii_cfg(content.len(), style_key, self.shaped_epoch, self.font_state.family_features_hash, &ascii, fw));
         let mut wrap_stage = WrapStage::for_existing(old_lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref()), wc_stamp.as_ref());
         let group_plan = fixed_wrap.and_then(|fw| BreakGroupPlan::from_ascii_cfg(&ascii, fw));
         (stats.inspected, stats.exhausted) = (0, false);

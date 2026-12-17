@@ -13,8 +13,9 @@ use std::ops::Range;
 
 use rune_unicode::{Script as UScript, has_script_extension, script, script_extensions};
 
-use super::families::measure_scope;
-use crate::{TextSystem, fonts::fallback};
+use super::FontState;
+use super::measure_scope;
+use crate::fonts::fallback;
 
 pub use rune_text_types::font_types::{
     ScriptFallbackMap, ScriptTag, build_script_map, parse_script_families,
@@ -115,7 +116,7 @@ pub(crate) fn chosen_epoch() -> u64 {
     CHOSEN_SCRIPTS.with_borrow(|c| c.epoch)
 }
 
-impl TextSystem {
+impl FontState {
     /// Sets (or clears, when `family` is empty/whitespace) the fallback font family (or
     /// comma-separated CSS family list) for ISO 15924 `script` on this text system.
     ///
@@ -133,7 +134,7 @@ impl TextSystem {
     /// assert_eq!(text.script_fallback(*b"Hebr"), &["SBL Hebrew"]);
     /// ```
     #[inline]
-    pub fn set_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
+    pub(crate) fn set_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
         self.set_script_fallback_inner(script.into().as_bytes(), family.as_ref())
     }
 
@@ -161,7 +162,7 @@ impl TextSystem {
     /// for ISO 15924 `script` on this text system without removing earlier fallbacks for that
     /// script. Returns `true` if any new family was added.
     #[inline]
-    pub fn add_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
+    pub(crate) fn add_script_fallback(&mut self, script: impl Into<ScriptTag>, family: impl AsRef<str>) -> bool {
         self.add_script_fallback_inner(script.into().as_bytes(), family.as_ref())
     }
 
@@ -190,7 +191,7 @@ impl TextSystem {
     /// Removes any registered fallback families for `script` on this text system. Returns
     /// `true` if an entry was removed.
     #[inline]
-    pub fn clear_script_fallback(&mut self, script: impl Into<ScriptTag>) -> bool {
+    pub(crate) fn clear_script_fallback(&mut self, script: impl Into<ScriptTag>) -> bool {
         self.clear_script_fallback_inner(script.into().as_bytes())
     }
 
@@ -207,7 +208,7 @@ impl TextSystem {
 
     /// Replaces this text system's entire per-script fallback map with `entries`. Returns
     /// `true` iff the map changed.
-    pub fn set_script_fallbacks<S, F>(&mut self, entries: impl IntoIterator<Item = (S, F)>) -> bool
+    pub(crate) fn set_script_fallbacks<S, F>(&mut self, entries: impl IntoIterator<Item = (S, F)>) -> bool
     where
         S: Into<ScriptTag>,
         F: AsRef<str>,
@@ -225,7 +226,7 @@ impl TextSystem {
     }
 
     /// Registered fallback family names for `script` on this text system (empty if none).
-    pub fn script_fallback(&self, script: impl Into<ScriptTag>) -> &[String] {
+    pub(crate) fn script_fallback(&self, script: impl Into<ScriptTag>) -> &[String] {
         self.script_fallbacks
             .get(&script.into().as_bytes())
             .map_or(&[], Vec::as_slice)
@@ -233,7 +234,7 @@ impl TextSystem {
 
     /// All registered per-script fallback mappings on this text system.
     #[doc(hidden)]
-    pub fn script_fallbacks_map(&self) -> &ScriptFallbackMap {
+    pub(crate) fn script_fallbacks_map(&self) -> &ScriptFallbackMap {
         &self.script_fallbacks
     }
 

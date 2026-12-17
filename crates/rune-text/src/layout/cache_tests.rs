@@ -76,19 +76,19 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
         let _ = text.primary_trak(Family::Sans, w, false);
         let _ = text.primary_axes(Family::Sans, w, false);
     }
-    assert_eq!(text.primary_traks.len(), 12);
-    assert_eq!(text.primary_axes.len(), 12);
+    assert_eq!(text.font_state.primary_traks.len(), 12);
+    assert_eq!(text.font_state.primary_axes.len(), 12);
     text.rest();
-    assert_eq!(text.primary_traks.len(), 12);
-    assert_eq!(text.primary_axes.len(), 12);
+    assert_eq!(text.font_state.primary_traks.len(), 12);
+    assert_eq!(text.font_state.primary_axes.len(), 12);
 
     // Animated weight sweeps stay bounded at 256 entries.
     for i in 0..300 {
         let w = 300.0 + i as f32 * 1.1;
         let _ = text.primary_trak(Family::Sans, w, false);
         let _ = text.primary_axes(Family::Sans, w, false);
-        assert!(text.primary_traks.len() <= 256);
-        assert!(text.primary_axes.len() <= 256);
+        assert!(text.font_state.primary_traks.len() <= 256);
+        assert!(text.font_state.primary_axes.len() <= 256);
     }
 
     // Grow above 64 entries, then verify rest clears and shrinks both maps.
@@ -97,13 +97,13 @@ fn primary_traks_and_axes_stay_bounded_and_trim_at_rest() {
         let _ = text.primary_trak(Family::Sans, w, true);
         let _ = text.primary_axes(Family::Sans, w, true);
     }
-    assert!(text.primary_traks.len() > 64);
-    assert!(text.primary_axes.len() > 64);
+    assert!(text.font_state.primary_traks.len() > 64);
+    assert!(text.font_state.primary_axes.len() > 64);
     text.rest();
-    assert_eq!(text.primary_traks.len(), 0);
-    assert_eq!(text.primary_axes.len(), 0);
-    assert!(text.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.primary_traks.capacity());
-    assert!(text.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.primary_axes.capacity());
+    assert_eq!(text.font_state.primary_traks.len(), 0);
+    assert_eq!(text.font_state.primary_axes.len(), 0);
+    assert!(text.font_state.primary_traks.capacity() <= 64, "primary_traks shrank: {}", text.font_state.primary_traks.capacity());
+    assert!(text.font_state.primary_axes.capacity() <= 64, "primary_axes shrank: {}", text.font_state.primary_axes.capacity());
 }
 
 #[test]
@@ -461,7 +461,7 @@ fn family_stack_cache_reuses_across_misses_and_invalidates_on_change() {
     assert_eq!(text.family_stacks.builds, after_mono);
 
     // Mutating symbol_families invalidates and rebuilds on the next miss.
-    text.symbol_families.push("TestSymbolFallback");
+    text.font_state.symbol_families.push("TestSymbolFallback");
     let _ = text.layout_rich("cold sans four", &[], style, 1.0, None);
     assert_eq!(text.family_stacks.builds, after_mono + 1);
 
@@ -482,8 +482,8 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
     assert_eq!(text.tabular.gauge_bytes(), 0);
-    assert_eq!(text.color_icons.gauge_bytes(), 0);
-    assert_eq!(text.animated_icons.gauge_bytes(), 0);
+    assert_eq!(text.raster.color_icons.gauge_bytes(), 0);
+    assert_eq!(text.raster.animated_icons.gauge_bytes(), 0);
 
     let layout = text.layout_rich("cached glyph replay", &[], style, 1.0, None);
     let mut quads = Vec::new();
@@ -496,21 +496,21 @@ fn caches_gauge_tracks_glyph_tabular_and_animated_icons_and_trims_unused_anim_sl
     // Place an animated icon slot and verify rest() trims it once unused on the next frame.
     let _ = text.icon_kind(&ANIM_ICON);
     let _ = text.animated_icon_quad(&ANIM_ICON, (24, 24.0), [0.0, 0.0], crate::Facing::Upright, 0.0, 0.0, 1);
-    assert_eq!(text.animated_icons.slot_count(), 1);
-    let anim_before = text.animated_icons.gauge_bytes();
+    assert_eq!(text.raster.animated_icons.slot_count(), 1);
+    let anim_before = text.raster.animated_icons.gauge_bytes();
     if procwatch::gauges_enabled() {
         assert!(anim_before > 0);
     }
 
     // Active (used) slot survives soft trim_unused() (trim(true)).
     text.trim_unused();
-    assert_eq!(text.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
+    assert_eq!(text.raster.animated_icons.slot_count(), 1, "trim(true) retains active used slot");
 
     text.begin_frame();
     text.rest();
-    assert_eq!(text.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
+    assert_eq!(text.raster.animated_icons.slot_count(), 0, "rest() drops unused animated icon slots");
     if procwatch::gauges_enabled() {
-        assert!(text.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
+        assert!(text.raster.animated_icons.gauge_bytes() < anim_before, "animated icon gauge shrinks after rest()");
     }
     assert!(text.has_animated_icons(), "compiled plan stays cached for IconKind classification");
 }
@@ -539,8 +539,8 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
 
-    let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
-    let initial_files = text.windows.direct_write_loader_file_count();
+    let (initial_faces, initial_sources) = text.raster.windows.direct_write_cached_counts();
+    let initial_files = text.raster.windows.direct_write_loader_file_count();
     assert!(initial_faces > 0 && initial_faces <= 64 && initial_sources > 0 && initial_files > 0);
     assert!(
         font_blob.strong_count() > baseline_refs,
@@ -549,23 +549,23 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
 
     // Active trim_unused() and idle rest() both preserve <= 64 warm COM faces and the loader.
     text.trim_unused();
-    assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
-    assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), initial_files);
 
     for cycle in 0..3 {
         text.rest();
         assert_eq!(
-            text.windows.direct_write_cached_counts(),
+            text.raster.windows.direct_write_cached_counts(),
             (initial_faces, initial_sources),
             "cycle {cycle}: rest preserves warm <= 64 DirectWrite faces/sources",
         );
-        assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+        assert_eq!(text.raster.windows.direct_write_loader_file_count(), initial_files);
         assert!(font_blob.strong_count() > baseline_refs);
 
         // release_hidden() unconditionally retires the loader and releases Owner blob references.
         text.release_hidden();
-        assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
-        assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
+        assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
+        assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
         assert_eq!(
             font_blob.strong_count(),
             baseline_refs,
@@ -576,9 +576,9 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
         quads.clear();
         text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
         assert!(!quads.is_empty());
-        assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+        assert_eq!(text.raster.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
         assert_eq!(
-            text.windows.direct_write_loader_file_count(),
+            text.raster.windows.direct_write_loader_file_count(),
             initial_files,
             "cycle {cycle}: GetFileCount() must not grow across release_hidden -> redraw cycles",
         );
@@ -586,8 +586,8 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     }
 
     text.release_hidden();
-    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
-    assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0);
     assert_eq!(font_blob.strong_count(), baseline_refs);
 }
 
@@ -939,23 +939,23 @@ fn soft_trim_retires_direct_write_faces_above_soft_cap() {
     text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
 
-    let (faces_before, sources_before) = text.windows.direct_write_cached_counts();
+    let (faces_before, sources_before) = text.raster.windows.direct_write_cached_counts();
     assert!(faces_before > 0 && faces_before <= 64 && sources_before > 0);
 
     // Seed > 64 cached face entries so soft trim_unused() must retire the DirectWrite loader/faces.
-    text.windows.direct_write_insert_dummy_faces_for_test(65);
-    assert!(text.windows.direct_write_cached_counts().0 > 64);
+    text.raster.windows.direct_write_insert_dummy_faces_for_test(65);
+    assert!(text.raster.windows.direct_write_cached_counts().0 > 64);
 
     text.trim_unused();
-    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "soft trim must retire >64 DirectWrite faces");
-    assert_eq!(text.windows.direct_write_loader_file_count(), 0, "soft trim must retire DirectWrite loader");
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0), "soft trim must retire >64 DirectWrite faces");
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0, "soft trim must retire DirectWrite loader");
 
     // Subsequent rasterization lazily recreates the loader and renders cleanly.
     text.release_masks();
     quads.clear();
     text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
-    assert!(text.windows.direct_write_cached_counts().0 > 0);
+    assert!(text.raster.windows.direct_write_cached_counts().0 > 0);
 }
 
 #[test]
@@ -965,29 +965,29 @@ fn active_trim_unused_preserves_color_slots_and_sweeps_blob_cache_while_rest_evi
     stale_px.set(1, 1, vec![1, 2, 3, 255]);
     let shown_px = rune_image::pixels::Pixels::new();
     shown_px.set(4, 4, vec![9; 64]);
-    text.color_pixels = vec![stale_px, shown_px];
-    text.color_used = vec![false, true];
+    text.raster.color_pixels = vec![stale_px, shown_px];
+    text.raster.color_used = vec![false, true];
     let stale = crate::atlas::GlyphKey::new(1, 0, 1, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
     let shown = crate::atlas::GlyphKey::new(1, 0, 2, 16.0f32.to_bits(), 0, 0, 0, 0, 0, 0, false);
-    text.color_glyphs.insert(stale, crate::atlas::ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
-    text.color_glyphs.insert(shown, crate::atlas::ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 4, h: 4 });
-    text.color_bytes = 1024 * 512 * 4 + 64;
+    text.raster.color_glyphs.insert(stale, crate::atlas::ColorGlyph { index: 1, used: false, left: 0, top: 0, w: 1024, h: 512 });
+    text.raster.color_glyphs.insert(shown, crate::atlas::ColorGlyph { index: 2, used: false, left: 0, top: 0, w: 4, h: 4 });
+    text.raster.color_bytes = 1024 * 512 * 4 + 64;
 
     // Active trim_unused() runs blobs::trim_idle() safely while never renumbering live colour slots.
-    let epoch0 = text.color_epoch;
+    let epoch0 = text.raster.color_epoch;
     text.trim_unused();
-    assert_eq!(text.color_pixels.len(), 2);
-    assert_eq!(text.color_epoch, epoch0);
+    assert_eq!(text.raster.color_pixels.len(), 2);
+    assert_eq!(text.raster.color_epoch, epoch0);
 
     // Idle rest() evicts the unshown burst while preserving the shown slot without epoch churn on repeat.
     text.rest();
-    assert!(!text.color_glyphs.contains_key(&stale));
-    assert_eq!(text.color_glyphs[&shown].index, 1);
-    assert_eq!(text.color_pixels.len(), 1);
-    assert_eq!(text.color_bytes, 64);
-    assert_eq!(text.color_epoch, epoch0.wrapping_add(1));
+    assert!(!text.raster.color_glyphs.contains_key(&stale));
+    assert_eq!(text.raster.color_glyphs[&shown].index, 1);
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_bytes, 64);
+    assert_eq!(text.raster.color_epoch, epoch0.wrapping_add(1));
 
     text.rest();
-    assert_eq!(text.color_pixels.len(), 1);
-    assert_eq!(text.color_epoch, epoch0.wrapping_add(1));
+    assert_eq!(text.raster.color_pixels.len(), 1);
+    assert_eq!(text.raster.color_epoch, epoch0.wrapping_add(1));
 }

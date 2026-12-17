@@ -142,7 +142,7 @@ const SYNTHETIC_OBLIQUE: u8 = 12;
 
 #[cfg(feature = "text-full")]
 pub struct TextSystem {
-    pub(crate) fonts: Collection,
+    pub(crate) font_state: fonts::FontState,
     engine_scratch: layout::shaper_gauge::TrackedEngineScratch,
     layouts: Cache<Rc<BrokenParagraph>>,
     /// Bounded LRU cache for non-redacted `layout_grid_spec` (`GridRow`) layouts, isolated from
@@ -177,174 +177,30 @@ pub struct TextSystem {
     /// Inclusive epoch chain `(base, head)` connected solely by additive system fallback
     /// registrations; layouts built in `base..head` can be validated instead of rebuilt.
     pub(crate) fallback_chain: (u64, u64),
-    /// Whether any layout shaped in the current `shaped_epoch` produced a `.notdef` glyph or
-    /// deferred an async fallback lookup. Synchronous fallback registration only invalidates
-    /// earlier shaped caches and advances `shaped_epoch` when this is set.
-    has_unresolved_fallback: bool,
     /// ABA-safe 64-byte inline L0 front-cache for repeated short plain `layout_rich` hits.
     last_plain_hit: Option<Box<layout::cache::PlainHitL0>>,
-    /// The slots' families as named; `sans` and `mono` are the lists text asks for.
-    families: (String, String),
-    /// The `choose_families` change these slots follow.
-    chosen: u64,
-    /// The language text shapes in, and the `set_language` change it follows.
-    language: Option<fonts::locale::Language>,
-    language_epoch: u64,
-    /// How many of the faces a web app adds after its first frame it registered (`full_faces`).
-    faces_taken: usize,
-    /// Whether this text system has the bundled cut-Inter fallback faces registered (cleared once
-    /// full or app-supplied `"Inter"` faces replace them via `full_faces`).
-    has_embedded_inter: bool,
-    /// Optional per-instance embedded-Inter demand latch for parallel native unit tests.
-    #[cfg(test)]
-    local_embedded_inter: Option<std::sync::Arc<fonts::full_faces::EmbeddedInterDemand>>,
-    /// Browser `document.fonts` generation last observed on `wasm32` (`platform_face`).
-    #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-    platform_font_gen: u32,
     pub sans: String,
     pub mono: String,
-    symbol_families: Vec<&'static str>,
-    /// The colour emoji family among `symbol_families`.
-    emoji: Option<&'static str>,
-    /// Opt-in app-preferred emoji family (`Self::set_emoji_family`), tried ahead of selected
-    /// active-stack colour fonts and the lazily loaded system `emoji` family on `Route::Emoji`.
-    preferred_emoji: Option<String>,
-    /// Opt-in per-script fallback families (`Self::set_script_fallback`, `set_script_fonts`),
-    /// tried after a run's own families and before mono-script, symbol, math, and system fallbacks.
-    script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
-    /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
-    script_fonts_epoch: u64,
-    /// Per-font-family default OpenType features (`Self::set_family_features`, `set_family_features`),
-    /// scoped strictly to runs resolved to each matching family.
-    family_features: fonts::family_features::FamilyFeatureMap,
-    /// Precomputed 64-bit hash of `family_features` (`0` when empty, keeping plain keys unchanged).
-    family_features_hash: u64,
-    /// The `set_family_features` / `choose_family_features` epoch this text system last followed.
-    family_features_epoch: u64,
-    /// Predicted primary font's per-family default OpenType features per `(Family, weight, italic)`.
-    primary_family_features: FxHashMap<(Family, u32, bool), Option<Rc<[([u8; 4], u16)]>>>,
-    /// Resolved font face `(blob_id, face_index)` -> per-family default OpenType features cache.
-    family_feature_blobs: FxHashMap<(u64, u32), Option<Rc<[([u8; 4], u16)]>>>,
-    /// The installed math families, once a text has needed them.
-    math: Option<Vec<&'static str>>,
-    /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),
-    /// once a text has needed them: code keeps its columns in those scripts too.
-    mono_scripts: Option<Vec<&'static str>>,
-    /// The installed `Family::SystemMono` families, once a text has needed them.
-    system_mono: Option<Vec<String>>,
-    /// Whether the sans (`[0]`) or mono (`[1]`) slot names `ui-monospace` (see `family_list`).
-    slot_system_mono: [bool; 2],
-    /// Bit `i` is set once `fallback::SCRIPT_FONTS[i]` has been looked up.
-    scripts: u64,
-    font_files: LoadedFiles,
-    /// Shared mutation coordinator when this text system shares the default font collection.
-    shared_fonts: Option<std::sync::Arc<system::shared_fonts::SharedCollectionState>>,
-    /// The system fonts looked up so far, and the app's own (`load_fallbacks`).
-    fallbacks: system_fonts::Fallbacks,
-    /// The loaded system faces' families, for the face DirectWrite picks (`system_weight`).
-    system_faces: system_weight::Faces,
-    /// Localized and alternate family-name aliases mapping into `self.fonts`.
-    family_aliases: fonts::aliases::FamilyAliases,
     /// Cached resolved base family stacks and reusable per-shape scratch buffers (`layout::shape_styles`).
     family_stacks: layout::shape_styles::FamilyStackCache,
     feature_cache: layout::span::FeatureCache,
-    /// Installed families looked up by name (`load_installed`), lowercase.
-    installed: std::collections::HashSet<String>,
-    /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
-    installed_lists: rune_core::HashSet<String>,
-    #[cfg(test)]
-    installed_list_parses: u32,
     pub atlas: Atlas,
-    color_glyphs: GlyphMap<ColorGlyph>,
-    /// The faces the platform draws colour glyphs from (`raster::color_glyph`), a bounded few.
-    color_faces: raster::color_glyph::ColorFaces,
-    color_pixels: Vec<rune_image::pixels::Pixels>,
-    /// Per-slot drawn-this-frame flags parallel to `color_pixels`, touched in O(1) by inline mask
-    /// replays without hashing `color_glyphs`.
-    color_used: Vec<bool>,
-    /// Monotonic counter bumped whenever `color_pixels` indices compact or clear, invalidating
-    /// cached inline colour glyph slots on `BrokenParagraph`.
-    color_epoch: u64,
-    color_bytes: usize,
-    color_gauge: procwatch::Lease,
-    fonts_gauge: procwatch::Lease,
-    /// Colour glyphs placed so far, painted or from the mask cache: with the atlas's count, a
-    /// change the cache's next write must carry.
-    color_placed: u64,
-    #[cfg(test)]
-    color_lookups: u64,
-    #[cfg(test)]
-    color_replays: u64,
-    color_icons: ColorIcons,
-    animated_icons: AnimatedIcons,
-    dynamic_icons: DynamicIconCache,
+    pub(crate) raster: raster::RasterState,
     /// Layouts shaped, a running count (shaping work counter for perf gates).
     pub shaped: u32,
     /// Layouts re-broken at a new width from an earlier shaping, a running count.
     pub rebroken: u32,
     /// Reused across lines and frames when mapping glyphs back to cluster start bytes.
     cluster_scratch: Vec<u32>,
-    /// Byte ranges `(start, end, ink)` of coloured spans set by [`Self::set_glyph_inks`].
-    ink_spans: Vec<(u32, u32, u32)>,
     coords_scratch: Vec<i16>,
-    traks: Traks,
-    /// The mode glyphs draw in: `Self::requested`'s, or its grayscale twin while subpixel
+    /// The mode glyphs draw in: `requested`'s, or its grayscale twin while subpixel
     /// text can't draw (`FontSmoothing::drawn`).
     #[doc(hidden)]
     pub smoothing: FontSmoothing,
-    /// The mode the app asked for ([`Self::set_font_smoothing`]).
-    requested: FontSmoothing,
-    /// Whether `FontSmoothing::On` honours the host macOS `AppleFontSmoothing` user setting
-    /// (`true` for live windows; `false` for deterministic headless runs and explicit overrides).
-    respect_user_smoothing: bool,
-    /// Active horizontal LCD subpixel order (lazy host detection or explicit override).
-    subpixel: raster::subpixel::SubpixelState,
-    /// The `trak` table of the first font of a family slot at a weight, upright or italic.
-    primary_traks: FxHashMap<(Family, u32, bool), Option<Rc<Trak>>>,
-    /// The hidden-axis coordinates (`hidden_axes`) of the same first font.
-    primary_axes: FxHashMap<(Family, u32, bool), Rc<[engine::Variation]>>,
-    /// CoreGraphics' glyph pipeline for `smoothing`, and its per-ink state.
-    apple: macos::smoothing::Smoothing,
-    /// DirectWrite for `FontSmoothing::DirectWrite`, and its per-ink state.
-    windows: windows::Rasterizer,
     /// Wrapping frame counter used by inline `BrokenParagraph` zoom-in-motion bypass.
     frame_counter: u16,
-    /// Device px `[x, y]` the next glyphs glide from their resting pixel ([`Self::set_glide`]).
-    glide: [f32; 2],
-    /// How the glyphs placed next draw ([`Self::begin_text`], [`Self::set_emit`]).
-    emit: outline::Emit,
-    /// Whether fixed-scale translation/scroll glides may switch Windfoil text to per-pixel
-    /// `Emit::Outline` (`true` by default; `false` on low-fill-rate GPUs).
-    outline_gliding: bool,
-    /// Optional outline stroke or drop-shadow mask mode for subsequent glyph placements.
-    glyph_effect: Option<GlyphEffect>,
-    /// Each painted text's raster path (`outline::RasterPath`), by node.
-    paths: outline::Paths,
-    /// What each face (font, index) is, for drawing it from outlines.
-    face_kinds: FxHashMap<(u64, u32), windfoil::FaceKind>,
-    /// Variation coordinates (`(font_id, face_index, coords_key) -> coords`) recorded for outlined
-    /// glyphs so rare CPU readers can re-extract a single glyph on demand after `OutlineBacking::Gpu`
-    /// drops CPU texels without cross-face hash aliasing.
-    outline_coords: FxHashMap<(u64, u32, u64), Box<[i16]>>,
-    /// Masks kept across launches (`mask_cache`).
-    masks: mask_cache::Masks,
     /// Monotonic per-instance identifier for scoping lent `font_epoch()` values.
     pub(crate) instance_id: u64,
-    /// When `true` (`TextSystem::with_config`), never reads or mutates global font/measurement state.
-    isolated: bool,
-    /// Optional per-instance deferred PUA font state (`FontConfig::lazy_pua_fonts`).
-    local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
-    /// The `register_lazy_pua_fonts` epoch this text system last observed.
-    lazy_pua_reg_epoch: u64,
-    /// Optional per-instance on-demand font state for isolated unit tests.
-    #[cfg(test)]
-    local_on_demand: Option<Box<fonts::on_demand::LocalOnDemand>>,
-    /// The `on_demand::reg_epoch` this text system last observed.
-    on_demand_reg_epoch: u64,
-    /// The `on_demand::fallback_epoch` this text system last observed.
-    on_demand_fallback_epoch: u64,
-    /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
-    system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).
     measurer: Option<Rc<dyn TextMeasurer>>,
 }

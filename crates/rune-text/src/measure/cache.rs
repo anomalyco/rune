@@ -135,20 +135,20 @@ impl TextSystem {
     #[inline]
     pub(crate) fn measure_config_hash(&self) -> u64 {
         let mut h = FxHasher::default();
-        self.families.0.hash(&mut h);
-        self.families.1.hash(&mut h);
-        self.preferred_emoji.hash(&mut h);
-        self.script_fallbacks.hash(&mut h);
-        self.family_features_hash.hash(&mut h);
-        self.language.hash(&mut h);
-        self.faces_taken.hash(&mut h);
-        self.has_embedded_inter.hash(&mut h);
+        self.font_state.families.0.hash(&mut h);
+        self.font_state.families.1.hash(&mut h);
+        self.font_state.preferred_emoji.hash(&mut h);
+        self.font_state.script_fallbacks.hash(&mut h);
+        self.font_state.family_features_hash.hash(&mut h);
+        self.font_state.language.hash(&mut h);
+        self.font_state.faces_taken.hash(&mut h);
+        self.font_state.has_embedded_inter.hash(&mut h);
         self.allows_system_fonts().hash(&mut h);
-        self.lazy_pua_reg_epoch.hash(&mut h);
-        self.on_demand_reg_epoch.hash(&mut h);
-        self.on_demand_fallback_epoch.hash(&mut h);
+        self.font_state.lazy_pua_reg_epoch.hash(&mut h);
+        self.font_state.on_demand_reg_epoch.hash(&mut h);
+        self.font_state.on_demand_fallback_epoch.hash(&mut h);
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-        self.platform_font_gen.hash(&mut h);
+        self.font_state.platform_font_gen.hash(&mut h);
         h.finish()
     }
 }
@@ -158,8 +158,8 @@ fn scope_of(t: &TextSystem) -> MeasureScope {
     let pretty_wrap = crate::pretty_wrap();
     if !t.is_isolated()
         && !t.has_measurer()
-        && !t.has_unresolved_fallback
-        && let Some(shared) = t.shared_fonts.as_ref()
+        && !t.font_state.has_unresolved_fallback
+        && let Some(shared) = t.font_state.shared_fonts.as_ref()
     {
         return MeasureScope::Shared {
             shared_ptr: Arc::as_ptr(shared).addr(),
@@ -484,10 +484,10 @@ pub(super) fn get_or_measure(
     if let Some(out) = hit {
         return out;
     }
-    let unresolved_before = t.has_unresolved_fallback;
+    let unresolved_before = t.font_state.has_unresolved_fallback;
     let out = compute(t);
     let scope_after = scope_of(t);
-    if t.has_unresolved_fallback != unresolved_before || scope_after != scope_before {
+    if t.font_state.has_unresolved_fallback != unresolved_before || scope_after != scope_before {
         CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
         return out;
     }
