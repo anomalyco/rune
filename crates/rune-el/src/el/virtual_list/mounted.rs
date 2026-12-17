@@ -84,11 +84,10 @@ impl<'a> SelectBudget<'a> {
             }
         }
         if fill_mode == VirtualFill::Lazy && !pinned && committing && (spreads || budgets_fresh_retry) {
-            return if deferred_overscan_fill {
-                Self::Scroll(shown)
-            } else {
-                Self::LazyStationary(shown)
-            };
+            // Keep stationary non-fresh Lazy commits on LazyStationary even when `!lands` or
+            // `OverscanFill::Deferred` is armed (e.g. after Frame-0 prefix bootstrap); active
+            // non-landing scrolls upgrade to `Scroll` in `Measurement::window`.
+            return Self::LazyStationary(shown);
         }
         if !spreads || (!fresh_window && relayout_resize) {
             Self::None

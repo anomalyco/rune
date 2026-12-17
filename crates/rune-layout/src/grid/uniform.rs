@@ -215,7 +215,11 @@ pub(super) fn try_enter_uniform_grid(
                         AlignContentKeyword::Normal | AlignContentKeyword::Stretch
                     ) && (known.height.is_some()
                         || (!min_h_is_auto && min_sz.height.is_none_or(|mh| !mh.is_finite() || mh > 0.0)));
-                    if align_items.keyword == AlignItemsKeyword::Baseline || may_stretch_h || !max_h_is_auto {
+                    if needed_r > MAX_GRID_TRACKS
+                        || align_items.keyword == AlignItemsKeyword::Baseline
+                        || may_stretch_h
+                        || !max_h_is_auto
+                    {
                         if !solver.store.uniform_grids.is_empty() {
                             solver.store.uniform_grids.remove(&node_key);
                         }
