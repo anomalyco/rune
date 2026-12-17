@@ -17,7 +17,6 @@ use {
     rune_core::color::Color,
     rune_core::tok::{Family, TextStyle},
     rune_core::{HashMap as FxHashMap, HashSet as FxHashSet},
-    skrifa::FontRef,
     std::collections::HashMap,
     std::hash::Hash,
     std::rc::Rc,

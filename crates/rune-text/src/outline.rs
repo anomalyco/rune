@@ -179,6 +179,7 @@ impl ExtractScratch {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<[u32; 4]>()),
             )
+            .saturating_add(self.glyph.allocated_bytes())
             .saturating_add(self.build.heap_bytes())
     }
 

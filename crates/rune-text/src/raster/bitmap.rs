@@ -14,52 +14,6 @@ use rune_svg::Placement;
 /// Maximum bitmap glyph dimension (px) returned after scaling.
 const MAX_DIM: u32 = 1024;
 
-/// Horizontal ink bounds `(x_min, x_max)` in px for an embedded colour bitmap glyph
-/// (`sbix` or `CBDT`), reading only header dimensions without decoding pixels.
-///
-/// Temporary DEP-6 Wave 2 signature bridge for `crate::layout::symbol_spacing` (ported in parallel
-/// PR 8); delegates directly to [`color_bounds_x_font`] and switches to `&rune_font::FontRef<'_>`
-/// in PR 10 once `symbol_spacing` cuts over.
-#[allow(dead_code)] // Removed once PR 10 drops skrifa.
-pub(crate) fn color_bounds_x(font: &skrifa::FontRef<'_>, glyph: u32, size: f32) -> Option<(f32, f32)> {
-    let font = FontRef::from_index(font.data().as_bytes(), font.ttc_index().unwrap_or(0)).ok()?;
-    color_bounds_x_font(&font, glyph, size)
-}
-
-#[allow(dead_code)] // Removed once PR 10 drops skrifa.
-fn color_bounds_x_font(font: &FontRef<'_>, glyph: u32, size: f32) -> Option<(f32, f32)> {
-    if !size.is_finite() || size <= 0.0 {
-        return None;
-    }
-    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
-    let bitmap = [BitmapFormat::Sbix, BitmapFormat::Cbdt]
-        .into_iter()
-        .find_map(|fmt| select_bitmap_glyph(font, fmt, Some(size), gid))?;
-    if bitmap.ppem_x <= 0.0 {
-        return None;
-    }
-    let src_w = match &bitmap.data {
-        BitmapData::Png(bytes) if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" => {
-            u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]])
-        }
-        BitmapData::Bgra(_) => bitmap.width,
-        _ => return None,
-    };
-    if src_w == 0 {
-        return None;
-    }
-    let scale_x = size / bitmap.ppem_x;
-    let left = match bitmap.placement_origin {
-        Origin::TopLeft => bitmap.inner_bearing_x * scale_x,
-        Origin::BottomLeft => {
-            let upem = font.head().ok().map(|h| h.units_per_em).unwrap_or(0);
-            let outer_x = if upem > 0 { bitmap.bearing_x * bitmap.ppem_x / upem as f32 } else { 0.0 };
-            (outer_x + bitmap.inner_bearing_x) * scale_x
-        }
-    };
-    Some((left, left + src_w as f32 * scale_x))
-}
-
 /// Colour bitmap image (`sbix` or `CBDT`) of `glyph` scaled to `size` px, wrapped in
 /// `Pixels` with its placement (`top` = rows above the baseline).
 pub(crate) fn rasterize_color(

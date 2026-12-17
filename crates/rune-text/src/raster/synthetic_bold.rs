@@ -40,6 +40,7 @@ impl BoldScratch {
         self.location
             .capacity()
             .saturating_mul(std::mem::size_of::<F2Dot14>())
+            .saturating_add(self.glyph.allocated_bytes())
             .saturating_add(self.path.capacity().saturating_mul(std::mem::size_of::<Command>()))
             .saturating_add(self.raster.heap_bytes())
             .saturating_add(self.mask.capacity())

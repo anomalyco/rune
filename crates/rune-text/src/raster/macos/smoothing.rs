@@ -123,6 +123,7 @@ impl SmoothingScratch {
             .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<Command>()))
             .saturating_add(self.raster.heap_bytes())
             .saturating_add(self.mask_buf.capacity())
+            .saturating_add(self.glyph.allocated_bytes())
     }
 
     fn release(&mut self) {
