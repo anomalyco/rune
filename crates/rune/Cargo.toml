@@ -384,7 +384,7 @@ rune-spell = { workspace = true, default-features = false, optional = true }
 rune-split-macro = { workspace = true, optional = true }
 rune-staging = { workspace = true }
 rune-layout = { workspace = true }
-rune-text = { workspace = true, default-features = false }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
 raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }
