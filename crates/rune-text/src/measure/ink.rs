@@ -8,9 +8,7 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::PositionedItem;
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 use rune_svg::aaa::{Mask, Scratch};
 use rune_svg::{Command, Format, Origin, Placement, Vector};
 
@@ -187,6 +185,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         let layout = t.layout_rich(text, &[], style, OVERSAMPLE, None);
         let mut acc = Acc::default();
         let mut coords = Vec::new();
+        let mut glyph_scratch = GlyphScratch::new();
         let mut scratch = Scratch::new();
         let mut path = Vec::new();
         let mut mask = Vec::new();
@@ -196,8 +195,9 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
                 let face = Face::of(&run, &mut coords);
                 let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
-                let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-                let outlines = font.outline_glyphs();
+                let Ok(head) = font.head() else { continue };
+                let scale = face.size / f32::from(head.units_per_em);
+                let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
                 let mut glyphs = run.positioned_glyphs();
                 while let Some((x, g)) = glyphs.next_with_pen() {
                     let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
@@ -205,10 +205,10 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
                         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
                     if let Some((rgba, at)) = color {
                         accumulate(&mut acc, pen_x, pen_y, at, &rgba, 4);
-                    } else if let Some(outline) = outlines.get(GlyphId::new(g.id)) {
+                    } else if let Ok(gid) = u16::try_from(g.id) {
                         path.clear();
                         let mut pen = InkPen(&mut path);
-                        if outline.draw(DrawSettings::unhinted(Size::new(face.size), LocationRef::new(&location)), &mut pen).is_ok() && !path.is_empty() {
+                        if font.outline_glyph_scaled(GlyphId::new(gid), &location, scale, &mut glyph_scratch, &mut pen).is_ok() && !path.is_empty() {
                             let offset = Vector::new(pen_x.fract(), 0.0);
                             let at = Mask::with_scratch(&path[..], &mut scratch)
                                 .format(Format::Alpha)
@@ -235,7 +235,7 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
 
 struct InkPen<'a>(&'a mut Vec<Command>);
 
-impl OutlinePen for InkPen<'_> {
+impl OutlineSink for InkPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) { self.0.push(Command::MoveTo([x, y].into())); }
     fn line_to(&mut self, x: f32, y: f32) { self.0.push(Command::LineTo([x, y].into())); }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(Command::QuadTo([cx0, cy0].into(), [x, y].into())); }

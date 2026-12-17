@@ -1,3 +1,5 @@
+use rune_font::FontRef;
+
 use super::*;
 
 fn glyph_ids(text: &str) -> Vec<u32> {
@@ -249,10 +251,22 @@ fn runs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle, mut f
 
 /// `(text range, synthetic skew, face style)` of each glyph run of `text`.
 fn run_skews(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(std::ops::Range<usize>, Option<f32>, String)> {
-    use skrifa::MetadataProvider;
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        out.push((run.run().text_range(), run.run().synthesis().skew(), format!("{:?}", font.attributes().style)));
+        let style_name = if let Ok(os2) = font.os2() {
+            if os2.is_italic() {
+                "Italic"
+            } else if os2.is_oblique() {
+                "Oblique"
+            } else {
+                "Normal"
+            }
+        } else if let Ok(head) = font.head() {
+            if head.mac_style & 0x0002 != 0 { "Italic" } else { "Normal" }
+        } else {
+            "Normal"
+        };
+        out.push((run.run().text_range(), run.run().synthesis().skew(), style_name.to_owned()));
     });
     out
 }
@@ -338,9 +352,9 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         eprintln!("skipping: no symbol font installed");
         return;
     }
-    use skrifa::MetadataProvider;
     let plex = FontRef::from_index(PLEX, 0).unwrap();
-    assert!(plex.charmap().map('⌘').is_none_or(|g| g.to_u32() == 0), "fixture must need fallback");
+    let plex_cmap = plex.cmap().unwrap();
+    assert!(plex_cmap.map('⌘').is_none_or(|g| g.to_u16() == 0), "fixture must need fallback");
     // Exercise standalone Common script, surrounding Latin and a mono rich-text span.
     for text in ["⌘⇧⏎⌥⌃⎋⌫←↑→↓↵", "Copy ⌘K ⇧⏎ ⌥⌃⎋⌫←↑→↓↵"] {
         for style in [TextStyle::new(13.0, 400.0), TextStyle::new(13.0, 400.0).mono()] {
@@ -372,15 +386,18 @@ fn plex_keyboard_symbols_use_real_glyphs() {
         })
         .flatten()
         .collect();
-    assert_eq!(ids, "Hello".chars().map(|ch| plex.charmap().map(ch).map_or(0, |g| g.to_u32())).collect::<Vec<_>>());
+    assert_eq!(ids, "Hello".chars().map(|ch| plex_cmap.map(ch).map_or(0, |g| u32::from(g.to_u16()))).collect::<Vec<_>>());
 }
 
 /// `(family, glyph id)` for every glyph of `text`, in visual order.
 fn faces(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextStyle) -> Vec<(String, u32)> {
     let mut out = Vec::new();
     runs(ts, text, spans, style, |run, font| {
-        use skrifa::MetadataProvider;
-        let family = font.localized_strings(skrifa::string::StringId::FAMILY_NAME).next().map(|s| s.to_string()).unwrap_or_default();
+        let family = font
+            .name()
+            .ok()
+            .and_then(|n| n.localized_strings(rune_font::name_id::FAMILY).next().map(|s| s.to_string()))
+            .unwrap_or_default();
         out.extend(run.glyphs().map(|g| (family.clone(), g.id)));
     });
     out
@@ -450,14 +467,12 @@ fn emoji_presentation_selector_draws_in_colour() {
 
 /// Each glyph's ink top and bottom in px above the baseline, with its run's weight axis.
 fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f32)> {
-    use skrifa::MetadataProvider;
-    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-    use skrifa::outline::{DrawSettings, OutlinePen};
+    use rune_font::{F2Dot14, GlyphId, GlyphScratch, OutlineSink};
     struct YBounds(f32, f32);
     impl YBounds {
         fn add(&mut self, y: f32) { self.0 = self.0.max(y); self.1 = self.1.min(y); }
     }
-    impl OutlinePen for YBounds {
+    impl OutlineSink for YBounds {
         fn move_to(&mut self, _x: f32, y: f32) { self.add(y); }
         fn line_to(&mut self, _x: f32, y: f32) { self.add(y); }
         fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.add(cy0); self.add(y); }
@@ -466,17 +481,19 @@ fn ink_extents(ts: &mut TextSystem, text: &str, style: TextStyle) -> Vec<(f32, f
     }
     let layout = ts.layout_rich(text, &[], style, 2.0, None);
     let mut out = Vec::new();
+    let mut scratch = GlyphScratch::new();
     for line in layout.lines() {
         for item in line.items() {
             let PositionedItem::GlyphRun(glyph_run) = item else { continue };
             let run = glyph_run.run();
             let font = run.font();
             let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
-            let outlines = font_ref.outline_glyphs();
+            let upem = font_ref.head().unwrap().units_per_em;
+            let scale = run.font_size() / f32::from(upem);
+            let coords: Vec<F2Dot14> = run.normalized_coords().iter().map(|&c| F2Dot14::from_raw(c)).collect();
             for g in glyph_run.glyphs() {
                 let mut pen = YBounds(f32::NEG_INFINITY, f32::INFINITY);
-                outlines.get(skrifa::GlyphId::new(g.id)).unwrap().draw(DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)), &mut pen).unwrap();
+                font_ref.outline_glyph_scaled(GlyphId::new(g.id as u16), &coords, scale, &mut scratch, &mut pen).unwrap();
                 out.push((pen.0, pen.1));
             }
         }
@@ -814,9 +831,14 @@ fn windows_system_font_weight_matches_for_ascii_and_unicode() {
         let mut found = None;
         runs(ts, text, spans, style, |run, font| {
             if found.is_none() && run.run().text_range().contains(&at) {
-                use skrifa::MetadataProvider;
                 let raw = run.run().font();
-                found = Some((raw.blob.id(), raw.index, font.attributes().weight.value().round() as u16));
+                let weight = font
+                    .os2()
+                    .ok()
+                    .map(|os2| os2.weight_class)
+                    .or_else(|| font.head().ok().map(|h| if h.mac_style & 0x0001 != 0 { 700 } else { 400 }))
+                    .unwrap_or(400);
+                found = Some((raw.blob.id(), raw.index, weight));
             }
         });
         found.expect("run covering byte offset")

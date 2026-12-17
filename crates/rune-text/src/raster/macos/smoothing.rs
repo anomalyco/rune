@@ -12,10 +12,7 @@
 
 use rune_core::HashMap;
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::TableProvider;
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 use rune_svg::aaa::{Mask, Scratch as MaskScratch};
 use rune_svg::{Command, Format, Origin, Placement};
 
@@ -106,6 +103,7 @@ fn map_path_in_place(path: &mut [Cmd], f: impl Fn(Point) -> Point) {
 /// Reusable outline and command buffers ping-ponged across stages of [`Smoothing::mask`].
 #[derive(Default)]
 struct SmoothingScratch {
+    glyph: GlyphScratch,
     path_a: Path,
     path_b: Path,
     segs: Vec<(Point, Cmd)>,
@@ -128,6 +126,7 @@ impl SmoothingScratch {
     }
 
     fn release(&mut self) {
+        self.glyph = GlyphScratch::new();
         self.path_a = Vec::new();
         self.path_b = Vec::new();
         self.segs = Vec::new();
@@ -384,7 +383,7 @@ impl Smoothing {
 
     fn rasterize_into_scratch(&mut self, job: &Job<'_>) -> Option<Placement> {
         let pipeline = self.resolve();
-        if !design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, &mut self.scratch.path_a) {
+        if !design_outline_into(job.font, job.coords, job.glyph, job.ppem as f64, &mut self.scratch.glyph, &mut self.scratch.path_a) {
             return None;
         }
         if job.skew != 0 {
@@ -429,7 +428,7 @@ impl DesignPen<'_> {
     fn p(&self, x: f32, y: f32) -> Point { [x as f64 * self.scale, y as f64 * self.scale] }
 }
 
-impl OutlinePen for DesignPen<'_> {
+impl OutlineSink for DesignPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Move(a)); }
     fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Line(a)); }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
@@ -445,24 +444,30 @@ impl OutlinePen for DesignPen<'_> {
 
 /// Writes `glyph`'s unhinted outline at `ppem` into `out` after clearing it, returning `false`
 /// (with `out` cleared) if the face or glyph cannot be drawn.
-fn design_outline_into(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64, out: &mut Path) -> bool {
+fn design_outline_into(
+    font: &FontRef<'_>,
+    coords: &[i16],
+    glyph: u16,
+    ppem: f64,
+    glyph_scratch: &mut GlyphScratch,
+    out: &mut Path,
+) -> bool {
     out.clear();
     let Ok(head) = font.head() else { return false };
-    let upem = head.units_per_em();
-    let Some(g) = font.outline_glyphs().get(GlyphId::new(glyph as u32)) else { return false };
-    let mut stack_loc = [NormalizedCoord::default(); 16];
-    let heap_loc: Vec<NormalizedCoord>;
-    let location: &[NormalizedCoord] = if coords.len() <= stack_loc.len() {
+    let upem = head.units_per_em;
+    let mut stack_loc = [F2Dot14::ZERO; 16];
+    let heap_loc: Vec<F2Dot14>;
+    let location: &[F2Dot14] = if coords.len() <= stack_loc.len() {
         for (dst, &src) in stack_loc.iter_mut().zip(coords) {
-            *dst = NormalizedCoord::from_bits(src);
+            *dst = F2Dot14::from_raw(src);
         }
         &stack_loc[..coords.len()]
     } else {
-        heap_loc = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+        heap_loc = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
         &heap_loc
     };
     let mut pen = DesignPen { scale: ppem / upem as f64, path: out };
-    if g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(location)), &mut pen).is_err() {
+    if font.outline_glyph(GlyphId::new(glyph), location, glyph_scratch, &mut pen).is_err() {
         pen.path.clear();
         return false;
     }
@@ -474,7 +479,8 @@ fn design_outline_into(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64
 #[cfg(test)]
 pub(crate) fn design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
     let mut path = Path::new();
-    design_outline_into(font, coords, glyph, ppem, &mut path).then_some(path)
+    let mut scratch = GlyphScratch::new();
+    design_outline_into(font, coords, glyph, ppem, &mut scratch, &mut path).then_some(path)
 }
 
 fn prepare_outline_into(

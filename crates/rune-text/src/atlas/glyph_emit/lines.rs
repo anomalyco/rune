@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use rune_font::{FontRef, tags};
+
 use super::{Face, line_glyph_bytes};
 use crate::*;
 
@@ -70,7 +72,6 @@ pub fn certified_run_x_limits(
     extra_pad: f32,
     x_band: &Range<f32>,
 ) -> Option<(f32, f32)> {
-    use skrifa::raw::TableProvider;
     if !x_band.start.is_finite() || !x_band.end.is_finite() || !k.is_finite() || k <= 0.0 {
         return None;
     }
@@ -80,16 +81,16 @@ pub fn certified_run_x_limits(
     }
     let font = run.font();
     let font_ref = FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
-    if font_ref.colr().is_ok()
-        || font_ref.svg().is_ok()
-        || font_ref.cbdt().is_ok()
-        || font_ref.sbix().is_ok()
+    if font_ref.table_data(tags::COLR).is_some()
+        || font_ref.table_data(tags::SVG).is_some()
+        || font_ref.table_data(tags::CBDT).is_some()
+        || font_ref.table_data(tags::SBIX).is_some()
     {
         return None;
     }
     let head = font_ref.head().ok()?;
-    let upem = head.units_per_em();
-    let (x_min, x_max) = (head.x_min(), head.x_max());
+    let upem = head.units_per_em;
+    let (x_min, x_max) = (head.x_min, head.x_max);
     if upem == 0 || x_min > x_max || (x_min == 0 && x_max == 0) {
         return None;
     }
@@ -101,7 +102,7 @@ pub fn certified_run_x_limits(
     let x_min_px = f32::from(x_min) * scale;
     let x_max_px = f32::from(x_max) * scale;
     let skew_pad = if run.synthesis().skew().is_some() {
-        let y_ext = f32::from(head.y_min().unsigned_abs().max(head.y_max().unsigned_abs()));
+        let y_ext = f32::from(head.y_min.unsigned_abs().max(head.y_max.unsigned_abs()));
         y_ext * scale * f32::from(SYNTHETIC_OBLIQUE).to_radians().tan().abs()
     } else {
         0.0

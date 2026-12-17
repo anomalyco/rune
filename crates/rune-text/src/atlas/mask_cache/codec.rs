@@ -5,6 +5,7 @@ use super::{
     Snapshot, StableKey, font_identity, is_poisoned_zero_mask,
 };
 use crate::{FxHashMap, FxHashSet, GlyphKey, HashMap, QueuedFill, outline};
+use rune_font::FontRef;
 
 impl StableKey {
     pub(super) fn put(&self, out: &mut Vec<u8>) {
@@ -137,7 +138,7 @@ impl Snapshot {
             outline::with_texel_scratch(|texel_scratch| {
                 for (old_rec, key) in rebuild.records {
                     let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
-                    let Ok(font_ref) = skrifa::FontRef::from_index(blob.as_ref(), key.index) else { continue };
+                    let Ok(font_ref) = FontRef::from_index(blob.as_ref(), key.index) else { continue };
                     let coords: &[i16] = rebuild
                         .coords
                         .get(&(key.font, key.index, key.coords))

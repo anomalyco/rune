@@ -10,9 +10,7 @@ use std::cell::{RefCell, RefMut};
 use rune_svg::aaa::{Mask, Scratch, Style};
 use rune_svg::path_stroke::Stroke;
 use rune_svg::{Command, Format, Join, Origin, Placement, Point};
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 
 /// What Blink adds to each advance in synthetic bold, in points (`SimpleFontData`'s
 /// `SyntheticBoldOffset`, a CSS pixel).
@@ -30,7 +28,8 @@ pub(crate) fn stroke(ppem: f32) -> f32 {
 
 #[derive(Default)]
 struct BoldScratch {
-    location: Vec<NormalizedCoord>,
+    location: Vec<F2Dot14>,
+    glyph: GlyphScratch,
     path: Vec<Command>,
     raster: Scratch,
     mask: Vec<u8>,
@@ -40,7 +39,7 @@ impl BoldScratch {
     fn heap_bytes(&self) -> usize {
         self.location
             .capacity()
-            .saturating_mul(std::mem::size_of::<NormalizedCoord>())
+            .saturating_mul(std::mem::size_of::<F2Dot14>())
             .saturating_add(self.path.capacity().saturating_mul(std::mem::size_of::<Command>()))
             .saturating_add(self.raster.heap_bytes())
             .saturating_add(self.mask.capacity())
@@ -93,7 +92,7 @@ impl BoldPen<'_> {
     }
 }
 
-impl OutlinePen for BoldPen<'_> {
+impl OutlineSink for BoldPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         let a = self.p(x, y);
         self.path.push(Command::MoveTo(a));
@@ -126,11 +125,11 @@ fn rasterize_into(
     shift_y: f32,
     skew: u8,
 ) -> Option<Placement> {
-    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
+    let upem = font.head().ok()?.units_per_em;
     scratch.location.clear();
     scratch
         .location
-        .extend(coords.iter().map(|&c| NormalizedCoord::from_bits(c)));
+        .extend(coords.iter().map(|&c| F2Dot14::from_raw(c)));
     let lean = if skew == 0 {
         0.0
     } else {
@@ -143,8 +142,11 @@ fn rasterize_into(
         shift_y,
         path: &mut scratch.path,
     };
-    g.draw(
-        DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&scratch.location)),
+    font.outline_glyph_scaled(
+        GlyphId::new(glyph),
+        &scratch.location,
+        ppem / f32::from(upem),
+        &mut scratch.glyph,
         &mut pen,
     )
     .ok()?;

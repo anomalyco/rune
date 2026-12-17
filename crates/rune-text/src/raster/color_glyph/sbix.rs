@@ -1,6 +1,8 @@
-//! Whether a font's `sbix` table holds a glyph's image in a format `skrifa` can't draw. `skrifa`
-//! decodes PNG images (`png `); Apple's emoji font on iOS holds its images in a compressed format
-//! of Apple's own (`emjc`), which only Core Text draws.
+//! Whether a font's `sbix` table holds a glyph's image in a format `rune_font` can't draw.
+//! `rune_font` decodes PNG images (`png `); Apple's emoji font on iOS holds its images in a
+//! compressed format of Apple's own (`emjc`), which only Core Text draws.
+
+use rune_font::{FontRef, tags};
 
 /// A glyph's image is a PNG.
 const PNG: [u8; 4] = *b"png ";
@@ -63,15 +65,15 @@ pub(super) fn foreign_image(sbix: &[u8], glyph: u16) -> bool {
 }
 
 /// Whether `glyph` of `font` has an image in an `sbix` strike in a format other than PNG.
-pub(super) fn needs_platform_ref(font: &skrifa::FontRef<'_>, glyph: u16) -> bool {
-    let Some(table) = font.table_data(skrifa::Tag::new(b"sbix")) else { return false };
-    foreign_image(table.as_bytes(), glyph)
+pub(super) fn needs_platform_ref(font: &FontRef<'_>, glyph: u16) -> bool {
+    let Some(table) = font.table_data(tags::SBIX) else { return false };
+    foreign_image(table, glyph)
 }
 
-/// Whether `glyph` of face `index` of the font file `data` has an image that `skrifa` can't draw
-/// and the platform's text system may: one in an `sbix` strike, in a format other than PNG.
+/// Whether `glyph` of face `index` of the font file `data` has an image that `rune_font` can't
+/// draw and the platform's text system may: one in an `sbix` strike, in a format other than PNG.
 #[cfg(test)]
 pub(super) fn needs_platform(data: &[u8], index: u32, glyph: u16) -> bool {
-    let Ok(font) = skrifa::FontRef::from_index(data, index) else { return false };
+    let Ok(font) = FontRef::from_index(data, index) else { return false };
     needs_platform_ref(&font, glyph)
 }

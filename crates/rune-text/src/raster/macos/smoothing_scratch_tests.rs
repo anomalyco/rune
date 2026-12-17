@@ -2,6 +2,8 @@
 //! allocating oracle, oversize shedding, `trim()`/`release()`, and `SMOOTHING_GAUGE` accounting
 //! in [`super::Smoothing`].
 
+use rune_font::FontRef;
+
 use super::*;
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
@@ -32,7 +34,7 @@ impl RefDesignPen {
     }
 }
 
-impl OutlinePen for RefDesignPen {
+impl OutlineSink for RefDesignPen {
     fn move_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Move(a)); }
     fn line_to(&mut self, x: f32, y: f32) { let a = self.p(x, y); self.path.push(Cmd::Line(a)); }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
@@ -47,11 +49,11 @@ impl OutlinePen for RefDesignPen {
 }
 
 fn ref_design_outline(font: &FontRef<'_>, coords: &[i16], glyph: u16, ppem: f64) -> Option<Path> {
-    let upem = font.head().ok()?.units_per_em();
-    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let upem = font.head().ok()?.units_per_em;
+    let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
     let mut pen = RefDesignPen { scale: ppem / upem as f64, path: Vec::new() };
-    g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(&location)), &mut pen).ok()?;
+    let mut scratch = GlyphScratch::new();
+    font.outline_glyph(GlyphId::new(glyph), &location, &mut scratch, &mut pen).ok()?;
     Some(pen.path)
 }
 
@@ -281,19 +283,13 @@ fn assert_mask_exact(got: Option<(Vec<u8>, Placement)>, want: Option<(Vec<u8>, P
 }
 
 fn glyph_id(font: &FontRef<'_>, ch: char) -> u16 {
-    font.charmap().map(ch).expect("glyph in Inter Regular").to_u32() as u16
+    font.cmap().unwrap().map(ch).expect("glyph in Inter Regular").to_u16()
 }
 
 #[test]
 fn scratch_reuse_matches_fresh_oracle_across_all_pipelines_and_inter_charset() {
     let font = FontRef::from_index(INTER, 0).unwrap();
-    let mut glyphs: Vec<u16> = font
-        .charmap()
-        .mappings()
-        .filter_map(|(_, gid)| u16::try_from(gid.to_u32()).ok())
-        .collect();
-    glyphs.sort_unstable();
-    glyphs.dedup();
+    let glyphs: Vec<u16> = (0..font.maxp().unwrap().num_glyphs).collect();
     assert!(glyphs.len() > 500, "expected full Inter charset, got {} glyphs", glyphs.len());
 
     let sizes = [12.0_f32, 14.0, 13.5, 24.0];

@@ -6,9 +6,8 @@
 //! Bold) and `RUNE_MACOS_SMOOTHING_SF=<dir>` (SF Pro from the system's SFNS.ttf). `LIST=1`
 //! prints every case over 3 levels; `NO_STEM=1` drops the descriptor stemH.
 
+use rune_font::{FontRef, name_id, tags};
 use rune_json::Value;
-use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
 
 use super::*;
 
@@ -213,7 +212,7 @@ fn autohint_matches_native_transforms() {
 }
 
 #[test]
-fn skrifa_metrics_match_the_native_hint_inputs() {
+fn rune_font_metrics_match_the_native_hint_inputs() {
     let font = FontRef::from_index(INTER, 0).unwrap();
     let m = truetype_metrics(&font, &[]).unwrap();
     assert_eq!(m, HintMetrics { upem: 2048.0, x_height: 1132.0, cap_height: 1490.0, max_y: 2269.0, stem_height: 0.0 });
@@ -327,7 +326,13 @@ fn corpus_fonts() -> Vec<(&'static str, Vec<u8>, u32)> {
         fonts.push(("Inter-Bold", bold, 0));
     }
     if let Ok(helvetica) = std::fs::read("/System/Library/Fonts/Helvetica.ttc") {
-        let full = |f: &FontRef<'_>| f.localized_strings(StringId::FULL_NAME).next().map(|s| s.chars().collect::<String>());
+        let full = |f: &FontRef<'_>| {
+            f.name().ok().and_then(|n| {
+                n.localized_strings(name_id::FULL_NAME)
+                    .next()
+                    .map(|s| s.chars().collect::<String>())
+            })
+        };
         let index = (0u32..).take_while(|&i| FontRef::from_index(&helvetica, i).is_ok()).find(|&i| {
             FontRef::from_index(&helvetica, i).ok().as_ref().and_then(full).as_deref() == Some("Helvetica")
         });
@@ -379,7 +384,7 @@ fn full_corpus() {
                 println!("{name} {} ours {:?}\nct {:?}", fmt_json(field(p, "char")), ours, parse_path(field(p, "path")));
             }
         }
-        println!("{name}: skrifa outlines match CoreText's structure in {same}/{total}, max coordinate error {worst:e} px");
+        println!("{name}: rune_font outlines match CoreText's structure in {same}/{total}, max coordinate error {worst:e} px");
     }
     let mut groups: std::collections::BTreeMap<String, Stats> = Default::default();
     let mut masks = std::io::BufReader::new(std::fs::File::open(dir.join("masks.bin")).unwrap());
@@ -445,7 +450,13 @@ fn sf_corpus() {
     let font = FontRef::from_index(&data, 0).unwrap();
     let stem: Option<f64> = rune_core::env::var("SF_STEM").and_then(|v| v.parse().ok());
     let coords = |p: &Value| -> Vec<i16> {
-        font.axes().location([("opsz", field(p, "opsz").as_f64().unwrap() as f32), ("wght", field(p, "wght").as_f64().unwrap() as f32)]).coords().iter().map(|c| c.to_bits()).collect()
+        let mut out = Vec::new();
+        let settings = [
+            (tags::OPSZ, field(p, "opsz").as_f64().unwrap() as f32),
+            (tags::WGHT, field(p, "wght").as_f64().unwrap() as f32),
+        ];
+        font.normalize_coords(&settings, &mut out).ok();
+        out.into_iter().map(F2Dot14::to_raw).collect()
     };
     let paths = lines("paths.jsonl");
     // Native dilation and autohint transforms.
@@ -478,7 +489,7 @@ fn sf_corpus() {
         }
     }
     println!("SF descriptor stemH: {}", truetype_metrics(&font, &[]).unwrap().stem_height);
-    println!("SF autohint: skrifa metrics vs CoreGraphics max error {metric_err} units; {hints} transforms with the native stemH, max parameter error {hint_err:e}, {validity} validity mismatches");
+    println!("SF autohint: rune_font metrics vs CoreGraphics max error {metric_err} units; {hints} transforms with the native stemH, max parameter error {hint_err:e}, {validity} validity mismatches");
 
     let mut groups: std::collections::BTreeMap<String, Stats> = Default::default();
     let mut masks = std::io::BufReader::new(std::fs::File::open(dir.join("masks.bin")).unwrap());
@@ -524,7 +535,8 @@ fn rasterize_cost() {
     let font = FontRef::from_index(INTER, 0).unwrap();
     let text = "The quick brown fox jumps over the lazy dog. SPHINX OF BLACK QUARTZ, JUDGE MY VOW! 0123456789 @&%?";
     let glyphs: Vec<u16> = {
-        let mut ids: Vec<u16> = text.chars().filter_map(|ch| font.charmap().map(ch).map(|g| g.to_u32() as u16)).collect();
+        let cmap = font.cmap().unwrap();
+        let mut ids: Vec<u16> = text.chars().filter_map(|ch| cmap.map(ch).map(GlyphId::to_u16)).collect();
         ids.sort_unstable();
         ids.dedup();
         ids
@@ -800,13 +812,7 @@ fn cubic_roots_boundary_and_near_duplicate_cases() {
 #[test]
 fn dilate_full_inter_charset_matches_reference_bit_for_bit() {
     let font = FontRef::from_index(INTER, 0).unwrap();
-    let mut glyphs: Vec<u16> = font
-        .charmap()
-        .mappings()
-        .filter_map(|(_, gid)| u16::try_from(gid.to_u32()).ok())
-        .collect();
-    glyphs.sort_unstable();
-    glyphs.dedup();
+    let glyphs: Vec<u16> = (0..font.maxp().unwrap().num_glyphs).collect();
     assert!(glyphs.len() > 500, "expected full Inter charset, got {} glyphs", glyphs.len());
 
     let mut tested_outlines = 0usize;

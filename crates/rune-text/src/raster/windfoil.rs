@@ -4,10 +4,12 @@
 //! renderer can), and text whose scale moves draws the same coverage straight from the outline
 //! store, on the pen its mask would sit at, so the two meet exactly when it lands.
 
+use rune_font::{FontRef, tags};
+
+use super::synthetic_bold;
 use crate::*;
 use crate::atlas::fill::{Fill, Residency};
 use crate::atlas::glyph_emit::{GLIDE_PHASES, Placed};
-use super::synthetic_bold;
 
 /// What a face is, for drawing it from outlines.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -97,7 +99,7 @@ impl TextSystem {
     fn find_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
-        let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
+        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
             return (Found::Elsewhere, outline::Hinting::None);
         };
         let kind = *self.face_kinds.entry(face_key).or_insert_with(|| face_kind(&font_ref));
@@ -149,7 +151,7 @@ impl TextSystem {
             return (radius as f32, 0, None);
         }
         let font = &face.font;
-        let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
+        let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
         let hint = self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius);
         let values = hint.map(|t| t.values);
         (radius as f32, values.map_or(0, |v| self.atlas.outlines.hint(v)), values)
@@ -266,7 +268,7 @@ impl TextSystem {
     pub(crate) fn rebuild_outline_fill(&self, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
         let key = self.atlas.outlines.glyph_key_for_record(fill.record)?;
         let blob = self.mask_font_blob(key.font)?;
-        let font_ref = skrifa::FontRef::from_index(blob.as_ref(), key.index).ok()?;
+        let font_ref = FontRef::from_index(blob.as_ref(), key.index).ok()?;
         let coords: &[i16] = self
             .outline_coords
             .get(&(key.font, key.index, key.coords))
@@ -501,7 +503,7 @@ fn reconstruct_gpu_mask_inner(
     let index = key.index();
     let glyph = key.glyph();
     let skew = key.skew();
-    let Ok(font_ref) = skrifa::FontRef::from_index(blob, index) else {
+    let Ok(font_ref) = FontRef::from_index(blob, index) else {
         return false;
     };
     let kind = *scratch
@@ -721,21 +723,20 @@ fn mask_box(o: &Outline, bbox: [f32; 4]) -> [f32; 4] {
 }
 
 /// Whether `font` draws colour glyphs or claims CJK scripts.
-fn face_kind(font: &skrifa::FontRef<'_>) -> FaceKind {
-    if [b"COLR", b"CBDT", b"sbix", b"SVG "].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some()) {
+fn face_kind(font: &FontRef<'_>) -> FaceKind {
+    if [tags::COLR, tags::CBDT, tags::SBIX, tags::SVG].iter().any(|&tag| font.table_data(tag).is_some()) {
         return FaceKind::Color;
     }
     // ulUnicodeRange2: Hiragana (bit 49), Hangul syllables (56), CJK unified ideographs (59).
-    let range2 = font.table_data(skrifa::Tag::new(b"OS/2")).and_then(|t| t.as_bytes().get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let range2 = font.table_data(tags::OS2).and_then(|t| t.get(46..50)).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if range2 & (1 << 17 | 1 << 24 | 1 << 27) != 0 { return FaceKind::Cjk; }
-    if font.table_data(skrifa::Tag::new(b"fpgm")).is_some() { FaceKind::Hinted } else { FaceKind::Plain }
+    if font.table_data(tags::FPGM).is_some() { FaceKind::Hinted } else { FaceKind::Plain }
 }
 
 /// Whether `font`'s `gasp` table asks for grid fitting at `ppem` (`GASP_GRIDFIT` or
 /// `GASP_SYMMETRIC_GRIDFIT`), as DirectWrite reads it; a face without one is grid fitted.
-fn gasp_grid_fits(font: &skrifa::FontRef<'_>, ppem: f32) -> bool {
-    let Some(gasp) = font.table_data(skrifa::Tag::new(b"gasp")) else { return true };
-    let gasp = gasp.as_bytes();
+fn gasp_grid_fits(font: &FontRef<'_>, ppem: f32) -> bool {
+    let Some(gasp) = font.table_data(tags::GASP) else { return true };
     let u16_at = |i: usize| gasp.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     let count = u16_at(2).unwrap_or(0) as usize;
     let size = ppem.round() as u32;
@@ -751,7 +752,7 @@ fn rebuild_outline_for_face(
     hint_values: Option<[f64; 11]>,
     fill: &Fill,
 ) -> Option<(outline::OutlineStore, Fill)> {
-    let font_ref = skrifa::FontRef::from_index(face.font.data.as_ref(), face.font.index).ok()?;
+    let font_ref = FontRef::from_index(face.font.data.as_ref(), face.font.index).ok()?;
     let key = outline::Key {
         font: face.font.data.id(),
         index: face.font.index,

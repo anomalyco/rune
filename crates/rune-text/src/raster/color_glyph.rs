@@ -2,10 +2,11 @@
 //!
 //! COLR v1/v0 glyphs draw through [`super::colr`] and PNG/BGRA embedded bitmaps through
 //! [`super::bitmap`]. On iOS, Apple Color Emoji stores its `sbix` strikes in Apple's compressed
-//! `emjc` format, which `skrifa` does not decode; [`platform`] / [`platform_rgba`] hands those
+//! `emjc` format, which `rune_font` does not decode; [`platform`] / [`platform_rgba`] hands those
 //! glyphs to Core Text from the font bytes already in memory and keeps at most `faces::MAX_FACES`
 //! open Core Text faces.
 
+use rune_font::FontRef;
 use rune_image::pixels::Pixels;
 use rune_svg::Placement;
 
@@ -54,13 +55,13 @@ pub(super) fn unpremultiply_rgba(data: &mut [u8]) {
 
 /// The colour image RGBA8 bytes of `glyph` of `font` as the platform's text system draws it,
 /// `size` px tall, for a glyph `colr` and `bitmap` could not decode. Only a glyph with an
-/// embedded `sbix` image in a format `skrifa` can't decode (such as iOS's `emjc`) is asked for;
+/// embedded `sbix` image in a format `rune_font` can't decode (such as iOS's `emjc`) is asked for;
 /// any other returns `None` and draws as its outline.
 #[cfg(target_os = "ios")]
 pub(crate) fn platform_rgba(
     faces: &mut ColorFaces,
     font: &crate::fonts::blob::FontData,
-    font_ref: &skrifa::FontRef<'_>,
+    font_ref: &FontRef<'_>,
     glyph: u32,
     size: f32,
 ) -> Option<(Vec<u8>, Placement)> {
@@ -77,7 +78,7 @@ pub(crate) fn platform_rgba(
 pub(crate) fn platform_rgba(
     _faces: &mut ColorFaces,
     _font: &crate::fonts::blob::FontData,
-    _font_ref: &skrifa::FontRef<'_>,
+    _font_ref: &FontRef<'_>,
     _glyph: u32,
     _size: f32,
 ) -> Option<(Vec<u8>, Placement)> {
@@ -88,7 +89,7 @@ pub(crate) fn platform_rgba(
 pub(crate) fn platform(
     faces: &mut ColorFaces,
     font: &crate::fonts::blob::FontData,
-    font_ref: &skrifa::FontRef<'_>,
+    font_ref: &FontRef<'_>,
     glyph: u32,
     size: f32,
 ) -> Option<(Pixels, Placement)> {
