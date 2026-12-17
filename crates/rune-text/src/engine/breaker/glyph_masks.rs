@@ -333,6 +333,7 @@ impl BrokenParagraph {
             height: 0.0,
             height_f64: 0.0,
             alignment: Alignment::Start,
+            redacted: false,
             max_width: None,
         }
     }
@@ -361,6 +362,7 @@ impl BrokenParagraph {
         self.height = 0.0;
         self.height_f64 = 0.0;
         self.alignment = Alignment::Start;
+        self.redacted = false;
         self.max_width = None;
         prev
     }
@@ -433,47 +435,58 @@ impl BrokenParagraph {
         !self.lines.is_empty() && self.inline_glyphs.borrow().state == InlineGlyphState::Populated
     }
 
-    /// Returns a shared borrow of populated inline glyph storage plus any newly added heap bytes,
-    /// populating it lazily on first paint (or returning `None` when empty or oversized).
+    /// Returns a shared borrow of populated inline glyph storage (or `None` when empty or
+    /// oversized) alongside the signed heap-byte delta produced by lazy population or oversized
+    /// shrinking so callers can keep cache/gauge accounting exact even when returning `None`.
     #[inline]
     pub(crate) fn borrow_inline_glyphs(
         &self,
         byte_table: &mut Vec<u32>,
-    ) -> Option<(Ref<'_, InlineGlyphStorage>, usize)> {
+    ) -> (Option<Ref<'_, InlineGlyphStorage>>, isize) {
         if self.lines.is_empty() {
-            return None;
+            return (None, 0);
         }
         let storage = self.inline_glyphs.borrow();
         match storage.state {
-            InlineGlyphState::Populated => return Some((storage, 0)),
-            InlineGlyphState::Oversized => return None,
+            InlineGlyphState::Populated => return (Some(storage), 0),
+            InlineGlyphState::Oversized => return (None, 0),
             InlineGlyphState::Unpopulated => {}
         }
         drop(storage);
-        let added = self.populate_inline_glyphs_lazy(byte_table);
+        let delta = self.populate_inline_glyphs_lazy(byte_table);
         let storage = self.inline_glyphs.borrow();
         let populated = storage.state == InlineGlyphState::Populated;
-        populated.then_some((storage, added))
+        (populated.then_some(storage), delta)
     }
 
     #[cfg(test)]
     pub(crate) fn ensure_inline_glyphs(&self, byte_table: &mut Vec<u32>) -> bool {
-        self.borrow_inline_glyphs(byte_table).is_some()
+        self.borrow_inline_glyphs(byte_table).0.is_some()
     }
 
     #[cold]
     #[inline(never)]
-    fn populate_inline_glyphs_lazy(&self, byte_table: &mut Vec<u32>) -> usize {
+    fn populate_inline_glyphs_lazy(&self, byte_table: &mut Vec<u32>) -> isize {
         let mut storage = self.inline_glyphs.borrow_mut();
         let before = storage.heap_bytes();
         self.populate_inline_glyphs_into(&mut storage, byte_table);
-        storage.heap_bytes().saturating_sub(before)
+        let after = storage.heap_bytes();
+        if after >= before {
+            (after - before).min(isize::MAX as usize) as isize
+        } else {
+            -((before - after).min(isize::MAX as usize) as isize)
+        }
     }
 
-    /// Resolves the full `u32` glyph ID for inline glyph `glyph_idx`.
+    /// Resolves the full `u32` glyph ID for inline glyph `glyph_idx`, returning `0` when inline
+    /// glyph storage is unpopulated (before first paint), oversized, or `glyph_idx` is out of bounds.
     #[inline]
     pub fn inline_glyph_id(&self, glyph_idx: usize) -> u32 {
-        self.inline_glyphs.borrow().glyph_id(glyph_idx)
+        let storage = self.inline_glyphs.borrow();
+        if storage.state != InlineGlyphState::Populated || glyph_idx >= storage.broken_glyphs.len() {
+            return 0;
+        }
+        storage.glyph_id(glyph_idx)
     }
 
     /// Resets all inline `PackedMask` slots and `mask_stamp` back to `UNKNOWN` in place.

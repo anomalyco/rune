@@ -588,6 +588,17 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
         "Keep::Secret must bypass LayoutPool",
     );
     assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    let mut redacted_spec = crate::TextInput::plain("r3d4ct3d-cached-never-pooled", &[], style);
+    redacted_spec.redacted = true;
+    let red_sk = crate::shape_key(redacted_spec.content, &[], style, 1.0, false, &[]);
+    drop(text.layout_input(&redacted_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    assert_eq!(text.layouts.recycled_count(), 12, "redacted spec must bypass LayoutPool");
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    text.end_commit();
+    text.supersede(red_sk);
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 12, "evicted redacted layout must not enter LayoutPool");
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
 
     // Overflowing RECYCLE_POOL_MAX_BYTES with medium layouts must stay strictly within both caps.
     let body = "overflow pool payload ".repeat(24);
@@ -603,9 +614,9 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
     }
     text.end_commit();
     assert!(
-        text.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS,
-        "recycled slots {} exceeded cap {}",
-        text.layouts.recycled_count(),
+        text.layouts.recycled_total_slots() <= RECYCLE_POOL_MAX_SLOTS,
+        "combined recycled slots {} exceeded cap {}",
+        text.layouts.recycled_total_slots(),
         RECYCLE_POOL_MAX_SLOTS,
     );
     assert!(

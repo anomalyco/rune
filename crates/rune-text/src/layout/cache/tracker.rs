@@ -17,6 +17,21 @@ use crate::{BrokenParagraph, Paragraph, RunLayout, ShapedParagraph};
 /// intervening `end_commit()` / `rest()`).
 const DETACHED_PRUNE_FLOOR: usize = 64;
 
+/// Applies a signed byte delta to a `u32` entry cost without overflow, returning
+/// `(new_cost, magnitude_applied, grew)`.
+#[inline]
+pub(super) fn apply_cost_delta(cost: u32, delta: i64) -> (u32, u64, bool) {
+    if delta > 0 {
+        let add = delta.min(i64::from(u32::MAX)) as u32;
+        let next = cost.saturating_add(add);
+        (next, u64::from(next - cost), true)
+    } else {
+        let sub = delta.unsigned_abs().min(u64::from(u32::MAX)) as u32;
+        let next = cost.saturating_sub(sub);
+        (next, u64::from(cost - next), false)
+    }
+}
+
 /// Exact Rust heap bytes owned by a Stage-2 [`BrokenParagraph`] alone (excluding Stage-1).
 #[inline]
 pub(crate) fn stage2_heap_bytes(layout: &BrokenParagraph) -> usize {
@@ -262,19 +277,36 @@ impl LayoutTracker {
         }
         self.track_detached(addr, weak, cost);
     }
-    /// Bumps an active entry's recorded cost in `O(1)` after lazy inline glyph allocation.
+    /// Adjusts an `active` or `detached` entry's recorded cost in `O(1)` after lazy inline glyph
+    /// allocation or oversized shrink.
     #[inline]
-    pub(super) fn grow_active(&mut self, addr: usize, delta: u32) {
+    pub(super) fn adjust_ptr(&mut self, addr: usize, delta: i64) {
         if !procwatch::gauges_enabled() || delta == 0 {
             return;
         }
         if let Some(e) = self.active.get_mut(&addr) {
-            let next = e.cost.saturating_add(delta);
-            let inc = next - e.cost;
-            if inc > 0 {
+            let (next, diff_bytes, grew) = apply_cost_delta(e.cost, delta);
+            if diff_bytes > 0 {
                 e.cost = next;
-                self.active_bytes = self.active_bytes.saturating_add(u64::from(inc));
+                if grew {
+                    self.active_bytes = self.active_bytes.saturating_add(diff_bytes);
+                } else {
+                    self.active_bytes = self.active_bytes.saturating_sub(diff_bytes);
+                }
                 self.sync_active_gauge();
+            }
+            return;
+        }
+        if let Some(e) = self.detached.get_mut(&addr) {
+            let (next, diff_bytes, grew) = apply_cost_delta(e.cost, delta);
+            if diff_bytes > 0 {
+                e.cost = next;
+                if grew {
+                    self.detached_bytes = self.detached_bytes.saturating_add(diff_bytes);
+                } else {
+                    self.detached_bytes = self.detached_bytes.saturating_sub(diff_bytes);
+                }
+                self.sync_detached_gauge();
             }
         }
     }

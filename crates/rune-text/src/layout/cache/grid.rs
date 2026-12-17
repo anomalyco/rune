@@ -169,6 +169,11 @@ impl GridLayoutCache {
     }
 
     #[inline]
+    pub(crate) fn note_stage2_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: isize) -> bool {
+        self.inner.note_stage2_delta(layout, delta)
+    }
+
+    #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         self.inner.heap_bytes()
     }

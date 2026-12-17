@@ -222,8 +222,8 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
         assert_eq!(la.text_range(), lb.text_range(), "{label}: line {li} text_range");
     }
     let mut bt = Vec::new();
-    let sa = a.borrow_inline_glyphs(&mut bt).map(|(s, _)| s);
-    let sb = b.borrow_inline_glyphs(&mut bt).map(|(s, _)| s);
+    let sa = a.borrow_inline_glyphs(&mut bt).0;
+    let sb = b.borrow_inline_glyphs(&mut bt).0;
     assert_eq!(sa.is_some(), sb.is_some(), "{label}: has_inline_glyphs");
     if let (Some(sa), Some(sb)) = (sa, sb) {
         assert_eq!(sa.broken_glyphs.len(), sb.broken_glyphs.len(), "{label}: broken_glyphs.len");
@@ -850,7 +850,7 @@ fn contextual_calt_long_lookahead_never_leaves_stale_glyph_at_index_512() {
     let model = next_test_model_id();
     note_test_hint(&old_text, model, 1);
     let l0 = ts.layout_rich(&old_text, &[], style, 1.0, Some(600.0));
-    let before_gid = l0.borrow_inline_glyphs(&mut Vec::new()).unwrap().0.broken_glyphs[512].id;
+    let before_gid = l0.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
     drop(l0);
     ts.end_commit();
 
@@ -862,8 +862,8 @@ fn contextual_calt_long_lookahead_never_leaves_stale_glyph_at_index_512() {
 
     let mut fresh_ts = make_calt_long_lookahead_system();
     let fresh = fresh_ts.layout_rich(&new_text, &[], style, 1.0, Some(600.0));
-    let fresh_gid = fresh.borrow_inline_glyphs(&mut Vec::new()).unwrap().0.broken_glyphs[512].id;
-    let l1_gid = l1.borrow_inline_glyphs(&mut Vec::new()).unwrap().0.broken_glyphs[512].id;
+    let fresh_gid = fresh.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
+    let l1_gid = l1.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
     assert_ne!(
         fresh_gid,
         before_gid,
@@ -983,6 +983,7 @@ fn short_unhinted_and_distinct_model_strings_bypass_incremental_cache() {
     assert_eq!(take_incremental_hits().0, 0);
 
     // 3. Distinct edit models with identical style/config never cross-match slots.
+    let mut ts = isolated_inter();
     let model_a = next_test_model_id();
     let model_b = next_test_model_id();
     note_test_hint(&u0, model_a, 1);

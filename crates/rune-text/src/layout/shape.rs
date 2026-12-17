@@ -598,11 +598,19 @@ impl TextSystem {
                 let repeat_probe = max_width.is_none() && old.used != g;
                 (shaped, old.value, Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe))
             } else {
-                let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+                let (recycled, cap, _) = if spec.redacted {
+                    (Rc::new(BrokenParagraph::default()), 0, false)
+                } else {
+                    self.layouts.take_recycled(spec.content.len(), false)
+                };
                 (shaped, recycled, Source::Pooled(promoted_prev, cap, 0))
             }
         } else if let Some(shaped) = self.layouts.take_culled_shape(shape_key) {
-            let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (recycled, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             (shaped, recycled, Source::Culled(cap))
         } else {
             let probe_key = hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None);
@@ -621,7 +629,11 @@ impl TextSystem {
                 Source::Culled(_) => (true, 0),
                 Source::Intrinsic => (false, 0),
             };
-            let (mut fresh, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (mut fresh, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             if Rc::get_mut(&mut fresh).is_none() {
                 fresh = Rc::new(BrokenParagraph::default());
             }
@@ -633,6 +645,9 @@ impl TextSystem {
             };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
+        if spec.redacted {
+            target.redacted = true;
+        }
         let eligible_for_rebreak = !fit
             && !pretty
             && !indented

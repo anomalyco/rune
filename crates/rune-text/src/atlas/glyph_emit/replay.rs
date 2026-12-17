@@ -68,12 +68,16 @@ impl TextSystem {
         if self.raster.glyph_effect.is_some() || self.raster.emit == outline::Emit::Outline {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
-        let Some((inline, inline_added)) = layout.borrow_inline_glyphs(&mut self.cluster_scratch) else {
+        let (inline, inline_delta) = layout.borrow_inline_glyphs(&mut self.cluster_scratch);
+        if inline_delta != 0
+            && !self.layouts.note_stage2_delta(layout, inline_delta)
+            && !self.grid_layouts.note_stage2_delta(layout, inline_delta)
+        {
+            self.layouts.adjust_tracker_delta(layout, inline_delta as i64);
+        }
+        let Some(inline) = inline else {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         };
-        if inline_added > 0 {
-            self.layouts.note_stage2_growth(layout, inline_added);
-        }
 
         let skia = self.direct_write();
         let apple = self.glyph_key_tag(skia);

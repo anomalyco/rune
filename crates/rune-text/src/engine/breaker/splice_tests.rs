@@ -97,8 +97,8 @@ fn assert_broken_eq_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph) 
         assert_eq!(ea.num_justify_gaps, eb.num_justify_gaps, "{label}: extra {i} num_justify_gaps");
     }
     let mut bt = Vec::new();
-    let sa = a.borrow_inline_glyphs(&mut bt).map(|(s, _)| s);
-    let sb = b.borrow_inline_glyphs(&mut bt).map(|(s, _)| s);
+    let sa = a.borrow_inline_glyphs(&mut bt).0;
+    let sb = b.borrow_inline_glyphs(&mut bt).0;
     assert_eq!(sa.is_some(), sb.is_some(), "{label}: has_inline_glyphs");
     if let (Some(sa), Some(sb)) = (sa, sb) {
         assert_eq!(sa.line_glyph_ranges, sb.line_glyph_ranges, "{label}: line_glyph_ranges");

@@ -458,15 +458,17 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, from_ephemeral) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
-        let recycled_shaped = (keep != Keep::Secret && !spec.redacted)
+        let recycled_shaped = (!is_secret)
             .then(|| self.layouts.take_recycled_shaped(text.len()))
             .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted = is_secret;
         let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
         let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
         default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);

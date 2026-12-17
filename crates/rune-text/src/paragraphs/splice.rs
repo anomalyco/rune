@@ -442,7 +442,7 @@ impl TextSystem {
                     } else {
                         let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
                         let spans_vec: Vec<Span> = if layout_spans.is_empty() { Vec::new() } else { spans_in(layout_spans, a, b, &[], layout_disjoint).collect() };
-                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(words, &spans_vec, style) };
+                        let para_in = TextInput { shape_key: Some(key), hanging_indent: spec.hanging_indent, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(words, &spans_vec, style) };
                         let prev_hint = match old_mid { [only] if dirty_len == 1 && only.is_shaped() => Some(&*only.layout), _ => None };
                         #[cfg(test)]
                         if idx < 32 && MID_SPLICE_FALLBACK_MASK.with(|c| { let b = 1u32 << idx; let m = c.get(); c.set(m & !b); m & b != 0 }) { self.invalidate_for_system_fallback(); }

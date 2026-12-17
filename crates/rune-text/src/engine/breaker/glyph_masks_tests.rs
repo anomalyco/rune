@@ -105,6 +105,7 @@ fn shared_broken_paragraph_invalidates_masks_across_fresh_text_systems() {
     let style = TextStyle::new(14.0, 400.0);
     let shared = ts1.layout_rich("Hello owner_id!", &[], style, 1.0, None);
     assert!(!shared.has_inline_glyphs(), "inline glyph storage must populate lazily on first paint");
+    assert_eq!(shared.inline_glyph_id(0), 0, "inline_glyph_id must not panic before first paint");
 
     let mut q1 = Vec::new();
     ts1.glyphs_in_lines_cached(&shared, 0..shared.len(), [0.0, 0.0], 1.0, true, &mut q1);

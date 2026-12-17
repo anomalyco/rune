@@ -384,6 +384,11 @@ impl Cache<Rc<BrokenParagraph>> {
     }
 
     #[cfg(test)]
+    pub(crate) fn recycled_total_slots(&self) -> usize {
+        self.recycle.as_ref().map_or(0, |p| p.len_slots())
+    }
+
+    #[cfg(test)]
     pub(crate) fn recycled_gauge_bytes(&self) -> usize {
         self.recycle.as_ref().map_or(0, |p| p.gauge_bytes())
     }

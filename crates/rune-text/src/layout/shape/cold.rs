@@ -537,15 +537,17 @@ impl TextSystem {
         } else {
             Vec::new()
         };
-        let (mut layout_rc, recycled_cap, _) = if keep == Keep::Secret {
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, _) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
-        let recycled_shaped = (keep != Keep::Secret && !spec.redacted)
+        let recycled_shaped = (!is_secret)
             .then(|| self.layouts.take_recycled_shaped(text.len()))
             .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted = is_secret;
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         self.engine_scratch.analyze_paragraph(
             text,

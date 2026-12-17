@@ -8,7 +8,7 @@ use rune_core::HashMap;
 use std::sync::Arc;
 
 use super::retire::{RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
-use super::tracker::{shaped_heap_bytes, stage2_heap_bytes};
+use super::tracker::{apply_cost_delta, shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
 use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
@@ -98,9 +98,10 @@ impl BrokenParagraphPool {
         !self.owned_caps.is_empty()
     }
 
+    /// Combined Stage-1 and Stage-2 slot count tracked against `RECYCLE_POOL_MAX_SLOTS`.
     #[inline]
     pub(super) fn len_slots(&self) -> usize {
-        self.slots.len()
+        self.slots.len().saturating_add(self.shaped_slots.len())
     }
 
     /// Like [`Self::push_rc_deferred`], admitting a uniquely-owned `Rc<BrokenParagraph>` only
@@ -111,6 +112,9 @@ impl BrokenParagraphPool {
         mut rc: Rc<BrokenParagraph>,
         max_bytes: usize,
     ) -> usize {
+        if rc.redacted {
+            return 0;
+        }
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return 0;
         };
@@ -135,6 +139,9 @@ impl BrokenParagraphPool {
         mut rc: Rc<BrokenParagraph>,
         _cost: usize,
     ) -> bool {
+        if rc.redacted {
+            return false;
+        }
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return false;
         };
@@ -181,10 +188,14 @@ impl BrokenParagraphPool {
     }
 
     fn push_deferred(&mut self, rc: Rc<BrokenParagraph>, cost: usize) {
-        while self.slots.len() >= RECYCLE_POOL_MAX_SLOTS
+        while self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
             || self.bytes.saturating_add(cost) > RECYCLE_POOL_MAX_BYTES
         {
-            if let Some((_, dropped_cost)) = self.slots.pop_front() {
+            if self.shaped_slots.len() > self.slots.len()
+                && let Some((_, dropped_cost)) = self.shaped_slots.pop_front()
+            {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else if let Some((_, dropped_cost)) = self.slots.pop_front() {
                 self.bytes = self.bytes.saturating_sub(dropped_cost);
             } else if let Some((_, dropped_cost)) = self.shaped_slots.pop_front() {
                 self.bytes = self.bytes.saturating_sub(dropped_cost);
@@ -205,7 +216,7 @@ impl BrokenParagraphPool {
         if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
             return 0;
         }
-        while self.shaped_slots.len() >= RECYCLE_POOL_MAX_SLOTS
+        while self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
             || self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES
         {
             let Some((_, dropped_cost)) = self.shaped_slots.pop_front() else {
@@ -213,7 +224,9 @@ impl BrokenParagraphPool {
             };
             self.bytes = self.bytes.saturating_sub(dropped_cost);
         }
-        if self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES {
+        if self.len_slots() >= RECYCLE_POOL_MAX_SLOTS
+            || self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES
+        {
             return 0;
         }
         self.shaped_slots.push_back((shaped, retained));
@@ -269,6 +282,9 @@ impl Cache<Rc<BrokenParagraph>> {
     /// [`Self::clear_ephemeral`] so the slot is always `None` outside an active streaming pass.
     #[inline]
     pub(crate) fn put_ephemeral(&mut self, mut rc: Rc<BrokenParagraph>) {
+        if rc.redacted {
+            return;
+        }
         if let Some(layout) = Rc::get_mut(&mut rc) {
             layout.clear();
             self.ephemeral = Some(rc);
@@ -314,41 +330,60 @@ impl Cache<Rc<BrokenParagraph>> {
         }
     }
 
-    /// Accounts for lazy Stage-2 inline glyph buffer growth on a cached `BrokenParagraph`
-    /// so `Entry::cost`, `Cache::bytes`, SLRU counters, and `LayoutTracker` remain in sync.
+    /// Adjusts `Entry::cost`, `Cache::bytes`, SLRU counters, and `LayoutTracker` after lazy
+    /// Stage-2 inline glyph allocation or oversized shrink. Returns `true` when `layout` matched
+    /// an entry in this cache.
     #[cold]
     #[inline(never)]
-    pub(crate) fn note_stage2_growth(&mut self, layout: &Rc<BrokenParagraph>, added: usize) {
-        if added == 0 {
-            return;
+    pub(crate) fn note_stage2_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
         }
         let key = layout.cache_key.get();
         let Some(entry) = self.map.get_mut(&key) else {
-            return;
+            return false;
         };
         if !Rc::ptr_eq(&entry.value, layout) {
+            return false;
+        }
+        let (next, diff_bytes, grew) = apply_cost_delta(entry.cost, delta as i64);
+        if diff_bytes > 0 {
+            entry.cost = next;
+            let is_used = entry.used == self.used_gen;
+            let is_prob = !entry.is_promoted();
+            if grew {
+                self.bytes = self.bytes.saturating_add(diff_bytes);
+                if is_used {
+                    self.used_gen_bytes = self.used_gen_bytes.saturating_add(diff_bytes);
+                }
+                if is_prob {
+                    self.prob_bytes = self.prob_bytes.saturating_add(diff_bytes);
+                }
+            } else {
+                self.bytes = self.bytes.saturating_sub(diff_bytes);
+                if is_used {
+                    self.used_gen_bytes = self.used_gen_bytes.saturating_sub(diff_bytes);
+                }
+                if is_prob {
+                    self.prob_bytes = self.prob_bytes.saturating_sub(diff_bytes);
+                }
+            }
+            let applied = if grew { diff_bytes as i64 } else { -(diff_bytes as i64) };
+            self.adjust_tracker_delta(layout, applied);
+            self.sync_gauge();
+        }
+        true
+    }
+
+    /// Adjusts the shared `LayoutTracker` (`active` or `detached`) directly for a layout outside
+    /// `layouts` and `grid_layouts` (such as paragraph-owned, elision, run, or detached layouts).
+    #[inline]
+    pub(crate) fn adjust_tracker_delta(&mut self, layout: &Rc<BrokenParagraph>, delta: i64) {
+        if delta == 0 || !procwatch::gauges_enabled() {
             return;
         }
-        let add_u32 = added.min(u32::MAX as usize) as u32;
-        let next = entry.cost.saturating_add(add_u32);
-        let delta = next - entry.cost;
-        if delta == 0 {
-            return;
-        }
-        entry.cost = next;
-        let delta_u64 = u64::from(delta);
-        self.bytes = self.bytes.saturating_add(delta_u64);
-        if entry.used == self.used_gen {
-            self.used_gen_bytes = self.used_gen_bytes.saturating_add(delta_u64);
-        }
-        if !entry.is_promoted() {
-            self.prob_bytes = self.prob_bytes.saturating_add(delta_u64);
-        }
-        if procwatch::gauges_enabled() {
-            let addr = Rc::as_ptr(layout).addr();
-            self.tracker.with_mut(|tr| tr.grow_active(addr, delta));
-        }
-        self.sync_gauge();
+        let addr = Rc::as_ptr(layout).addr();
+        self.tracker.with_mut(|tr| tr.adjust_ptr(addr, delta));
     }
 
     /// Splits a removed entry's `cost` into `(stage2_floor, owned_s1)` for `target_shaped`.

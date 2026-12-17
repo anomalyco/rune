@@ -465,7 +465,7 @@ fn recycle_pool_slot_cap_retains_above_64_small_layouts_within_byte_ceiling() {
         "desktop LayoutPool must retain > 64 small Rc<BrokenParagraph> slots (got {})",
         ts.layouts.recycled_count(),
     );
-    assert!(ts.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS);
+    assert!(ts.layouts.recycled_total_slots() <= RECYCLE_POOL_MAX_SLOTS);
     assert!(ts.layouts.recycled_gauge_bytes() <= RECYCLE_POOL_MAX_BYTES);
 }
 
