@@ -23,7 +23,7 @@ json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "r
 # Metal or DX12 builds) to omit the software rasterizer (~0.35 MiB of release code) and open
 # windows directly on the GPU. `CpuFirst` stays intact as a public type and acts as GPU-first
 # when this feature is off.
-cpu-boot = ["full-runtime"]
+cpu-boot = ["full-runtime", "dep:rune-cpu-boot"]
 # Cross-frame retained paint reuse (`PaintKeep`, `plan_layout_shift`, `paint::keep_scan`,
 # `paint::shift`, `paint::reclip`, `paint::slide`, `paint::cycle` loop-only `loop_step` /
 # `paint_cycle_tick` / quiet-loop patching, and `upload_prefix` certified GPU instance prefix
@@ -372,7 +372,7 @@ metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-re
 # by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
 # `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
 # shader-backed layer passes while keeping public APIs intact.
-layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
+layer-effects = ["uber-shaders", "rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
 # `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
 # `rune-render/test-hooks`); disable with `default-features = false` (such as
@@ -412,6 +412,7 @@ rune-a11y = { workspace = true, optional = true }
 procwatch = { workspace = true }
 subsecond = { version = "=0.7.10", optional = true }
 rune-core = { workspace = true }
+rune-cpu-boot = { workspace = true, optional = true }
 rune-edit = { workspace = true, optional = true }
 rune-el = { workspace = true }
 rune-gpu = { workspace = true }
@@ -485,6 +486,7 @@ rune-render = { workspace = true, features = ["test-hooks"] }
 rune-wgsl = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
+rune-cpu-boot = { workspace = true, features = ["test-hooks"] }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
 # Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.

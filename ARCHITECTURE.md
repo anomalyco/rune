@@ -33,6 +33,7 @@ rune-core ─────────┼─────────────�
   │   ▼     ▼      │              │       │                    │            │
   │  rune-text ◄───┘ (also depends on procwatch, rune-motion)  │            │
   │     │                                                      │            │
+  ├──► rune-cpu-boot (depends on procwatch, rune-core, rune-image, rune-paint, rune-text)
   ├──► rune-edit (depends on rune-core, rune-text)             │            │
   │       │                                                    │            │
   │       └──► rune-transfer (depends on rune-core, rune-edit, rune-image)  │
@@ -54,6 +55,7 @@ rune-core ─────────┼─────────────�
 - `crates/rune-image`: content-addressed image decoding, linear-light mip generation, shelf pixel atlas, optional SVG/AVIF/JXL codecs, and OS app icon rasterization.
 - `crates/rune-spell`: platform spellchecking (Windows `ISpellChecker`, macOS `NSSpellChecker`, Linux and web Hunspell).
 - `crates/rune-text`: text shaping and layout (Parley), font discovery, glyph rasterization (including CoreGraphics-matched font smoothing, DirectWrite on Windows, and Windfoil outlines), and icon rendering.
+- `crates/rune-cpu-boot`: software CPU rasterizer for first-frame startup, GPU-less fallback, permanent CPU overlays, and synchronous subtree captures (depends on `procwatch`, `rune-core`, `rune-image`, `rune-paint`, and `rune-text`; zero GPU, render, runtime, or windowing dependencies).
 - `crates/rune-edit`: single-line and rich text editing (`TextEdit`), undo history, IME composition, key events, and HTML import/export.
 - `crates/rune-transfer`: cross-platform clipboard and drag-out payload codecs and OS byte transport (macOS, Windows, Wayland, X11, iOS, Android, and `wasm32` file handles); host window/seat wiring stays in `crates/rune`.
 - `crates/rune-media-surface`: zero-copy native surfaces (macOS `IOSurface`, Windows D3D shared textures, Linux dmabufs, Android `AHardwareBuffer`, web external textures), refcounted video frame handles, and rational time primitives.

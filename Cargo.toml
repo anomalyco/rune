@@ -11,6 +11,7 @@ members = [
     "crates/rune-cli",
     "crates/rune-codecs",
     "crates/rune-core",
+    "crates/rune-cpu-boot",
     "crates/rune-dbus",
     "crates/rune-deflate",
     "crates/rune-edit",
@@ -144,6 +145,7 @@ default-members = [
     "crates/rune-a11y",
     "crates/rune-cli",
     "crates/rune-core",
+    "crates/rune-cpu-boot",
     "crates/rune-dbus",
     "crates/rune-edit",
     "crates/rune-el",
@@ -205,6 +207,7 @@ rune-base64 = { path = "crates/rune-base64" }
 rune-brotli = { path = "crates/rune-brotli", default-features = false }
 rune-codecs = { path = "crates/rune-codecs" }
 rune-core = { path = "crates/rune-core", default-features = false }
+rune-cpu-boot = { path = "crates/rune-cpu-boot" }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
 rune-edit = { path = "crates/rune-edit", default-features = false }
@@ -434,6 +437,10 @@ codegen-units = 8
 [profile.release.package.rune-core]
 codegen-units = 8
 
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+codegen-units = 4
+
 [profile.release.package.rune-gpu]
 codegen-units = 8
 
@@ -506,6 +513,9 @@ codegen-units = 1
 [profile.release-lean.package.rune-image]
 codegen-units = 1
 [profile.release-lean.package.rune-core]
+codegen-units = 1
+[profile.release-lean.package.rune-cpu-boot]
+opt-level = "z"
 codegen-units = 1
 [profile.release-lean.package.rune-gpu]
 codegen-units = 1

@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 61-crate publish closure (core + public companion crates) in topological publish order:
+# 62-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
@@ -206,6 +206,7 @@ CRATES=(
   "crates/rune-brotli|rune-brotli|rune-ui-brotli|rune_ui_brotli|MIT"
   "crates/rune-text-fonts|rune-text-fonts|rune-ui-text-fonts|rune_ui_text_fonts|MIT AND OFL-1.1"
   "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT"
+  "crates/rune-cpu-boot|rune-cpu-boot|rune-ui-cpu-boot|rune_ui_cpu_boot|MIT"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
   "crates/rune-el|rune-el|rune-ui-el|rune_ui_el|MIT"
