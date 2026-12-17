@@ -731,7 +731,7 @@ impl TextSystem {
                 && prev_unclean == old_mid_unclean
                 && !has_stale_unclean_mid
                 && fresh_unclean_epoch.is_none_or(|e| e == self.shaped_epoch)
-                && !self.has_measurer() && self.script_fallbacks.is_empty()
+                && !self.has_measurer() && self.font_state.script_fallbacks.is_empty()
                 && {
                     let (nl, bb) = fallback_retain::expected_blank_metrics(self, style, scale);
                     nl.to_bits() == prev_newline.to_bits() && bb.map(f32::to_bits) == prev_blank_box.map(f32::to_bits)

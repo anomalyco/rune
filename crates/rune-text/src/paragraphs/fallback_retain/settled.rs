@@ -100,10 +100,10 @@ impl TextSystem {
                 .then_some((na, nb))
         };
         let (mut dirty_indices, mut poison_indices) = (Vec::new(), Vec::new());
-        let (sys_fams, mut cur) = (self.font_files.family_ids(), laid.shift_cursor_at(0));
-        let primary_family = self.fallbacks.own_families.iter().copied().find(|&id| {
+        let (sys_fams, mut cur) = (self.font_state.font_files.family_ids(), laid.shift_cursor_at(0));
+        let primary_family = self.font_state.fallbacks.own_families.iter().copied().find(|&id| {
             !sys_fams.contains(&id)
-                && self.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == primary.blob_id))
+                && self.font_state.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == primary.blob_id))
         });
         for (i, p) in laid.paragraphs.iter().enumerate() {
             if !p.is_shaped() || p.is_base_clean() {
@@ -119,7 +119,7 @@ impl TextSystem {
                 let has_mono_span = !layout_spans.is_empty()
                     && spans_in(&layout_spans, na, nb, &[], layout_disjoint).any(|s| s.mono);
                 let only_primary_family = !has_mono_span && primary_family.is_some_and(|pf_id| {
-                    self.fonts.family(pf_id).is_some_and(|fam| {
+                    self.font_state.fonts.family(pf_id).is_some_and(|fam| {
                         p.layout.lines().all(|line| {
                             line.items().all(|item| match item {
                                 PositionedItem::GlyphRun(gr) => crate::is_hidden_size(gr.run().font_size())
