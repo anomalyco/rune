@@ -110,6 +110,8 @@ mod residency_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
+mod upload_surfaces_tests;
 #[cfg(test)]
 mod vs_clip_tests;
 #[cfg(test)]

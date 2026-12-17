@@ -31,12 +31,12 @@ const MAX_BACKDROP_SIGMA: f32 = 156.2;
 pub type ScaledPaint = rune_render::ScaledPaint<crate::NativeSurface>;
 /// Isolated scale-override paint payload when the `media` feature is disabled.
 #[cfg(not(feature = "media"))]
-pub type ScaledPaint = rune_render::ScaledPaint<crate::render::PaintSurfaceDraw>;
+pub type ScaledPaint = rune_render::ScaledPaint;
 
 #[cfg(feature = "media")]
 type ScaledPaintParts = rune_render::ScaledPaintParts<crate::NativeSurface>;
 #[cfg(not(feature = "media"))]
-type ScaledPaintParts = rune_render::ScaledPaintParts<crate::render::PaintSurfaceDraw>;
+type ScaledPaintParts = rune_render::ScaledPaintParts;
 
 /// Returns the grayscale twin for a subpixel RGB `FontSmoothing` mode, or `None` when already
 /// grayscale.
