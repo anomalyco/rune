@@ -157,3 +157,73 @@ fn tight_display_math_negative_cases_and_streaming() {
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].lang.as_deref(), Some("math"));
 }
+
+#[test]
+fn tight_display_math_preserves_container_indent_and_blocks_drift() {
+    // Top-level: 2 spaces is allowed, chained 4 spaces stays indented code (no masked `aa` leak).
+    let top_four = "Intro\n  $$\n  x\n  $$\n    $$\n    y\n    $$";
+    assert_eq!(
+        collect_code_with_lang(top_four),
+        vec![("  x".into(), Some("math".into())), ("$$\ny\n$$".into(), None)],
+    );
+    // Top-level: 2 spaces followed by 3 spaces stays under the 4-column limit.
+    let top_three = "Intro\n  $$\n  x\n  $$\n   $$\n   y\n   $$";
+    assert_eq!(
+        collect_code_with_lang(top_three),
+        vec![("  x".into(), Some("math".into())), ("   y".into(), Some("math".into()))],
+    );
+    // List item (2-col prefix): +2 extra spaces must not accumulate so +4 stays indented code.
+    let list_four = "- Intro\n    $$\n    x\n    $$\n      $$\n      y\n      $$";
+    assert_eq!(
+        collect_code_with_lang(list_four),
+        vec![("  x".into(), Some("math".into())), ("$$\ny\n$$".into(), None)],
+    );
+    // List item (2-col prefix): +2 followed by +3 stays under the 4-column limit.
+    let list_three = "- Intro\n    $$\n    x\n    $$\n     $$\n     y\n     $$";
+    assert_eq!(
+        collect_code_with_lang(list_three),
+        vec![("  x".into(), Some("math".into())), ("   y".into(), Some("math".into()))],
+    );
+}
+
+#[test]
+fn tight_display_math_stops_at_html_blocks_and_keeps_inequalities() {
+    // HTML comment / block terminates the scan instead of consuming HTML as math.
+    assert!(collect_code_with_lang("Intro\n$$\n<!--\nhidden\n$$\n-->").is_empty());
+    assert!(collect_code_with_lang("$$\n<!--\nhidden\n$$\n-->").is_empty());
+    assert!(collect_code_with_lang("Intro\n$$\n<div>\n$$\n</div>").is_empty());
+    // Following display math after the HTML block still parses normally.
+    assert_eq!(
+        collect_code_with_lang("Intro\n$$\n<!--\nhidden\n$$\n-->\n$$\ny\n$$"),
+        vec![("y".into(), Some("math".into()))],
+    );
+    // Raw inequalities inside math do not trigger HTML block boundaries.
+    assert_eq!(
+        collect_code_with_lang("Intro\n$$\na < b\n$$"),
+        vec![("a < b".into(), Some("math".into()))],
+    );
+}
+
+#[test]
+fn tight_display_math_handles_standalone_cr_line_breaks() {
+    let mixed = "Intro\r$$\nx\n$$";
+    let (blocks, sources, _, _, starts, _) = parse_doc(mixed, true);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(para_text(&blocks[0]), "Intro");
+    assert_eq!(blocks[1], Block::Code("x".into()));
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].lang.as_deref(), Some("math"));
+    assert_eq!(starts, vec![0, 6]);
+    assert_eq!(mixed[starts[0]..starts[1]].trim_end(), "Intro");
+    assert_eq!(mixed[starts[1]..].trim_end(), "$$\nx\n$$");
+
+    let all_cr = "Intro\r$$\rx\r$$\rDone.";
+    let (blocks, sources, _, _, starts, _) = parse_doc(all_cr, true);
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(para_text(&blocks[0]), "Intro");
+    assert_eq!(blocks[1], Block::Code("x".into()));
+    assert_eq!(para_text(&blocks[2]), "Done.");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].lang.as_deref(), Some("math"));
+    assert_eq!(starts, vec![0, 6, 14]);
+}

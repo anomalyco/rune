@@ -260,7 +260,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         if starts_block && b.stack.len() == 1 && b.code.is_none() {
             b.past_bound_items = 0;
             b.flush_inline();
-            let at = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+            let at = src[..range.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
             b.root_start = at;
             let hold_cut = math.holds_cut(at);
             top_list_cut = None;

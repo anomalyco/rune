@@ -33,9 +33,17 @@ enum ScanBlock {
 /// keeping container prefixes and line breaks intact) so CommonMark block rules (`=`, `---`, `- `,
 /// `> `, `# `) cannot break an equation apart.
 pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, str>, Vec<DisplayBlock>, Option<usize>) {
-    if !src.contains('\n') || !(src.contains('$') || src.contains("\\[")) {
+    if !src.contains(['\n', '\r']) || !(src.contains('$') || src.contains("\\[")) {
         return (Cow::Borrowed(src), Vec::new(), None);
     }
+    let html_blocks: Vec<Range<usize>> = if src.contains('<') {
+        super::super::parser_ext(src, opts)
+            .into_offset_iter()
+            .filter_map(|(ev, r)| matches!(ev, Event::Start(Tag::HtmlBlock)).then_some(r))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (mut code, mut item_first, mut link_depth, mut claimed_until) = (0usize, false, 0usize, 0usize);
     let mut containers: Vec<(Range<usize>, bool)> = Vec::new();
     let mut block_prefix: Option<Prefix> = None;
@@ -134,7 +142,7 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
         let quote_depth = containers.iter().filter(|(_, is_item)| !*is_item).count();
         let (mut cur_line_start, mut cur_pos, mut prefix, mut allow_single_dollar) = match cand {
             Cand::BlockStart(pos) if pos >= claimed_until => (
-                src[..pos].rfind('\n').map_or(0, |i| i + 1),
+                line_start_of(src, pos),
                 Some(pos),
                 Prefix { quote_depth, pre_quote_indent: 0, post_quote_indent: 0 },
                 true,
@@ -146,10 +154,9 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
         };
 
         // Scan this block and any back-to-back display equation immediately following its closer.
-        let mut first_in_chain = true;
         loop {
-            let line_nl = src[cur_line_start..limit].find('\n').map_or(limit, |d| cur_line_start + d);
-            let line_end = strip_cr(src, cur_line_start, line_nl);
+            let (line_end, next_line) = next_line_bounds(src, cur_line_start, limit);
+            let from_block_start = cur_pos.is_some();
             let content_start = match cur_pos.take() {
                 Some(p) => p,
                 None => {
@@ -166,12 +173,13 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
             let Some((opener_range, closer, closer_idx)) = match_opener(src, content_start, line_end, allow_single_dollar) else {
                 break;
             };
-            if first_in_chain {
-                first_in_chain = false;
+            // Preserve the container prefix captured at block entry for mid-paragraph openers so
+            // optional 1–3 space extra indentation cannot accumulate across chained equations.
+            if from_block_start {
                 prefix = line_prefix(src, cur_line_start, opener_range.start, quote_depth, in_item);
             }
             allow_single_dollar = true;
-            if line_nl >= limit {
+            if line_end >= limit {
                 if limit == src.len() {
                     open_display_from.get_or_insert(cur_line_start);
                 }
@@ -181,7 +189,7 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
             if prefix.quote_depth == cached_qd && cur_line_start < cached_stop {
                 break;
             }
-            match scan_display_block(src, opener_range, line_nl + 1, limit, prefix, closer) {
+            match scan_display_block(src, opener_range, next_line, limit, prefix, closer, &html_blocks) {
                 ScanBlock::Closed { opener, blanks, body, end } => {
                     masked_ranges.push((opener.clone(), blanks));
                     blocks.push(DisplayBlock { opener, masked: true, lines: body });
@@ -217,8 +225,16 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
     (Cow::Owned(masked), blocks, open_display_from)
 }
 
+/// Byte offset of the first byte of the line containing `pos` (after `\n`, `\r\n`, or `\r`).
+pub(super) fn line_start_of(src: &str, pos: usize) -> usize {
+    src.as_bytes()[..pos]
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map_or(0, |i| i + 1)
+}
+
 fn capture_prefix(src: &str, containers: &[(Range<usize>, bool)], pos: usize) -> Prefix {
-    let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line_start = line_start_of(src, pos);
     let in_item = containers.iter().any(|(_, is_item)| *is_item);
     let quote_depth = containers.iter().filter(|(_, is_item)| !*is_item).count();
     line_prefix(src, line_start, pos, quote_depth, in_item)
@@ -266,17 +282,20 @@ fn scan_display_block(
     limit: usize,
     prefix: Prefix,
     closer: &str,
+    html_blocks: &[Range<usize>],
 ) -> ScanBlock {
     let (mut body, mut blanks, mut cur) = (Vec::new(), Vec::new(), from);
     while cur < limit {
-        let nl = src[cur..limit].find('\n').map_or(limit, |d| cur + d);
-        let line_end = strip_cr(src, cur, nl);
+        let (line_end, next_line) = next_line_bounds(src, cur, limit);
         // A line outside the quote, or a blank one, ends the equation unclosed.
         let after_q = strip_quotes(src, cur, line_end, prefix.quote_depth, prefix.pre_quote_indent)
             .filter(|&q| !src[q..line_end].bytes().all(|b| b.is_ascii_whitespace()));
         let Some(after_q) = after_q else {
             return ScanBlock::Unclosed { stop: cur, at_eof: false };
         };
+        if hits_html_block(html_blocks, after_q, line_end) {
+            return ScanBlock::Unclosed { stop: cur, at_eof: false };
+        }
         let body_start = strip_indent(src, after_q, line_end, prefix.post_quote_indent);
         let content = &src[body_start..line_end];
         if content.trim_matches([' ', '\t']) == closer {
@@ -284,21 +303,37 @@ fn scan_display_block(
                 return ScanBlock::Empty;
             }
             blanks.push(after_q..line_end);
-            let end = if nl < limit { nl + 1 } else { nl };
-            return ScanBlock::Closed { opener, blanks, body, end };
+            return ScanBlock::Closed { opener, blanks, body, end: next_line };
         }
         if opens_code_fence(content) {
             return ScanBlock::Unclosed { stop: cur, at_eof: false };
         }
         blanks.push(after_q..line_end);
         body.push(body_start..line_end);
-        cur = if nl < limit { nl + 1 } else { limit };
+        cur = next_line;
     }
     ScanBlock::Unclosed { stop: limit, at_eof: limit == src.len() }
 }
 
-fn strip_cr(src: &str, start: usize, end: usize) -> usize {
-    if end > start && src.as_bytes()[end - 1] == b'\r' { end - 1 } else { end }
+fn hits_html_block(html_blocks: &[Range<usize>], start: usize, end: usize) -> bool {
+    let i = html_blocks.partition_point(|hb| hb.end <= start);
+    html_blocks.get(i).is_some_and(|hb| hb.start < end)
+}
+
+/// Returns `(line_end, next_line_start)` for the line starting at `start` within `limit`,
+/// treating `\r\n`, `\n`, and standalone `\r` as line endings (CommonMark §2.1).
+fn next_line_bounds(src: &str, start: usize, limit: usize) -> (usize, usize) {
+    let bytes = src.as_bytes();
+    let mut j = start;
+    while j < limit && bytes[j] != b'\n' && bytes[j] != b'\r' {
+        j += 1;
+    }
+    let next = if j < limit {
+        if bytes[j] == b'\r' && j + 1 < limit && bytes[j + 1] == b'\n' { j + 2 } else { j + 1 }
+    } else {
+        limit
+    };
+    (j, next)
 }
 
 /// Strips `quote_depth` leading `>` markers (each with optional single space), allowing up to

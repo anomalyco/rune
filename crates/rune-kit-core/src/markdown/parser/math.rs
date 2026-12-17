@@ -233,7 +233,7 @@ impl Math {
         {
             b.flush_inline();
             if b.stack.len() == 1 {
-                b.root_start = src[..r.start].rfind('\n').map_or(0, |k| k + 1);
+                b.root_start = display::line_start_of(src, r.start);
             }
             b.tail = Tail::Code;
             push_block(b, src, &self.blocks.swap_remove(i).lines);
