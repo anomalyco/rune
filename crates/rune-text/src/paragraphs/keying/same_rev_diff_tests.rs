@@ -231,7 +231,7 @@ fn same_rev_pending_direct_edits_reuse_and_match_cold() {
         let keep_tail = pl0.paragraphs[pl0.paragraphs.len() - 2].layout.clone();
 
         let stale: LastEdit = (0, rev, fx_hash_bytes(b"stale-prev"), h0, 0, 1, 1);
-        let mut cases: Vec<(&str, String, Option<LastEdit>, bool, Option<usize>)> = vec![
+        let mut cases: Vec<(&str, String, Option<LastEdit>, bool, Option<u32>)> = vec![
             ("same-len-ascii", splice_str(&doc0, s185 + 15, s185 + 16, "Z"), None, false, Some(1)),
             ("insert-ascii", splice_str(&doc0, s185 + 15, s185 + 15, "INSERTED "), None, false, Some(1)),
             ("delete-ascii", splice_str(&doc0, s185 + 15, s185 + 20, ""), None, false, Some(1)),
@@ -316,7 +316,7 @@ fn same_rev_settled_direct_edits_reuse_and_match_cold() {
         let keep_tail = pl0.paragraphs[56].layout.clone();
 
         let stale: LastEdit = (0, rev, fx_hash_bytes(b"stale-prev"), h0, 0, 1, 1);
-        let mut cases: Vec<(&str, String, Option<LastEdit>, Option<(usize, usize)>, usize)> = vec![
+        let mut cases: Vec<(&str, String, Option<LastEdit>, Option<(usize, usize)>, u32)> = vec![
             ("same-len-ascii", splice_str(&doc0, s20 + 25, s20 + 26, "Z"), None, Some((20, 21)), 1),
             ("insert-ascii", splice_str(&doc0, s20 + 25, s20 + 25, "INSERTED "), None, Some((20, 21)), 1),
             ("delete-ascii", splice_str(&doc0, s20 + 25, s20 + 30, ""), None, Some((20, 21)), 1),
