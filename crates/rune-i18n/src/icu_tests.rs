@@ -239,3 +239,209 @@ fn high_precision_decimal_offset_avoids_i128_overflow() {
         "-3.1234567890123456789012345678901234567890 more"
     );
 }
+
+#[test]
+fn nested_plural_and_selectordinal_quote_hash_with_braces() {
+    let en = LocaleFormats::new("en");
+
+    // Quoted `'#}'` inside a nested plural must not close the enclosing `select` branch, while
+    // `'#` after the plural closes remains literal outside plural context.
+    let tpl = "{g, select, a {{n, plural, one {'#}' item} other {# items}} tail '#} other {none}}";
+    assert!(validate_icu(tpl).is_ok());
+    assert_eq!(
+        en.format_icu(tpl, &[("g", Arg::Select("a")), ("n", Arg::Plural(1))]),
+        "#} item tail '#"
+    );
+    assert_eq!(
+        en.format_icu(tpl, &[("g", Arg::Select("a")), ("n", Arg::Plural(2))]),
+        "2 items tail '#"
+    );
+    assert_eq!(
+        en.format_icu(tpl, &[("g", Arg::Select("other")), ("n", Arg::Plural(1))]),
+        "none"
+    );
+
+    let ord_tpl = "{g, select, other {{ café , selectordinal , one {'#}' {{name}}} other {#th}}}}";
+    assert!(validate_icu(ord_tpl).is_ok());
+    assert_eq!(
+        en.format_icu(
+            ord_tpl,
+            &[("g", Arg::Select("other")), ("café", Arg::Plural(1)), ("name", Arg::Text("Ada"))],
+        ),
+        "#} Ada"
+    );
+    assert_eq!(
+        en.format_icu(
+            ord_tpl,
+            &[("g", Arg::Select("other")), ("café", Arg::Plural(4)), ("name", Arg::Text("Ada"))],
+        ),
+        "4th"
+    );
+
+    // A `select` nested inside a `plural` keeps plural `#` quoting active.
+    let sel_in_plural = "{n, plural, one {{g, select, a {'#}'} other {#}}} other {#}}";
+    assert!(validate_icu(sel_in_plural).is_ok());
+    assert_eq!(
+        en.format_icu(sel_in_plural, &[("n", Arg::Plural(1)), ("g", Arg::Select("a"))]),
+        "#}"
+    );
+
+    let esc = "{g, select, other {{n, plural, one {'#''}'} other {#}}}}";
+    assert!(validate_icu(esc).is_ok());
+    assert_eq!(en.format_icu(esc, &[("g", Arg::Select("other")), ("n", Arg::Plural(1))]), "#'}");
+
+    let db = "{g, select, other {{{name}} {n, plural, one {'#}'} other {#}}}}";
+    assert!(validate_icu(db).is_ok());
+    assert_eq!(
+        en.format_icu(
+            db,
+            &[("g", Arg::Select("other")), ("name", Arg::Text("Ada")), ("n", Arg::Plural(1))],
+        ),
+        "Ada #}"
+    );
+
+    let top_plural = "{n, plural, one {'#}'} other {#}}";
+    assert_eq!(super::find_matching_brace(top_plural, 0, false), Some(top_plural.len() - 1));
+    assert!(validate_icu("{g, select, other {{n, plural, one {'#}}}}").is_err());
+
+    assert!(super::starts_plural_block("{n, plural, other {#}}", 0));
+    assert!(super::starts_plural_block("{ n , selectordinal , other {#}}", 0));
+    assert!(super::starts_plural_block("{café, plural, other {#}}", 0));
+    assert!(!super::starts_plural_block("{{n, plural, other {#}}}", 0));
+    assert!(!super::starts_plural_block("{n, select, other {x}}", 0));
+    assert!(!super::starts_plural_block("{, plural, other {#}}", 0));
+    assert!(!super::starts_plural_block("{n, plural}", 0));
+    assert!(!super::starts_plural_block("plain", 0));
+    assert!(!super::starts_plural_block("{", 1));
+}
+
+#[test]
+fn exact_u64_and_decimal_plural_selectors() {
+    let en = LocaleFormats::new("en");
+    let tpl = "{n, plural, =-9223372036854775808 {min} =0 {zero} =9223372036854775808 {mid} =18446744073709551615 {max} other {other}}";
+    assert!(validate_icu(tpl).is_ok());
+    assert!(validate_icu("{n, plural, =18446744073709551616 {x} other {o}}").is_err());
+    assert!(validate_icu("{n, plural, =-9223372036854775809 {x} other {o}}").is_err());
+    assert!(validate_icu("{n, plural, = {x} other {o}}").is_err());
+    assert!(validate_icu("{n, plural, =1.5 {x} other {o}}").is_err());
+
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Plural(0))]), "zero");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Plural(i64::MAX as u64))]), "other");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Plural(i64::MAX as u64 + 1))]), "mid");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Plural(u64::MAX))]), "max");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Int(i64::MIN))]), "min");
+    assert_eq!(en.format_icu(tpl, &[("n", Arg::Int(-1))]), "other");
+
+    for (raw, expected) in [
+        ("18446744073709551615.00", "max"),
+        ("009223372036854775808.0", "mid"),
+        ("-9223372036854775808.0", "min"),
+        ("-0.00", "zero"),
+        ("+0.0", "zero"),
+        ("-18446744073709551615", "other"),
+        ("18446744073709551615.5", "other"),
+        ("-0.5", "other"),
+        ("18446744073709551616", "other"),
+    ] {
+        let d: crate::Decimal = raw.parse().expect("parse decimal");
+        assert_eq!(en.format_icu(tpl, &[("n", Arg::Decimal(&d))]), expected, "raw={raw}");
+    }
+
+    let neg_zero_tpl = "{n, plural, =-0 {nz} other {o}}";
+    assert!(validate_icu(neg_zero_tpl).is_ok());
+    let neg_zero: crate::Decimal = "-0.00".parse().expect("parse -0.00");
+    let pos_zero: crate::Decimal = "+0.0".parse().expect("parse +0.0");
+    assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Decimal(&neg_zero))]), "nz");
+    assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Decimal(&pos_zero))]), "nz");
+
+    let off_tpl = "{n, plural, offset:1 =18446744073709551615 {max} other {other}}";
+    let dec_max: crate::Decimal = "18446744073709551615.0".parse().expect("parse u64::MAX");
+    assert_eq!(en.format_icu(off_tpl, &[("n", Arg::Plural(u64::MAX))]), "max");
+    assert_eq!(en.format_icu(off_tpl, &[("n", Arg::Decimal(&dec_max))]), "max");
+}
+
+#[test]
+fn large_offset_plural_and_decimal_ordinal_reduction() {
+    let ru = LocaleFormats::new("ru");
+    let fr = LocaleFormats::new("fr");
+    let en = LocaleFormats::new("en");
+
+    // `i64::MIN - 9223372036854775813 = -18446744073709551621` exceeds `u64::MAX` in magnitude.
+    assert_eq!(
+        ru.format_icu(
+            "{n, plural, offset:9223372036854775813 one {one} few {few} many {many} other {other}}",
+            &[("n", Arg::Int(i64::MIN))],
+        ),
+        "one"
+    );
+    assert_eq!(
+        ru.format_icu(
+            "{n, plural, offset:9223372036854775814 one {one} few {few} many {many} other {other}}",
+            &[("n", Arg::PluralSigned(i64::MIN))],
+        ),
+        "few"
+    );
+    assert_eq!(
+        en.format_icu(
+            "{n, selectordinal, offset:9223372036854775813 one {#st} two {#nd} few {#rd} other {#th}}",
+            &[("n", Arg::Int(i64::MIN))],
+        ),
+        "-18,446,744,073,709,551,621st"
+    );
+    assert_eq!(
+        en.format_icu(
+            "{n, selectordinal, offset:9223372036854775815 one {one} two {two} few {few} other {other}}",
+            &[("n", Arg::Int(i64::MIN))],
+        ),
+        "few"
+    );
+    assert_eq!(
+        fr.format_icu(
+            "{n, plural, offset:9223372036855224192 one {one} many {many} other {other}}",
+            &[("n", Arg::Int(i64::MIN))],
+        ),
+        "many"
+    );
+
+    let ord = "{n, selectordinal, one {st} two {nd} few {rd} other {th}}";
+    for (raw, expected) in [
+        ("18446744073709551621", "st"),
+        ("18446744073709551622.00", "nd"),
+        ("-100000000000000000023.0", "rd"),
+        ("100000000000000000011", "th"),
+        ("18446744073709551621.5", "th"),
+        ("0000000000000000000000000000.00", "th"),
+    ] {
+        let d: crate::Decimal = raw.parse().expect("parse decimal");
+        assert_eq!(en.format_icu(ord, &[("n", Arg::Decimal(&d))]), expected, "raw={raw}");
+    }
+    let d_off: crate::Decimal = "100000000000000000002.00".parse().expect("parse offset decimal");
+    assert_eq!(
+        en.format_icu(
+            "{n, selectordinal, offset:1 one {st} two {nd} few {rd} other {th}}",
+            &[("n", Arg::Decimal(&d_off))],
+        ),
+        "st"
+    );
+
+    assert_eq!(super::reduce_u128_for_plural(0), 0);
+    assert_eq!(super::reduce_u128_for_plural(u128::from(u64::MAX)), u64::MAX);
+    assert_eq!(super::reduce_u128_for_plural(u128::from(u64::MAX) + 1), 1_551_616);
+    assert_eq!(super::reduce_u128_for_plural(18_446_744_073_710_000_000), 1_000_000);
+
+    assert_eq!(super::reduce_integral_decimal_for_ordinal("0"), Some(0));
+    assert_eq!(super::reduce_integral_decimal_for_ordinal("-0.00"), Some(0));
+    assert_eq!(super::reduce_integral_decimal_for_ordinal("+000000000000000000000042.0"), Some(42));
+    assert_eq!(
+        super::reduce_integral_decimal_for_ordinal("9999999999999999999"),
+        Some(9_999_999_999_999_999_999)
+    );
+    assert_eq!(super::reduce_integral_decimal_for_ordinal("10000000000000000000"), Some(1_000_000));
+    assert_eq!(
+        super::reduce_integral_decimal_for_ordinal("-100000000000000000001.000"),
+        Some(1_000_001)
+    );
+    for bad in ["", " ", "-", "+", ".", ".0", "1.", "1.5", "1e2", "1.0E3", "12a", "--1", "1.0.0"] {
+        assert_eq!(super::reduce_integral_decimal_for_ordinal(bad), None, "bad={bad:?}");
+    }
+}

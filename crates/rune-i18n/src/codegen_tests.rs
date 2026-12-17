@@ -403,3 +403,57 @@ fn pseudo_debug_only_profile_gating() {
     assert!(!super::pseudo::is_debug_build(None, false));
     assert!(super::pseudo::is_debug_build(None, true));
 }
+
+#[test]
+fn codegen_icu_and_pseudo_preserve_quoted_plural_hash_and_u64_selectors() {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("rune-i18n-codegen-icu-q-{}-{id}", std::process::id()));
+    let src_dir = root.join("src");
+    let layer_dir = src_dir.join("app");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&layer_dir).expect("create layer dir");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    fs::write(
+        src_dir.join("locales.json"),
+        r#"{ "layers": ["app"], "locales": [{ "id": "en", "tag": "en", "label": "English" }] }"#,
+    )
+    .expect("write locales.json");
+    fs::write(
+        layer_dir.join("en.json"),
+        r#"{
+            "nested": "{g, select, a {{n, plural, one {'#}'} other {#}} '#} other {hi}}",
+            "ord": "{g, select, other {{n, selectordinal, one {'#}' ok} other {#th}}}}",
+            "exact": "{n, plural, =-9223372036854775808 {min} =18446744073709551615 {max} other {#}}"
+        }"#,
+    )
+    .expect("write valid en.json");
+
+    let opts = super::Options::new().with_icu(true).with_pseudo(super::Pseudo::new().always());
+    super::generate_with(&src_dir, &out_dir, opts).expect("valid ICU catalog succeeds");
+
+    let top = "{n, plural, one {'#}' ok} other {#}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(top),
+        "{n, plural, one {'#}'\u{202E} ok\u{202C}} other {#}}"
+    );
+    let nested = "{g, select, a {{n, plural, one {'#}'} other {#}} '#} other {hi}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(nested),
+        "{g, select, a {{n, plural, one {'#}'} other {#}}\u{202E} '#\u{202C}} other {\u{202E}hi\u{202C}}}"
+    );
+    let xa = super::pseudo::transform_en_xa(nested);
+    assert!(xa.contains("'#}'"), "en-XA must keep quoted '#}}': {xa}");
+    assert!(crate::validate_icu(&xa).is_ok(), "en-XA output must remain valid ICU: {xa}");
+
+    for invalid in [
+        r#"{ "overflow": "{n, plural, =18446744073709551616 {x} other {#}}" }"#,
+        r#"{ "unclosed": "{g, select, other {{n, plural, one {'#}}}}" }"#,
+    ] {
+        fs::write(layer_dir.join("en.json"), invalid).expect("write invalid en.json");
+        assert!(super::generate_with(&src_dir, &out_dir, opts).is_err(), "expected error: {invalid}");
+    }
+
+    fs::remove_dir_all(&root).expect("cleanup");
+}

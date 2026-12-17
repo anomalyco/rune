@@ -84,10 +84,11 @@ pub(crate) struct Formats {
 ))]
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
-        let locale = crate::cldr::LocaleId::parse_or_und(tag);
+        let normalized = crate::locale::normalize_tag_sep(tag.trim());
+        let locale = crate::cldr::LocaleId::parse_or_und(&normalized);
         let resolved = crate::cldr::Resolved::for_locale(&locale);
         Self {
-            tag: Box::from(tag),
+            tag: normalized.into_owned().into_boxed_str(),
             locale,
             resolved,
         }
