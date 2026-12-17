@@ -394,6 +394,9 @@ impl<'a> ItemResolver<'a> {
             return Err(AvifError::Unsupported("unsupported grid descriptor version"));
         }
         let flags = read_u8(&mut d)?;
+        if (flags & !1) != 0 {
+            return Err(AvifError::InvalidBox("grid descriptor reserved flags must be zero"));
+        }
         let rows = u16::from(read_u8(&mut d)?) + 1;
         let columns = u16::from(read_u8(&mut d)?) + 1;
         let (output_width, output_height) = if (flags & 1) == 0 {
@@ -455,6 +458,7 @@ impl<'a> ItemResolver<'a> {
         let Some(exif_id) = exif_id else {
             return Ok(None);
         };
+        check_essential_properties(self.meta, exif_id)?;
         let raw = self.resolve_payload(exif_id, self.limits.max_metadata_bytes)?;
         let mut d = raw.as_slice();
         let tiff_offset = to_usize_u32(read_u32(&mut d)?)?;

@@ -104,7 +104,6 @@ impl FourCc {
     const GRPL: Self = Self(*b"grpl");
     const MDIA: Self = Self(*b"mdia");
     const MECO: Self = Self(*b"meco");
-    const MERE: Self = Self(*b"mere");
     const MINF: Self = Self(*b"minf");
     const MOOV: Self = Self(*b"moov");
     const SCHI: Self = Self(*b"schi");
@@ -352,7 +351,6 @@ fn is_plain_container(kind: FourCc) -> bool {
             | FourCc::IPRP
             | FourCc::MDIA
             | FourCc::MECO
-            | FourCc::MERE
             | FourCc::MINF
             | FourCc::MOOV
             | FourCc::SCHI
