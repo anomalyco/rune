@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::event::{Error, EventKind, RecursiveMode, Result, WatchEvent};
-use crate::walk::WalkDir;
+use crate::walk::{IntoIter, WalkDir};
 
 /// Base `inotify` mask shared by root and descendant watches.
 const BASE_MASK: u32 = libc::IN_CREATE
@@ -138,13 +138,14 @@ impl WatchTable {
         let Ok(children) = std::fs::read_dir(root) else {
             return Ok(());
         };
-        let mut visited: Option<HashMap<PathBuf, Vec<PathBuf>>> = self.follow_symlinks.then(|| {
-            let mut map: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-            if let Ok(canon) = std::fs::canonicalize(root) {
-                map.entry(canon).or_default().push(root.to_path_buf());
-            }
-            map
-        });
+        let mut visited: Option<HashMap<PathBuf, Vec<VisitedEntry>>> =
+            self.follow_symlinks.then(|| {
+                let mut map = HashMap::new();
+                if let Ok(canon) = std::fs::canonicalize(root) {
+                    record_visited_entry(&mut map, canon, root.to_path_buf(), true);
+                }
+                map
+            });
         for child in children.flatten() {
             let Ok(ft) = child.file_type() else { continue };
             let child_path = child.path();
@@ -166,36 +167,59 @@ impl WatchTable {
                 {
                     continue;
                 }
-                let (action, canon) = classify_follow_dir(visited.as_ref(), entry.path());
-                let skipped = match action {
-                    VisitAction::Descend => false,
-                    VisitAction::AliasOnly => {
-                        iter.skip_current_dir();
-                        true
-                    }
-                    VisitAction::Skip => {
-                        iter.skip_current_dir();
-                        continue;
-                    }
-                };
-                match self.add_watch_single(inotify_fd, entry.path(), true, false) {
-                    Ok(()) => record_visit(visited.as_mut(), canon, entry.path()),
-                    Err(err) => {
-                        if is_ignorable_watch_error(&err, self.follow_symlinks) {
-                            if !skipped {
-                                iter.skip_current_dir();
-                            }
-                        } else {
-                            record_visit(visited.as_mut(), canon, entry.path());
-                            if stop_on_error {
-                                return Err(err);
-                            }
-                        }
-                    }
+                if let Err(err) =
+                    self.watch_walk_dir(inotify_fd, &mut iter, visited.as_mut(), entry.path())
+                    && stop_on_error
+                {
+                    return Err(err);
                 }
             }
         }
         Ok(())
+    }
+
+    fn watch_walk_dir(
+        &mut self,
+        inotify_fd: RawFd,
+        iter: &mut IntoIter,
+        visited: Option<&mut HashMap<PathBuf, Vec<VisitedEntry>>>,
+        path: &Path,
+    ) -> Result<bool> {
+        let (action, canon) = classify_follow_dir(visited.as_deref(), path);
+        let (skipped, clone_source) = match action {
+            VisitAction::Descend => (false, None),
+            VisitAction::AliasOnly(source) => {
+                iter.skip_current_dir();
+                (true, Some(source))
+            }
+            VisitAction::Skip => {
+                iter.skip_current_dir();
+                return Ok(false);
+            }
+        };
+        match self.add_watch_single(inotify_fd, path, true, false) {
+            Ok(()) => {
+                if let Some(source) = clone_source {
+                    self.clone_descendant_aliases(&source, path);
+                } else if let (Some(seen), Some(canon)) = (visited, canon) {
+                    record_visited_entry(seen, canon, path.to_path_buf(), true);
+                }
+                Ok(true)
+            }
+            Err(err) => {
+                if is_ignorable_watch_error(&err, self.follow_symlinks) {
+                    if !skipped {
+                        iter.skip_current_dir();
+                    }
+                    Ok(true)
+                } else {
+                    if let (Some(seen), Some(canon)) = (visited, canon) {
+                        record_visited_entry(seen, canon, path.to_path_buf(), true);
+                    }
+                    Err(err)
+                }
+            }
+        }
     }
 
     pub(super) fn remove_root(&mut self, inotify_fd: RawFd, path: &Path) -> Result<()> {
@@ -283,27 +307,31 @@ impl WatchTable {
         events: &mut Vec<WatchEvent>,
     ) -> bool {
         let mut failed = false;
-        let mut visited: Option<HashMap<PathBuf, Vec<PathBuf>>> = self.follow_symlinks.then(|| {
-            let mut map: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-            for root in self.roots.keys() {
-                if let Ok(canon) = std::fs::canonicalize(root) {
-                    map.entry(canon).or_default().push(root.clone());
-                }
-            }
-            let mut ancestor = dir.parent();
-            while let Some(parent) = ancestor {
-                if self.path_to_wd.contains_key(parent)
-                    && let Ok(canon) = std::fs::canonicalize(parent)
-                {
-                    let paths = map.entry(canon).or_default();
-                    if !paths.iter().any(|p| p.as_path() == parent) {
-                        paths.push(parent.to_path_buf());
+        let mut visited: Option<HashMap<PathBuf, Vec<VisitedEntry>>> =
+            self.follow_symlinks.then(|| {
+                let mut map = HashMap::new();
+                for root in self.roots.keys() {
+                    if self.has_watch_path(root)
+                        && let Ok(canon) = std::fs::canonicalize(root)
+                    {
+                        let recursive = coverage(root, &self.roots) == Some(true);
+                        record_visited_entry(&mut map, canon, root.clone(), recursive);
                     }
                 }
-                ancestor = parent.parent();
-            }
-            map
-        });
+                let mut ancestor = dir.parent();
+                while let Some(parent) = ancestor {
+                    if let Some(&wd) = self.path_to_wd.get(parent)
+                        && let Ok(canon) = std::fs::canonicalize(parent)
+                    {
+                        let recursive = self.wds.get(&wd).is_some_and(|info| {
+                            info.aliases.iter().any(|a| a.path.as_path() == parent && a.recursive)
+                        });
+                        record_visited_entry(&mut map, canon, parent.to_path_buf(), recursive);
+                    }
+                    ancestor = parent.parent();
+                }
+                map
+            });
         let mut iter = WalkDir::new(dir)
             .follow_links(self.follow_symlinks)
             .into_iter();
@@ -313,30 +341,15 @@ impl WatchTable {
                     if entry.file_type().is_dir()
                         && (self.follow_symlinks || !entry.path_is_symlink())
                     {
-                        let (action, canon) = classify_follow_dir(visited.as_ref(), entry.path());
-                        let skipped = match action {
-                            VisitAction::Descend => false,
-                            VisitAction::AliasOnly => {
-                                iter.skip_current_dir();
-                                true
-                            }
-                            VisitAction::Skip => {
-                                iter.skip_current_dir();
-                                continue;
-                            }
-                        };
-                        match self.add_watch_single(inotify_fd, entry.path(), true, false) {
-                            Ok(()) => record_visit(visited.as_mut(), canon, entry.path()),
-                            Err(err) => {
-                                if is_ignorable_watch_error(&err, self.follow_symlinks) {
-                                    if !skipped {
-                                        iter.skip_current_dir();
-                                    }
-                                } else {
-                                    record_visit(visited.as_mut(), canon, entry.path());
-                                    failed = true;
-                                }
-                            }
+                        match self.watch_walk_dir(
+                            inotify_fd,
+                            &mut iter,
+                            visited.as_mut(),
+                            entry.path(),
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(_) => failed = true,
                         }
                     }
                     if entry.depth() > 0 {
@@ -566,12 +579,16 @@ impl WatchTable {
         let mut reattach: Vec<(libc::c_int, PathBuf)> = Vec::new();
         for (wd, path) in to_detach {
             let wd = *wd;
-            let has_survivor = self.wds.get(&wd).is_some_and(|info| {
-                info.aliases
+            let Some(info) = self.wds.get(&wd) else {
+                continue;
+            };
+            let was_recursive = info.aliases.iter().any(|a| a.path == *path && a.recursive);
+            if !was_recursive
+                || info
+                    .aliases
                     .iter()
-                    .any(|alias| !detaching.contains(&(wd, alias.path.as_path())))
-            });
-            if has_survivor {
+                    .any(|a| a.recursive && !detaching.contains(&(wd, a.path.as_path())))
+            {
                 continue;
             }
             let best = replacements
@@ -584,30 +601,66 @@ impl WatchTable {
                 .max_by_key(|(len, _, _)| *len);
             if let Some((_, survivor, rel)) = best {
                 let dest = survivor.join(rel);
-                if !self.path_to_wd.contains_key(&dest) {
+                if self.path_to_wd.get(&dest).is_none_or(|&existing| existing == wd)
+                    && !detaching.contains(&(wd, dest.as_path()))
+                {
                     reattach.push((wd, dest));
                 }
             }
         }
-        if reattach.is_empty() {
+        self.attach_recursive_aliases(reattach);
+    }
+
+    fn clone_descendant_aliases(&mut self, source: &Path, dest_root: &Path) {
+        let mut to_attach: Vec<(libc::c_int, PathBuf)> = Vec::new();
+        for (&wd, info) in &self.wds {
+            for alias in &info.aliases {
+                if !alias.recursive {
+                    continue;
+                }
+                let Ok(rel) = alias.path.strip_prefix(source) else {
+                    continue;
+                };
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let dest = dest_root.join(rel);
+                if self.path_to_wd.get(&dest).is_some_and(|&existing| existing != wd)
+                    || info
+                        .aliases
+                        .iter()
+                        .any(|a| dest.starts_with(&a.path) && (a.path != dest || a.recursive))
+                {
+                    continue;
+                }
+                to_attach.push((wd, dest));
+            }
+        }
+        self.attach_recursive_aliases(to_attach);
+    }
+
+    fn attach_recursive_aliases(&mut self, to_attach: Vec<(libc::c_int, PathBuf)>) {
+        if to_attach.is_empty() {
             return;
         }
-
         self.next_generation = self.next_generation.wrapping_add(1);
         let cur_gen = self.next_generation;
-        for (wd, dest) in reattach {
-            if self.path_to_wd.contains_key(&dest) {
+        for (wd, dest) in to_attach {
+            if self.path_to_wd.get(&dest).is_some_and(|&existing| existing != wd) {
                 continue;
             }
             let info = self.wds.entry(wd).or_default();
-            if !info.aliases.iter().any(|alias| alias.path == dest) {
+            if let Some(existing) = info.aliases.iter_mut().find(|a| a.path == dest) {
+                existing.recursive = true;
+                existing.generation = cur_gen;
+            } else {
                 info.aliases.push(WatchAlias {
                     path: dest.clone(),
                     recursive: true,
                     generation: cur_gen,
                 });
-                self.path_to_wd.insert(dest, wd);
             }
+            self.path_to_wd.insert(dest, wd);
         }
     }
 
@@ -627,12 +680,17 @@ impl WatchTable {
 
 enum VisitAction {
     Descend,
-    AliasOnly,
+    AliasOnly(PathBuf),
     Skip,
 }
 
+struct VisitedEntry {
+    path: PathBuf,
+    recursive: bool,
+}
+
 fn classify_follow_dir(
-    visited: Option<&HashMap<PathBuf, Vec<PathBuf>>>,
+    visited: Option<&HashMap<PathBuf, Vec<VisitedEntry>>>,
     path: &Path,
 ) -> (VisitAction, Option<PathBuf>) {
     let Some(seen) = visited else {
@@ -641,20 +699,36 @@ fn classify_follow_dir(
     let Ok(canon) = std::fs::canonicalize(path) else {
         return (VisitAction::Skip, None);
     };
-    match seen.get(&canon) {
-        None => (VisitAction::Descend, Some(canon)),
-        Some(existing) if existing.iter().any(|p| path.starts_with(p)) => (VisitAction::Skip, None),
-        Some(_) => (VisitAction::AliasOnly, None),
+    let Some(existing) = seen.get(&canon) else {
+        return (VisitAction::Descend, Some(canon));
+    };
+    if existing
+        .iter()
+        .any(|e| path.starts_with(&e.path) && (path != e.path.as_path() || e.recursive))
+    {
+        return (VisitAction::Skip, None);
     }
+    if let Some(source) = existing
+        .iter()
+        .filter(|e| e.recursive)
+        .min_by(|a, b| a.path.cmp(&b.path))
+    {
+        return (VisitAction::AliasOnly(source.path.clone()), None);
+    }
+    (VisitAction::Descend, Some(canon))
 }
 
-fn record_visit(
-    visited: Option<&mut HashMap<PathBuf, Vec<PathBuf>>>,
-    canon: Option<PathBuf>,
-    path: &Path,
+fn record_visited_entry(
+    map: &mut HashMap<PathBuf, Vec<VisitedEntry>>,
+    canon: PathBuf,
+    path: PathBuf,
+    recursive: bool,
 ) {
-    if let (Some(seen), Some(canon)) = (visited, canon) {
-        seen.entry(canon).or_default().push(path.to_path_buf());
+    let entries = map.entry(canon).or_default();
+    if let Some(existing) = entries.iter_mut().find(|e| e.path == path) {
+        existing.recursive |= recursive;
+    } else {
+        entries.push(VisitedEntry { path, recursive });
     }
 }
 
@@ -937,6 +1011,19 @@ mod tests {
         assert!(!table.wds.contains_key(&5));
         assert!(!table.has_watch_path(Path::new("/flat/nested")));
 
+        // A surviving non-recursive alias on a descendant wd must not block reparenting onto a
+        // surviving recursive sibling alias.
+        table.roots.insert(PathBuf::from("/flat_nested"), RecursiveMode::NonRecursive);
+        insert_alias(&mut table, 8, "/r/s1", true, 15);
+        insert_alias(&mut table, 8, "/r/s2", true, 16);
+        insert_alias(&mut table, 9, "/r/s1/nested", true, 17);
+        insert_alias(&mut table, 9, "/flat_nested", false, 18);
+        table.next_generation = 18;
+        table.retire_subtree(-1, Path::new("/r/s1"), 18);
+        assert_eq!(table.path_to_wd.get(Path::new("/r/s2/nested")), Some(&9));
+        assert_eq!(table.path_to_wd.get(Path::new("/flat_nested")), Some(&9));
+        assert!(table.resolve_targets(9, OsStr::new("f")).contains(&(PathBuf::from("/r/s2/nested/f"), true)));
+
         // Cross-root unwatch reparents descendants onto a surviving recursive root's alias.
         table.roots.insert(PathBuf::from("/r1"), RecursiveMode::Recursive);
         table.roots.insert(PathBuf::from("/r2"), RecursiveMode::Recursive);
@@ -947,6 +1034,16 @@ mod tests {
         table.remove_root(-1, Path::new("/r1")).expect("remove /r1");
         assert_eq!(table.path_to_wd.get(Path::new("/r2/link_b")), Some(&6));
         assert_eq!(table.path_to_wd.get(Path::new("/r2/link_b/deep")), Some(&7));
+
+        // Cloning descendant aliases attaches nested paths while skipping ancestor cycles.
+        insert_alias(&mut table, 10, "/r1", true, 30);
+        insert_alias(&mut table, 10, "/r2/to_r1", true, 31);
+        insert_alias(&mut table, 11, "/r1/sub", true, 32);
+        insert_alias(&mut table, 12, "/r2", true, 33);
+        insert_alias(&mut table, 12, "/r1/to_r2", true, 34);
+        table.clone_descendant_aliases(Path::new("/r1"), Path::new("/r2/to_r1"));
+        assert_eq!(table.path_to_wd.get(Path::new("/r2/to_r1/sub")), Some(&11));
+        assert!(!table.has_watch_path(Path::new("/r2/to_r1/to_r2")));
     }
 
     #[test]
@@ -972,24 +1069,33 @@ mod tests {
         let nested = shared.join("nested");
         let link_a = root.join("link_a");
         let link_b = root.join("link_b");
+        let flat = base.join("flat");
         std::fs::create_dir_all(&root).expect("mkdir root");
         std::fs::create_dir_all(&nested).expect("mkdir nested");
         symlink(&shared, &link_a).expect("symlink link_a");
         symlink(&shared, &link_b).expect("symlink link_b");
+        symlink(&shared, &flat).expect("symlink flat");
         symlink(&root, shared.join("cycle")).expect("symlink cycle");
         symlink(&shared, shared.join("self")).expect("symlink self");
 
-        let mut visited: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-        visited.insert(std::fs::canonicalize(&root).expect("canon root"), vec![root.clone()]);
+        let mut visited: HashMap<PathBuf, Vec<VisitedEntry>> = HashMap::new();
+        record_visited_entry(&mut visited, std::fs::canonicalize(&root).expect("canon root"), root.clone(), true);
+        record_visited_entry(&mut visited, std::fs::canonicalize(&flat).expect("canon flat"), flat.clone(), false);
 
+        // A non-recursive entry for the same target must not suppress descending into a recursive alias.
         let (action, canon) = classify_follow_dir(Some(&visited), &link_a);
         assert!(matches!(action, VisitAction::Descend));
-        assert!(canon.is_some());
-        record_visit(Some(&mut visited), canon, &link_a);
+        record_visited_entry(&mut visited, canon.expect("canon shared"), link_a.clone(), true);
 
+        // Once a recursive alias is recorded, a second sibling alias clones from the recursive one.
         let (action, canon) = classify_follow_dir(Some(&visited), &link_b);
-        assert!(matches!(action, VisitAction::AliasOnly));
+        assert!(matches!(action, VisitAction::AliasOnly(ref src) if src == &link_a));
         assert!(canon.is_none());
+
+        // Upgrading a non-recursive path itself still descends.
+        let mut flat_only: HashMap<PathBuf, Vec<VisitedEntry>> = HashMap::new();
+        record_visited_entry(&mut flat_only, std::fs::canonicalize(&flat).expect("canon flat"), flat.clone(), false);
+        assert!(matches!(classify_follow_dir(Some(&flat_only), &flat).0, VisitAction::Descend));
 
         let (action, _) = classify_follow_dir(Some(&visited), &link_a.join("cycle"));
         assert!(matches!(action, VisitAction::Skip));

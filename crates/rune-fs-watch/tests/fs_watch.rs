@@ -576,6 +576,33 @@ fn linux_follow_symlinks_dual_aliases_survive_first_symlink_removal() {
         .watch(&root, RecursiveMode::Recursive)
         .expect("watch root");
 
+    // While both aliases exist, nested changes must dispatch under both link_a and link_b.
+    fs::write(shared_nested.join("before_a.txt"), "both").expect("write before_a.txt");
+    let mut saw_before_a = false;
+    let mut saw_before_b = false;
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        saw_before_a |= ev.paths.iter().any(|p| p.ends_with("link_a/nested/before_a.txt"));
+        saw_before_b |= ev.paths.iter().any(|p| p.ends_with("link_b/nested/before_a.txt"));
+        saw_before_a && saw_before_b
+    });
+
+    // Adding a recursive symlink to a directory already watched non-recursively must still walk
+    // and attach its descendants.
+    let flat_target = tmp.path().join("flat_target");
+    let flat_deep = flat_target.join("deep");
+    fs::create_dir_all(&flat_deep).expect("mkdir flat_target/deep");
+    watcher
+        .watch(&flat_target, RecursiveMode::NonRecursive)
+        .expect("watch flat_target non-recursively");
+    symlink(&flat_target, root.join("link_flat")).expect("symlink link_flat");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_create() && has_file_name(ev, "link_flat")
+    });
+    fs::write(flat_deep.join("nested.txt"), "ok").expect("write flat_target/deep/nested.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths.iter().any(|p| p.ends_with("link_flat/deep/nested.txt"))
+    });
+
     fs::remove_file(&link_a).expect("remove link_a");
     wait_for(&rx, Duration::from_secs(3), |ev| {
         ev.kind.is_remove() && has_file_name(ev, "link_a")

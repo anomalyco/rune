@@ -22,6 +22,10 @@ type AncestorId = (u64, u64);
 #[cfg(not(unix))]
 type AncestorId = PathBuf;
 
+/// Fallback depth cap on non-Unix when `follow_links(true)` cannot resolve a canonical path.
+#[cfg(not(unix))]
+const UNCANONICALIZED_DEPTH_CAP: usize = DEFAULT_MAX_FOLLOW_DEPTH;
+
 /// Builder configuring a recursive, iterative directory traversal.
 #[derive(Debug, Clone)]
 pub struct WalkDir {
@@ -85,7 +89,8 @@ impl WalkDir {
     }
 
     /// Sets the depth cap used when [`Self::follow_links`] is `true` on non-Unix targets (checked
-    /// alongside active canonical ancestor cycle detection).
+    /// alongside active canonical ancestor cycle detection; directories whose canonical path cannot
+    /// be resolved remain capped at [`DEFAULT_MAX_FOLLOW_DEPTH`]).
     pub fn max_follow_depth(mut self, depth: usize) -> Self {
         self.max_follow_depth = depth;
         self
@@ -273,28 +278,47 @@ impl IntoIter {
         }
     }
 
+    #[cfg(not(unix))]
+    fn check_non_unix_ancestor(
+        &self,
+        path: &Path,
+        depth: usize,
+        canonical: io::Result<PathBuf>,
+    ) -> io::Result<Option<PathBuf>> {
+        match canonical {
+            Ok(canon) => {
+                if self.ancestors.contains(&canon) {
+                    return Err(io::Error::other(format!(
+                        "symlink loop detected at {}",
+                        path.display()
+                    )));
+                }
+                Ok(Some(canon))
+            }
+            Err(_) => {
+                let cap = self.max_follow_depth.min(UNCANONICALIZED_DEPTH_CAP);
+                if depth > cap {
+                    return Err(io::Error::other(format!(
+                        "symlink depth limit ({cap}) exceeded at {}",
+                        path.display()
+                    )));
+                }
+                Ok(None)
+            }
+        }
+    }
+
     fn open_pending(&mut self, pending: PendingDir) -> io::Result<Frame> {
         #[cfg(not(unix))]
         let ancestor_id = if self.follow_links {
-            if pending.depth.is_none_or(|d| d > self.max_follow_depth) {
+            let Some(depth) = pending.depth.filter(|&d| d <= self.max_follow_depth) else {
                 return Err(io::Error::other(format!(
                     "symlink depth limit ({}) exceeded at {}",
                     self.max_follow_depth,
                     pending.path.display()
                 )));
-            }
-            match fs::canonicalize(&pending.path) {
-                Ok(canon) => {
-                    if self.ancestors.contains(&canon) {
-                        return Err(io::Error::other(format!(
-                            "symlink loop detected at {}",
-                            pending.path.display()
-                        )));
-                    }
-                    Some(canon)
-                }
-                Err(_) => None,
-            }
+            };
+            self.check_non_unix_ancestor(&pending.path, depth, fs::canonicalize(&pending.path))?
         } else {
             None
         };
@@ -647,6 +671,42 @@ mod tests {
             }
         }
         assert!(saw_limit_err, "expected depth limit error at max_follow_depth(1)");
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_uncanonicalized_fallback_caps_depth() {
+        let iter = WalkDir::new(Path::new("."))
+            .follow_links(true)
+            .max_follow_depth(usize::MAX)
+            .into_iter();
+        let unsupported = || Err(io::Error::new(io::ErrorKind::Unsupported, "no canonicalize"));
+        assert!(
+            iter.check_non_unix_ancestor(Path::new("ok"), UNCANONICALIZED_DEPTH_CAP, unsupported())
+                .expect("depth equal to cap allowed")
+                .is_none()
+        );
+        let err = iter
+            .check_non_unix_ancestor(
+                Path::new("loop"),
+                UNCANONICALIZED_DEPTH_CAP + 1,
+                unsupported(),
+            )
+            .expect_err("depth above cap must error when canonicalize fails");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.raw_os_error().is_none());
+        assert!(err.to_string().contains("symlink depth limit (64)"));
+
+        // Canonicalized non-cyclic paths remain allowed above the fallback cap.
+        assert_eq!(
+            iter.check_non_unix_ancestor(
+                Path::new("deep"),
+                UNCANONICALIZED_DEPTH_CAP + 1,
+                Ok(PathBuf::from("deep-canon")),
+            )
+            .expect("canonicalized non-cyclic dir allowed above fallback cap"),
+            Some(PathBuf::from("deep-canon"))
+        );
     }
 
     #[cfg(windows)]
