@@ -14,7 +14,8 @@ use rune_gpu::dx12::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     CommandEncoderDescriptor, DeviceDescriptor, Extent3d, ImageSubresourceRange, InstanceFlags, LoadOp, MapMode,
     Operations, Origin3d, PollType, ShaderStages, StoreOp, TexelCopyBufferLayout,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
 };
 use rune_gpu::dx12::{
     BufferMapState, Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12Buffer,
@@ -879,4 +880,36 @@ fn recycled_non_rtds_textures_zero_untouched_texels_and_skip_full_overwrite() {
     device.poll(PollType::wait_indefinitely()).expect("poll");
     assert_eq!(device.upload_ring_stats().total_uploads, before, "full copy_buffer_to_texture skips zero copy");
     assert!(read_tex(&t4).iter().all(|&b| b == 0x44));
+    drop(t4);
+
+    // 5. Non-RT Depth24Plus / Depth24PlusStencil8 bypass dirty PlacedBlock via OS-zeroed committed
+    //    allocations so submit never fails trying to CopyTextureRegion a depth plane or leaks VRAM.
+    dirty_tex(0xFF);
+    let committed_before = device.memory_stats().committed_allocations;
+    let mk_depth = |label, format, usage| {
+        device
+            .create_texture(&TextureDescriptor {
+                label: Some(label), size: full_ext, mip_level_count: 1, sample_count: 1,
+                dimension: TextureDimension::D2, format, usage, view_formats: &[] as &[TextureFormat],
+            })
+            .expect(label)
+    };
+    let d24 = mk_depth("d24", TextureFormat::Depth24Plus, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC);
+    let d24s8 = mk_depth("d24s8", TextureFormat::Depth24PlusStencil8, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC);
+    let st = device.memory_stats();
+    assert_eq!(st.committed_allocations, committed_before + 2, "uncopyable non-RT depth formats bypass PlacedBlock");
+    assert_eq!((st.placed_heaps, st.placed_live_bytes), (1, 0));
+    let d24_dst = mk_depth("d24_dst", TextureFormat::Depth24Plus, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
+    let d24s8_dst = mk_depth("d24s8_dst", TextureFormat::Depth24PlusStencil8, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_texture_to_texture(&d24, 0, Origin3d::ZERO, &d24_dst, 0, Origin3d::ZERO, full_ext).expect("copy d24");
+    enc.copy_texture_to_texture(&d24s8, 0, Origin3d::ZERO, &d24s8_dst, 0, Origin3d::ZERO, full_ext).expect("copy d24s8");
+    enc.copy_texture_to_buffer_aspect(&d24s8, 0, Origin3d::ZERO, TextureAspect::StencilOnly, &rb, full_layout, full_ext)
+        .expect("rb d24s8 stencil");
+    queue.submit([enc.finish().expect("finish")]).expect("submit non-rt depth copies");
+    device.poll(PollType::wait_indefinitely()).expect("poll depth copies");
+    let stencil = readback_bytes(&device, &rb, LEN as u64);
+    for y in 0..H as usize {
+        assert!(stencil[y * ROW as usize..y * ROW as usize + W as usize].iter().all(|&b| b == 0));
+    }
 }

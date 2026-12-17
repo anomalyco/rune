@@ -1,7 +1,7 @@
 use super::resource::resolve_texture_view_range;
 use super::ring::validate_staged_texture_source_len;
 use super::{
-    PlacedBlock, StagedTextureWritePlan, align_up, plan_staged_texture_write,
+    PlacedBlock, StagedTextureWritePlan, align_up, can_zero_via_copy, plan_staged_texture_write,
     resolve_texture_copy_plane,
 };
 use crate::dx12::Dx12Error;
@@ -438,4 +438,35 @@ fn placed_block_virgin_cursor_tracks_virgin_recycled_and_coalesced_ranges() {
     assert_eq!(aligned.alloc(256, 256), Some((256..512, true)));
     assert_eq!(aligned.alloc(256, 256), Some((512..768, true)));
     assert_eq!(aligned.alloc(256, 1024), Some((2048..2304, false)));
+}
+
+#[test]
+fn can_zero_via_copy_rejects_uncopyable_depth_formats_and_accepts_copyable_ones() {
+    let e64 = Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+    let e6 = Extent3d { width: 6, height: 6, depth_or_array_layers: 1 };
+    for (fmt, raw) in [
+        (Tf::Depth24Plus, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth24Plus, DXGI_FORMAT_D32_FLOAT),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_D24_UNORM_S8_UINT),
+        (Tf::Etc2Rgb8Unorm, DXGI_FORMAT_UNKNOWN),
+    ] {
+        assert!(!can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
+    assert!(!can_zero_via_copy(Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, e64, 1, 4));
+    assert!(!can_zero_via_copy(Tf::NV12, DXGI_FORMAT_NV12, Td::D2, e6, 2, 1));
+    for (fmt, raw) in [
+        (Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (Tf::Rgba8UnormSrgb, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+        (Tf::Bc1RgbaUnorm, DXGI_FORMAT_BC1_TYPELESS),
+        (Tf::Bc7RgbaUnorm, DXGI_FORMAT_BC7_UNORM),
+        (Tf::Depth16Unorm, DXGI_FORMAT_R16_TYPELESS),
+        (Tf::Depth32Float, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth32FloatStencil8, DXGI_FORMAT_R32G8X24_TYPELESS),
+        (Tf::Stencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::NV12, DXGI_FORMAT_NV12),
+        (Tf::P010, DXGI_FORMAT_P010),
+    ] {
+        assert!(can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
 }

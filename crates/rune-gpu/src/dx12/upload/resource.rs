@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
+use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation, can_zero_via_copy};
 use crate::dx12::command::{
     build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
     infer_view_dimension, lazy_init_plane_count, srv_plane_slice,
@@ -114,7 +114,7 @@ impl Dx12Buffer {
             Flags: flags,
         };
         let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
-            allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None)?
+            allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None, true)?
         } else {
             let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
             let mut raw: Option<ID3D12Resource> = None;
@@ -384,8 +384,11 @@ impl Dx12Texture {
         };
         let rtds_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
         let class = if flags.0 & rtds_mask != 0 { HeapClass::RtDsTextures } else { HeapClass::NonRtDsTextures };
-        let (resource, placed) =
-            allocator.alloc_default_resource(device, class, &rdesc, D3D12_RESOURCE_STATE_COMMON, None)?;
+        let use_placed = class == HeapClass::RtDsTextures
+            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count.max(1));
+        let (resource, placed) = allocator.alloc_default_resource(
+            device, class, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, use_placed,
+        )?;
         set_debug_name(&resource, desc.label);
         let lazy_init = (class == HeapClass::RtDsTextures || placed.as_ref().is_some_and(|p| p.recycled))
             .then(|| Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format)))));

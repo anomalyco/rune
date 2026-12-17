@@ -16,9 +16,9 @@ pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
 pub(crate) use zero::{
-    can_skip_non_rtds_init, copy_prepared_zero_subresource, emit_non_rtds_zero_subresource,
-    prepare_zero_texture_subresource, zero_buffer_uncovered, zero_buffers_direct,
-    zero_texture_aspects,
+    can_skip_non_rtds_init, can_zero_via_copy, copy_prepared_zero_subresource,
+    emit_non_rtds_zero_subresource, prepare_zero_texture_subresource, zero_buffer_uncovered,
+    zero_buffers_direct, zero_texture_aspects,
 };
 
 use std::ops::Range;
@@ -223,8 +223,9 @@ impl Dx12MemoryAllocator {
         desc: &D3D12_RESOURCE_DESC,
         initial_state: D3D12_RESOURCE_STATES,
         clear_value: Option<&D3D12_CLEAR_VALUE>,
+        use_placed: bool,
     ) -> Result<(ID3D12Resource, Option<PlacedAllocation>), Dx12Error> {
-        if self.placed_suballoc_safe {
+        if self.placed_suballoc_safe && use_placed {
             // SAFETY: querying static resource size/alignment for a valid `D3D12_RESOURCE_DESC`.
             let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
             if can_place_in_default_block(info.SizeInBytes, info.Alignment) {

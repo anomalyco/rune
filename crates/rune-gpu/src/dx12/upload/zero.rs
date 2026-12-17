@@ -6,11 +6,12 @@
 use crate::dx12::command::{LazyInitShadow, RetainedResources};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
+use crate::win_com::DXGI_FORMAT;
 use crate::win_com::d3d12::*;
 
 use super::{
     Dx12Buffer, Dx12Texture, UploadRing, UploadSlice, is_full_subresource_slice,
-    resolve_dx12_texture_copy,
+    resolve_dx12_texture_copy, resolve_texture_copy_plane, subsampled_mip_extent,
 };
 
 /// Upper bound on a single zero-fill upload slice; larger ranges repeat copies from one slice.
@@ -100,6 +101,32 @@ pub(crate) fn zero_texture_aspects(
     } else {
         ([aspect, aspect], 1)
     }
+}
+
+/// Returns `true` when every tracked aspect and mip of a `NonRtDsTextures` descriptor resolves
+/// through [`resolve_texture_copy_plane`] and can be zero-initialized via `CopyTextureRegion`
+/// without an RTV/DSV descriptor (formats such as `Depth24Plus` and `Depth24PlusStencil8` fail
+/// depth-plane buffer copies and fall back to OS-zeroed committed allocations instead).
+pub(crate) fn can_zero_via_copy(
+    format: types::TextureFormat,
+    raw_res_format: DXGI_FORMAT,
+    dimension: types::TextureDimension,
+    size: types::Extent3d,
+    mips: u32,
+    sample_count: u32,
+) -> bool {
+    if sample_count != 1 {
+        return false;
+    }
+    let (aspects, len) = zero_texture_aspects(format, types::TextureAspect::All);
+    aspects[..len].iter().all(|&aspect| {
+        resolve_texture_copy_plane(format, raw_res_format, 0, aspect).is_ok_and(|r| {
+            !format.is_multi_planar_format()
+                || (0..mips).all(|m| {
+                    subsampled_mip_extent(format, size.mip_level_size(m, dimension), r.subsampling, "").is_ok()
+                })
+        })
+    })
 }
 
 /// Allocates a 512-byte-aligned zero-filled upload slice and 256-byte-row-pitched footprint
