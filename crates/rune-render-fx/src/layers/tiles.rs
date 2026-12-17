@@ -552,9 +552,12 @@ const _: () = {
     assert!(std::mem::size_of::<TileKey>() <= 24);
     assert!(std::mem::size_of::<TilePlacement>() <= 32);
     assert!(std::mem::size_of::<RetainedTileInfo>() <= 56);
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    assert!(std::mem::size_of::<TiledCandidate>() <= 64);
-    #[cfg(any(test, feature = "test-hooks"))]
+    // Key off `rune_paint`'s own layout flag so Cargo unifying `rune-paint/test-hooks`
+    // (for example via `rune-render-core/test-hooks`) while compiling `rune-render-fx` without
+    // `test-hooks` does not trip the non-test 64-byte bound.
+    if !rune_paint::TILE_GRID_HAS_TEST_FIELDS {
+        assert!(std::mem::size_of::<TiledCandidate>() <= 64);
+    }
     assert!(std::mem::size_of::<TiledCandidate>() <= 72);
 };
 

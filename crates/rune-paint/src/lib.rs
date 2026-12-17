@@ -82,6 +82,8 @@ pub use subtree_capture::{
     is_promotable_unit_image, is_scissor_clip, is_unit_aligned_image, pack_tile_coord,
     premul_to_straight_rgba, straight_alpha, tiled_cache_resident,
 };
+#[doc(hidden)]
+pub use subtree_capture::TILE_GRID_HAS_TEST_FIELDS;
 
 const _: () = {
     const fn assert_pod<T: bytemuck::Pod>() {}
