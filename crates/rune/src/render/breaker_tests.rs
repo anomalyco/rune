@@ -99,7 +99,7 @@ fn a_refused_plus_lighter_pipeline_draws_source_over() {
     let Some((renderer, pixel)) = draw_refusing(Feature::PlusLighter, &group(LayerSpec { opacity: 0.5, blend: Blend::PlusLighter, ..Default::default() })) else { return };
     let want = [188, 188, 188, 128];
     assert!(pixel.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1), "half white, isolated, source-over: {pixel:?}");
-    assert!(renderer.layers.additive.is_none());
+    assert!(renderer.layers_fx().additive.is_none());
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn a_refused_blur_atlas_pipeline_falls_back_to_own_target_blur_and_still_blurs()
 
     assert!(renderer.breakers.health(Feature::LayerBlur).working(), "own-target LayerBlur stays working");
     assert!(!renderer.breakers.blur_atlas.working(), "blur_atlas breaker marks broken");
-    assert!(!renderer.layers.blur_atlas.has_active(), "refused blur_atlas never activates");
+    assert!(!renderer.layers_fx().blur_atlas.has_active(), "refused blur_atlas never activates");
     assert!(renderer.blur_passes() > 0, "own-target fallback still runs Gaussian blur passes");
     assert!(
         diag_events

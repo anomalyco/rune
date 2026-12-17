@@ -449,7 +449,7 @@ fn gpu_invalid_wgsl_falls_back_gracefully_to_unshaded() {
         );
         assert_eq!(renderer.layer_stats().extra_passes, 0, "broken shader falls back inline");
         assert!(
-            renderer.layers.element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)),
+            renderer.layers_fx().element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)),
             "invalid shader must be cached as Broken"
         );
     }
@@ -510,7 +510,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     ));
     let prev = rt.instances.clone();
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert!(!renderer.layers.in_place(), "active El::shader layer must not report in_place");
+    assert!(!renderer.layers_fx().in_place(), "active El::shader layer must not report in_place");
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
     assert_rgba_near(
         pixel_at(&target.read(&gpu.device), size.0, 48, 16),
@@ -634,8 +634,8 @@ fn gpu_two_renderers_share_element_shader_pipeline_and_base_on_same_device() {
         "second renderer inverted interior",
     );
     let hash = ShaderSpec::new(INVERT_WGSL).content_hash();
-    let c1 = r1.layers.element_shaders.as_ref().expect("r1 element shader cache");
-    let c2 = r2.layers.element_shaders.as_ref().expect("r2 element shader cache");
+    let c1 = r1.layers_fx().element_shaders.as_ref().expect("r1 element shader cache");
+    let c2 = r2.layers_fx().element_shaders.as_ref().expect("r2 element shader cache");
     assert_eq!(c1.pipeline(hash), c2.pipeline(hash), "both renderers share one compiled pipeline");
     assert!(c1.pipeline(hash).is_some());
     assert_eq!(c1.bind_layout, c2.bind_layout, "renderers share bind group layout");

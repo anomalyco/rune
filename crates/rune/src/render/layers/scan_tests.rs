@@ -72,14 +72,14 @@ fn empty_and_inverted_fractional_clips_plan_hidden_with_zero_targets() {
         let instances = empty_clip_layer_stream(clip);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (64, 64));
         assert!(
-            renderer.layers.plan.iter().all(|l| l.planned == Planned::Hidden),
+            renderer.layers_fx().plan.iter().all(|l| l.planned == Planned::Hidden),
             "empty/inverted clip {clip:?} must mark every layer Planned::Hidden: {:?}",
-            renderer.layers.plan
+            renderer.layers_fx().plan
         );
         assert!(
-            renderer.layers.planner.dispositions.iter().all(|&d| d == Disposition::Skip),
+            renderer.layers_fx().planner.dispositions.iter().all(|&d| d == Disposition::Skip),
             "empty/inverted clip {clip:?} must skip every layer: {:?}",
-            renderer.layers.planner.dispositions
+            renderer.layers_fx().planner.dispositions
         );
         let stats = renderer.layer_stats();
         assert_eq!((stats.targets, stats.extra_passes), (0, 0), "clip {clip:?} must allocate zero targets");
@@ -93,8 +93,8 @@ fn empty_and_inverted_fractional_clips_plan_hidden_with_zero_targets() {
         Instance::end_layer(),
     ];
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &subpixel_instances, (64, 64));
-    assert_eq!(renderer.layers.plan[0].planned, Planned::Inline);
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Render { .. }));
+    assert_eq!(renderer.layers_fx().plan[0].planned, Planned::Inline);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Render { .. }));
     assert_eq!(renderer.layer_stats().targets, 1);
 }
 
@@ -481,7 +481,7 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
         "held enc1 followed by empty submit without intervening prepare must not skip unwritten target",
     );
     assert!(
-        !renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        !renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "held enc1 followed by empty submit without intervening prepare must keep skip_render == false",
     );
     drop(enc_held_direct);
@@ -513,7 +513,7 @@ fn dropped_or_held_encoder_with_unrelated_submit_and_detached_renderer_fail_clos
         "after held encoders drop and a valid frame submits, pipelined reuse recovers",
     );
     assert!(
-        renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "recovered target sets skip_render == true",
     );
 
@@ -644,7 +644,7 @@ fn late_out_of_order_submit_invalidates_target_reuse() {
     // 4. Prepare content B again (same target & projection, animating opacity): MUST re-render!
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.75, content_b), (w, h));
     assert!(
-        !renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        !renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "late out-of-order submit of older enc_a must invalidate target (skip_render == false)",
     );
     assert_eq!(
@@ -659,7 +659,7 @@ fn late_out_of_order_submit_invalidates_target_reuse() {
     renderer.submit(&gpu.queue, enc_c);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &layer_frame(0.85, content_b), (w, h));
     assert!(
-        renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "cleanly submitted content B must recover pipelined reuse",
     );
     assert_eq!(renderer.layer_stats().extra_passes, 0);
@@ -710,11 +710,11 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     // 1. Encode cached pass A into enc_a targeting slot S, and hold enc_a without submitting.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_a, (w, h));
     assert!(matches!(
-        renderer.layers.planner.dispositions.as_slice(),
+        renderer.layers_fx().planner.dispositions.as_slice(),
         [Disposition::Render { cache: Some(_), .. }]
     ));
     assert_eq!(renderer.layer_stats().extra_passes, 1);
-    let slot_a_id = renderer.layers.targets[0].as_ref().expect("cached layer target").identity;
+    let slot_a_id = renderer.layers_fx().targets[0].as_ref().expect("cached layer target").identity;
     let mut enc_a = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_a, &target.view, [0.0; 4]);
 
@@ -726,11 +726,11 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached_b(0.5), (w, h));
     assert!(matches!(
-        renderer.layers.planner.dispositions.as_slice(),
+        renderer.layers_fx().planner.dispositions.as_slice(),
         [Disposition::Render { cache: None, .. }]
     ));
     assert_eq!(
-        renderer.layers.targets[0].as_ref().expect("uncached layer target").identity,
+        renderer.layers_fx().targets[0].as_ref().expect("uncached layer target").identity,
         slot_a_id,
         "uncached pass B must reuse physical target slot S from invalidated cached pass A",
     );
@@ -745,7 +745,7 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     // 4. Prepare uncached B again: MUST re-render (skip_render == false), never reuse A's pixels.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached_b(0.75), (w, h));
     assert!(
-        !renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        !renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "late out-of-order submit of cached enc_a must invalidate reused target (skip_render == false)",
     );
     assert_eq!(
@@ -760,7 +760,7 @@ fn late_out_of_order_cached_submit_invalidates_reused_uncached_target() {
     renderer.submit(&gpu.queue, enc_c);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached_b(0.85), (w, h));
     assert!(
-        renderer.layers.targets[0].as_ref().expect("active layer target").skip_render,
+        renderer.layers_fx().targets[0].as_ref().expect("active layer target").skip_render,
         "cleanly submitted uncached B must recover pipelined reuse",
     );
     assert_eq!(renderer.layer_stats().extra_passes, 0);
@@ -852,7 +852,7 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         instances[3].fill = [0.0, 0.5, 0.5, 1.0];
         renderer.next_instances(2, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
-        assert_eq!(renderer.layers.prepares, 2, "held unsubmitted encoder must not retain masked plan");
+        assert_eq!(renderer.layers_fx().prepares, 2, "held unsubmitted encoder must not retain masked plan");
         assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
         drop(held);
         // Drain Frame 2's pending descriptor batch before Frame 3 stages a fresh post-loss epoch.
@@ -861,14 +861,14 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         // Clean prepare + submit + poll confirms mask uniforms so outside-layer edits retain the plan.
         renderer.next_instances(3, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
-        let prepares_confirmed = renderer.layers.prepares;
+        let prepares_confirmed = renderer.layers_fx().prepares;
         confirm(&renderer);
         assert!(renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
 
         instances[3].fill = [0.0, 1.0, 0.0, 1.0];
         renderer.next_instances(4, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (128, 128));
-        assert_eq!(renderer.layers.prepares, prepares_confirmed, "confirmed masked plan must be retained");
+        assert_eq!(renderer.layers_fx().prepares, prepares_confirmed, "confirmed masked plan must be retained");
 
         let mask_changed = LayerMaskDraw::new(0, [0.0, 0.0, 64.0, 64.0], 0.5, &[(0.0, 0.0), (1.0, 1.0)]);
         renderer.set_layer_masks(&[mask_changed]);
@@ -876,7 +876,7 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         renderer.set_layer_masks(std::slice::from_ref(&mask));
         assert!(renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
 
-        renderer.layers.forget_descriptors();
+        renderer.layers_fx_mut().forget_descriptors();
         assert!(!renderer.can_keep_unchanged_layers(instances.len(), (128, 128), &staging));
     }
 
@@ -910,7 +910,7 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&sfb));
         renderer.next_instances(1, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
-        assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
+        assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::ScrollFadeBlur { .. }));
         let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
         // Frame 1: strip has skip_render == false, so plan must not retain before promoting skip_render.
         confirm(&renderer);
@@ -919,14 +919,14 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         // Frame 2: prepare_scroll_fade_blurs promotes skip_render = true; Frame 3+ retains with 0 extra passes.
         renderer.next_instances(2, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
-        assert_eq!(renderer.layers.prepares, 2);
+        assert_eq!(renderer.layers_fx().prepares, 2);
         assert_eq!(renderer.layer_stats().extra_passes, 0, "Frame 2 must promote strip skip_render = true");
         assert!(renderer.can_keep_unchanged_layers(instances.len(), (160, 160), &staging));
 
         instances[3].fill = [0.0, 0.0, 1.0, 1.0];
         renderer.next_instances(3, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (160, 160));
-        assert_eq!(renderer.layers.prepares, 2, "promoted scroll-fade-blur plan must retain on outside edit");
+        assert_eq!(renderer.layers_fx().prepares, 2, "promoted scroll-fade-blur plan must retain on outside edit");
         assert_eq!(renderer.layer_stats().extra_passes, 0);
 
         renderer.set_fade_stops([0.1, 0.9]);
@@ -949,23 +949,23 @@ fn can_keep_unchanged_layers_retains_masked_scroll_fade_blur_and_tiled_and_fails
         ];
         renderer.next_instances(1, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
-        assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
+        assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
         let staging = renderer.uploads.staging.as_ref().expect("staging").clone();
         assert!(!renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
         confirm(&renderer);
 
         renderer.next_instances(2, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
-        assert_eq!(renderer.layers.prepares, 2);
+        assert_eq!(renderer.layers_fx().prepares, 2);
         confirm(&renderer);
         assert!(renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
 
         instances[3].fill = [0.2, 0.8, 0.2, 1.0];
         renderer.next_instances(3, None, &instances);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, (320, 320));
-        assert_eq!(renderer.layers.prepares, 2, "confirmed resident tiled plan must retain on outside edit");
+        assert_eq!(renderer.layers_fx().prepares, 2, "confirmed resident tiled plan must retain on outside edit");
 
-        renderer.layers.forget_descriptors();
+        renderer.layers_fx_mut().forget_descriptors();
         assert!(!renderer.can_keep_unchanged_layers(instances.len(), (320, 320), &staging));
     }
 }

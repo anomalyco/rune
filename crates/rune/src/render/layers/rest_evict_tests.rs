@@ -83,11 +83,11 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     let before_hide = out.read(&gpu.device);
 
     assert!(
-        renderer.layers.targets.iter().any(Option::is_some),
+        renderer.layers_fx().targets.iter().any(Option::is_some),
         "monolithic El::cache target must be active before hide",
     );
     assert!(
-        !renderer.layers.tiled.active.is_empty(),
+        !renderer.layers_fx().tiled.active.is_empty(),
         "tiled El::cache layer must be active before hide",
     );
     assert!(
@@ -96,7 +96,7 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     );
     assert!(renderer.layer_stats().targets >= 5);
     assert!(renderer.layer_stats().bytes > 0);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // Full active eviction (wasm32 tab hide path) drops every monolithic + tiled target,
     // removes their resident entries, clears plan_guard, and releases layer slabs.
@@ -121,15 +121,15 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
         rt.core().text.atlas.resident_cache_tiles.is_empty(),
         "full active eviction must clear resident_cache_tiles",
     );
-    assert!(renderer.layers.targets.is_empty());
-    assert!(renderer.layers.retained.is_empty());
-    assert!(renderer.layers.tiled.active.is_empty());
-    assert!(renderer.layers.tiled.retained.is_empty());
-    assert!(renderer.layers.tiled.by_layer.is_empty());
-    assert!(renderer.layers.plan.is_empty());
-    assert!(renderer.layers.plan_guard.is_none());
-    assert!(!renderer.layers.has_any_targets());
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert!(renderer.layers_fx().targets.is_empty());
+    assert!(renderer.layers_fx().retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.by_layer.is_empty());
+    assert!(renderer.layers_fx().plan.is_empty());
+    assert!(renderer.layers_fx().plan_guard.is_none());
+    assert!(!renderer.layers_fx().has_any_targets());
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     let stats = renderer.layer_stats();
     assert_eq!(stats.targets, 0);
@@ -160,8 +160,8 @@ fn give_back_evicting_active_clears_monolithic_and_tiled_caches_and_rebuilds_cle
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
-    assert!(renderer.layers.targets.iter().any(Option::is_some));
-    assert!(!renderer.layers.tiled.active.is_empty());
+    assert!(renderer.layers_fx().targets.iter().any(Option::is_some));
+    assert!(!renderer.layers_fx().tiled.active.is_empty());
     assert!(rt.core().text.atlas.resident_caches.len() >= 2);
     let after_resume = out.read(&gpu.device);
     for (i, (&before, &after)) in before_hide.iter().zip(&after_resume).enumerate() {
@@ -236,7 +236,7 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
     let before_hide = out.read(&gpu.device);
     let resets_before = rt.core().text.atlas.resets();
     let outline_gen_before = rt.core().text.atlas.outlines.generation();
-    let atlas_content_gen_before = renderer.layers.atlas_content_gen;
+    let atlas_content_gen_before = renderer.layers_fx().atlas_content_gen;
 
     // Exact web commit_hidden() sequence: rest + release_hidden before sync_outline_used_rows
     // and full GPU give_back + empty glyph atlas shrink.
@@ -271,15 +271,15 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
     }
     assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
-    let atlas_content_gen_after_hide = renderer.layers.atlas_content_gen;
+    let atlas_content_gen_after_hide = renderer.layers_fx().atlas_content_gen;
 
     // Resume matches VisibilityAction::Show -> rt.frame(dt) with no manual build_for_show().
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().instances.is_empty());
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
     assert!(
-        renderer.layers.atlas_content_gen > atlas_content_gen_before
-            && renderer.layers.atlas_content_gen > atlas_content_gen_after_hide,
+        renderer.layers_fx().atlas_content_gen > atlas_content_gen_before
+            && renderer.layers_fx().atlas_content_gen > atlas_content_gen_after_hide,
         "resumed GPU upload must advance atlas_content_gen",
     );
     assert_eq!(
@@ -325,7 +325,7 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     renderer.submit_uploads();
     assert!(renderer.atlas.height() > ATLAS_START_ROWS);
     assert_eq!(renderer.atlas_pages.len(), 1);
-    let content_gen_before = renderer.layers.atlas_content_gen;
+    let content_gen_before = renderer.layers_fx().atlas_content_gen;
 
     // Non-empty atlas is left untouched.
     assert!(!renderer.core.shrink_empty_glyph_atlas(&text_sys.atlas));
@@ -352,7 +352,7 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     assert!(renderer.uploads.atlas_external_rows.is_empty());
     assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
-    assert!(renderer.layers.atlas_content_gen > content_gen_before);
+    assert!(renderer.layers_fx().atlas_content_gen > content_gen_before);
     assert_ne!(renderer.uploads.atlas_resets, text_sys.atlas.resets());
 
     // Subsequent frame re-populates and uploads cleanly.

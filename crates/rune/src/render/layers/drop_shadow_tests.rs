@@ -592,32 +592,32 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
         let mut dropped_enc = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut dropped_enc, &target.view, core.clear_color());
     }
-    let misses_after_drop = renderer.core.layers.drop_shadow.cache_misses;
-    let hits_after_drop = renderer.core.layers.drop_shadow.cache_hits;
+    let misses_after_drop = renderer.core.layers_fx().drop_shadow.cache_misses;
+    let hits_after_drop = renderer.core.layers_fx().drop_shadow.cache_hits;
     assert_eq!(hits_after_drop, 0, "unsubmitted dropped encoder must not yield hits");
 
     // 2. Real submitted frame: must re-blur (0 cache hits from the dropped encoder!).
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     assert_eq!(
-        renderer.core.layers.drop_shadow.cache_hits, hits_after_drop,
+        renderer.core.layers_fx().drop_shadow.cache_hits, hits_after_drop,
         "submitted frame must NOT reuse blur textures from an unsubmitted dropped encoder",
     );
     assert!(
-        renderer.core.layers.drop_shadow.cache_misses > misses_after_drop,
+        renderer.core.layers_fx().drop_shadow.cache_misses > misses_after_drop,
         "submitted frame must encode fresh blurs after dropped encoder",
     );
 
     // 3. Pan via live_offset (both integer and fractional) with nested layers: must re-blur 0 times!
     for &(dx, dy) in &[(12.0, 8.0), (19.5, 14.25), (31.0, 22.0)] {
-        let misses_before = renderer.core.layers.drop_shadow.cache_misses;
-        let hits_before = renderer.core.layers.drop_shadow.cache_hits;
-        let passes_before = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses_before = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits_before = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes_before = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         pan.set([dx, dy]);
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        let misses_after = renderer.core.layers.drop_shadow.cache_misses;
-        let hits_after = renderer.core.layers.drop_shadow.cache_hits;
-        let passes_after = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses_after = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits_after = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes_after = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         assert_eq!(misses_after, misses_before, "pan ({dx}, {dy}) must have 0 blur cache misses");
         assert_eq!(passes_after, passes_before, "pan ({dx}, {dy}) must encode 0 blur passes");
         assert_eq!(hits_after - hits_before, 20, "pan ({dx}, {dy}) must reuse all 20 cached 300x300 blurs");
@@ -648,14 +648,14 @@ fn gpu_board_idle_zero_frames_and_pan_reuses_blur_cache() {
     let mut r6 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let t6 = Offscreen::new(&gpu.device, 320, 320);
     r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6, "all 6 distinct sigmas blurred separately");
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_misses, 6, "all 6 distinct sigmas blurred separately");
     let rgba6 = t6.read(&gpu.device);
     let far = pixel_at(&rgba6, 320, 160, 275);
     assert!(far[0] < 245, "6th shadow (sigma=20) must visibly extend past 5th shadow reach, got {far:?}");
     // Second frame reuses all 6 cached blurs with 0 extra misses.
     r6.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &t6, &mut rt6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_misses, 6);
-    assert_eq!(r6.core.layers.drop_shadow.cache_hits, 6);
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_misses, 6);
+    assert_eq!(r6.core.layers_fx().drop_shadow.cache_hits, 6);
 }
 
 #[test]
@@ -699,40 +699,40 @@ fn gpu_nested_drop_shadow_pan_reuses_blur_cache_and_bounds_preserve_halo() {
     rt.frame(0.0);
     assert_eq!(rt.core().layer_drop_shadows().len(), 2);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses, 2);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_hits, 0);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses, 2);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits, 0);
 
     for &(dx, dy) in &[(14.0, 10.0), (23.5, 17.25), (36.0, 28.0)] {
-        let misses = renderer.core.layers.drop_shadow.cache_misses;
-        let hits = renderer.core.layers.drop_shadow.cache_hits;
-        let passes = renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let misses = renderer.core.layers_fx().drop_shadow.cache_misses;
+        let hits = renderer.core.layers_fx().drop_shadow.cache_hits;
+        let passes = renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         pan.set([dx, dy]);
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-        assert_eq!(renderer.core.layers.drop_shadow.cache_misses, misses, "nested pan ({dx}, {dy}): 0 misses");
+        assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses, misses, "nested pan ({dx}, {dy}): 0 misses");
         assert_eq!(
-            renderer.core.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed),
+            renderer.core.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed),
             passes,
             "nested pan ({dx}, {dy}): 0 blur passes",
         );
-        assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits, 2, "parent + child reuse cached blurs");
+        assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits - hits, 2, "parent + child reuse cached blurs");
     }
 
     // Relative child move invalidates parent blur while child still reuses its own cached blur.
-    let misses_before_move = renderer.core.layers.drop_shadow.cache_misses;
-    let hits_before_move = renderer.core.layers.drop_shadow.cache_hits;
+    let misses_before_move = renderer.core.layers_fx().drop_shadow.cache_misses;
+    let hits_before_move = renderer.core.layers_fx().drop_shadow.cache_hits;
     rt.update(|s, _| s.child_dx = 12.0);
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_move, 1);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_hits - hits_before_move, 1);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses - misses_before_move, 1);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_hits - hits_before_move, 1);
 
     // Changing child blur radius invalidates both child and parent blurs.
-    let misses_before_blur = renderer.core.layers.drop_shadow.cache_misses;
+    let misses_before_blur = renderer.core.layers_fx().drop_shadow.cache_misses;
     rt.update(|s, _| s.child_blur = 24.0);
     rt.frame(1.0 / 60.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert_eq!(renderer.core.layers.drop_shadow.cache_misses - misses_before_blur, 2);
+    assert_eq!(renderer.core.layers_fx().drop_shadow.cache_misses - misses_before_blur, 2);
 
     // 2. Recursive nested drop-shadow halo expansion (grandparent -> parent -> child): child's red
     //    shadow extends +110 px right of primitive bounds, parent casts a blue shadow of that halo

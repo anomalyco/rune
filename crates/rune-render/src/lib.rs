@@ -586,6 +586,48 @@ impl Renderer {
         }
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn layers_fx(&self) -> &layers::Layers {
+        &self.layers
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn layers_fx_mut(&mut self) -> &mut layers::Layers {
+        &mut self.layers
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn backdrop_blur_fx(&self) -> Option<&backdrop_blur::BackdropBlur> {
+        self.backdrop_blur.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn backdrop_blur_fx_mut(&mut self) -> Option<&mut backdrop_blur::BackdropBlur> {
+        self.backdrop_blur.as_mut()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn effect_warm_fx(&self) -> &effect_warm::EffectWarm {
+        &self.effect_warm
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn effect_warm_fx_mut(&mut self) -> &mut effect_warm::EffectWarm {
+        &mut self.effect_warm
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_host_hooks(&mut self, hooks: Option<Arc<dyn host::HostDeviceHooks>>) {

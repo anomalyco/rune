@@ -275,8 +275,8 @@ fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
     // Frame 1: initial prepare (cache misses -> Disposition::Render { cache: Some(_) }).
     renderer.next_instances(1, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    let prepares_1 = renderer.layers.prepares;
-    let scoped_1 = renderer.layers.scoped_scans;
+    let prepares_1 = renderer.layers_fx().prepares;
+    let scoped_1 = renderer.layers_fx().scoped_scans;
 
     // Frame 2: identical scene must still re-plan once so the cached layer transitions Render -> Cached,
     // using the scoped layer scan instead of scanning the entire instance stream.
@@ -285,34 +285,34 @@ fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
     renderer.submit(queue, enc);
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "Render->Cached transition must re-plan");
-    assert_eq!(renderer.layers.scoped_scans, scoped_1 + 1, "same-structure re-plan must use scoped scan");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1 + 1, "Render->Cached transition must re-plan");
+    assert_eq!(renderer.layers_fx().scoped_scans, scoped_1 + 1, "same-structure re-plan must use scoped scan");
 
     // Frame 3: caret blink and spinner phase outside all layer scopes skip BOTH prepare_layers and Occlusion::rebuild.
-    let prepares_steady = renderer.layers.prepares;
+    let prepares_steady = renderer.layers_fx().prepares;
     let rebuilds_steady = renderer.uploads.occlusion.rebuilds;
     scene[0].fill[3] = 1.0;
     scene[7].uv[2] = 3.5;
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_steady, "edits outside layer scopes must skip prepare_layers");
+    assert_eq!(renderer.layers_fx().prepares, prepares_steady, "edits outside layer scopes must skip prepare_layers");
     assert_eq!(renderer.uploads.occlusion.rebuilds, rebuilds_steady, "non-structural edits must skip Occlusion::rebuild");
 
     // Frame 4: moving a child inside the opacity layer triggers prepare_layers via scoped scan and updates plan edges.
-    let edges_before = renderer.layers.plan_edges(0);
-    let scoped_before = renderer.layers.scoped_scans;
+    let edges_before = renderer.layers_fx().plan_edges(0);
+    let scoped_before = renderer.layers_fx().scoped_scans;
     scene[2].rect = [24.0, 24.0, 110.0, 50.0];
     renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_steady + 1, "edit inside layer scope must re-plan");
-    assert_eq!(renderer.layers.scoped_scans, scoped_before + 1, "same-structure in-layer edit must use scoped scan");
-    assert!(renderer.layers.plan_edges(0)[2] > edges_before[2], "layer bounds must reflect moved child");
+    assert_eq!(renderer.layers_fx().prepares, prepares_steady + 1, "edit inside layer scope must re-plan");
+    assert_eq!(renderer.layers_fx().scoped_scans, scoped_before + 1, "same-structure in-layer edit must use scoped scan");
+    assert!(renderer.layers_fx().plan_edges(0)[2] > edges_before[2], "layer bounds must reflect moved child");
 
     // Frame 5: viewport resize must re-plan even with unchanged instances.
-    let prepares_before_resize = renderer.layers.prepares;
+    let prepares_before_resize = renderer.layers_fx().prepares;
     renderer.next_instances(5, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, (500, 350));
-    assert_eq!(renderer.layers.prepares, prepares_before_resize + 1, "viewport resize must re-plan layers");
+    assert_eq!(renderer.layers_fx().prepares, prepares_before_resize + 1, "viewport resize must re-plan layers");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -347,27 +347,27 @@ fn rebind_all_and_clear_layer_cache_tags_invalidate_kept_layer_plan() {
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
 
     // Steady out-of-scope edit skips `prepare_layers`.
-    let prepares_steady = renderer.layers.prepares;
+    let prepares_steady = renderer.layers_fx().prepares;
     scene[0].fill[3] = 1.0;
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_steady, "steady edit must skip prepare_layers");
+    assert_eq!(renderer.layers_fx().prepares, prepares_steady, "steady edit must skip prepare_layers");
 
     // `rebind_all` bumps `Layers::bindings` and invalidates `Target::composite`; next prepare must re-plan.
     renderer.rebind_all(device);
     scene[0].fill[3] = 0.5;
     renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_steady + 1, "rebind_all must invalidate kept layer plan");
+    assert_eq!(renderer.layers_fx().prepares, prepares_steady + 1, "rebind_all must invalidate kept layer plan");
 
     // `clear_layer_cache_tags` drops `t.cache`; next prepare must re-plan to re-render the cache.
-    let prepares_before_clear = renderer.layers.prepares;
+    let prepares_before_clear = renderer.layers_fx().prepares;
     renderer.clear_layer_cache_tags();
     scene[0].fill[3] = 0.0;
     renderer.next_instances(5, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(
-        renderer.layers.prepares,
+        renderer.layers_fx().prepares,
         prepares_before_clear + 1,
         "clear_layer_cache_tags must invalidate kept layer plan",
     );
@@ -447,53 +447,53 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.kinds[0], RunKind::RectOpaqueFlat);
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlat);
-    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
+    assert_eq!(renderer.layers_fx().top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
 
     // Frame 2 (shadow diff): crossing LARGE_IMAGE_MIN_AREA (4096 px^2) inside a layer MUST
     // rebatch draw spans to RunKind::RectLarge while keeping the scoped layer scan.
     let runs_1 = renderer.uploads.batch_runs;
-    let prepares_1 = renderer.layers.prepares;
-    let scoped_1 = renderer.layers.scoped_scans;
-    let edges_1 = renderer.layers.plan_edges(0);
+    let prepares_1 = renderer.layers_fx().prepares;
+    let scoped_1 = renderer.layers_fx().scoped_scans;
+    let edges_1 = renderer.layers_fx().plan_edges(0);
     scene[2].rect = [24.0, 24.0, 110.0, 50.0]; // 5500 px^2 >= 4096
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_1 + 1, "crossing 4096 px^2 must trigger draw rebatch");
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlatLarge);
-    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "in-layer resize must re-plan layers");
-    assert_eq!(renderer.layers.scoped_scans, scoped_1 + 1, "RectLarge rebatch must preserve scoped layer scan");
-    assert!(renderer.layers.plan_edges(0)[2] > edges_1[2], "layer bounds must expand with resized child");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1 + 1, "in-layer resize must re-plan layers");
+    assert_eq!(renderer.layers_fx().scoped_scans, scoped_1 + 1, "RectLarge rebatch must preserve scoped layer scan");
+    assert!(renderer.layers_fx().plan_edges(0)[2] > edges_1[2], "layer bounds must expand with resized child");
 
     // Frame 3 (shadow diff): crossing 4096 px^2 outside all layer scopes MUST rebatch draw spans
     // while still skipping prepare_layers altogether.
     let runs_2 = renderer.uploads.batch_runs;
-    let prepares_2 = renderer.layers.prepares;
+    let prepares_2 = renderer.layers_fx().prepares;
     scene[0].rect = [4.0, 4.0, 100.0, 60.0]; // 6000 px^2 >= 4096
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_2 + 1, "out-of-layer RectLarge transition must rebatch");
     assert_eq!(renderer.kinds[0], RunKind::RectOpaqueFlatLarge);
-    assert_eq!(renderer.layers.prepares, prepares_2, "out-of-layer RectLarge transition must skip prepare_layers");
+    assert_eq!(renderer.layers_fx().prepares, prepares_2, "out-of-layer RectLarge transition must skip prepare_layers");
 
     // Frame 4 (patched loop path): shrinking the in-layer rect back below 4096 px^2 MUST rebatch
     // to RunKind::Rect while still using the scoped layer scan.
     let runs_3 = renderer.uploads.batch_runs;
-    let prepares_3 = renderer.layers.prepares;
-    let scoped_3 = renderer.layers.scoped_scans;
+    let prepares_3 = renderer.layers_fx().prepares;
+    let scoped_3 = renderer.layers_fx().scoped_scans;
     scene[2].rect = [24.0, 24.0, 40.0, 30.0]; // 1200 px^2 < 4096
     renderer.next_instances(3, Some(vec![2]), &scene);
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_3 + 1, "patched RectLarge->Rect must rebatch");
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlat);
-    assert_eq!(renderer.layers.prepares, prepares_3 + 1, "patched in-layer edit must re-plan layers");
-    assert_eq!(renderer.layers.scoped_scans, scoped_3 + 1, "patched RunKind change must preserve scoped scan");
+    assert_eq!(renderer.layers_fx().prepares, prepares_3 + 1, "patched in-layer edit must re-plan layers");
+    assert_eq!(renderer.layers_fx().scoped_scans, scoped_3 + 1, "patched RunKind change must preserve scoped scan");
 
     // Frame 5 (same-length structural change alongside an in-layer RectLarge transition in the
     // same diff span): adding a new Layer/LayerEnd pair MUST force a full layer scan even though
     // slot 2 already set rebatch, invalidate_occlusion, and layers_touched.
     let runs_4 = renderer.uploads.batch_runs;
-    let prepares_4 = renderer.layers.prepares;
-    let scoped_4 = renderer.layers.scoped_scans;
+    let prepares_4 = renderer.layers_fx().prepares;
+    let scoped_4 = renderer.layers_fx().scoped_scans;
     scene[2].rect = [24.0, 24.0, 110.0, 50.0];
     scene[4] = Instance::begin_layer([180.0, 16.0, 40.0, 30.0], NO_CLIP, LayerSpec { opacity: 0.6, ..Default::default() });
     scene[6] = Instance::end_layer();
@@ -501,7 +501,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.uploads.batch_runs, runs_4 + 1, "structural layer change must rebatch");
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlatLarge);
-    assert_eq!(renderer.layers.prepares, prepares_4 + 1, "structural layer change must re-plan layers");
-    assert_eq!(renderer.layers.scoped_scans, scoped_4, "structural layer change must force full scan");
-    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));
+    assert_eq!(renderer.layers_fx().prepares, prepares_4 + 1, "structural layer change must re-plan layers");
+    assert_eq!(renderer.layers_fx().scoped_scans, scoped_4, "structural layer change must force full scan");
+    assert_eq!(renderer.layers_fx().top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));
 }

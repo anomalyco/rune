@@ -585,30 +585,30 @@ fn scroll_fade_blur_give_back_all_releases_strips_and_slabs() {
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
 
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets(), "scrolled blur edge allocates strip targets");
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // Visible idle rest (`all = false`) keeps active strip targets resident.
     renderer.give_back(false, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(renderer.layers.scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets(), "visible idle rest keeps active strips");
     assert!(renderer.residency().check_invariants());
 
     // Hidden/minimized rest (`all = true`) releases strip targets and unpins LayerSlabs.
     renderer.give_back(true, &mut core.text.atlas.resident_caches, &core.images);
-    assert!(!renderer.layers.scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets(), "give_back(true) must release strip targets");
     assert_eq!(renderer.layer_stats().targets, 0);
     assert_eq!(renderer.layer_stats().bytes, 0);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
-    assert_eq!(renderer.layers.slabs.capacity(), 0);
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.capacity(), 0);
     assert!(renderer.residency().check_invariants());
 
     // Resuming after give_back(true) recreates strip targets and slabs cleanly.
     renderer.set_layer_scroll_fade_blurs(core.layer_scroll_fade_blurs());
     renderer.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (W, H));
-    assert!(renderer.layers.scroll_fade_blur.has_targets());
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets());
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_ne!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_ne!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 }
 
 #[test]
@@ -727,7 +727,7 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
 
     let sfb_count = renderer
-        .layers
+        .layers_fx()
         .planner
         .dispositions
         .iter()
@@ -736,17 +736,17 @@ fn scroll_fade_blur_gpu_nested_scroll_fade_blur_stays_visible_with_inner_fade() 
     assert_eq!(
         sfb_count, 1,
         "only outer scroll viewport may take Disposition::ScrollFadeBlur: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
     assert!(
         renderer
-            .layers
+            .layers_fx()
             .planner
             .dispositions
             .iter()
             .any(|d| matches!(d, super::plan::Disposition::Render { .. })),
         "downgraded inner scroll_fade_blur must render offscreen to preserve its fade: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
 
     let img = target.read(&gpu.device);

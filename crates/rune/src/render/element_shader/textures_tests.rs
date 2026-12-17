@@ -582,7 +582,7 @@ fn gpu_four_slots_empty_fallback_prepare_before_upload_and_single_tex_compat() {
     ren_single.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &tgt, &mut rt_single);
     assert_rgba_near(pixel_at(&tgt.read(&gpu.device), 32, 16, 16), [255, 255, 255, 255], 2, "single-tex white");
     let scratch = ren_single
-        .layers
+        .layers_fx()
         .targets
         .iter()
         .flatten()
@@ -756,7 +756,7 @@ fn gpu_reused_atlas_slot_is_transparent_until_uploaded() {
         ren.set_element_shaders(core.element_shaders());
         ren.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (32, 32));
     }
-    let scratch_before = ren.layers.targets.iter().flatten().find_map(|t| t.shader.as_ref()).expect("scratch before");
+    let scratch_before = ren.layers_fx().targets.iter().flatten().find_map(|t| t.shader.as_ref()).expect("scratch before");
     assert!(scratch_before.tex_bind_group.is_none(), "unuploaded reused slot must not bind page 0 yet");
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     ren.draw(&mut encoder, &tgt.view, rt.core().clear_color());
@@ -769,7 +769,7 @@ fn gpu_reused_atlas_slot_is_transparent_until_uploaded() {
         let core = rt.core_mut();
         ren.upload_images(&gpu.device, &gpu.queue, &mut core.images);
     }
-    let scratch_after = ren.layers.targets.iter().flatten().find_map(|t| t.shader.as_ref()).expect("scratch after");
+    let scratch_after = ren.layers_fx().targets.iter().flatten().find_map(|t| t.shader.as_ref()).expect("scratch after");
     assert!(scratch_after.tex_bind_group.is_some(), "uploaded reused slot must bind page 0");
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     ren.draw(&mut encoder, &tgt.view, rt.core().clear_color());

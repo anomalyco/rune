@@ -66,7 +66,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
     assert_eq!(renderer.layer_stats().targets, 1, "16 tiles pack into 1 blur atlas page");
     assert_eq!(renderer.blur_passes(), 4, "mixed Direct (1) + Reduced (3) = 4 blur passes");
     assert_eq!(
-        renderer.layers.blur_pool.allocations(),
+        renderer.layers_fx().blur_pool.allocations(),
         2,
         "16 mixed Direct+Reduced blurs share 1 primary + 1 reduced work scratch",
     );
@@ -79,7 +79,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
         let single_scene = blurred_tile(bounds, sigma, color);
         let mut solo = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
         solo.prepare(&gpu.device, &gpu.queue, &mut atlas, &single_scene, viewport);
-        assert!(solo.layers.blur_atlas.has_active(), "N=1 uses the same blur atlas path");
+        assert!(solo.layers_fx().blur_atlas.has_active(), "N=1 uses the same blur atlas path");
         let solo_px = pixels(&gpu, &solo, &target);
         let x0 = (check_idx % 4) * 64;
         let y0 = (check_idx / 4) * 64;
@@ -105,7 +105,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
         .collect();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &direct_scene, viewport);
     assert_eq!(renderer.blur_passes(), 1);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
 
     // Switching all 16 tiles to Small-sigma (sigma = 1.0 <= 1.33) drops ALL scratch and runs 0 blur passes.
@@ -115,13 +115,13 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
         .collect();
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &small_scene, viewport);
     assert_eq!(renderer.blur_passes(), 0, "sigma <= 1.33 px encodes 0 blur passes");
-    assert!(renderer.layers.blur_pool.is_empty(), "small-sigma batch allocates zero blur scratch");
+    assert!(renderer.layers_fx().blur_pool.is_empty(), "small-sigma batch allocates zero blur scratch");
 
     // Clearing the scene drops atlas and pool bindings completely.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
-    assert!(renderer.layers.blur_pool.is_empty());
-    assert!(!renderer.layers.blur_atlas.has_targets());
-    assert!(!renderer.layers.has_blur_pool_bindings());
+    assert!(renderer.layers_fx().blur_pool.is_empty());
+    assert!(!renderer.layers_fx().blur_atlas.has_targets());
+    assert!(!renderer.layers_fx().has_blur_pool_bindings());
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 0);
 }
 
@@ -154,15 +154,15 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
         let scene = blurred_tile_opacity(bounds, sigma, opacity, color);
         let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
-        assert!(batched.layers.blur_atlas.has_active());
+        assert!(batched.layers_fx().blur_atlas.has_active());
         assert_eq!(batched.blur_passes(), 0, "sigma={sigma} must run 0 blur passes");
-        assert!(batched.layers.blur_pool.is_empty(), "sigma={sigma} needs 0 scratch textures");
+        assert!(batched.layers_fx().blur_pool.is_empty(), "sigma={sigma} needs 0 scratch textures");
         let batched_px = pixels(&gpu, &batched, &sdr_target);
 
         let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+        reference.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
         reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
-        assert!(!reference.layers.blur_atlas.has_active());
+        assert!(!reference.layers_fx().blur_atlas.has_active());
         assert_eq!(reference.blur_passes(), 2, "reference runs two-pass separable blur");
         let ref_px = pixels(&gpu, &reference, &sdr_target);
 
@@ -193,7 +193,7 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
         let batched_px = pixels(&gpu, &batched, &lin_target);
 
         let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-        reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+        reference.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
         reference.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
         let ref_px = pixels(&gpu, &reference, &lin_target);
 
@@ -261,7 +261,7 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1600, 1600));
         let stats = renderer.layer_stats();
         let bp = renderer.blur_passes();
-        let atlas_bytes = renderer.layers.blur_atlas.bytes();
+        let atlas_bytes = renderer.layers_fx().blur_atlas.bytes();
 
         // Encode an actual GPU frame to verify encoded pass/draw counts & O(pages) state switches.
         renderer.reset_frame_draw_stats();
@@ -269,7 +269,7 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
         renderer.draw(&mut encoder, &out.view, [0.0; 4]);
         let draw_stats = renderer.take_frame_draw_stats();
         let encoded_stats = (draw_stats.render_passes, draw_stats.draw_calls);
-        let switches = renderer.layers.blur_atlas.encode_switch_counts();
+        let switches = renderer.layers_fx().blur_atlas.encode_switch_counts();
         renderer.submit(&gpu.queue, encoder);
 
         // Settle cleanly and confirm zero retained atlas / scratch bytes at rest.
@@ -279,8 +279,8 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (1600, 1600));
         assert_eq!(renderer.layer_stats().targets, 0);
         assert_eq!(renderer.blur_passes(), 0);
-        assert!(renderer.layers.blur_pool.is_empty());
-        assert!(!renderer.layers.blur_atlas.has_targets());
+        assert!(renderer.layers_fx().blur_pool.is_empty());
+        assert!(!renderer.layers_fx().blur_atlas.has_targets());
         (stats.targets, stats.extra_passes, bp, atlas_bytes, encoded_stats, switches)
     }
 
@@ -378,12 +378,12 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
         .collect();
     let mut b_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     b_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
-    assert!(b_ren.layers.blur_atlas.has_active());
+    assert!(b_ren.layers_fx().blur_atlas.has_active());
     let b_px = pixels(&gpu, &b_ren, &ov_target);
     let mut r_ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-    r_ren.layers.blur_atlas.max_atlas_dim_override = Some(0);
+    r_ren.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
     r_ren.prepare(&gpu.device, &gpu.queue, &mut atlas, &ov_scene, ov_vp);
-    assert!(!r_ren.layers.blur_atlas.has_active());
+    assert!(!r_ren.layers_fx().blur_atlas.has_active());
     assert_eq!(r_ren.layer_stats().targets, 3);
     let r_px = pixels(&gpu, &r_ren, &ov_target);
     for y in 0..ov_vp.1 as usize {
@@ -414,16 +414,16 @@ fn oversized_blur_layer_past_atlas_side_falls_back_to_own_target_and_still_blurs
 
     // Force atlas side ceiling below the tile's padded width so it falls back to own-target Render.
     let mut fallback = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-    fallback.layers.blur_atlas.max_atlas_dim_override = Some(64);
+    fallback.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(64);
     fallback.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
-    assert!(!fallback.layers.blur_atlas.has_active(), "tile exceeding atlas side falls back to own target");
+    assert!(!fallback.layers_fx().blur_atlas.has_active(), "tile exceeding atlas side falls back to own target");
     assert_eq!(fallback.layer_stats().targets, 1);
     assert_eq!(fallback.blur_passes(), 2, "oversized layer must still blur");
     let fb_px = pixels(&gpu, &fallback, &target);
 
     let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     batched.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene, viewport);
-    assert!(batched.layers.blur_atlas.has_active());
+    assert!(batched.layers_fx().blur_atlas.has_active());
     let ba_px = pixels(&gpu, &batched, &target);
 
     for i in 0..fb_px.len() {
@@ -445,28 +445,28 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
     // 1. Clearing an uncached Reduced-blur atlas layer drops atlas + pool bind groups.
     let uncached = blurred_tile(bounds, 6.0, color);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached, viewport);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
-    assert!(renderer.layers.has_blur_pool_bindings());
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 2);
+    assert!(renderer.layers_fx().has_blur_pool_bindings());
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
-    assert!(renderer.layers.blur_pool.is_empty());
-    assert!(!renderer.layers.blur_atlas.has_targets());
+    assert!(renderer.layers_fx().blur_pool.is_empty());
+    assert!(!renderer.layers_fx().blur_atlas.has_targets());
     assert!(
-        !renderer.layers.has_blur_pool_bindings(),
+        !renderer.layers_fx().has_blur_pool_bindings(),
         "cleared blur atlas must hold zero stale blur pool bind groups",
     );
 
     // 2. Hiding a cached Reduced-blur target moves it to `retained` and clears its pool bind groups.
     let cached_v1 = cached_blurred_tile(bounds, 6.0, color, 42, 1);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v1, viewport);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
-    assert!(renderer.layers.has_blur_pool_bindings());
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 2);
+    assert!(renderer.layers_fx().has_blur_pool_bindings());
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
-    assert_eq!(renderer.layers.retained.len(), 1);
-    assert!(renderer.layers.blur_pool.is_empty());
+    assert_eq!(renderer.layers_fx().retained.len(), 1);
+    assert!(renderer.layers_fx().blur_pool.is_empty());
     assert!(
-        !renderer.layers.has_blur_pool_bindings(),
+        !renderer.layers_fx().has_blur_pool_bindings(),
         "retained targets must hold zero stale blur pool bind groups after pool release",
     );
 
@@ -474,35 +474,35 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
     //    scratch and pool bind groups so released scratch textures are never pinned in VRAM.
     let cached_v2 = cached_blurred_tile(bounds, 6.0, color, 42, 2);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v2, viewport);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
-    assert!(renderer.layers.has_blur_pool_bindings());
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 2);
+    assert!(renderer.layers_fx().has_blur_pool_bindings());
 
     renderer.give_back(true, &mut atlas.resident_caches, &images);
     assert_eq!(
-        renderer.layers.targets[0].as_ref().and_then(|t| t.cache),
+        renderer.layers_fx().targets[0].as_ref().and_then(|t| t.cache),
         Some((42, 2)),
         "active non-image cache target survives give_back(true)",
     );
     assert!(
-        renderer.layers.targets[0].as_ref().unwrap().blur.is_none(),
+        renderer.layers_fx().targets[0].as_ref().unwrap().blur.is_none(),
         "give_back(true) must clear blur scratch on surviving newly rendered cache targets",
     );
-    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(renderer.layers_fx().blur_pool.is_empty());
     assert!(
-        !renderer.layers.has_blur_pool_bindings(),
+        !renderer.layers_fx().has_blur_pool_bindings(),
         "give_back(true) must leave zero blur pool bind groups",
     );
 
     // 4. Waking and calling `drop_layer_blur()` also releases pool textures and all bind groups.
     let cached_v3 = cached_blurred_tile(bounds, 6.0, color, 42, 3);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v3, viewport);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
-    assert!(renderer.layers.has_blur_pool_bindings());
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 2);
+    assert!(renderer.layers_fx().has_blur_pool_bindings());
 
     renderer.drop_layer_blur();
-    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(renderer.layers_fx().blur_pool.is_empty());
     assert!(
-        !renderer.layers.has_blur_pool_bindings(),
+        !renderer.layers_fx().has_blur_pool_bindings(),
         "drop_layer_blur must leave zero blur pool bind groups",
     );
 }
@@ -548,7 +548,7 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
     assert_eq!(renderer.layer_stats().targets, 1);
-    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 1);
 
     rt.state = true;
     rt.invalidate();
@@ -559,7 +559,7 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (400, 320));
     assert_eq!(renderer.layer_stats().targets, 1, "all 48 tiles pack into 1 blur atlas page");
-    assert_eq!(renderer.layers.blur_pool.allocations(), 1);
+    assert_eq!(renderer.layers_fx().blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
 }
 
@@ -601,16 +601,16 @@ fn real_non_plain_tiles_batch_on_blur_atlas_with_pixel_parity() {
     let mut batched = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
     batched.set_layer_drop_shadows(rt.layer_drop_shadows());
     batched.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
-    assert!(batched.layers.blur_atlas.has_active(), "real non-plain tiles must batch on BlurAtlas");
-    assert_eq!(batched.layers.blur_atlas.active_pages().len(), 1);
-    assert_eq!(batched.layers.blur_atlas.active_pages()[0].tiles.len(), 4);
+    assert!(batched.layers_fx().blur_atlas.has_active(), "real non-plain tiles must batch on BlurAtlas");
+    assert_eq!(batched.layers_fx().blur_atlas.active_pages().len(), 1);
+    assert_eq!(batched.layers_fx().blur_atlas.active_pages()[0].tiles.len(), 4);
     let batched_px = pixels(&gpu, &batched, &target);
 
     let mut reference = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
-    reference.layers.blur_atlas.max_atlas_dim_override = Some(0);
+    reference.layers_fx_mut().blur_atlas.max_atlas_dim_override = Some(0);
     reference.set_layer_drop_shadows(rt.layer_drop_shadows());
     reference.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
-    assert!(!reference.layers.blur_atlas.has_active());
+    assert!(!reference.layers_fx().blur_atlas.has_active());
     let ref_px = pixels(&gpu, &reference, &target);
 
     for i in 0..batched_px.len() {
@@ -678,10 +678,10 @@ fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animati
         renderer.set_layer_drop_shadows(rt.layer_drop_shadows());
         renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
-        assert!(renderer.layers.blur_atlas.has_active(), "step {step}: presence scale+blur stays on BlurAtlas");
+        assert!(renderer.layers_fx().blur_atlas.has_active(), "step {step}: presence scale+blur stays on BlurAtlas");
         let _ = pixels(&gpu, &renderer, &target);
-        let caps = renderer.layers.blur_atlas.capture_passes_encoded.load(Ordering::Relaxed);
-        let ds_blurs = renderer.layers.drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
+        let caps = renderer.layers_fx().blur_atlas.capture_passes_encoded.load(Ordering::Relaxed);
+        let ds_blurs = renderer.layers_fx().drop_shadow.blur_passes_encoded.load(Ordering::Relaxed);
         if first_captures == 0 {
             first_captures = caps;
             ds_blurs_after_first = ds_blurs;
@@ -747,9 +747,9 @@ fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_a
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
     let _ = pixels(&gpu, &renderer, &target);
-    assert_eq!(renderer.layers.blur_atlas.active_pages().len(), 1);
+    assert_eq!(renderer.layers_fx().blur_atlas.active_pages().len(), 1);
     let allocs_after_f1 = renderer.layer_stats().allocations;
-    let f1_bytes = renderer.layers.blur_atlas.bytes();
+    let f1_bytes = renderer.layers_fx().blur_atlas.bytes();
     let f1_padded = reserved_padded_area(rt.presence_blur_cohort());
     assert!(
         f1_bytes <= (f1_padded * 4) * 5 / 4,
@@ -764,14 +764,14 @@ fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_a
         renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
         renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
         let _ = pixels(&gpu, &renderer, &target);
-        if renderer.layers.blur_atlas.has_active() {
+        if renderer.layers_fx().blur_atlas.has_active() {
             assert_eq!(
                 renderer.layer_stats().allocations,
                 allocs_after_f1,
                 "step {step}: staggered cohort wake must allocate 0 new atlas textures after Frame 1",
             );
             let padded = reserved_padded_area(rt.presence_blur_cohort());
-            let atlas_bytes = renderer.layers.blur_atlas.bytes();
+            let atlas_bytes = renderer.layers_fx().blur_atlas.bytes();
             assert!(atlas_bytes <= f1_bytes);
             assert!(
                 atlas_bytes <= (padded * 4) * 5 / 4,
@@ -787,7 +787,7 @@ fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_a
     }
     renderer.set_presence_blur_cohort(rt.presence_blur_cohort());
     renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, viewport);
-    assert!(!renderer.layers.blur_atlas.has_targets());
-    assert!(renderer.layers.blur_pool.is_empty());
-    assert_eq!(renderer.layers.blur_atlas.bytes(), 0);
+    assert!(!renderer.layers_fx().blur_atlas.has_targets());
+    assert!(renderer.layers_fx().blur_pool.is_empty());
+    assert_eq!(renderer.layers_fx().blur_atlas.bytes(), 0);
 }

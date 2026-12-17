@@ -177,7 +177,7 @@ fn capture(renderer: &Renderer, what: &str) -> LayerSurfacePools {
         "{what}: class sums must equal owners.layer_surfaces: {pools:?}",
     );
 
-    let layers = &renderer.layers;
+    let layers = renderer.layers_fx();
     let count = |c: C| pools.class(c).allocations as usize;
     let active_tiles: usize = layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
     assert_eq!(

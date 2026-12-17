@@ -124,7 +124,7 @@ fn gpu_tiled_el_cache_culls_disjoint_instances_with_bit_exact_seam_parity() {
     let out_c = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_u = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let (mut culled, mut unculled) = (Renderer::new(&gpu.device, fmt), Renderer::new(&gpu.device, fmt));
-    unculled.layers.tiled.disable_spatial_cull = true;
+    unculled.layers_fx_mut().tiled.disable_spatial_cull = true;
     let mut rt_c = crate::Runtime::new((), view, (W as f32, H as f32), crate::Env::new(true, 1.0));
     let mut rt_u = crate::Runtime::new((), view, (W as f32, H as f32), crate::Env::new(true, 1.0));
     rt_c.set_srgb_blend(true);
@@ -136,8 +136,8 @@ fn gpu_tiled_el_cache_culls_disjoint_instances_with_bit_exact_seam_parity() {
     unculled.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_u, &mut rt_u);
     assert_eq!((culled.layer_stats().extra_passes, unculled.layer_stats().extra_passes), (4, 4));
     let (dc, du) = (
-        culled.layers.tiled.drawn_instances.load(Ordering::Relaxed),
-        unculled.layers.tiled.drawn_instances.load(Ordering::Relaxed),
+        culled.layers_fx().tiled.drawn_instances.load(Ordering::Relaxed),
+        unculled.layers_fx().tiled.drawn_instances.load(Ordering::Relaxed),
     );
     assert!(dc * 4 < du, "spatial tile culling must slash submitted instances: culled={dc} unculled={du}");
     assert_eq!(out_c.read(&gpu.device), out_u.read(&gpu.device), "culled tiled render must be bit-identical");
@@ -152,7 +152,7 @@ fn gpu_tiled_cull_matches_unculled_for_rotated_glyphs_shadows_and_inline_scissor
     let out_c = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let out_u = crate::render::Offscreen::with_format(&gpu.device, W, H, fmt);
     let (mut culled, mut unculled) = (Renderer::new(&gpu.device, fmt), Renderer::new(&gpu.device, fmt));
-    unculled.layers.tiled.disable_spatial_cull = true;
+    unculled.layers_fx_mut().tiled.disable_spatial_cull = true;
 
     let mut atlas_c = crate::text::Atlas::new();
     atlas_c.data.resize((crate::text::ATLAS_SIZE * crate::text::ATLAS_SIZE) as usize, 0);
@@ -203,8 +203,8 @@ fn gpu_tiled_cull_matches_unculled_for_rotated_glyphs_shadows_and_inline_scissor
 
     assert_eq!(culled.layer_stats().extra_passes, 2);
     let (dc, du) = (
-        culled.layers.tiled.drawn_instances.load(Ordering::Relaxed),
-        unculled.layers.tiled.drawn_instances.load(Ordering::Relaxed),
+        culled.layers_fx().tiled.drawn_instances.load(Ordering::Relaxed),
+        unculled.layers_fx().tiled.drawn_instances.load(Ordering::Relaxed),
     );
     assert!(dc < 20 && du > 150, "offscreen instances must be culled: culled={dc} unculled={du}");
     assert_eq!(out_c.read(&gpu.device), out_u.read(&gpu.device), "seam render must be bit-identical");
