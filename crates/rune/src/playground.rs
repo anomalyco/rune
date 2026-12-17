@@ -12,6 +12,7 @@ use std::any::Any;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::app::tooling_hooks::ErasedPlayground;
 use crate::states::{States, StatesRef};
 use crate::tok::{self, Theme, radius, type_};
 use crate::{Color, Cx, El, Icon, Key, KeyEvent, OverlaySpec, ScrollSpec, Shortcut, Tx, col, el, icon, row, spacer, text, text_input};
@@ -119,7 +120,14 @@ use tree::Row;
 /// `on_key` too, so a story's shortcuts work wherever the keyboard is. From the list, Esc goes
 /// to it first, and [`Playground::typing`] gives it every key first. A focused text field
 /// keeps all its keys.
-pub use crate::app::tooling_hooks::Playground;
+pub struct Playground<S: 'static>(ErasedPlayground<S>);
+
+impl<S: 'static> From<Playground<S>> for ErasedPlayground<S> {
+    #[inline]
+    fn from(playground: Playground<S>) -> Self {
+        playground.0
+    }
+}
 
 /// Concrete configuration fields stored inside [`Playground`]'s type-erased carrier.
 struct PlaygroundSpec<S: 'static> {
@@ -150,7 +158,7 @@ impl<S: 'static> Playground<S> {
     /// No pages, a bar, ⌘⇧D (Ctrl+Shift+D off macOS), and enabled in debug builds only.
     pub fn new() -> Self {
         let shortcut = if cfg!(target_os = "macos") { "Shift+Cmd+D" } else { "Ctrl+Shift+D" };
-        Playground::from_spec(
+        Self(ErasedPlayground::from_spec(
             PlaygroundSpec::<S> {
                 pages: Vec::new(),
                 triggers: Vec::new(),
@@ -170,14 +178,14 @@ impl<S: 'static> Playground<S> {
             },
             cfg!(debug_assertions),
             shortcut.parse().ok(),
-            attach::<S>,
+            attach_erased::<S>,
             attach_headless::<S>,
-            manifest::<S>,
-        )
+            manifest_erased::<S>,
+        ))
     }
 
     fn inner_mut(&mut self) -> &mut PlaygroundSpec<S> {
-        self.raw_spec_mut()
+        self.0.raw_spec_mut()
     }
 
     /// A page drawn by `view` from the app's live state. Its handlers change the real state,
@@ -295,7 +303,7 @@ impl<S: 'static> Playground<S> {
     /// The shortcut that opens and closes the playground, or `None` for none: by default ⌘⇧D,
     /// Ctrl+Shift+D off macOS. On macOS it's the View menu's Playground item's.
     pub fn shortcut(mut self, shortcut: Option<Shortcut>) -> Self {
-        self.set_shortcut(shortcut);
+        self.0.set_shortcut(shortcut);
         self
     }
 
@@ -310,7 +318,7 @@ impl<S: 'static> Playground<S> {
 
     /// Whether the window offers the playground at all; by default only in debug builds.
     pub fn enabled(mut self, on: bool) -> Self {
-        self.set_enabled(on);
+        self.0.set_enabled(on);
         self
     }
 }
@@ -373,15 +381,26 @@ impl Default for Controls {
 pub(crate) use crate::app::tooling_hooks::AttachPlayground as Attach;
 
 /// Attaches an enabled `playground` to a headless `Runtime` (closed, without macOS menu wiring).
-fn attach_headless<S: 'static>(rt: &mut crate::Runtime<S>, playground: Playground<S>, spec: &crate::AppSpec<S>) {
-    rt.attach_playground(Live::new(playground, spec, false));
+fn attach_headless<S: 'static>(rt: &mut crate::Runtime<S>, playground: ErasedPlayground<S>, spec: &crate::AppSpec<S>) {
+    rt.attach_playground(Live::new(Playground(playground), spec, false));
+}
+
+fn attach_erased<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    playground: Option<ErasedPlayground<S>>,
+    spec: &crate::AppSpec<S>,
+    open: Option<Option<String>>,
+    variant: Option<String>,
+    windowed: bool,
+) -> Result<(), String> {
+    attach(rt, playground.map(Playground), spec, open, variant, windowed)
 }
 
 /// Shows `playground` in `rt`'s window when this run offers it: an enabled playground, in a
 /// window unless `RUNE_PLAYGROUND=0`, or wherever `--playground` asks for it, headless included,
 /// opened at the story it names, on the variant `--variant` names.
 pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<Playground<S>>, spec: &crate::AppSpec<S>, open: Option<Option<String>>, variant: Option<String>, windowed: bool) -> Result<(), String> {
-    let Some(mut playground) = playground.filter(Playground::is_enabled) else { return Ok(()) };
+    let Some(mut playground) = playground.filter(|p| p.0.is_enabled()) else { return Ok(()) };
     if open.is_none() && (!windowed || hidden_by_env()) { return Ok(()); }
     playground.inner_mut().widths.attach_prefs(windowed, spec.title);
     let mut live = Live::new(playground, spec, windowed && cfg!(target_os = "macos"));
@@ -417,6 +436,10 @@ pub(crate) fn offered_by_env() -> bool {
 /// Whether `key` is the stage's, around the story's root.
 pub(crate) fn is_stage(key: &str) -> bool {
     key.strip_prefix("playground-stage-").is_some_and(|g| g.parse::<u32>().is_ok())
+}
+
+fn manifest_erased<S: 'static>(playground: ErasedPlayground<S>, spec: &crate::AppSpec<S>) -> rune_json::Value {
+    manifest(Playground(playground), spec)
 }
 
 /// Enumerates registered stories without initializing app state, fonts, a GPU or a window.

@@ -8,8 +8,8 @@ pub(crate) fn scenes<S>(spec: &AppSpec<S>) -> rune_json::Value {
 pub(crate) fn list<S: 'static>(app: &mut crate::App<S>, args: &Args) -> Result<bool, String> {
     if let Some(path) = &args.list_stories {
         use std::io::Write as _;
-        let stories = app.playground.take().filter(crate::Playground::is_enabled)
-            .map_or_else(|| rune_json::json!([]), |playground| crate::playground::manifest(playground, &app.spec));
+        let stories = app.playground.take().filter(crate::app::tooling_hooks::ErasedPlayground::is_enabled)
+            .map_or_else(|| rune_json::json!([]), |playground| playground.into_manifest(&app.spec));
         if let Some(path) = path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|e| path_err(parent, &e))?;

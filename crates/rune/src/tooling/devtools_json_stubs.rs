@@ -27,7 +27,14 @@ pub(crate) mod playground {
     pub(crate) const FILTER: &str = "playground-filter";
 
     #[doc(hidden)]
-    pub use crate::app::tooling_hooks::Playground;
+    pub struct Playground<S: 'static>(crate::app::tooling_hooks::ErasedPlayground<S>);
+
+    impl<S: 'static> From<Playground<S>> for crate::app::tooling_hooks::ErasedPlayground<S> {
+        #[inline(always)]
+        fn from(playground: Playground<S>) -> Self {
+            playground.0
+        }
+    }
 
     pub(crate) struct Live<S> {
         never: Infallible,

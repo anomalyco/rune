@@ -520,7 +520,8 @@ impl<S: 'static> App<S> {
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
     #[cfg(any(feature = "devtools", test))]
-    pub fn playground(mut self, playground: Playground<S>) -> Self {
+    pub fn playground(mut self, playground: impl Into<super::tooling_hooks::ErasedPlayground<S>>) -> Self {
+        let playground: super::tooling_hooks::ErasedPlayground<S> = playground.into();
         if playground.is_enabled() && super::tooling_hooks::playground_offered_by_env() {
             let weak = Arc::downgrade(&self.shared);
             let fire = Arc::new(move |check: Box<dyn FnOnce() -> bool + Send>| {
@@ -537,13 +538,11 @@ impl<S: 'static> App<S> {
 
     #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
     #[doc(hidden)]
-    pub fn playground(self, playground: Playground<S>) -> Self {
+    pub fn playground(self, playground: impl Into<super::tooling_hooks::ErasedPlayground<S>>) -> Self {
+        let playground: super::tooling_hooks::ErasedPlayground<S> = playground.into();
         playground.into_never()
     }
 }
-
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-use super::tooling_hooks::Playground;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]

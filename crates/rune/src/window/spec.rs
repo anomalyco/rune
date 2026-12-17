@@ -644,7 +644,7 @@ impl<S: 'static> WindowSpec<S> {
         dev_stats(stats: fn() -> String);
         /// This window's playground, like `App::playground`.
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
-        playground(playground: crate::app::tooling_hooks::Playground<S>);
+        playground(playground: impl Into<crate::app::tooling_hooks::ErasedPlayground<S>>);
     }
     #[inline]
     fn flush_pending_options(&mut self) {
