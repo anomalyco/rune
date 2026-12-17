@@ -27,7 +27,7 @@ struct X11GrabOps<'a> {
     window: &'a winit::window::Window,
     root: u32,
     atoms: &'a XdndAtoms,
-    offered_ops: crate::drag_out::DragOperations,
+    offered_ops: rune_transfer::drag_out::DragOperations,
     offers: &'a [(u32, Arc<[u8]>)],
 }
 
@@ -187,9 +187,9 @@ pub(in super::super) fn setup_session(
     window: &winit::window::Window,
     _origin_window: u32,
     screen_hint: Option<usize>,
-    offered_ops: crate::drag_out::DragOperations,
+    offered_ops: rune_transfer::drag_out::DragOperations,
     offers_raw: &[crate::platform::wayland::drag_source::mime::OfferedMime],
-    single_promise: Option<crate::drag_out::PromisedFile>,
+    single_promise: Option<rune_transfer::drag_out::PromisedFile>,
     icon: Option<&PreparedX11Icon>,
 ) -> Option<SessionSetup> {
     let (conn, default_screen) = x11::connect(None).ok()?;

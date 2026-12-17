@@ -10,7 +10,7 @@
 
 use rune_core::machine::{Attempt, Seq};
 
-use crate::drag_out::{DragOperation, DragOperations};
+use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::el::{DropDescription, DropFeedback};
 
 /// Win32 OLE `DROPEFFECT_*` bit values (`oleidl.h`). Checked against the `windows` crate's

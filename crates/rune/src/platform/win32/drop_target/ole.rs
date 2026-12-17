@@ -44,7 +44,7 @@ mod win {
         DragQueryFileW, HDROP,
     };
 
-    use crate::drag_out::{DragOperation, DragOperations};
+    use rune_transfer::drag_out::{DragOperation, DragOperations};
     use crate::el::{DropDescription, DropDescriptionKind, DropFeedback};
     use crate::platform::win32::win_com::OleMediumGuard;
     use crate::platform::win32::win_com::shell::{data_get_data, data_set_data};

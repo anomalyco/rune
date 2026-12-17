@@ -23,7 +23,7 @@ use super::machine::{
     DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, OfferId, SelectedAction, SurfaceId,
     WindowToken,
 };
-use crate::app_drag::AppDragId;
+use rune_el::app_drag::AppDragId;
 use crate::machine::Effects;
 
 /// Prefix for Rune's private in-process Wayland `app_drag` MIME types (RFC 2045 token chars only).

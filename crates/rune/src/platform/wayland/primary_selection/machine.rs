@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
 
-use crate::clipboard::mime;
+use rune_transfer::clipboard::mime;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::pipe::ReadOutcome;
 

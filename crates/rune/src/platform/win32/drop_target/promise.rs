@@ -28,10 +28,10 @@ use crate::platform::win32::win_com::shell::{data_get_data, data_query_get_data,
 use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use rune_win32::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-use crate::drag_out::promise::{
+use rune_transfer::drag_out::promise::{
     sanitize_promise_name, sweep_stale_staging_dirs_in, unique_sanitized_names,
 };
-use crate::drag_out::windows_promise::{
+use rune_transfer::drag_out::windows_promise::{
     file_contents_format, file_descriptor_format, rune_promise_marker_format,
 };
 

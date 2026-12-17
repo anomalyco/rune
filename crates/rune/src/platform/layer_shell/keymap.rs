@@ -169,7 +169,7 @@ pub(super) fn key_event(
     compose: Option<&mut xkb::compose::State>,
     escape_cancel: &mut crate::input::dead_key::State,
     code: u32,
-    physical: Option<crate::PhysicalKeyCode>,
+    physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
     pressed: bool,
     repeat: bool,
 ) -> (Option<String>, Option<crate::KeyEvent>, Option<crate::Modifier>) {

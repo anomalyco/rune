@@ -54,7 +54,7 @@ use rune_win32::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use winit::platform::windows::WindowExtWindows;
 
 #[cfg(test)]
-use crate::drag_out::{DragOperation, DragOperations};
+use rune_transfer::drag_out::{DragOperation, DragOperations};
 use crate::el::{DropDescription, DropFeedback};
 use crate::platform::win32::win_com::shell::{
     CLSID_DRAG_DROP_HELPER, IDropTarget, IDropTargetHelper, IDropTargetVtbl,

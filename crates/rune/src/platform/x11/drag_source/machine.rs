@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use super::protocol::{XdndAction, XdndAtoms, point_in_rect};
-use crate::drag_out::{DragOperation, DragOperations, DragOutcome};
+use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutcome};
 
 mod transfer;
 mod types;

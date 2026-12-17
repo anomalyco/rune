@@ -49,7 +49,7 @@ pub(super) const MAX_SERVICE_URL_BYTES: usize = 16_384;
 const MAX_SERVICE_ITEMS: usize = 1024;
 
 /// Upper bound on raw PNG or TIFF image bytes copied from a service pasteboard (32 MiB).
-pub(super) const MAX_SERVICE_IMAGE_BYTES: usize = crate::clipboard::MAX_IMAGE_BYTES;
+pub(super) const MAX_SERVICE_IMAGE_BYTES: usize = rune_transfer::clipboard::MAX_IMAGE_BYTES;
 
 pub(super) type ServiceSink = Arc<dyn Fn(ServiceRequest) + Send + Sync>;
 

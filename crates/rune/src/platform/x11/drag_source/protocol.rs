@@ -1,6 +1,6 @@
 //! Cross-platform XDND v5 wire encoding, action atom mapping, and X11 MIME offer assembly.
 
-use crate::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
+use rune_transfer::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
 use crate::platform::wayland::drag_source::mime::{
     MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item_without_portal,
 };
@@ -339,7 +339,7 @@ pub(crate) fn parse_xds_destination(raw: &[u8]) -> Option<std::path::PathBuf> {
     {
         return None;
     }
-    let path = crate::clipboard::uri_list::file_path(text.as_bytes())?;
+    let path = rune_transfer::clipboard::uri_list::file_path(text.as_bytes())?;
     let has_parent_dir = path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir));

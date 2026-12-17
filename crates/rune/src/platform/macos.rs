@@ -33,7 +33,7 @@ pub(crate) mod document;
 pub(crate) mod dot_cycle;
 pub(crate) mod drop;
 pub(crate) mod edr;
-mod geometry;
+pub(crate) mod geometry;
 pub(crate) mod haptics;
 mod hold;
 pub(crate) mod help;
@@ -42,12 +42,13 @@ pub(crate) mod launch_policy;
 pub(crate) mod lookup;
 mod pointer;
 #[cfg(feature = "desktop-shell")]
-pub(crate) mod popup;
+#[allow(unused_imports)]
+pub(crate) use crate::popup::macos as popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;
 pub(crate) mod services;
-mod surface;
+pub(crate) mod surface;
 pub(crate) mod tabbing;
 pub(crate) mod text_scale;
 pub(crate) mod traffic_lights;

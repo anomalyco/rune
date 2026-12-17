@@ -1,4 +1,4 @@
-//! Wayland event-queue state and `Dispatch` implementations for `platform/wayland/popup/wire`.
+//! Wayland event-queue state and `Dispatch` implementations for `popup/wayland/wire`.
 
 use std::collections::VecDeque;
 use std::rc::Rc;

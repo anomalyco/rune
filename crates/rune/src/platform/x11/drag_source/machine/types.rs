@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::super::protocol::XdndAction;
 use super::session_data_mut;
 use crate::Mods;
-use crate::drag_out::{DragOperations, DragOutcome};
+use rune_transfer::drag_out::{DragOperations, DragOutcome};
 
 /// How long to wait for `XdndStatus` after sending `XdndPosition` while dragging before clearing
 /// `waiting_status` and flushing any queued move.

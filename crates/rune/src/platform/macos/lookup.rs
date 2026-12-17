@@ -153,7 +153,7 @@ pub(crate) fn show_definition_deferred(
     window: &winit::window::Window,
     request: crate::LookUpRequest,
 ) {
-    let Some(term) = crate::look_up::sanitize_term(request.term()) else {
+    let Some(term) = rune_el::look_up::sanitize_term(request.term()) else {
         return;
     };
     if !NSThread::is_main_thread() {
@@ -171,7 +171,7 @@ pub(crate) fn show_definition_deferred(
             return;
         }
         let (baseline, font_size) = match rect {
-            Some(r) => crate::look_up::macos_placement(r),
+            Some(r) => rune_el::look_up::macos_placement(r),
             None => {
                 let bounds = view.bounds();
                 ([bounds.size.width * 0.5, bounds.size.height * 0.5], 0.0)

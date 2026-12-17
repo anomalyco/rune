@@ -67,15 +67,7 @@ pub(crate) const fn web_touch_phase_code(phase: winit::event::TouchPhase) -> u8 
     }
 }
 
-/// Decoded Safari/WebKit trackpad `GestureEvent` sample ready for host dispatch.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct WebGestureEvent {
-    pub phase: crate::GesturePhase,
-    pub scale_delta: f32,
-    pub rotation_deg: f32,
-    pub point: Option<(f32, f32)>,
-    pub cancelled: bool,
-}
+pub(crate) use crate::platform::target_hooks::WebGestureEvent;
 
 /// Decodes a 6-lane Safari `GestureEvent` buffer captured in `web/bridge.js`.
 ///

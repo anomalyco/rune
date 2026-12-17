@@ -309,7 +309,7 @@ unsafe fn update(key: usize, view: &NSView, info: &AnyObject) -> usize {
             }
             if has_text_item(&pb) {
                 push(key, FileStep::EnterTextWith {
-                    at, mods: crate::Mods::default(), allowed: crate::DragOperations::COPY, operation: None,
+                    at, mods: crate::Mods::default(), allowed: rune_transfer::drag_out::DragOperations::COPY, operation: None,
                 });
                 return op;
             }
@@ -415,7 +415,7 @@ unsafe fn perform_drop(key: usize, view: &NSView, info: &AnyObject) -> bool {
                 if drag_state(key).2 != Some(false) && let Some(text) = text_from_pasteboard(&pb) {
                     push(key, FileStep::DropTextWith {
                         text, at, mods: crate::Mods::default(),
-                        allowed: crate::DragOperations::COPY, operation: Some(crate::DragOperation::Copy),
+                        allowed: rune_transfer::drag_out::DragOperations::COPY, operation: Some(rune_transfer::drag_out::DragOperation::Copy),
                     });
                     return true;
                 }

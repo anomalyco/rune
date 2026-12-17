@@ -23,7 +23,7 @@ pub(in crate::platform::wayland) fn wayland_surface_id(
 }
 
 /// Extracts `(wl_display_ptr, surface_protocol_id)` for a Wayland window.
-pub(in crate::platform::wayland) fn wayland_ids(
+pub(crate) fn wayland_ids(
     window: &winit::window::Window,
 ) -> Option<(usize, SurfaceId)> {
     let (display, surface, _) = wayland_surface_id(window)?;
@@ -38,7 +38,7 @@ pub(crate) fn destroy_globals(conn: &Connection, globals: GlobalList) {
 }
 
 /// Returns `(global_name, version)` for every `wl_seat` global currently advertised in `globals`.
-pub(in crate::platform::wayland) fn seat_globals(globals: &GlobalList) -> Vec<(u32, u32)> {
+pub(crate) fn seat_globals(globals: &GlobalList) -> Vec<(u32, u32)> {
     globals.contents().with_list(|list| {
         list.iter()
             .filter(|g| g.interface == WlSeat::interface().name)

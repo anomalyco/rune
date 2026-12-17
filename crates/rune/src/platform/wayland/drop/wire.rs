@@ -42,7 +42,7 @@ use super::watch::{
     WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
     wayland_surface_id,
 };
-use crate::drag_out::DragOutcome;
+use rune_transfer::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
 use crate::platform::wayland::drag_source::machine::DragId;
@@ -214,7 +214,7 @@ pub(crate) fn set_feedback(window: &winit::window::Window, feedback: Option<&cra
 }
 
 /// Resolves or cancels a pending Wayland v3 `Ask` drop on `window` (`Tx::finish_drop`).
-pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<crate::DragOperation>) {
+pub(crate) fn finish_drop(window: &winit::window::Window, action: Option<rune_transfer::drag_out::DragOperation>) {
     with_window_seats(window, |state, seat, surface, token| {
         state.step_seat(seat, Event::FinishAsk { surface, token, action });
     });

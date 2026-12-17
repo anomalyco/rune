@@ -4,7 +4,7 @@
 //! tests verify them on every host. The live override-redirect X11 window is gated behind
 //! `#[cfg(x11)]`.
 
-use crate::drag_out::DragImage;
+use rune_transfer::drag_out::DragImage;
 
 /// Hard pixel dimension cap for an X11 floating drag preview window.
 #[cfg(feature = "png")]

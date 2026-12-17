@@ -3,7 +3,7 @@
 //! Shares RFC 2045 charset parsing and plain-text alias rules with `clipboard::mime`:
 //! `text/plain;charset=utf-8` (0) > `UTF8_STRING` (1) > `text/plain` (2) > `TEXT` (3) > `STRING` (4).
 
-use crate::clipboard::mime;
+use rune_transfer::clipboard::mime;
 
 /// Hard upper bound on a single plain-text drop transfer (4 MiB, matching `MAX_PRIMARY_BYTES`).
 pub(crate) const MAX_TEXT_DROP_BYTES: usize = 4 * 1024 * 1024;

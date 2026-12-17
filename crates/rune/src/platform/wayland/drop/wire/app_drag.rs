@@ -19,7 +19,7 @@ use super::super::app_drag::{
 use super::super::machine::{Event, OfferId, OfferInfo, SelectedAction, SurfaceId, WindowToken};
 use super::super::watch::{wayland_ids, wayland_surface_id};
 use super::{CONTROLLERS, Controller, QueueState};
-use crate::app_drag::AppDragId;
+use rune_el::app_drag::AppDragId;
 use crate::platform::wayland::serial;
 
 /// User-data tag distinguishing a private `app_drag` `wl_data_source` from `drag_out` and

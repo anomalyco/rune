@@ -1,4 +1,4 @@
-//! Wayland wire backend facade for `platform/wayland/popup`: UI-thread ownership guard, per-display
+//! Wayland wire backend facade for `popup/wayland`: UI-thread ownership guard, per-display
 //! registry cache, waker registration, press-only serial lookup, and Rune-owned GPU surface calls
 //! on winit's shared `wl_display`.
 //!
@@ -73,6 +73,17 @@ fn register_controller_teardown() {
         mark_display_dead,
     );
     register_shutdown();
+}
+
+/// Publishes the two host-side Wayland popup event hooks (`register_display_thread` and
+/// `consumes_parent_window_event`) into `platform::wayland::popup`.
+pub(crate) fn ensure_event_hooks() {
+    crate::platform::wayland::popup::register_event_hooks(
+        crate::platform::wayland::popup::EventHooks {
+            register_display_thread,
+            consumes_parent_window_event,
+        },
+    );
 }
 
 /// Registers the current thread as the sole UI thread allowed to access `display_ptr`.

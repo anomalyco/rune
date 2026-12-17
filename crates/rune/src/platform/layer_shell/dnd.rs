@@ -23,7 +23,7 @@ use super::super::layer_shell_machine::dnd::{
     self as dnd_machine, DataDeviceSync, DragSerial, DragSerialEvent,
 };
 use super::{LayerSurface, destroy_proxy};
-use crate::drag_out::DragOutcome;
+use rune_transfer::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::shm::DragIconSurface;
 use crate::platform::wayland::drag_source::machine::{self as src_machine, DragId, Event as SrcEvent, FdId};

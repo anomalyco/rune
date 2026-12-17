@@ -5,7 +5,7 @@ use rune_objc::app_kit::{NSDisplayGamut, NSEvent, NSScreen, NSView, NSWindow};
 use rune_objc::foundation::NSThread;
 use rune_objc::{AnyObject, NSPoint, NSRect, NSSize, NSString, Retained, autoreleasepool, msg_send};
 
-pub(super) fn rune_ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
+pub(crate) fn rune_ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
     super::ns_window(window)
 }
 
@@ -15,7 +15,7 @@ pub(super) fn rune_content_view(window: &winit::window::Window) -> Option<Retain
 
 /// Returns all connected screens on the main thread, retaining each `NSScreen`.
 #[allow(unsafe_code)]
-pub(super) fn rune_screens() -> Vec<Retained<NSScreen>> {
+pub(crate) fn rune_screens() -> Vec<Retained<NSScreen>> {
     if !NSThread::is_main_thread() {
         return Vec::new();
     }

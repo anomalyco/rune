@@ -7,7 +7,7 @@
 //! window close, display loss, or shutdown.
 
 use super::mime::{DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, OfferedMime, OfferedPayload};
-use crate::drag_out::DragOutcome;
+use rune_transfer::drag_out::DragOutcome;
 use crate::platform::wayland::drop::machine::SurfaceId;
 
 /// Maximum concurrent background pipe-writer threads permitted for one active drag session.

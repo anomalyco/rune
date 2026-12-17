@@ -12,7 +12,7 @@
 //!   inside the quarter-circle arcs, intersects every span with the element's ancestor clip and
 //!   surface bounds, and bounds total emitted rectangles per surface to `MAX_BLUR_REGION_RECTS`.
 
-use crate::system_material::{WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur};
+use rune_el::runtime_pods::system_material::{WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur};
 
 /// Upper bound on rectangles emitted into a single `wl_region` per surface so per-frame wire
 /// traffic stays compact even with many large-radius cards animating at 120 Hz.

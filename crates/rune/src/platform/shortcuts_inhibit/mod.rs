@@ -36,7 +36,7 @@ pub use rune_core::system_prefs::ShortcutsInhibitStatus;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 pub(crate) struct InterceptedKey {
-    pub(crate) physical: crate::PhysicalKeyCode,
+    pub(crate) physical: rune_el::shortcuts::PhysicalKeyCode,
     pub(crate) mods: crate::Mods,
     pub(crate) pressed: bool,
     pub(crate) repeat: bool,

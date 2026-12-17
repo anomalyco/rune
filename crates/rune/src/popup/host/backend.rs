@@ -293,10 +293,10 @@ pub(crate) trait PopupBackend {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) type MacBackend = crate::platform::macos::popup::MacPopupBackend;
+pub(super) type MacBackend = crate::popup::macos::MacPopupBackend;
 
 #[cfg(target_os = "windows")]
-pub(super) type Win32Backend = crate::platform::win32::popup::Win32PopupBackend;
+pub(super) type Win32Backend = crate::popup::win32::Win32PopupBackend;
 
 #[cfg(not(any(
     target_os = "windows",

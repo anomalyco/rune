@@ -27,8 +27,8 @@ impl WaylandBackend {
         }
     }
 
-    fn key(&self, id: PopupId) -> crate::platform::wayland::popup::wire::WirePopupKey {
-        crate::platform::wayland::popup::wire::WirePopupKey {
+    fn key(&self, id: PopupId) -> crate::popup::wayland::wire::WirePopupKey {
+        crate::popup::wayland::wire::WirePopupKey {
             host_id: self.host_id,
             popup_id: id,
         }
@@ -44,7 +44,7 @@ impl WaylandBackend {
     }
 
     fn ensure_serial_guard(&mut self, window: &winit::window::Window) {
-        let Some(ids) = crate::platform::wayland::popup::wire::window_wayland_ids(window) else {
+        let Some(ids) = crate::popup::wayland::wire::window_wayland_ids(window) else {
             self.release_serial_guard();
             return;
         };
@@ -52,7 +52,7 @@ impl WaylandBackend {
             return;
         }
         self.release_serial_guard();
-        if let Some(guard) = crate::platform::wayland::popup::wire::attach_serial_guard(window) {
+        if let Some(guard) = crate::popup::wayland::wire::attach_serial_guard(window) {
             self.serial_guard = Some(guard);
             self.serial_surface = Some(ids);
         }
@@ -64,11 +64,11 @@ impl PopupBackend for WaylandBackend {
         let Some(window) = parent.and_then(WindowHandle::native_window) else {
             return false;
         };
-        let Ok(display_ptr) = crate::platform::wayland::popup::wire::check_wayland_window(&window)
+        let Ok(display_ptr) = crate::popup::wayland::wire::check_wayland_window(&window)
         else {
             return false;
         };
-        crate::platform::wayland::popup::wire::is_surface_renderer_ready(display_ptr, scale_factor)
+        crate::popup::wayland::wire::is_surface_renderer_ready(display_ptr, scale_factor)
     }
 
     fn needs_runtime(&self) -> bool {
@@ -81,18 +81,18 @@ impl PopupBackend for WaylandBackend {
         self.release_serial_guard();
         let next_display = parent
             .native_window()
-            .and_then(|w| crate::platform::wayland::popup::wire::window_wayland_ids(&w))
+            .and_then(|w| crate::popup::wayland::wire::window_wayland_ids(&w))
             .map(|(ptr, _)| ptr);
         if let Some(old_ptr) = self.display_ptr
             && Some(old_ptr) != next_display
         {
-            crate::platform::wayland::popup::wire::forget_host(old_ptr, self.host_id);
+            crate::popup::wayland::wire::forget_host(old_ptr, self.host_id);
             self.display_ptr = None;
         }
         if let Some(ptr) = next_display {
             self.display_ptr = Some(ptr);
             let waker = self.effective_waker(Some(parent));
-            crate::platform::wayland::popup::wire::set_host_waker(ptr, self.host_id, waker);
+            crate::popup::wayland::wire::set_host_waker(ptr, self.host_id, waker);
         }
     }
 
@@ -105,7 +105,7 @@ impl PopupBackend for WaylandBackend {
         self.custom_waker = waker;
         if let Some(ptr) = self.display_ptr {
             let effective = self.effective_waker(parent);
-            crate::platform::wayland::popup::wire::set_host_waker(ptr, self.host_id, effective);
+            crate::popup::wayland::wire::set_host_waker(ptr, self.host_id, effective);
         }
     }
 
@@ -113,11 +113,11 @@ impl PopupBackend for WaylandBackend {
         &self,
         parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
-        if !crate::platform::wayland::popup::wire::has_serial_listeners() {
+        if !crate::popup::wayland::wire::has_serial_listeners() {
             return None;
         }
         let window = parent?.native_window()?;
-        crate::platform::wayland::popup::wire::latest_window_press_serial(&window)
+        crate::popup::wayland::wire::latest_window_press_serial(&window)
     }
 
     fn latest_input_serial(
@@ -125,11 +125,11 @@ impl PopupBackend for WaylandBackend {
         parent: Option<&WindowHandle>,
     ) -> Option<(u32, u32, PopupInputKind)> {
         let window = parent?.native_window()?;
-        if crate::platform::wayland::popup::wire::check_wayland_window(&window).is_err() {
+        if crate::popup::wayland::wire::check_wayland_window(&window).is_err() {
             return None;
         }
         self.ensure_serial_guard(&window);
-        crate::platform::wayland::popup::wire::latest_window_press_serial(&window)
+        crate::popup::wayland::wire::latest_window_press_serial(&window)
     }
 
     fn open(
@@ -141,21 +141,21 @@ impl PopupBackend for WaylandBackend {
         let window = handle
             .native_window()
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
-        let display_ptr = crate::platform::wayland::popup::wire::check_wayland_window(&window)?;
+        let display_ptr = crate::popup::wayland::wire::check_wayland_window(&window)?;
         if req.grab.is_some() {
             self.ensure_serial_guard(&window);
         }
         let waker = self.effective_waker(Some(handle));
-        crate::platform::wayland::popup::wire::set_host_waker(display_ptr, self.host_id, waker);
+        crate::popup::wayland::wire::set_host_waker(display_ptr, self.host_id, waker);
         let grab =
             req.grab.map(
-                |(seat, serial)| crate::platform::wayland::popup::wire::WireGrabRequest {
+                |(seat, serial)| crate::popup::wayland::wire::WireGrabRequest {
                     seat,
                     serial,
                     required: req.grab_required,
                 },
             );
-        let opened = crate::platform::wayland::popup::wire::open_for_window(
+        let opened = crate::popup::wayland::wire::open_for_window(
             self.key(req.id),
             &window,
             req.parent_popup,
@@ -179,7 +179,7 @@ impl PopupBackend for WaylandBackend {
     ) -> Result<PresentOutcome, PopupFallbackReason> {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        crate::platform::wayland::popup::wire::commit_configured(
+        crate::popup::wayland::wire::commit_configured(
             ptr,
             self.key(id),
             serial,
@@ -199,7 +199,7 @@ impl PopupBackend for WaylandBackend {
     ) -> Result<PresentOutcome, PopupFallbackReason> {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let rt = rt.ok_or(PopupFallbackReason::NoSurfaceRenderer)?;
-        crate::platform::wayland::popup::wire::present_frame(
+        crate::popup::wayland::wire::present_frame(
             ptr,
             self.key(id),
             rect.width(),
@@ -220,8 +220,8 @@ impl PopupBackend for WaylandBackend {
         let ptr = self.display_ptr.ok_or(PopupFallbackReason::BackendError)?;
         let geom = parent
             .and_then(WindowHandle::native_window)
-            .and_then(|w| crate::platform::wayland::popup::wire::parent_window_geometry(&w));
-        crate::platform::wayland::popup::wire::reposition(
+            .and_then(|w| crate::popup::wayland::wire::parent_window_geometry(&w));
+        crate::popup::wayland::wire::reposition(
             ptr,
             self.key(id),
             placement,
@@ -239,34 +239,34 @@ impl PopupBackend for WaylandBackend {
         let Some(ptr) = self.display_ptr else {
             return Ok(());
         };
-        crate::platform::wayland::popup::wire::set_buffer_scale(ptr, self.key(id), scale_factor)
+        crate::popup::wayland::wire::set_buffer_scale(ptr, self.key(id), scale_factor)
     }
 
     fn is_frame_pending(&self, id: PopupId) -> bool {
         let Some(ptr) = self.display_ptr else {
             return false;
         };
-        crate::platform::wayland::popup::wire::is_frame_pending(ptr, self.key(id))
+        crate::popup::wayland::wire::is_frame_pending(ptr, self.key(id))
     }
 
     fn supports_transparency(&self, id: PopupId) -> bool {
         let Some(ptr) = self.display_ptr else {
             return false;
         };
-        crate::platform::wayland::popup::wire::effective_shadow_insets(ptr, self.key(id)).is_some()
+        crate::popup::wayland::wire::effective_shadow_insets(ptr, self.key(id)).is_some()
     }
 
     fn effective_shadow_insets(&self, id: PopupId) -> f32 {
         let Some(ptr) = self.display_ptr else {
             return 0.0;
         };
-        crate::platform::wayland::popup::wire::effective_shadow_insets(ptr, self.key(id))
+        crate::popup::wayland::wire::effective_shadow_insets(ptr, self.key(id))
             .unwrap_or(0.0)
     }
 
     fn destroy(&mut self, id: PopupId) {
         if let Some(ptr) = self.display_ptr {
-            crate::platform::wayland::popup::wire::destroy_popup(ptr, self.key(id));
+            crate::popup::wayland::wire::destroy_popup(ptr, self.key(id));
         }
     }
 
@@ -274,8 +274,8 @@ impl PopupBackend for WaylandBackend {
         let Some(ptr) = self.display_ptr else {
             return Vec::new();
         };
-        use crate::platform::wayland::popup::wire::{WireKeyEvent, WirePopupEvent};
-        crate::platform::wayland::popup::wire::drain_events(ptr, self.host_id)
+        use crate::popup::wayland::wire::{WireKeyEvent, WirePopupEvent};
+        crate::popup::wayland::wire::drain_events(ptr, self.host_id)
             .into_iter()
             .map(|ev| match ev {
                 WirePopupEvent::Configured {
@@ -380,7 +380,7 @@ impl PopupBackend for WaylandBackend {
 
     fn shutdown(&mut self) {
         if let Some(ptr) = self.display_ptr.take() {
-            crate::platform::wayland::popup::wire::forget_host(ptr, self.host_id);
+            crate::popup::wayland::wire::forget_host(ptr, self.host_id);
         }
         self.release_serial_guard();
         self.custom_waker = None;
