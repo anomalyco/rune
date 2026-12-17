@@ -395,7 +395,7 @@ impl<S: 'static> AppHandle<S> {
 
     /// Snapshots the prior default handler for `scheme` and makes this app the system's default
     /// handler, returning an opaque [`UrlSchemeRestoreToken`] that can be persisted (for example
-    /// via `Display`/`FromStr` or `serde` when the `json` feature is enabled) and later passed to
+    /// via `Display`/`FromStr`) and later passed to
     /// [`Self::restore_url_scheme`].
     ///
     /// Headless runs and tests record the scheme for
