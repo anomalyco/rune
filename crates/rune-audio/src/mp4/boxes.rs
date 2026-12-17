@@ -178,6 +178,15 @@ pub(super) fn require_full_box_v0(payload: &[u8]) -> Result<&[u8], Mp4Error> {
 }
 
 #[inline]
+fn require_full_box_v0_flags0(payload: &[u8]) -> Result<&[u8], Mp4Error> {
+    let body = require_full_box_v0(payload)?;
+    if payload[1..4] != [0, 0, 0] {
+        return Err(Mp4Error::InvalidBox);
+    }
+    Ok(body)
+}
+
+#[inline]
 pub(super) fn checked_advance(pos: usize, delta: usize, limit: usize) -> Result<usize, Mp4Error> {
     pos.checked_add(delta)
         .filter(|&end| end <= limit)
@@ -248,9 +257,10 @@ pub(super) fn parse_timescale_duration(payload: &[u8]) -> Result<(u32, u64), Mp4
     }
 }
 
-/// Parses the first audio sample entry in `stsd` and validates remaining entry framing.
+/// Parses the 1-based `entry_index` audio sample entry in `stsd` and validates entry framing.
 pub(super) fn parse_stsd(
     payload: &[u8],
+    entry_index: u32,
     media_timescale: u32,
     depth: usize,
 ) -> Result<ParsedStsd<'_>, Mp4Error> {
@@ -262,21 +272,24 @@ pub(super) fn parse_stsd(
     if entry_count == 0 {
         return Err(Mp4Error::MissingBox);
     }
+    if entry_index == 0 || entry_index > entry_count {
+        return Err(Mp4Error::InvalidBox);
+    }
     let entries_data = body.get(4..).ok_or(Mp4Error::UnexpectedEof)?;
     let mut iter = BoxIter::new(entries_data);
-    let first = iter.next_box()?.ok_or(Mp4Error::UnexpectedEof)?;
-    let entry_depth = enter_depth(depth)?;
-    let parsed = parse_audio_sample_entry(first, stsd_version, media_timescale, entry_depth)?;
-
-    // Ensure any additional declared entries are structurally complete without exceeding limits.
-    let mut seen = 1u32;
-    while iter.next_box()?.is_some() {
+    let mut seen = 0u32;
+    let mut selected = None;
+    while let Some(entry) = iter.next_box()? {
         seen = seen.saturating_add(1);
+        if seen == entry_index && selected.is_none() {
+            selected = Some(entry);
+        }
     }
     if seen < entry_count {
         return Err(Mp4Error::UnexpectedEof);
     }
-    Ok(parsed)
+    let entry = selected.ok_or(Mp4Error::UnexpectedEof)?;
+    parse_audio_sample_entry(entry, stsd_version, media_timescale, enter_depth(depth)?)
 }
 
 fn parse_audio_sample_entry(
@@ -293,48 +306,57 @@ fn parse_audio_sample_entry(
     let channels_v0 = read_u16_be(p, 16)?;
     let sample_size_v0 = read_u16_be(p, 18)?;
     let sr_v0 = read_u32_be(p, 24)? >> 16;
+    let is_iso_v1 = stsd_version == 1 && entry_version == 1;
 
-    // ISO 14496-12:2015 `AudioSampleEntryV1` (`stsd` v1, entry v1) keeps the 28-byte header,
-    // while QuickTime `SoundSampleDescription` v1 (`stsd` v0, entry v1) adds 16 bytes.
-    let (children, stsd_sr, mut channels, sample_size) = match (stsd_version, entry_version) {
-        (_, 0) | (1, 1) => {
-            let children = p.get(28..).ok_or(Mp4Error::UnexpectedEof)?;
-            (children, sr_v0, channels_v0, sample_size_v0)
-        }
-        (0, 1) => {
-            let children = p.get(44..).ok_or(Mp4Error::UnexpectedEof)?;
-            (children, sr_v0, channels_v0, sample_size_v0)
-        }
+    // ISO 14496-12:2015 `AudioSampleEntryV1` keeps 28 bytes; QuickTime v1 adds 16 bytes.
+    let (children, mut stsd_sr, mut channels, sample_size) = match (stsd_version, entry_version) {
+        (_, 0) | (1, 1) => (
+            p.get(28..).ok_or(Mp4Error::UnexpectedEof)?,
+            sr_v0,
+            channels_v0,
+            sample_size_v0,
+        ),
+        (0, 1) => (
+            p.get(44..).ok_or(Mp4Error::UnexpectedEof)?,
+            sr_v0,
+            channels_v0,
+            sample_size_v0,
+        ),
         (_, 2) => {
-            let struct_size =
-                usize::try_from(read_u32_be(p, 28)?).map_err(|_| Mp4Error::InvalidBox)?;
-            if struct_size < 72 {
+            let sz = usize::try_from(read_u32_be(p, 28)?).map_err(|_| Mp4Error::InvalidBox)?;
+            if sz < 72 {
                 return Err(Mp4Error::InvalidBox);
             }
-            let children = p.get(struct_size - 8..).ok_or(Mp4Error::UnexpectedEof)?;
-            let sr_f64 = f64::from_bits(read_u64_be(p, 32)?);
-            let sr = if sr_f64.is_finite() && sr_f64 >= 1.0 && sr_f64 <= f64::from(u32::MAX) {
-                (sr_f64 + 0.5) as u32
+            let kids = p.get(sz - 8..).ok_or(Mp4Error::UnexpectedEof)?;
+            let sr_f = f64::from_bits(read_u64_be(p, 32)?);
+            let sr = if sr_f.is_finite() && sr_f >= 1.0 && sr_f <= f64::from(u32::MAX) {
+                (sr_f + 0.5) as u32
             } else {
                 0
             };
             let ch = u16::try_from(read_u32_be(p, 40)?).map_err(|_| Mp4Error::InvalidBox)?;
-            let effective_bits = match u16::try_from(read_u32_be(p, 48)?) {
+            let bits = match u16::try_from(read_u32_be(p, 48)?) {
                 Ok(v) if v > 0 => v,
                 _ => sample_size_v0,
             };
-            (children, sr, ch, effective_bits)
+            (kids, sr, ch, bits)
         }
         _ => return Err(Mp4Error::Unsupported),
     };
 
     check_container_depth(children, depth)?;
+    if is_iso_v1 && let Some(srat_raw) = find_box(children, b"srat")? {
+        let rate = read_u32_be(require_full_box_v0_flags0(srat_raw)?, 0)?;
+        if rate == 0 {
+            return Err(Mp4Error::InvalidBox);
+        }
+        stsd_sr = rate;
+    }
 
     let codec = match &entry.kind {
         b"mp4a" => {
             let esds = find_codec_box(children, b"esds", depth)?.ok_or(Mp4Error::MissingBox)?;
-            let asc = parse_esds_asc(esds)?;
-            Mp4Codec::Aac { asc }
+            parse_esds_codec(esds)?
         }
         b"Opus" => {
             let dops = find_box(children, b"dOps")?.ok_or(Mp4Error::MissingBox)?;
@@ -344,16 +366,26 @@ fn parse_audio_sample_entry(
             if dops[0] != 0 {
                 return Err(Mp4Error::Unsupported);
             }
-            if channels == 0 && dops[1] > 0 {
-                channels = u16::from(dops[1]);
+            let (ch_count, family) = (dops[1], dops[10]);
+            if ch_count == 0
+                || (family == 0 && ch_count > 2)
+                || (family != 0 && dops.len() < 13 + usize::from(ch_count))
+            {
+                return Err(Mp4Error::InvalidBox);
+            }
+            if channels == 0 {
+                channels = u16::from(ch_count);
             }
             Mp4Codec::Opus { dops }
         }
         b"fLaC" => {
             let raw = find_box(children, b"dfLa")?.ok_or(Mp4Error::MissingBox)?;
-            let dfla = require_full_box_v0(raw)?;
-            // `STREAMINFO` is 4-byte metadata block header + 34-byte body (FLAC-in-ISOBMFF §3.3.2).
-            if dfla.len() < 38 {
+            let dfla = require_full_box_v0_flags0(raw)?;
+            // First block must be `STREAMINFO` (type 0, 24-bit length 34; FLAC-in-ISOBMFF §3.3.2).
+            if dfla.len() < 38
+                || (dfla[0] & 0x7F) != 0
+                || u32::from_be_bytes([0, dfla[1], dfla[2], dfla[3]]) != 34
+            {
                 return Err(Mp4Error::InvalidBox);
             }
             Mp4Codec::Flac { dfla }
@@ -361,7 +393,6 @@ fn parse_audio_sample_entry(
         b"alac" => {
             let raw = find_codec_box(children, b"alac", depth)?.ok_or(Mp4Error::MissingBox)?;
             let magic = require_full_box_v0(raw)?;
-            // `ALACSpecificConfig` is 24 bytes (followed optionally by `ALACChannelLayoutInfo`).
             if magic.len() < 24 {
                 return Err(Mp4Error::InvalidBox);
             }
@@ -370,12 +401,11 @@ fn parse_audio_sample_entry(
         _ => Mp4Codec::Other(entry.kind),
     };
 
-    let sample_rate = if stsd_sr != 0 {
+    let sample_rate = if stsd_sr != 0 || is_iso_v1 {
         stsd_sr
     } else {
         media_timescale
     };
-
     Ok(ParsedStsd {
         codec,
         sample_rate,
@@ -404,65 +434,64 @@ fn find_codec_box<'a>(
     Ok(None)
 }
 
-/// Extracts the `DecoderSpecificInfo` (tag `0x05`) payload from an `esds` FullBox.
-fn parse_esds_asc(payload: &[u8]) -> Result<&[u8], Mp4Error> {
+/// Extracts the audio codec (AAC `asc` or `Other(*b"mp4a")`) from an `esds` FullBox.
+fn parse_esds_codec(payload: &[u8]) -> Result<Mp4Codec<'_>, Mp4Error> {
     let desc = require_full_box_v0(payload)?;
     let mut pos = 0usize;
     while pos < desc.len() {
         let (tag, body, next) = read_descriptor(desc, pos)?;
         pos = next;
-        match tag {
-            0x03 => {
-                if let Some(asc) = parse_es_descriptor(body)? {
-                    return Ok(asc);
-                }
-            }
-            0x04 => {
-                if let Some(asc) = parse_decoder_config(body)? {
-                    return Ok(asc);
-                }
-            }
-            _ => {}
+        let found = match tag {
+            0x03 => parse_es_descriptor(body)?,
+            0x04 => parse_decoder_config(body)?,
+            _ => None,
+        };
+        if let Some(codec) = found {
+            return Ok(codec);
         }
     }
     Err(Mp4Error::MissingBox)
 }
 
-fn parse_es_descriptor(body: &[u8]) -> Result<Option<&[u8]>, Mp4Error> {
+fn parse_es_descriptor(body: &[u8]) -> Result<Option<Mp4Codec<'_>>, Mp4Error> {
     if body.len() < 3 {
         return Err(Mp4Error::UnexpectedEof);
     }
     let flags = body[2];
     let mut pos = 3usize;
     if (flags & 0x80) != 0 {
-        // streamDependenceFlag: 16-bit dependsOn_ES_ID.
         pos = checked_advance(pos, 2, body.len())?;
     }
     if (flags & 0x40) != 0 {
-        // URL_Flag: 8-bit URLlength followed by URLstring bytes.
         let url_len = usize::from(*body.get(pos).ok_or(Mp4Error::UnexpectedEof)?);
-        pos += 1;
-        pos = checked_advance(pos, url_len, body.len())?;
+        pos = checked_advance(pos + 1, url_len, body.len())?;
     }
     if (flags & 0x20) != 0 {
-        // OCRstreamFlag: 16-bit OCR_ES_Id.
         pos = checked_advance(pos, 2, body.len())?;
     }
     while pos < body.len() {
         let (tag, inner, next) = read_descriptor(body, pos)?;
         pos = next;
         if tag == 0x04
-            && let Some(asc) = parse_decoder_config(inner)?
+            && let Some(codec) = parse_decoder_config(inner)?
         {
-            return Ok(Some(asc));
+            return Ok(Some(codec));
         }
     }
     Ok(None)
 }
 
-fn parse_decoder_config(body: &[u8]) -> Result<Option<&[u8]>, Mp4Error> {
+fn parse_decoder_config(body: &[u8]) -> Result<Option<Mp4Codec<'_>>, Mp4Error> {
     if body.len() < 13 {
         return Err(Mp4Error::UnexpectedEof);
+    }
+    // `streamType` (upper 6 bits of byte 1) must be `0x05` (AudioStream).
+    if (body[1] >> 2) != 0x05 {
+        return Err(Mp4Error::InvalidBox);
+    }
+    // `0x40` is MPEG-4 Audio (AAC); `0x66..=0x68` are MPEG-2 AAC profiles.
+    if !matches!(body[0], 0x40 | 0x66 | 0x67 | 0x68) {
+        return Ok(Some(Mp4Codec::Other(*b"mp4a")));
     }
     let mut pos = 13usize;
     while pos < body.len() {
@@ -472,7 +501,7 @@ fn parse_decoder_config(body: &[u8]) -> Result<Option<&[u8]>, Mp4Error> {
             if inner.is_empty() {
                 return Err(Mp4Error::InvalidBox);
             }
-            return Ok(Some(inner));
+            return Ok(Some(Mp4Codec::Aac { asc: inner }));
         }
     }
     Ok(None)

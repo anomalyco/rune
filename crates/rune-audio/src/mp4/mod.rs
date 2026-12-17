@@ -22,6 +22,7 @@ use self::boxes::{
 };
 use self::tables::{
     RawChunkOffsets, RawSampleSizes, SampleTables, parse_sample_tables, read_sample_count,
+    read_stsc_desc_index,
 };
 
 pub use self::boxes::MAX_BOX_DEPTH;
@@ -135,7 +136,7 @@ pub struct Mp4AudioInfo<'a> {
     pub media_duration: u64,
     /// Audio codec and borrowed codec-specific configuration from `stsd`.
     pub codec: Mp4Codec<'a>,
-    /// Nominal sample rate in hertz from `stsd` (falling back to `media_timescale` when `0`).
+    /// Nominal sample rate in hertz from `stsd` or ISO v1 `srat` (falls back to `media_timescale` when `0` in non-v1 entries).
     pub sample_rate: u32,
     /// Channel count from `stsd` (falling back to `dOps` channel count when `0`).
     pub channels: u16,
@@ -657,7 +658,18 @@ fn parse_stbl(
     }
 
     let stsd_payload = stsd_raw.ok_or(Mp4Error::MissingBox)?;
-    let stsd = parse_stsd(stsd_payload, media_timescale, enter_depth(depth)?)?;
+    let mut entry_index = 1u32;
+    if let Some(raw) = stsc_raw
+        && let Some(idx) = read_stsc_desc_index(raw)?
+    {
+        entry_index = idx;
+    }
+    let stsd = parse_stsd(
+        stsd_payload,
+        entry_index,
+        media_timescale,
+        enter_depth(depth)?,
+    )?;
     let sizes = sizes_raw.ok_or(Mp4Error::MissingBox)?;
 
     if build_tables {

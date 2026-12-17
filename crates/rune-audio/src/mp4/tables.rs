@@ -128,11 +128,16 @@ pub(super) fn parse_sample_tables(
         RawChunkOffsets::Co64(payload) => parse_co64(payload)?,
     };
 
-    if sample_count > 0 {
-        if stts_total < u64::from(sample_count) || stts.is_empty() {
+    let expected = u64::from(sample_count);
+    if stts_total != expected {
+        return Err(Mp4Error::InvalidBox);
+    }
+    if sample_count == 0 {
+        if !stsc.is_empty() || !chunk_offsets.is_empty() {
             return Err(Mp4Error::InvalidBox);
         }
-        if chunk_offsets.is_empty() {
+    } else {
+        if stts.is_empty() || chunk_offsets.is_empty() {
             return Err(Mp4Error::InvalidBox);
         }
         let first_stsc = stsc.first().ok_or(Mp4Error::InvalidBox)?;
@@ -145,8 +150,7 @@ pub(super) fn parse_sample_tables(
         {
             return Err(Mp4Error::InvalidBox);
         }
-        let covered = stsc_covered_samples(&stsc, chunk_count);
-        if covered < u64::from(sample_count) {
+        if stsc_covered_samples(&stsc, chunk_count) != Some(expected) {
             return Err(Mp4Error::InvalidBox);
         }
     }
@@ -160,18 +164,19 @@ pub(super) fn parse_sample_tables(
     })
 }
 
-fn stsc_covered_samples(stsc: &[StscEntry], chunk_count: u64) -> u64 {
+fn stsc_covered_samples(stsc: &[StscEntry], chunk_count: u64) -> Option<u64> {
     let mut covered = 0u64;
     for (idx, entry) in stsc.iter().enumerate() {
         let start = u64::from(entry.first_chunk);
         let end = match stsc.get(idx + 1) {
             Some(next) => u64::from(next.first_chunk),
-            None => chunk_count.saturating_add(1),
+            None => chunk_count.checked_add(1)?,
         };
-        let chunks = end.saturating_sub(start);
-        covered = covered.saturating_add(chunks.saturating_mul(u64::from(entry.samples_per_chunk)));
+        let chunks = end.checked_sub(start)?;
+        let run = chunks.checked_mul(u64::from(entry.samples_per_chunk))?;
+        covered = covered.checked_add(run)?;
     }
-    covered
+    Some(covered)
 }
 
 fn parse_stts(payload: &[u8]) -> Result<(Vec<SttsEntry>, u64), Mp4Error> {
@@ -208,6 +213,30 @@ fn parse_stts(payload: &[u8]) -> Result<(Vec<SttsEntry>, u64), Mp4Error> {
     Ok((out, total_samples))
 }
 
+/// Validates `stsc` entry framing and returns the single 1-based `sample_description_index`
+/// shared across all entries without allocating (`None` when `stsc` is empty).
+pub(super) fn read_stsc_desc_index(payload: &[u8]) -> Result<Option<u32>, Mp4Error> {
+    let body = require_full_box_v0(payload)?;
+    let raw_count = read_u32_be(body, 0)?;
+    let count = checked_limit(raw_count, MAX_TABLE_ENTRIES)?;
+    let entries_data = body.get(4..).ok_or(Mp4Error::UnexpectedEof)?;
+    check_table_bytes(count, 12, entries_data.len())?;
+
+    let mut selected: Option<u32> = None;
+    for chunk in entries_data.chunks_exact(12).take(count) {
+        let desc_index = read_u32_be(chunk, 8)?;
+        if desc_index == 0 {
+            return Err(Mp4Error::InvalidBox);
+        }
+        match selected {
+            None => selected = Some(desc_index),
+            Some(prev) if prev != desc_index => return Err(Mp4Error::Unsupported),
+            Some(_) => {}
+        }
+    }
+    Ok(selected)
+}
+
 fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
     let body = require_full_box_v0(payload)?;
     let raw_count = read_u32_be(body, 0)?;
@@ -218,12 +247,22 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
     let mut out = Vec::new();
     reserve_exact(&mut out, count)?;
     let mut prev_first_chunk = 0u32;
+    let mut selected_desc: Option<u32> = None;
     for chunk in entries_data.chunks_exact(12).take(count) {
         let first_chunk = read_u32_be(chunk, 0)?;
         let samples_per_chunk = read_u32_be(chunk, 4)?;
-        let _sample_desc_index = read_u32_be(chunk, 8)?;
-        if first_chunk == 0 || first_chunk <= prev_first_chunk || samples_per_chunk == 0 {
+        let desc_index = read_u32_be(chunk, 8)?;
+        if first_chunk == 0
+            || first_chunk <= prev_first_chunk
+            || samples_per_chunk == 0
+            || desc_index == 0
+        {
             return Err(Mp4Error::InvalidBox);
+        }
+        match selected_desc {
+            None => selected_desc = Some(desc_index),
+            Some(prev) if prev != desc_index => return Err(Mp4Error::Unsupported),
+            Some(_) => {}
         }
         prev_first_chunk = first_chunk;
         out.push(StscEntry {

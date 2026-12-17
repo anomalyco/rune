@@ -19,49 +19,49 @@ use mp4::{
 const SILENCE_M4A: &[u8] = include_bytes!("../../rune/tests/fixtures/silence.m4a");
 const RGBW_MP4: &[u8] = include_bytes!("../../rune/tests/fixtures/rgbw.mp4");
 
-fn ok<T, E: fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
-    match res {
-        Ok(val) => val,
-        Err(err) => panic!("{ctx}: {err:?}"),
+fn ok<T, E: fmt::Debug>(r: Result<T, E>, ctx: &str) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("{ctx}: {e:?}"),
     }
 }
-
 fn assert_error_trait<E: Error>(_: &E) {}
-
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
 fn atom(k: &[u8; 4], p: &[u8]) -> Vec<u8> {
-    concat(&[&((8 + p.len()) as u32).to_be_bytes(), k, p])
+    cat(&[&((8 + p.len()) as u32).to_be_bytes(), k, p])
 }
-
-fn atom_parts(k: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
-    atom(k, &concat(parts))
+fn ap(k: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    atom(k, &cat(parts))
 }
-
-fn full_atom(k: &[u8; 4], ver: u8, body: &[u8]) -> Vec<u8> {
-    atom_parts(k, &[&[ver, 0, 0, 0], body])
+fn fa(k: &[u8; 4], v: u8, body: &[u8]) -> Vec<u8> {
+    ap(k, &[&[v, 0, 0, 0], body])
 }
-
-fn ftyp(brand: &[u8; 4]) -> Vec<u8> {
-    atom_parts(b"ftyp", &[brand, &[0; 4]])
+fn ftyp(b: &[u8; 4]) -> Vec<u8> {
+    ap(b"ftyp", &[b, &[0; 4]])
 }
-
-fn hdr_v0(k: &[u8; 4], ts: u32, dur: u32) -> Vec<u8> {
+fn hv0(k: &[u8; 4], ts: u32, dur: u32) -> Vec<u8> {
     let mut b = vec![0u8; 16];
     b[8..12].copy_from_slice(&ts.to_be_bytes());
     b[12..16].copy_from_slice(&dur.to_be_bytes());
-    full_atom(k, 0, &b)
+    fa(k, 0, &b)
 }
-
-fn hdr_v1(k: &[u8; 4], ts: u32, dur: u64) -> Vec<u8> {
+fn hv1(k: &[u8; 4], ts: u32, dur: u64) -> Vec<u8> {
     let mut b = vec![0u8; 28];
     b[16..20].copy_from_slice(&ts.to_be_bytes());
     b[20..28].copy_from_slice(&dur.to_be_bytes());
-    full_atom(k, 1, &b)
+    fa(k, 1, &b)
 }
-
-fn hdlr(handler: &[u8; 4]) -> Vec<u8> {
-    atom_parts(b"hdlr", &[&[0; 8], handler, &[0; 4]])
+fn hdlr(h: &[u8; 4]) -> Vec<u8> {
+    let mut b = vec![0u8; 12];
+    b[4..8].copy_from_slice(h);
+    fa(b"hdlr", 0, &b)
 }
-
 fn ae0(cc: &[u8; 4], ch: u16, bits: u16, sr: u32, kids: &[u8]) -> Vec<u8> {
     let mut p = vec![0u8; 28];
     p[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -71,88 +71,71 @@ fn ae0(cc: &[u8; 4], ch: u16, bits: u16, sr: u32, kids: &[u8]) -> Vec<u8> {
     p.extend_from_slice(kids);
     atom(cc, &p)
 }
-
-fn stsd_box(ver: u8, entry: &[u8]) -> Vec<u8> {
-    full_atom(b"stsd", ver, &concat(&[&1u32.to_be_bytes(), entry]))
+fn sd_n(v: u8, entries: &[&[u8]]) -> Vec<u8> {
+    let n = (entries.len() as u32).to_be_bytes();
+    fa(b"stsd", v, &cat(&[&n, &cat(entries)]))
 }
-
-fn u32_full(k: &[u8; 4], ver: u8, vals: &[u32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        b.extend_from_slice(&v.to_be_bytes());
+fn sd1(v: u8, entry: &[u8]) -> Vec<u8> {
+    sd_n(v, &[entry])
+}
+fn u32t(k: &[u8; 4], cnt: u32, vals: &[u32]) -> Vec<u8> {
+    let b: Vec<u8> = [cnt]
+        .iter()
+        .chain(vals)
+        .flat_map(|x| x.to_be_bytes())
+        .collect();
+    fa(k, 0, &b)
+}
+fn stts(e: &[(u32, u32)]) -> Vec<u8> {
+    let v: Vec<u32> = e.iter().flat_map(|&(c, d)| [c, d]).collect();
+    u32t(b"stts", e.len() as u32, &v)
+}
+fn stsc(e: &[(u32, u32, u32)]) -> Vec<u8> {
+    let v: Vec<u32> = e.iter().flat_map(|&(f, s, i)| [f, s, i]).collect();
+    u32t(b"stsc", e.len() as u32, &v)
+}
+fn stsz(fixed: u32, cnt: u32, sizes: &[u32]) -> Vec<u8> {
+    let b: Vec<u8> = [fixed, cnt]
+        .iter()
+        .chain(sizes)
+        .flat_map(|x| x.to_be_bytes())
+        .collect();
+    fa(b"stsz", 0, &b)
+}
+fn stz2(fs: u8, cnt: u32, packed: &[u8]) -> Vec<u8> {
+    let mut b = vec![0, 0, 0, fs];
+    b.extend_from_slice(&cnt.to_be_bytes());
+    b.extend_from_slice(packed);
+    fa(b"stz2", 0, &b)
+}
+fn stco(offs: &[u32]) -> Vec<u8> {
+    u32t(b"stco", offs.len() as u32, offs)
+}
+fn elst0(e: &[(u32, i32, i16)]) -> Vec<u8> {
+    let mut b = (e.len() as u32).to_be_bytes().to_vec();
+    for &(seg, mt, r) in e {
+        b.extend_from_slice(&seg.to_be_bytes());
+        b.extend_from_slice(&mt.to_be_bytes());
+        b.extend_from_slice(&r.to_be_bytes());
+        b.extend_from_slice(&[0, 0]);
     }
-    full_atom(k, ver, &b)
+    fa(b"elst", 0, &b)
 }
-
-fn u32_table(k: &[u8; 4], count: u32, vals: &[u32]) -> Vec<u8> {
-    let mut all = vec![count];
-    all.extend_from_slice(vals);
-    u32_full(k, 0, &all)
+fn itun(mean: Option<&[u8]>, val: &[u8]) -> Vec<u8> {
+    let m = mean.map_or_else(Vec::new, |d| fa(b"mean", 0, d));
+    let n = fa(b"name", 0, b"iTunSMPB");
+    let d = ap(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], val]);
+    let ilst = atom(b"ilst", &ap(b"----", &[&m, &n, &d]));
+    atom(b"udta", &fa(b"meta", 0, &ilst))
 }
-
-fn stts_box(entries: &[(u32, u32)]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(entries.len() * 2);
-    for &(c, d) in entries {
-        v.extend_from_slice(&[c, d]);
-    }
-    u32_table(b"stts", entries.len() as u32, &v)
-}
-
-fn stsc_box(entries: &[(u32, u32, u32)]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(entries.len() * 3);
-    for &(f, s, i) in entries {
-        v.extend_from_slice(&[f, s, i]);
-    }
-    u32_table(b"stsc", entries.len() as u32, &v)
-}
-
-fn stsz_box(fixed: u32, count: u32, sizes: &[u32]) -> Vec<u8> {
-    let mut v = vec![fixed, count];
-    v.extend_from_slice(sizes);
-    u32_full(b"stsz", 0, &v)
-}
-
-fn stz2_box(fs: u8, count: u32, packed: &[u8]) -> Vec<u8> {
-    full_atom(
-        b"stz2",
-        0,
-        &concat(&[&[0, 0, 0, fs], &count.to_be_bytes(), packed]),
-    )
-}
-
-fn elst_v0(entries: &[(u32, i32, i16)]) -> Vec<u8> {
-    let mut b = (entries.len() as u32).to_be_bytes().to_vec();
-    for &(seg, mt, rate) in entries {
-        b.extend_from_slice(&concat(&[
-            &seg.to_be_bytes(),
-            &mt.to_be_bytes(),
-            &rate.to_be_bytes(),
-            &[0, 0],
-        ]));
-    }
-    full_atom(b"elst", 0, &b)
-}
-
-fn itun_udta(mean: Option<&[u8]>, value: &[u8]) -> Vec<u8> {
-    let m = mean.map_or_else(Vec::new, |d| full_atom(b"mean", 0, d));
-    let n = full_atom(b"name", 0, b"iTunSMPB");
-    let d = atom_parts(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], value]);
-    atom(
-        b"udta",
-        &full_atom(
-            b"meta",
-            0,
-            &atom(b"ilst", &atom_parts(b"----", &[&m, &n, &d])),
-        ),
-    )
-}
-
-fn esds_box(asc: &[u8], flags: u8, url: &[u8]) -> Vec<u8> {
-    let dsi = concat(&[&[0x05, asc.len() as u8], asc]);
+fn esds_full(oti: u8, st: u8, asc: Option<&[u8]>, flags: u8, url: &[u8]) -> Vec<u8> {
     let mut dcd = vec![0u8; 13];
-    dcd[0] = 0x40;
-    dcd[1] = 0x15;
-    dcd.extend_from_slice(&dsi);
+    dcd[0] = oti;
+    dcd[1] = st;
+    if let Some(a) = asc {
+        dcd.extend_from_slice(&[0x05, a.len() as u8]);
+        dcd.extend_from_slice(a);
+    }
     let mut es = vec![0, 1, flags];
     if (flags & 0x80) != 0 {
         es.extend_from_slice(&7u16.to_be_bytes());
@@ -166,39 +149,55 @@ fn esds_box(asc: &[u8], flags: u8, url: &[u8]) -> Vec<u8> {
     }
     es.extend_from_slice(&[0x04, dcd.len() as u8]);
     es.extend_from_slice(&dcd);
-    full_atom(b"esds", 0, &concat(&[&[0x03, es.len() as u8], &es]))
+    fa(b"esds", 0, &cat(&[&[0x03, es.len() as u8], &es]))
 }
-
-fn sound_trak(mdhd: &[u8], stbl_kids: &[u8], edts: Option<&[u8]>) -> Vec<u8> {
-    let minf = atom(b"minf", &atom(b"stbl", stbl_kids));
-    let mdia = atom_parts(b"mdia", &[mdhd, &hdlr(b"soun"), &minf]);
-    if let Some(e) = edts {
-        atom_parts(b"trak", &[e, &mdia])
-    } else {
-        atom(b"trak", &mdia)
-    }
+fn esds(asc: &[u8]) -> Vec<u8> {
+    esds_full(0x40, 0x15, Some(asc), 0, &[])
 }
-
-fn concat(parts: &[&[u8]]) -> Vec<u8> {
+fn valid_si() -> [u8; 38] {
+    let mut si = [0u8; 38];
+    si[0] = 0x80; // last=1, type=0 (STREAMINFO)
+    si[3] = 34;
+    si
+}
+fn trak(mdhd: &[u8], stbl_kids: &[&[u8]], edts: &[u8]) -> Vec<u8> {
+    let minf = atom(b"minf", &ap(b"stbl", stbl_kids));
+    let mdia = ap(b"mdia", &[mdhd, &hdlr(b"soun"), &minf]);
+    ap(b"trak", &[edts, &mdia])
+}
+fn mk_mp4(mvhd: &[u8], mdhd: &[u8], stbl: &[&[u8]], edts: &[u8], extra: &[u8]) -> Vec<u8> {
+    let t = trak(mdhd, stbl, edts);
+    cat(&[&ftyp(b"M4A "), &ap(b"moov", &[mvhd, &t, extra])])
+}
+fn with_mdat(mvhd: &[u8], mdhd: &[u8], pre: &[&[u8]], data: &[u8]) -> Vec<u8> {
+    let head = ftyp(b"isom");
+    let build = |o: u32| {
+        let co = stco(&[o]);
+        let mut kids = pre.to_vec();
+        kids.push(&co);
+        ap(b"moov", &[mvhd, &trak(mdhd, &kids, &[])])
+    };
+    let off = (head.len() + build(0).len() + 8) as u32;
+    cat(&[&head, &build(off), &atom(b"mdat", data)])
+}
+fn collect<'a>(r: &mut Mp4AudioReader<'a>) -> Vec<Mp4Sample<'a>> {
     let mut out = Vec::new();
-    for part in parts {
-        out.extend_from_slice(part);
-    }
-    out
-}
-
-fn collect_all<'a>(reader: &mut Mp4AudioReader<'a>) -> Vec<Mp4Sample<'a>> {
-    let mut out = Vec::new();
-    while let Some(s) = ok(reader.next_sample(), "next_sample") {
+    while let Some(s) = ok(r.next_sample(), "next_sample") {
         out.push(s);
     }
     out
+}
+fn err_reader(file: &[u8], want: Mp4Error) {
+    match Mp4AudioReader::new(file) {
+        Err(got) => assert_eq!(got, want),
+        Ok(_) => panic!("expected {want:?}"),
+    }
 }
 
 #[test]
 fn parses_and_streams_silence_m4a_fixture() {
     assert_eq!(SILENCE_M4A.len(), 1_005);
-    let expected_asc = [0x13u8, 0x88, 0x56, 0xe5, 0x00];
+    let asc = [0x13u8, 0x88, 0x56, 0xe5, 0x00];
     let info = ok(probe_mp4(SILENCE_M4A), "probe silence.m4a");
     let want = Mp4AudioInfo {
         major_brand: *b"M4A ",
@@ -206,7 +205,7 @@ fn parses_and_streams_silence_m4a_fixture() {
         movie_duration: 22_050,
         media_timescale: 22_050,
         media_duration: 23_074,
-        codec: Mp4Codec::Aac { asc: &expected_asc },
+        codec: Mp4Codec::Aac { asc: &asc },
         sample_rate: 22_050,
         channels: 1,
         sample_size: 16,
@@ -222,135 +221,100 @@ fn parses_and_streams_silence_m4a_fixture() {
     assert_eq!(info, want);
     assert!(!info.trim.is_empty() && !info.trim.has_itunsmpb());
 
-    let mut reader = ok(Mp4AudioReader::new(SILENCE_M4A), "reader silence.m4a");
-    assert_eq!(reader.info(), &info);
-    assert_eq!((reader.sample_count(), reader.sample_index()), (23, 0));
+    let mut r = ok(Mp4AudioReader::new(SILENCE_M4A), "reader silence.m4a");
+    assert_eq!(r.info(), &info);
+    assert_eq!((r.sample_count(), r.sample_index()), (23, 0));
+    let samples = collect(&mut r);
+    assert_eq!((samples.len(), r.sample_index()), (23, 23));
+    assert_eq!(ok(r.next_sample(), "eof repeat"), None);
 
-    let samples = collect_all(&mut reader);
-    assert_eq!((samples.len(), reader.sample_index()), (23, 23));
-    assert_eq!(ok(reader.next_sample(), "eof repeat"), None);
-
-    let first_expected = &SILENCE_M4A[898..917];
-    let rest_expected = [0x01u8, 0x18, 0x20, 0x07];
-    let mut total_bytes = 0usize;
-    let mut total_ticks = 0u64;
+    let first = &SILENCE_M4A[898..917];
+    let rest = [0x01u8, 0x18, 0x20, 0x07];
+    let (mut bytes, mut ticks) = (0usize, 0u64);
     for (idx, s) in samples.iter().enumerate() {
         assert_eq!(s.duration, if idx < 22 { 1_024 } else { 546 });
         assert_eq!(s.pts, (idx as u64) * 1_024);
-        assert_eq!(
-            s.data,
-            if idx == 0 {
-                first_expected
-            } else {
-                &rest_expected
-            }
-        );
-        total_bytes += s.data.len();
-        total_ticks += u64::from(s.duration);
+        assert_eq!(s.data, if idx == 0 { first } else { rest.as_slice() });
+        bytes += s.data.len();
+        ticks += u64::from(s.duration);
     }
-    assert_eq!((total_bytes, total_ticks), (107, 23_074));
+    assert_eq!((bytes, ticks), (107, 23_074));
 
-    reader.reset();
-    assert_eq!(reader.sample_index(), 0);
-    let via_iter: Vec<Mp4Sample<'_>> = (&mut reader).map(|r| ok(r, "iter item")).collect();
+    r.reset();
+    assert_eq!(r.sample_index(), 0);
+    let via_iter: Vec<Mp4Sample<'_>> = (&mut r).map(|x| ok(x, "iter")).collect();
     assert_eq!(via_iter, samples);
-    assert_eq!(reader.next(), None);
+    assert_eq!(r.next(), None);
 }
 
 #[test]
 fn rejects_video_only_rgbw_and_selects_first_audio_track() {
     assert_eq!(probe_mp4(RGBW_MP4), Err(Mp4Error::NoAudioTrack));
-    assert!(matches!(
-        Mp4AudioReader::new(RGBW_MP4),
-        Err(Mp4Error::NoAudioTrack)
-    ));
+    err_reader(RGBW_MP4, Mp4Error::NoAudioTrack);
 
     let vide = atom(b"trak", &atom(b"mdia", &hdlr(b"vide")));
     let asc1 = [0x12u8, 0x10];
     let asc2 = [0x11u8, 0x90];
-    let empty_tbl = concat(&[
-        &stts_box(&[]),
-        &stsc_box(&[]),
-        &stsz_box(0, 0, &[]),
-        &u32_table(b"stco", 0, &[]),
-    ]);
-    let s1 = stsd_box(0, &ae0(b"mp4a", 2, 16, 44_100, &esds_box(&asc1, 0, &[])));
-    let s2 = stsd_box(0, &ae0(b"mp4a", 1, 16, 48_000, &esds_box(&asc2, 0, &[])));
-    let t1 = sound_trak(
-        &hdr_v0(b"mdhd", 44_100, 0),
-        &concat(&[&s1, &empty_tbl]),
-        None,
-    );
-    let t2 = sound_trak(
-        &hdr_v0(b"mdhd", 48_000, 0),
-        &concat(&[&s2, &empty_tbl]),
-        None,
-    );
-    let file = concat(&[
-        &ftyp(b"mp42"),
-        &atom_parts(b"moov", &[&hdr_v0(b"mvhd", 44_100, 0), &vide, &t1, &t2]),
-    ]);
-
+    let emp = cat(&[&stts(&[]), &stsc(&[]), &stsz(0, 0, &[]), &stco(&[])]);
+    let s1 = sd1(0, &ae0(b"mp4a", 2, 16, 44_100, &esds(&asc1)));
+    let s2 = sd1(0, &ae0(b"mp4a", 1, 16, 48_000, &esds(&asc2)));
+    let t1 = trak(&hv0(b"mdhd", 44_100, 0), &[&s1, &emp], &[]);
+    let t2 = trak(&hv0(b"mdhd", 48_000, 0), &[&s2, &emp], &[]);
+    let moov = ap(b"moov", &[&hv0(b"mvhd", 44_100, 0), &vide, &t1, &t2]);
+    let file = cat(&[&ftyp(b"mp42"), &moov]);
     let info = ok(probe_mp4(&file), "first soun");
     assert_eq!(
         (info.sample_rate, info.channels, info.sample_count),
         (44_100, 2, 0)
     );
     assert_eq!(info.codec, Mp4Codec::Aac { asc: &asc1 });
-    let mut reader = ok(Mp4AudioReader::new(&file), "empty track");
-    assert_eq!(ok(reader.next_sample(), "empty eof"), None);
+    let mut r = ok(Mp4AudioReader::new(&file), "empty track");
+    assert_eq!(ok(r.next_sample(), "empty eof"), None);
 }
 
 #[test]
 fn parses_opus_dops_v1_headers_and_co64_multichunk() {
-    let dops = [0x00u8, 0x02, 0x01, 0x38, 0x00, 0x00, 0xbb, 0x80, 0, 0, 0];
-    let stsd = stsd_box(0, &ae0(b"Opus", 0, 16, 48_000, &atom(b"dOps", &dops)));
-    let stts = stts_box(&[(0, 999), (2, 960), (2, 480)]);
-    let stsc = stsc_box(&[(1, 2, 1), (2, 1, 1)]);
-    let stsz = stsz_box(0, 4, &[2, 3, 1, 2]);
-    let mvhd = hdr_v1(b"mvhd", 48_000, 5_000_000_000);
-    let mdhd = hdr_v1(b"mdhd", 48_000, 5_000_000_312);
-    let elst_body = concat(&[
-        &1u32.to_be_bytes(),
-        &5_000_000_000u64.to_be_bytes(),
-        &312i64.to_be_bytes(),
-        &1i16.to_be_bytes(),
-        &[0, 0],
-    ]);
-    let edts = atom(b"edts", &full_atom(b"elst", 1, &elst_body));
+    let dops = [0u8, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0];
+    let sd = sd1(0, &ae0(b"Opus", 0, 16, 48_000, &atom(b"dOps", &dops)));
+    let ts = stts(&[(0, 999), (2, 960), (2, 480)]);
+    let sc = stsc(&[(1, 2, 1), (2, 1, 1)]);
+    let sz = stsz(0, 4, &[2, 3, 1, 2]);
+    let mv = hv1(b"mvhd", 48_000, 5_000_000_000);
+    let md = hv1(b"mdhd", 48_000, 5_000_000_312);
+    let mut eb = 1u32.to_be_bytes().to_vec();
+    eb.extend_from_slice(&5_000_000_000u64.to_be_bytes());
+    eb.extend_from_slice(&312i64.to_be_bytes());
+    eb.extend_from_slice(&[0, 1, 0, 0]);
+    let edts = atom(b"edts", &fa(b"elst", 1, &eb));
     let head = ftyp(b"isom");
     let mdat = [0x10u8, 0x11, 0x20, 0x21, 0x22, 0x30, 0x40, 0x41];
-    let build = |offs: &[u64; 3]| {
-        let co64 = full_atom(
-            b"co64",
-            0,
-            &concat(&[
-                &3u32.to_be_bytes(),
-                &offs[0].to_be_bytes(),
-                &offs[1].to_be_bytes(),
-                &offs[2].to_be_bytes(),
-            ]),
-        );
-        let stbl = concat(&[&stsd, &stts, &stsc, &stsz, &co64]);
-        atom_parts(b"moov", &[&mvhd, &sound_trak(&mdhd, &stbl, Some(&edts))])
+    let build = |o: [u64; 3]| {
+        let mut cb = 3u32.to_be_bytes().to_vec();
+        for x in o {
+            cb.extend_from_slice(&x.to_be_bytes());
+        }
+        let co = fa(b"co64", 0, &cb);
+        ap(
+            b"moov",
+            &[&mv, &trak(&md, &[&sd, &ts, &sc, &sz, &co], &edts)],
+        )
     };
-    let base = (head.len() + build(&[0, 0, 0]).len() + 8) as u64;
-    let offs = [base, base + 5, base + 6];
-    let file = concat(&[&head, &build(&offs), &atom(b"mdat", &mdat)]);
+    let base = (head.len() + build([0, 0, 0]).len() + 8) as u64;
+    let file = cat(&[
+        &head,
+        &build([base, base + 5, base + 6]),
+        &atom(b"mdat", &mdat),
+    ]);
 
-    let mut reader = ok(Mp4AudioReader::new(&file), "opus co64");
-    let info = *reader.info();
-    assert_eq!(info.codec, Mp4Codec::Opus { dops: &dops });
-    assert_eq!(info.channels, 2);
+    let mut r = ok(Mp4AudioReader::new(&file), "opus co64");
+    let i = *r.info();
+    assert_eq!((i.codec, i.channels), (Mp4Codec::Opus { dops: &dops }, 2));
     assert_eq!(
-        (info.movie_duration, info.media_duration),
+        (i.movie_duration, i.media_duration),
         (5_000_000_000, 5_000_000_312)
     );
-    assert_eq!(
-        (info.trim.elst_media_time, info.trim.elst_segment_duration),
-        (Some(312), Some(5_000_000_000))
-    );
-
+    assert_eq!(i.trim.elst_media_time, Some(312));
+    assert_eq!(i.trim.elst_segment_duration, Some(5_000_000_000));
     let s0 = [0x10u8, 0x11];
     let s1 = [0x20u8, 0x21, 0x22];
     let s2 = [0x30u8];
@@ -377,72 +341,74 @@ fn parses_opus_dops_v1_headers_and_co64_multichunk() {
             pts: 2_400,
         },
     ];
-    assert_eq!(collect_all(&mut reader), want);
+    assert_eq!(collect(&mut r), want);
+
+    let mut dops51 = [0u8; 19];
+    dops51[1] = 6;
+    dops51[10] = 1;
+    let sd51 = sd1(0, &ae0(b"Opus", 0, 16, 48_000, &atom(b"dOps", &dops51)));
+    let f51 = mk_mp4(&mv, &md, &[&sd51, &stsz(0, 0, &[])], &[], &[]);
+    let i51 = ok(probe_mp4(&f51), "opus 5.1");
+    assert_eq!(
+        (i51.codec, i51.channels),
+        (Mp4Codec::Opus { dops: &dops51 }, 6)
+    );
 }
 
 #[test]
 fn parses_flac_dfla_and_stz2_4_8_16_bit() {
-    let si = [0x80u8; 38];
-    let stsd = stsd_box(0, &ae0(b"fLaC", 2, 24, 0, &full_atom(b"dfLa", 0, &si)));
-    let head = ftyp(b"isom");
-    let mvhd = hdr_v0(b"mvhd", 96_000, 12_288);
-    let mdhd = hdr_v0(b"mdhd", 96_000, 12_288);
+    let si = valid_si();
+    let sd = sd1(0, &ae0(b"fLaC", 2, 24, 0, &fa(b"dfLa", 0, &si)));
+    let mv = hv0(b"mvhd", 96_000, 12_288);
+    let md = hv0(b"mdhd", 96_000, 12_288);
     let mdat = [1u8, 2, 3, 4, 5, 6];
     let cases: &[(u8, u32, &[u8], &[usize])] = &[
         (4, 3, &[0x12, 0x30], &[1, 2, 3]),
         (8, 3, &[2, 1, 3], &[2, 1, 3]),
         (16, 2, &[0, 2, 0, 4], &[2, 4]),
     ];
-    for &(fs, count, packed, want) in cases {
-        let stts = stts_box(&[(count, 4_096)]);
-        let stsc = stsc_box(&[(1, count, 1)]);
-        let stz2 = stz2_box(fs, count, packed);
-        let build = |o: u32| {
-            let stbl = concat(&[&stsd, &stts, &stsc, &stz2, &u32_table(b"stco", 1, &[o])]);
-            atom_parts(b"moov", &[&mvhd, &sound_trak(&mdhd, &stbl, None)])
-        };
-        let off = (head.len() + build(0).len() + 8) as u32;
-        let file = concat(&[&head, &build(off), &atom(b"mdat", &mdat)]);
+    for &(fs, cnt, packed, want) in cases {
+        let ts = stts(&[(cnt, 4_096)]);
+        let sc = stsc(&[(1, cnt, 1)]);
+        let z = stz2(fs, cnt, packed);
+        let file = with_mdat(&mv, &md, &[&sd, &ts, &sc, &z], &mdat);
         let mut r = ok(Mp4AudioReader::new(&file), "flac stz2");
         assert_eq!(r.info().codec, Mp4Codec::Flac { dfla: &si });
         assert_eq!(r.info().sample_rate, 96_000);
-        let lens: Vec<usize> = collect_all(&mut r)
-            .into_iter()
-            .map(|s| s.data.len())
-            .collect();
+        let lens: Vec<usize> = collect(&mut r).into_iter().map(|s| s.data.len()).collect();
         assert_eq!(lens, want);
     }
 }
 
 #[test]
-fn parses_alac_wave_v1_other_v2_largesize_eof_and_mdat_first() {
+fn parses_alac_v1_other_v2_srat_desc_idx_and_esds_oti() {
     let magic = [0xAAu8; 24];
     let mut alac_p = vec![0u8; 44];
     alac_p[8..10].copy_from_slice(&1u16.to_be_bytes());
     alac_p[16..18].copy_from_slice(&2u16.to_be_bytes());
     alac_p[18..20].copy_from_slice(&16u16.to_be_bytes());
     alac_p[24..28].copy_from_slice(&(44_100u32 << 16).to_be_bytes());
-    alac_p.extend_from_slice(&atom(b"wave", &full_atom(b"alac", 0, &magic)));
+    alac_p.extend_from_slice(&atom(b"wave", &fa(b"alac", 0, &magic)));
     let head = ftyp(b"M4A ");
     let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
-    let mdat_large = concat(&[&1u32.to_be_bytes(), b"mdat", &22u64.to_be_bytes(), &payload]);
-    let off = (head.len() + 16) as u32;
-    let stbl = concat(&[
-        &stsd_box(0, &atom(b"alac", &alac_p)),
-        &stts_box(&[(2, 4_096)]),
-        &stsc_box(&[(1, 2, 1)]),
-        &stsz_box(3, 2, &[]),
-        &u32_table(b"stco", 1, &[off]),
-    ]);
-    let trak = sound_trak(&hdr_v0(b"mdhd", 44_100, 8_192), &stbl, None);
-    let moov = atom_parts(b"moov", &[&hdr_v0(b"mvhd", 44_100, 8_192), &trak]);
-    let file = concat(&[&head, &mdat_large, &moov]);
-
+    let mdat_lg = cat(&[&1u32.to_be_bytes(), b"mdat", &22u64.to_be_bytes(), &payload]);
+    let sd_a = sd1(0, &atom(b"alac", &alac_p));
+    let co_a = stco(&[(head.len() + 16) as u32]);
+    let (ts_a, sc_a, sz_a) = (stts(&[(2, 4_096)]), stsc(&[(1, 2, 1)]), stsz(3, 2, &[]));
+    let md_a = hv0(b"mdhd", 44_100, 8_192);
+    let moov_a = ap(
+        b"moov",
+        &[
+            &hv0(b"mvhd", 44_100, 8_192),
+            &trak(&md_a, &[&sd_a, &ts_a, &sc_a, &sz_a, &co_a], &[]),
+        ],
+    );
+    let file = cat(&[&head, &mdat_lg, &moov_a]);
     let mut r = ok(Mp4AudioReader::new(&file), "alac wave v1");
-    assert_eq!(r.info().codec, Mp4Codec::Alac { magic: &magic });
-    let s = collect_all(&mut r);
+    let s = collect(&mut r);
     let p0 = [0x11u8, 0x22, 0x33];
     let p1 = [0x44u8, 0x55, 0x66];
+    assert_eq!(r.info().codec, Mp4Codec::Alac { magic: &magic });
     assert_eq!(
         (s.len(), s[0].data, s[1].data),
         (2, p0.as_slice(), p1.as_slice())
@@ -454,21 +420,14 @@ fn parses_alac_wave_v1_other_v2_largesize_eof_and_mdat_first() {
     v2[32..40].copy_from_slice(&96_000.0f64.to_bits().to_be_bytes());
     v2[40..44].copy_from_slice(&6u32.to_be_bytes());
     v2[48..52].copy_from_slice(&24u32.to_be_bytes());
-    let build_v2 = |o: u32| {
-        let st = concat(&[
-            &stsd_box(0, &atom(b"ac-3", &v2)),
-            &stts_box(&[(1, 1_536)]),
-            &stsc_box(&[(1, 1, 1)]),
-            &stsz_box(2, 1, &[]),
-            &u32_table(b"stco", 1, &[o]),
-        ]);
-        let t = sound_trak(&hdr_v0(b"mdhd", 96_000, 1_536), &st, None);
-        atom_parts(b"moov", &[&hdr_v0(b"mvhd", 96_000, 1_536), &t])
-    };
-    let o2 = (head.len() + build_v2(0).len() + 8) as u32;
+    let mv = hv0(b"mvhd", 48_000, 1_536);
+    let md = hv0(b"mdhd", 48_000, 1_536);
+    let sd_v2 = sd1(0, &atom(b"ac-3", &v2));
     let ac3 = [0x0Bu8, 0x77];
-    let eof_mdat = concat(&[&0u32.to_be_bytes(), b"mdat", &ac3]);
-    let f2 = concat(&[&head, &build_v2(o2), &eof_mdat]);
+    let (ts_v, sc_v, sz_v) = (stts(&[(1, 1_536)]), stsc(&[(1, 1, 1)]), stsz(2, 1, &[]));
+    let mut f2 = with_mdat(&mv, &md, &[&sd_v2, &ts_v, &sc_v, &sz_v], &ac3);
+    let mdat_pos = f2.len() - 10;
+    f2[mdat_pos..mdat_pos + 4].copy_from_slice(&0u32.to_be_bytes()); // to-EOF `mdat`
     let mut r2 = ok(Mp4AudioReader::new(&f2), "ac-3 v2 eof");
     let i2 = *r2.info();
     assert_eq!(i2.codec, Mp4Codec::Other(*b"ac-3"));
@@ -481,23 +440,55 @@ fn parses_alac_wave_v1_other_v2_largesize_eof_and_mdat_first() {
         Some(ac3.as_slice())
     );
 
+    // ISO v1: `srat` overrides 0; absent `srat` with sr=0 stays 0 (does not substitute `mdhd`).
     let mut iso = vec![0u8; 28];
     iso[8..10].copy_from_slice(&1u16.to_be_bytes());
     iso[16..18].copy_from_slice(&2u16.to_be_bytes());
-    iso[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
-    iso.extend_from_slice(&full_atom(b"alac", 0, &magic));
-    let iso_t = sound_trak(
-        &hdr_v0(b"mdhd", 48_000, 0),
-        &concat(&[&stsd_box(1, &atom(b"alac", &iso)), &stsz_box(0, 0, &[])]),
-        None,
-    );
-    let iso_f = concat(&[
-        &head,
-        &atom_parts(b"moov", &[&hdr_v0(b"mvhd", 48_000, 0), &iso_t]),
-    ]);
+    iso.extend_from_slice(&fa(b"alac", 0, &magic));
+    let sz0 = stsz(0, 0, &[]);
+    let f_no = mk_mp4(&mv, &md, &[&sd1(1, &atom(b"alac", &iso)), &sz0], &[], &[]);
+    assert_eq!(ok(probe_mp4(&f_no), "iso v1 no srat").sample_rate, 0);
+    iso.extend_from_slice(&fa(b"srat", 0, &192_000u32.to_be_bytes()));
+    let f_sr = mk_mp4(&mv, &md, &[&sd1(1, &atom(b"alac", &iso)), &sz0], &[], &[]);
+    let i_sr = ok(probe_mp4(&f_sr), "iso v1 srat");
     assert_eq!(
-        ok(probe_mp4(&iso_f), "iso v1").codec,
-        Mp4Codec::Alac { magic: &magic }
+        (i_sr.codec, i_sr.sample_rate),
+        (Mp4Codec::Alac { magic: &magic }, 192_000)
+    );
+
+    // `sample_description_index = 2` picks entry 2; `esds` OTI checks (0x67 AAC, 0x6B Other).
+    let asc = [0x12u8, 0x10];
+    let dops = [0u8, 2, 0x01, 0x38, 0, 0, 0xbb, 0x80, 0, 0, 0];
+    let e1 = ae0(b"mp4a", 2, 16, 48_000, &esds(&asc));
+    let e2 = ae0(b"Opus", 2, 16, 48_000, &atom(b"dOps", &dops));
+    let multi = sd_n(0, &[&e1, &e2]);
+    let ts1 = stts(&[(1, 960)]);
+    let sc2 = stsc(&[(1, 1, 2)]);
+    let sz1 = stsz(0, 1, &[2]);
+    let co1 = stco(&[0]);
+    let fi2 = mk_mp4(&mv, &md, &[&multi, &ts1, &sc2, &sz1, &co1], &[], &[]);
+    assert_eq!(
+        ok(probe_mp4(&fi2), "desc 2").codec,
+        Mp4Codec::Opus { dops: &dops }
+    );
+    assert_eq!(
+        ok(Mp4AudioReader::new(&fi2), "desc 2 r").info().codec,
+        Mp4Codec::Opus { dops: &dops }
+    );
+
+    let mp2 = esds_full(0x67, 0x15, Some(&asc), 0, &[]);
+    let mp3 = esds_full(0x6B, 0x15, None, 0, &[]);
+    let sd_mp2 = sd1(0, &ae0(b"mp4a", 2, 16, 48_000, &mp2));
+    let sd_mp3 = sd1(0, &ae0(b"mp4a", 2, 16, 48_000, &mp3));
+    let f_mp2 = mk_mp4(&mv, &md, &[&sd_mp2, &sz0], &[], &[]);
+    let f_mp3 = mk_mp4(&mv, &md, &[&sd_mp3, &sz0], &[], &[]);
+    assert_eq!(
+        ok(probe_mp4(&f_mp2), "mpeg2 aac").codec,
+        Mp4Codec::Aac { asc: &asc }
+    );
+    assert_eq!(
+        ok(probe_mp4(&f_mp3), "mp3 in mp4").codec,
+        Mp4Codec::Other(*b"mp4a")
     );
 }
 
@@ -505,48 +496,32 @@ fn parses_alac_wave_v1_other_v2_largesize_eof_and_mdat_first() {
 fn parses_esds_optional_flags_itunsmpb_and_elst_edge_cases() {
     let empty_trim = Mp4Trim::default();
     assert!(empty_trim.is_empty() && !empty_trim.has_itunsmpb());
-
     let asc = [0x12u8, 0x10];
-    let stsd = stsd_box(
-        0,
-        &ae0(
-            b"mp4a",
-            2,
-            16,
-            44_100,
-            &esds_box(&asc, 0xE0, b"https://example.com"),
-        ),
-    );
-    let stbl = concat(&[&stsd, &stsz_box(0, 0, &[])]);
-    let mdhd = hdr_v0(b"mdhd", 24_000, 48_000);
-    let mvhd = hdr_v0(b"mvhd", 24_000, 48_000);
-    let edts = atom(b"edts", &elst_v0(&[(500, -1, 1), (12_000, 512, 1)]));
-    let foreign = itun_udta(
+    let e_flags = esds_full(0x40, 0x15, Some(&asc), 0xE0, b"https://example.com");
+    let sd = sd1(0, &ae0(b"mp4a", 2, 16, 44_100, &e_flags));
+    let sz0 = stsz(0, 0, &[]);
+    let mv = hv0(b"mvhd", 24_000, 48_000);
+    let md = hv0(b"mdhd", 24_000, 48_000);
+    let edts = atom(b"edts", &elst0(&[(500, -1, 1), (12_000, 512, 1)]));
+    let foreign = itun(
         Some(b"com.other.vendor"),
         b" 00000000 00000001 00000002 00000003",
     );
-    let valid = itun_udta(
+    let valid = itun(
         Some(b"com.apple.iTunes"),
         b" 00000000 00000840 000001C0 0000000000001000",
     );
-    let trak = sound_trak(&mdhd, &stbl, Some(&edts));
-    let file = concat(&[
-        &ftyp(b"M4A "),
-        &atom_parts(b"moov", &[&mvhd, &trak, &foreign, &valid]),
-    ]);
+    let file = mk_mp4(&mv, &md, &[&sd, &sz0], &edts, &cat(&[&foreign, &valid]));
     let info = ok(probe_mp4(&file), "esds + itunsmpb + elst");
     assert_eq!(info.codec, Mp4Codec::Aac { asc: &asc });
     assert!(info.trim.has_itunsmpb() && !info.trim.is_empty());
-    let want_trim = Mp4Trim {
-        encoder_delay: 0x840,
-        encoder_padding: 0x1C0,
-        total_samples: Some(0x1000),
-        elst_media_time: Some(512),
-        elst_segment_duration: Some(12_000),
-    };
-    assert_eq!(info.trim, want_trim);
+    assert_eq!(info.trim.encoder_delay, 0x840);
+    assert_eq!(info.trim.encoder_padding, 0x1C0);
+    assert_eq!(info.trim.total_samples, Some(0x1000));
+    assert_eq!(info.trim.elst_media_time, Some(512));
+    assert_eq!(info.trim.elst_segment_duration, Some(12_000));
 
-    let zero = itun_udta(
+    let zero = itun(
         Some(b"com.apple.iTunes"),
         b" 00000000 00000000 00000000 00000000",
     );
@@ -556,61 +531,55 @@ fn parses_esds_optional_flags_itunsmpb_and_elst_edge_cases() {
         &[(1_000, 0, 2)],
     ];
     for &entries in ignored {
-        let e = atom(b"edts", &elst_v0(entries));
-        let t = sound_trak(&mdhd, &stbl, Some(&e));
-        let f = concat(&[&ftyp(b"M4A "), &atom_parts(b"moov", &[&mvhd, &t, &zero])]);
+        let e = atom(b"edts", &elst0(entries));
+        let f = mk_mp4(&mv, &md, &[&sd, &sz0], &e, &zero);
         assert!(ok(probe_mp4(&f), "ignored trim").trim.is_empty());
     }
-
-    let no_cnt = itun_udta(None, b" 00000000 00000010 00000008 0000000000000000");
-    let tp = sound_trak(&mdhd, &stbl, None);
-    let f_nc = concat(&[&ftyp(b"M4A "), &atom_parts(b"moov", &[&mvhd, &tp, &no_cnt])]);
-    let p_nc = ok(probe_mp4(&f_nc), "zero total_samples");
+    let nc = itun(None, b" 00000000 00000010 00000008 0000000000000000");
+    let f_nc = mk_mp4(&mv, &md, &[&sd, &sz0], &[], &nc);
+    let t = ok(probe_mp4(&f_nc), "zero total").trim;
     assert_eq!(
-        (
-            p_nc.trim.encoder_delay,
-            p_nc.trim.encoder_padding,
-            p_nc.trim.total_samples
-        ),
+        (t.encoder_delay, t.encoder_padding, t.total_samples),
         (0x10, 0x08, None)
     );
 }
 
 #[test]
 fn rejects_malformed_truncated_oversized_and_deeply_nested_inputs() {
+    let inv = Mp4Error::InvalidBox;
+    let eof = Mp4Error::UnexpectedEof;
+    let miss = Mp4Error::MissingBox;
+    let unsup = Mp4Error::Unsupported;
+    let lim = Mp4Error::LimitExceeded;
     let empty: [u8; 0] = [];
     let short = [0u8, 0, 0, 8];
     let wrong = atom(b"free", &[0; 8]);
     let tiny = [0u8, 0, 0, 7, b'f', b't', b'y', b'p'];
-    let short_ftyp = atom(b"ftyp", b"M4A ");
-    let eof_ftyp = concat(&[&0u32.to_be_bytes(), b"ftyp", b"M4A \0\0\0\0"]);
-    let lg_small = [
+    let s_ftyp = atom(b"ftyp", b"M4A ");
+    let e_ftyp = cat(&[&0u32.to_be_bytes(), b"ftyp", b"M4A \0\0\0\0"]);
+    let lg_sm = [
         0u8, 0, 0, 1, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 12,
     ];
-    let lg_trunc = [0u8, 0, 0, 1, b'f', b't', b'y', b'p', 0, 0, 0, 0];
-    let lg_max = [
+    let lg_tr = [0u8, 0, 0, 1, b'f', b't', b'y', b'p', 0, 0, 0, 0];
+    let lg_mx = [
         0u8, 0, 0, 1, b'f', b't', b'y', b'p', 255, 255, 255, 255, 255, 255, 255, 255,
     ];
-    let bad_uuid = concat(&[&ftyp(b"M4A "), &atom(b"uuid", &[0u8; 8])]);
-    let inv = Mp4Error::InvalidBox;
-    let eof = Mp4Error::UnexpectedEof;
-    let miss = Mp4Error::MissingBox;
+    let bad_uuid = cat(&[&ftyp(b"M4A "), &atom(b"uuid", &[0u8; 8])]);
     let raw: &[(&[u8], Mp4Error)] = &[
         (&empty, eof),
         (&short, eof),
         (&wrong, Mp4Error::InvalidSignature),
         (&tiny, inv),
-        (&short_ftyp, inv),
-        (&eof_ftyp, miss),
-        (&lg_small, inv),
-        (&lg_trunc, eof),
-        (&lg_max, eof),
+        (&s_ftyp, inv),
+        (&e_ftyp, miss),
+        (&lg_sm, inv),
+        (&lg_tr, eof),
+        (&lg_mx, eof),
         (&bad_uuid, inv),
     ];
     for &(buf, want) in raw {
         assert_eq!(probe_mp4(buf), Err(want));
     }
-
     for cut in [
         1usize, 7, 15, 27, 35, 143, 432, 710, 881, 889, 897, 950, 1_004,
     ] {
@@ -620,85 +589,100 @@ fn rejects_malformed_truncated_oversized_and_deeply_nested_inputs() {
     assert_eq!(r_eof.next_sample(), Err(eof));
     assert_eq!(ok(r_eof.next_sample(), "latched"), None);
 
-    let mvhd = hdr_v0(b"mvhd", 48_000, 1_024);
-    let mdhd = hdr_v0(b"mdhd", 48_000, 1_024);
-    let sd0 = |cc: &[u8; 4], kids: &[u8]| stsd_box(0, &ae0(cc, 2, 16, 48_000, kids));
-    let sd = sd0(b"mp4a", &esds_box(&[0x11, 0x90], 0, &[]));
-    let ts = stts_box(&[(1, 1_024)]);
-    let sc = stsc_box(&[(1, 1, 1)]);
-    let sz = stsz_box(0, 1, &[4]);
-    let co = u32_table(b"stco", 1, &[0]);
-    let co2 = u32_table(b"stco", 2, &[0, 0]);
-    let chk = |stbl: &[&[u8]], want: Mp4Error| {
-        let t = sound_trak(&mdhd, &concat(stbl), None);
-        let f = concat(&[&ftyp(b"M4A "), &atom_parts(b"moov", &[&mvhd, &t])]);
-        match Mp4AudioReader::new(&f) {
-            Err(got) => assert_eq!(got, want),
-            Ok(_) => panic!("expected {want:?}"),
-        }
-    };
-    let bad_esds = full_atom(b"esds", 0, &[0x03, 0x80, 0x80, 0x80, 0x80, 0x01]);
+    let mv = hv0(b"mvhd", 48_000, 1_024);
+    let md = hv0(b"mdhd", 48_000, 1_024);
+    let sd0 = |cc: &[u8; 4], kids: &[u8]| sd1(0, &ae0(cc, 2, 16, 48_000, kids));
+    let sd = sd0(b"mp4a", &esds(&[0x11, 0x90]));
+    let ts = stts(&[(1, 1_024)]);
+    let sc = stsc(&[(1, 1, 1)]);
+    let sz = stsz(0, 1, &[4]);
+    let co = stco(&[0]);
+    let co2 = stco(&[0, 0]);
+    let ts0 = stts(&[]);
+    let sc0 = stsc(&[]);
+    let sz0 = stsz(0, 0, &[]);
+    let co0 = stco(&[]);
+    let chk = |stbl: &[&[u8]], want: Mp4Error| err_reader(&mk_mp4(&mv, &md, stbl, &[], &[]), want);
     let over_t = ((MAX_TABLE_ENTRIES as u32) + 1).to_be_bytes();
     let over_s = (MAX_SAMPLES as u32) + 1;
-    let lim = Mp4Error::LimitExceeded;
-    chk(&[&sd0(b"mp4a", &bad_esds)], inv);
+    let dops_ch3 = [0u8, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut dops_sh = [0u8; 18];
+    dops_sh[1] = 6;
+    dops_sh[10] = 1;
+    let si_ok = valid_si();
+    let mut si_ty = si_ok;
+    si_ty[0] = 0x84;
+    let mut si_ln = si_ok;
+    si_ln[3] = 33;
+    let mut iso0 = vec![0u8; 28];
+    iso0[8..10].copy_from_slice(&1u16.to_be_bytes());
+    iso0.extend_from_slice(&fa(b"srat", 0, &[0; 4]));
+    let bad_st = esds_full(0x40, 0x11, Some(&[0x12, 0x10]), 0, &[]);
+    let ts2 = stts(&[(2, 1)]);
+    let sz2 = stsz(0, 2, &[1, 1]);
+
+    chk(
+        &[&sd0(
+            b"mp4a",
+            &fa(b"esds", 0, &[3, 0x80, 0x80, 0x80, 0x80, 1]),
+        )],
+        inv,
+    );
+    chk(&[&sd0(b"mp4a", &bad_st)], inv);
     chk(&[&sd0(b"mp4a", &[])], miss);
     chk(&[&sd, &ts, &sc, &sz], miss);
-    chk(&[&sd, &stts_box(&[]), &sc, &sz, &co], inv);
-    chk(&[&sd, &ts, &stsc_box(&[(0, 1, 1)]), &sz, &co], inv);
-    chk(&[&sd, &ts, &stsc_box(&[(1, 0, 1)]), &sz, &co], inv);
-    chk(&[&sd, &ts, &stsc_box(&[(2, 1, 1)]), &sz, &co2], inv);
+    chk(&[&sd, &ts0, &sc, &sz, &co], inv);
+    chk(&[&sd, &ts2, &sc, &sz, &co], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 2, 1)]), &sz, &co], inv);
+    chk(&[&sd, &ts2, &sc, &sz2, &co], inv);
+    chk(&[&sd, &ts, &sc0, &sz0, &co0], inv);
+    chk(&[&sd, &ts0, &sc, &sz0, &co0], inv);
+    chk(&[&sd, &ts0, &sc0, &sz0, &co], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 1, 0)]), &sz, &co], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 1, 2)]), &sz, &co], inv);
     chk(
-        &[&sd, &ts, &stsc_box(&[(1, 1, 1), (1, 1, 1)]), &sz, &co2],
+        &[&sd, &ts2, &stsc(&[(1, 1, 1), (2, 1, 2)]), &sz2, &co2],
+        unsup,
+    );
+    chk(&[&sd, &ts, &stsc(&[(0, 1, 1)]), &sz, &co], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 0, 1)]), &sz, &co], inv);
+    chk(&[&sd, &ts, &stsc(&[(2, 1, 1)]), &sz, &co2], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 1, 1), (1, 1, 1)]), &sz, &co2], inv);
+    chk(&[&sd, &ts, &stsc(&[(1, 1, 1), (3, 1, 1)]), &sz, &co2], inv);
+    chk(&[&sd, &ts, &sc, &stz2(7, 1, &[1]), &co], inv);
+    chk(&[&sd1(1, &atom(b"ac-3", &iso0))], inv);
+    chk(&[&sd0(b"Opus", &atom(b"dOps", &[0; 11]))], inv);
+    chk(&[&sd0(b"Opus", &atom(b"dOps", &dops_ch3))], inv);
+    let dops_f1_0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    chk(&[&sd0(b"Opus", &atom(b"dOps", &dops_sh))], inv);
+    chk(&[&sd0(b"Opus", &atom(b"dOps", &dops_f1_0))], inv);
+    chk(
+        &[&sd0(b"fLaC", &ap(b"dfLa", &[&[0, 0, 0, 1], &si_ok]))],
         inv,
     );
-    chk(
-        &[&sd, &ts, &stsc_box(&[(1, 1, 1), (3, 1, 1)]), &sz, &co2],
-        inv,
-    );
-    chk(
-        &[
-            &sd,
-            &stts_box(&[(3, 1)]),
-            &sc,
-            &stsz_box(0, 3, &[1; 3]),
-            &co,
-        ],
-        inv,
-    );
-    chk(&[&sd, &ts, &sc, &stz2_box(7, 1, &[1]), &co], inv);
-    chk(&[&sd0(b"Opus", &atom(b"dOps", &[0; 10]))], inv);
-    chk(&[&sd0(b"fLaC", &full_atom(b"dfLa", 0, &[0; 10]))], inv);
-    chk(&[&sd0(b"alac", &full_atom(b"alac", 0, &[0; 10]))], inv);
-    chk(
-        &[&sd, &full_atom(b"stts", 1, &[0; 4]), &sc, &sz, &co],
-        Mp4Error::Unsupported,
-    );
-    chk(&[&sd, &full_atom(b"stts", 0, &over_t), &sc, &sz, &co], lim);
-    chk(&[&sd, &ts, &sc, &sz, &full_atom(b"co64", 0, &over_t)], lim);
-    chk(&[&sd, &ts, &sc, &stsz_box(4, over_s, &[]), &co], lim);
+    chk(&[&sd0(b"fLaC", &fa(b"dfLa", 0, &si_ty))], inv);
+    chk(&[&sd0(b"fLaC", &fa(b"dfLa", 0, &si_ln))], inv);
+    chk(&[&sd0(b"alac", &fa(b"alac", 0, &[0; 10]))], inv);
+    chk(&[&sd, &fa(b"stts", 1, &[0; 4]), &sc, &sz, &co], unsup);
+    chk(&[&sd, &fa(b"stts", 0, &over_t), &sc, &sz, &co], lim);
+    chk(&[&sd, &ts, &sc, &sz, &fa(b"co64", 0, &over_t)], lim);
+    chk(&[&sd, &ts, &sc, &stsz(4, over_s, &[]), &co], lim);
 
-    let bad_elst = atom(b"edts", &full_atom(b"elst", 2, &[0; 4]));
-    let bad_et = sound_trak(&mdhd, &concat(&[&sd, &sz]), Some(&bad_elst));
-    let bad_ef = concat(&[&ftyp(b"M4A "), &atom_parts(b"moov", &[&mvhd, &bad_et])]);
-    assert_eq!(probe_mp4(&bad_ef), Err(Mp4Error::Unsupported));
-
-    let bad_mf = concat(&[
-        &ftyp(b"M4A "),
-        &atom(b"moov", &full_atom(b"mvhd", 2, &[0; 28])),
-    ]);
-    assert_eq!(probe_mp4(&bad_mf), Err(Mp4Error::Unsupported));
+    let bad_e = atom(b"edts", &fa(b"elst", 2, &[0; 4]));
+    let bad_ef = mk_mp4(&mv, &md, &[&sd, &sz], &bad_e, &[]);
+    let bad_mf = cat(&[&ftyp(b"M4A "), &atom(b"moov", &fa(b"mvhd", 2, &[0; 28]))]);
+    assert_eq!(probe_mp4(&bad_ef), Err(unsup));
+    assert_eq!(probe_mp4(&bad_mf), Err(unsup));
 
     assert_eq!(MAX_BOX_DEPTH, 16);
     let mut nested = Vec::new();
     for _ in 0..MAX_BOX_DEPTH {
         nested = atom(b"moov", &nested);
     }
-    let at_lim = concat(&[&ftyp(b"M4A "), &nested]);
-    let over_lim = concat(&[&ftyp(b"M4A "), &atom(b"moov", &nested)]);
+    let at_lim = cat(&[&ftyp(b"M4A "), &nested]);
+    let over_lim = cat(&[&ftyp(b"M4A "), &atom(b"moov", &nested)]);
     assert_eq!(probe_mp4(&at_lim), Err(miss));
     assert_eq!(probe_mp4(&over_lim), Err(Mp4Error::NestingTooDeep));
-
     let mut wave = Vec::new();
     for _ in 0..12 {
         wave = atom(b"wave", &wave);
