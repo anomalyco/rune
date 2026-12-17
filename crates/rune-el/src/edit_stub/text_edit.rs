@@ -248,7 +248,13 @@ impl TextEdit {
         }
         let s = self.text.floor_char_boundary(start);
         let e = self.text.floor_char_boundary(end);
-        (s < e).then_some((s as u32, e as u32))
+        if s >= e {
+            return None;
+        }
+        let (Ok(s), Ok(e)) = (u32::try_from(s), u32::try_from(e)) else {
+            return None;
+        };
+        Some((s, e))
     }
     pub fn map_range_to_display(&self, start: usize, end: usize) -> Vec<(u32, u32)> {
         self.clamp_display_range(start, end).map_or_else(Vec::new, |r| vec![r])
