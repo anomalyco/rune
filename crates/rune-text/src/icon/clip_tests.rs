@@ -419,7 +419,7 @@ fn icon_parsers_guard_utf8_clip_path_quoted_attrs_non_finite_numbers_and_stray_l
     assert_eq!(attr(quoted, "data_x"), Some("2"));
     assert_eq!(attr(quoted, "FILL"), None);
     assert_eq!(attr(r#"rect data-a=" x='9'" x="4""#, "x"), Some("4"));
-    assert_eq!(attr(r#"<rect x="4""#, "x"), None);
+    assert_eq!(attr(r#"<rect x="4"#, "x"), None);
     assert_eq!(
         cov(r#"<rect x="0" y="0" width="24" height="24" data-x=' fill="none"' fill="currentColor"/>"#, 24.0, 8),
         cov(r#"<rect x="0" y="0" width="24" height="24" fill="currentColor"/>"#, 24.0, 8),
@@ -445,6 +445,7 @@ fn icon_parsers_guard_utf8_clip_path_quoted_attrs_non_finite_numbers_and_stray_l
 
     // Stray `<` in text content does not swallow `</svg>` (including nested `<svg>`).
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1 < 2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1<2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><title>a << 'b</title></svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">a<"b</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><svg viewBox="0 0 4 4">a < b</svg>c < d</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));

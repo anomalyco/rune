@@ -350,12 +350,12 @@ fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
             }
             continue;
         }
-        // Ignore a stray `<` not immediately followed by a tag name character so malformed text
-        // such as `<title>a < b</title>` or `1 < 2</svg>` does not swallow a closing tag.
+        // Ignore a stray `<` not immediately followed by an XML tag-start character so malformed
+        // text such as `<title>a < b</title>` or `1<2</svg>` does not swallow a closing tag.
         let Some(&first) = bytes.get(pos + 1) else {
             return None;
         };
-        if first.is_ascii_whitespace() || matches!(first, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'') {
+        if first.is_ascii() && !first.is_ascii_alphabetic() && !matches!(first, b'_' | b':') {
             pos += 1;
             continue;
         }
