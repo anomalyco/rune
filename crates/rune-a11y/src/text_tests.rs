@@ -868,3 +868,114 @@ fn nested_editable_roots_cyclic_line_index_and_reversed_degenerate_ranges() {
     assert!(!rev_sel.is_degenerate());
     assert_eq!(rev_sel.text(), "ax");
 }
+
+#[test]
+fn word_starts_filter_unsorted_and_oob_indices_and_clamp_stale_positions() {
+    let mut r1 = text_run("ab cd");
+    r1.set_word_starts([9, 5, 3, 0, 3]);
+    let mut r_empty = empty_run();
+    r_empty.set_word_starts([0, 2]);
+    let mut r2 = text_run("ef gh");
+    r2.set_word_starts([8, 5, 4, 1]);
+    let tree = multi_run_tree(vec![(NodeId(2), r1), (NodeId(3), r_empty), (NodeId(4), r2)]);
+    let input = tree.node_by_id(NodeId(1)).unwrap();
+    let pos = |id, idx| super::TextPosition {
+        root_node: input,
+        inner: super::InnerPosition {
+            node: tree.node_by_id(id).unwrap(),
+            character_index: idx,
+        },
+    };
+
+    assert!(pos(NodeId(2), 0).is_word_start());
+    assert!(!pos(NodeId(2), 1).is_word_start());
+    assert!(pos(NodeId(2), 3).is_word_start());
+    assert!(!pos(NodeId(2), 5).is_word_start());
+    assert!(!pos(NodeId(2), 9).is_word_start());
+    assert!(!pos(NodeId(3), 0).is_word_start());
+    assert!(pos(NodeId(4), 1).is_word_start());
+    assert!(pos(NodeId(4), 4).is_word_start());
+    assert!(!pos(NodeId(4), 5).is_word_start());
+
+    assert_eq!(pos(NodeId(2), 0).forward_to_word_start().to_raw(), RawPos { node: NodeId(2), character_index: 3 });
+    assert_eq!(pos(NodeId(2), 3).forward_to_word_start().to_raw(), RawPos { node: NodeId(4), character_index: 1 });
+    assert_eq!(pos(NodeId(4), 1).forward_to_word_start().to_raw(), RawPos { node: NodeId(4), character_index: 4 });
+    assert_eq!(pos(NodeId(4), 4).forward_to_word_start(), input.document_end());
+
+    assert_eq!(pos(NodeId(4), 5).backward_to_word_start().to_raw(), RawPos { node: NodeId(4), character_index: 4 });
+    assert_eq!(pos(NodeId(4), 4).backward_to_word_start().to_raw(), RawPos { node: NodeId(4), character_index: 1 });
+    assert_eq!(pos(NodeId(4), 1).backward_to_word_start().to_raw(), RawPos { node: NodeId(2), character_index: 3 });
+    assert_eq!(pos(NodeId(2), 3).backward_to_word_start().to_raw(), RawPos { node: NodeId(2), character_index: 0 });
+    assert_eq!(pos(NodeId(2), 50).backward_to_word_start().to_raw(), RawPos { node: NodeId(2), character_index: 3 });
+
+    // Stale/out-of-bounds character_index clamps in global indexing and traverse_text.
+    let uni_tree = single_run_tree(Role::TextInput, text_run("ab😀"));
+    let uni_in = uni_tree.node_by_id(NodeId(1)).unwrap();
+    let uni_run = uni_tree.node_by_id(NodeId(2)).unwrap();
+    let oob = super::TextPosition {
+        root_node: uni_in,
+        inner: super::InnerPosition { node: uni_run, character_index: 99 },
+    };
+    assert_eq!(oob.to_global_usv_index(), 3);
+    assert_eq!(oob.to_global_utf16_index(), 4);
+    let partial = super::TextRange {
+        node: uni_in,
+        start: super::InnerPosition { node: uni_run, character_index: 1 },
+        end: super::InnerPosition { node: uni_run, character_index: 99 },
+    };
+    assert_eq!(partial.text(), "b😀");
+    let past_end = super::TextRange {
+        node: uni_in,
+        start: super::InnerPosition { node: uni_run, character_index: 50 },
+        end: super::InnerPosition { node: uni_run, character_index: 99 },
+    };
+    assert_eq!(past_end.text(), "");
+
+    let pwd_tree = single_run_tree(Role::PasswordInput, text_run("abc"));
+    let pwd_in = pwd_tree.node_by_id(NodeId(1)).unwrap();
+    let pwd_run = pwd_tree.node_by_id(NodeId(2)).unwrap();
+    let pwd_oob = super::TextPosition {
+        root_node: pwd_in,
+        inner: super::InnerPosition { node: pwd_run, character_index: 99 },
+    };
+    assert_eq!(pwd_oob.to_global_usv_index(), 3);
+    assert_eq!(pwd_oob.to_global_utf16_index(), 3 * crate::tree::PASSWORD_MASKING_CHARACTER.len_utf16());
+    let pwd_range = super::TextRange {
+        node: pwd_in,
+        start: super::InnerPosition { node: pwd_run, character_index: 1 },
+        end: super::InnerPosition { node: pwd_run, character_index: 99 },
+    };
+    assert_eq!(pwd_range.text().chars().count(), 2);
+
+    // Cross-root set_start / set_end are ignored instead of panicking or corrupting the range.
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1), NodeId(2)]);
+    let mut a = Node::new(Role::TextInput);
+    a.set_children([NodeId(3)]);
+    let mut b = Node::new(Role::TextInput);
+    b.set_children([NodeId(4)]);
+    let two = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), a),
+                (NodeId(2), b),
+                (NodeId(3), text_run("abc")),
+                (NodeId(4), text_run("xyz")),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let in_a = two.node_by_id(NodeId(1)).unwrap();
+    let in_b = two.node_by_id(NodeId(2)).unwrap();
+    let mut range = in_a.document_range();
+    let (orig_start, orig_end) = (range.start(), range.end());
+    range.set_start(in_b.document_start());
+    assert_eq!((range.start(), range.end()), (orig_start, orig_end));
+    range.set_end(in_b.document_end());
+    assert_eq!((range.start(), range.end()), (orig_start, orig_end));
+}

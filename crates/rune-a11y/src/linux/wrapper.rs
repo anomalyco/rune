@@ -263,7 +263,10 @@ impl NodeWrapper<'_> {
     }
 
     fn position_in_set(&self) -> Option<String> {
-        self.0.position_in_set().map(|p| (p + 1).to_string())
+        self.0
+            .position_in_set()
+            .and_then(|p| p.checked_add(1))
+            .map(|p| p.to_string())
     }
 
     fn size_of_set(&self) -> Option<String> {
@@ -306,7 +309,11 @@ impl NodeWrapper<'_> {
         if self.0.role() == Role::Heading {
             attributes.insert(
                 "level",
-                self.0.level().map_or(2, |l| l + 1).clamp(1, 9).to_string(),
+                self.0
+                    .level()
+                    .map_or(2, |l| l.saturating_add(1))
+                    .clamp(1, 9)
+                    .to_string(),
             );
         }
         attributes
@@ -404,8 +411,8 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn n_actions(&self) -> i32 {
-        let base = i32::from(self.0.is_clickable(&filter));
-        base + self.custom_actions().len() as i32
+        let base = usize::from(self.0.is_clickable(&filter));
+        i32::try_from(base.saturating_add(self.custom_actions().len())).unwrap_or(i32::MAX)
     }
 
     pub(crate) fn get_action_name(&self, index: i32) -> String {
@@ -475,7 +482,7 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn current_value(&self) -> Option<f64> {
-        self.0.numeric_value()
+        self.0.numeric_value().filter(|v| v.is_finite())
     }
 
     pub(crate) fn notify_changes(

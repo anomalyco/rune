@@ -299,7 +299,7 @@ impl PlatformNode {
 
     pub(crate) fn set_text_contents(&self, value: &str) -> Result<bool> {
         self.resolve_with_context(|node, tree, context| {
-            if node.is_read_only() { return Ok(false); }
+            if node.is_disabled() || node.is_read_only() { return Ok(false); }
             let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
             context.do_action(ActionRequest { action: Action::SetValue, target_tree, target_node, data: Some(ActionData::Value(value.into())) });
             Ok(true)
@@ -332,7 +332,7 @@ impl PlatformNode {
 
     pub(crate) fn select_child(&self, child_index: usize) -> Result<bool> {
         self.resolve_for_selection_with_context(|node, tree, context| {
-            let child = node.filtered_children(filter).nth(child_index).ok_or(Error::Defunct)?;
+            let Some(child) = node.filtered_children(filter).nth(child_index) else { return Ok(false); };
             if child.is_selected() == Some(true) {
                 Ok(true)
             } else if child.is_selectable() && child.is_clickable(&filter) {
@@ -347,7 +347,7 @@ impl PlatformNode {
 
     pub(crate) fn deselect_selected_child(&self, selected_child_index: usize) -> Result<bool> {
         self.resolve_for_selection_with_context(|node, tree, context| {
-            let child = node.items(filter).filter(|c| c.is_selected() == Some(true)).nth(selected_child_index).ok_or(Error::Defunct)?;
+            let Some(child) = node.items(filter).filter(|c| c.is_selected() == Some(true)).nth(selected_child_index) else { return Ok(false); };
             if child.is_clickable(&filter) {
                 let (target_node, target_tree) = tree.locate_node(child.id()).ok_or(Error::Defunct)?;
                 context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
@@ -360,7 +360,7 @@ impl PlatformNode {
 
     pub(crate) fn is_child_selected(&self, child_index: usize) -> Result<bool> {
         self.resolve_for_selection(|node| {
-            node.filtered_children(filter).nth(child_index).map(|c| c.is_item_like() && c.is_selected() == Some(true)).ok_or(Error::Defunct)
+            Ok(node.filtered_children(filter).nth(child_index).is_some_and(|c| c.is_item_like() && c.is_selected() == Some(true)))
         })
     }
 
@@ -369,7 +369,7 @@ impl PlatformNode {
 
     pub(crate) fn deselect_child(&self, child_index: usize) -> Result<bool> {
         self.resolve_for_selection_with_context(|node, tree, context| {
-            let child = node.filtered_children(filter).nth(child_index).ok_or(Error::Defunct)?;
+            let Some(child) = node.filtered_children(filter).nth(child_index) else { return Ok(false); };
             if child.is_selected() == Some(false) {
                 Ok(true)
             } else if child.is_selectable() && child.is_clickable(&filter) {
@@ -382,17 +382,29 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn minimum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.min_numeric_value().unwrap_or(f64::MIN))) }
-    pub(crate) fn maximum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.max_numeric_value().unwrap_or(f64::MAX))) }
-    pub(crate) fn minimum_increment(&self) -> Result<f64> { self.resolve(|n| Ok(n.numeric_value_step().unwrap_or(0.0))) }
+    pub(crate) fn minimum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.min_numeric_value().filter(|v| v.is_finite()).unwrap_or(f64::MIN))) }
+    pub(crate) fn maximum_value(&self) -> Result<f64> { self.resolve(|n| Ok(n.max_numeric_value().filter(|v| v.is_finite()).unwrap_or(f64::MAX))) }
+    pub(crate) fn minimum_increment(&self) -> Result<f64> { self.resolve(|n| Ok(n.numeric_value_step().filter(|v| v.is_finite()).unwrap_or(0.0))) }
     pub(crate) fn current_value(&self) -> Result<f64> { self.resolve(|n| Ok(NodeWrapper(&n).current_value().unwrap_or(0.0))) }
     pub(crate) fn set_current_value(&self, value: f64) -> Result<()> {
-        self.do_action_internal(self.id, |_, _, target_node, target_tree| ActionRequest {
+        let context = self.upgrade_context()?;
+        let tree = context.read_tree();
+        let node = tree.node_by_id(self.id).ok_or(Error::Defunct)?;
+        if !NodeWrapper(&node).supports_value() {
+            return Err(Error::UnsupportedInterface);
+        }
+        if !value.is_finite() || node.is_disabled() || node.is_read_only() {
+            return Ok(());
+        }
+        let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
+        drop(tree);
+        context.do_action(ActionRequest {
             action: Action::SetValue,
             target_tree,
             target_node,
             data: Some(ActionData::NumericValue(value)),
-        })
+        });
+        Ok(())
     }
 }
 

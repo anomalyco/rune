@@ -113,12 +113,12 @@ impl<'a> TextRange<'a> {
         self.walk(|node| {
             let lengths = node.data().character_lengths();
             let start_idx = if node.id() == self.start.node.id() {
-                self.start.character_index
+                self.start.character_index.min(lengths.len())
             } else {
                 0
             };
             let end_idx = if node.id() == end_pos.node.id() {
-                end_pos.character_index
+                end_pos.character_index.min(lengths.len())
             } else {
                 lengths.len()
             };
@@ -268,7 +268,9 @@ impl<'a> TextRange<'a> {
     }
 
     pub fn set_start(&mut self, pos: TextPosition<'a>) {
-        debug_assert_eq!(pos.root_node.id(), self.node.id());
+        if pos.root_node.id() != self.node.id() {
+            return;
+        }
         self.start = pos.inner;
         if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
             self.end = self.start;
@@ -277,7 +279,9 @@ impl<'a> TextRange<'a> {
     }
 
     pub fn set_end(&mut self, pos: TextPosition<'a>) {
-        debug_assert_eq!(pos.root_node.id(), self.node.id());
+        if pos.root_node.id() != self.node.id() {
+            return;
+        }
         self.end = pos.inner;
         if self.start.comparable(&self.node) >= self.end.comparable(&self.node) {
             self.start = self.end;
