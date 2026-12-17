@@ -86,6 +86,9 @@ fn run_child() {
     // Each file's initializer registers its own bodies then calls this: a file that isn't this
     // test's returns above, and the initializer that registers the body runs it here.
     let Some(body) = body_for(&name) else { return };
+    // Ensure host, paint, effect, and native-menu bootstraps are registered even when this test
+    // module's `__DATA,__mod_init_func` entry runs before `runtime::host_hooks_bootstrap`.
+    crate::ensure_el_hooks();
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rune_objc::autoreleasepool(|| body(mtm)))).is_ok();
     std::process::exit(if passed { 0 } else { 1 });
 }

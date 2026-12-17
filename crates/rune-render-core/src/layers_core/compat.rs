@@ -8,8 +8,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 
-use std::collections::HashMap;
-
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 use crate::Instance;
 
@@ -213,21 +211,7 @@ pub mod tiles {
     pub use super::{ResidentTileEntry, can_tile_cache_bounds, tiled_cache_resident};
 }
 
-#[inline]
-pub fn can_tile_cache_bounds(_: [f32; 4]) -> bool {
-    false
-}
-
-#[inline]
-pub fn tiled_cache_resident(
-    _: &HashMap<u64, ResidentTileEntry>,
-    _: u64,
-    _: u64,
-    _: [f32; 4],
-    _: [f32; 4],
-) -> bool {
-    false
-}
+pub use rune_paint::{can_tile_cache_bounds, tiled_cache_resident};
 
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[inline]
