@@ -261,3 +261,64 @@ fn a_shift_click_extension_is_dragging_until_it_releases() {
 fn w(word: &str) -> String {
     if cfg!(target_os = "windows") { format!("{word} ") } else { word.to_owned() }
 }
+
+#[test]
+fn marker_anchor_walks_through_roleless_wrappers_to_enclosing_list() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let checkbox_row = |li_key: &'static str, mk_key: &'static str, label: &'static str| {
+        rune::row()
+            .key(li_key)
+            .role("checkbox")
+            .w_full()
+            .h(20.0)
+            .child(rune::el().key(mk_key).size(16.0, 16.0).a11y_hidden())
+            .child(text(label.to_owned()).font(style).shrink().selectable(true))
+    };
+    let mut rt = Runtime::new(
+        (),
+        move |_: &(), _| {
+            col()
+                .w(240.0)
+                .gap(8.0)
+                .child(col().role("list").w_full().child(checkbox_row("d-li", "d-mk", "Direct")))
+                .child(
+                    col().role("list").w_full().child(
+                        col().key("g0").w_full().child(col().key("c0").w_full().child(checkbox_row("w-li", "w-mk", "Wrapped"))),
+                    ),
+                )
+                .child(
+                    col().role("list").w_full().child(
+                        col().role("none").w_full().child(checkbox_row("n-li", "n-mk", "NoneRole")),
+                    ),
+                )
+                .child(
+                    col().role("list").w_full().child(
+                        col().role("group").w_full().child(checkbox_row("e-li", "e-mk", "ExplicitGroup")),
+                    ),
+                )
+                .child(col().role("group").w_full().child(checkbox_row("o-li", "o-mk", "Outside")))
+        },
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let center = |key: &str| {
+        let r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .rect;
+        (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+    };
+    let (dx, dy) = center("d-mk");
+    let (wx, wy) = center("w-mk");
+    let (nx, ny) = center("n-mk");
+    let (ex, ey) = center("e-mk");
+    let (ox, oy) = center("o-mk");
+    assert!(rt.core().marker_anchor_at(dx, dy).is_some(), "direct list > checkbox must anchor");
+    assert!(rt.core().marker_anchor_at(wx, wy).is_some(), "role-less implicit wrapper cols must pass through");
+    assert!(rt.core().marker_anchor_at(nx, ny).is_some(), "role=none wrapper must pass through");
+    assert!(rt.core().marker_anchor_at(ex, ey).is_none(), "explicit role=group must stop the list walk");
+    assert!(rt.core().marker_anchor_at(ox, oy).is_none(), "checkbox outside list must not anchor");
+}

@@ -625,3 +625,83 @@ fn streaming_list_chunks_preserve_task_and_source_counters_across_hits() {
     assert_eq!(memo_lookups(), 1, "first 32 settled mixed items coalesce into 1 leaf memo");
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Open tail updated")));
 }
+
+fn collect_a11y_lists<'a>(node: &'a rune::rune_json::Value, out: &mut Vec<&'a rune::rune_json::Value>) {
+    if node["role"] == "list" {
+        out.push(node);
+    }
+    if let Some(children) = node["children"].as_array() {
+        for child in children {
+            collect_a11y_lists(child, out);
+        }
+    }
+}
+
+#[test]
+fn nested_and_quoted_streaming_lists_stay_flat_while_outer_list_chunks() {
+    let mut src = String::new();
+    for i in 0..40 {
+        if i > 0 {
+            src.push('\n');
+        }
+        src.push_str(&format!("- Outer {i:02}"));
+    }
+    for j in 0..40 {
+        src.push_str(&format!("\n  - Sub {j:02}"));
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .build(&Kit::neutral(true))
+                .key("md");
+            col().w(680.0).child(md)
+        },
+        (720.0, 4000.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let paths: Vec<String> = rt.elements().into_iter().filter(|e| !e.exiting).map(|e| e.path).collect();
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c0/i0")), "outer list is chunked");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39")), "outer tail is chunked");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39/#1/b1/i0")), "nested list stays flat");
+    assert!(paths.iter().any(|p| p.ends_with("/md/b0/g0/c1/i39/#1/b1/i39")), "nested tail stays flat");
+
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert!(lists[0]["setSize"].is_null(), "open outer list omits setSize");
+    assert!(lists[1]["setSize"].is_null(), "open nested list omits setSize");
+
+    // Appending a new outer item closes the nested list while keeping the outer list open.
+    rt.update(|s, _| s.push_str("\n- Outer 40"));
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert!(lists[0]["setSize"].is_null(), "outer list still open");
+    assert_eq!(lists[1]["setSize"], 40, "closed nested list restores setSize");
+
+    // Appending a trailing paragraph closes the outer list too.
+    rt.update(|s, _| s.push_str("\n\nDone"));
+    rt.frame(2.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let mut lists = Vec::new();
+    collect_a11y_lists(&tree, &mut lists);
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0]["setSize"], 41, "closed outer list restores setSize");
+    assert_eq!(lists[1]["setSize"], 40);
+
+    // A quoted 40-item list stays flat so quoted nesting depth is unaffected.
+    let quoted: String = (0..40).map(|i| format!("> - Q {i:02}\n")).collect();
+    rt.update(|s, _| *s = quoted);
+    rt.frame(3.0 / 60.0);
+    assert!(
+        rt.elements().into_iter().any(|e| !e.exiting && e.path.ends_with("/md/b0/#1/b0/i0")),
+        "quoted list must remain flat"
+    );
+}

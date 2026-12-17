@@ -208,7 +208,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
 /// `starts`) that `sel` touches; when `sel` stays inside a single list block and covers one or
 /// more whole list items (top-level or nested), slices those items verbatim from `src`; returns
 /// `None` for partial intra-item selections so copying falls back to drawn text.
-fn strip_chunk_prefix(path: &str) -> &str {
+pub(super) fn strip_chunk_prefix(path: &str) -> &str {
     let Some((g, rest)) = path.split_once('/') else { return path };
     if parse_prefixed_index(g, 'g').is_none() {
         return path;

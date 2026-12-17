@@ -38,10 +38,17 @@ impl RuntimeCore {
         let nodes = &self.tree.nodes;
         for li in (0..nodes.len()).rev() {
             let n = &nodes[li];
+            let in_list = || {
+                std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                    .find(|&p| {
+                        let r = nodes[p].role();
+                        !matches!(r, "" | "none" | "presentation")
+                            && !(r == "group" && !nodes[p].explicit_group())
+                    })
+                    .is_some_and(|p| nodes[p].role() == "list")
+            };
             let is_item = n.role() == "listitem"
-                || (n.role() == "checkbox"
-                    && !n.has_primary_handler()
-                    && n.parent().is_some_and(|p| nodes[p].role() == "list"));
+                || (n.role() == "checkbox" && !n.has_primary_handler() && in_list());
             if !is_item || !self.allowed(li) || self.subtree_exiting(li) {
                 continue;
             }

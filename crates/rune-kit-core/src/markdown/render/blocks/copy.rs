@@ -218,7 +218,8 @@ fn parse_quote_step(rel_path: &str) -> Option<(usize, &str)> {
 
 #[inline]
 fn parse_list_step(rel_path: &str) -> Option<(usize, usize, &str)> {
-    let (seg, rest) = strip_pad_wrapper(rel_path).split_once('/')?;
+    let path = super::super::source_copy::strip_chunk_prefix(strip_pad_wrapper(rel_path));
+    let (seg, rest) = path.split_once('/')?;
     let k = seg.strip_prefix('i')?.parse::<usize>().ok()?;
     let rest = rest.strip_prefix("#1/").or_else(|| rest.strip_prefix("#0/")).unwrap_or(rest);
     let (bseg, tail) = rest.split_once('/').unwrap_or((rest, ""));

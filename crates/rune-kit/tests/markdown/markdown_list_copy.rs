@@ -473,3 +473,49 @@ fn copy_source_slices_items_across_streaming_list_chunk_boundaries() {
     rt.frame(1.0 / 60.0);
     assert_eq!(copy_now(&mut rt), "  - *Sub 0*");
 }
+
+#[test]
+fn readonly_task_marker_drag_works_inside_chunked_streaming_list() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("- [ ] Task {i:02}\n"));
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let k = Kit::neutral(true);
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .selectable(true)
+                .copy_source(true)
+                .on_task(|_: &mut String, _, _, _| {})
+                .tasks_read_only()
+                .build(&k)
+                .key("note");
+            col().w_full().padding(10.0).child(md)
+        },
+        (480.0, 2400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    let ctrl = elem(&rt, "note/b0/g0/c0/i0/control").rect;
+    let body = elem(&rt, "note/b0/g0/c0/i0/#1/b0").rect;
+    let from = (ctrl[0] + ctrl[2] * 0.5, ctrl[1] + ctrl[3] * 0.5);
+    let to = (body[0] + body[2] - 1.0, body[1] + body[3] * 0.5);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some("- [ ] Task 00"));
+}

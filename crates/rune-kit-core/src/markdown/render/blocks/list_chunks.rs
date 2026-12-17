@@ -1,9 +1,11 @@
-//! Two-level hierarchical memo chunking for settled items in long streaming Markdown lists.
+//! Two-level hierarchical memo chunking for settled items in long top-level streaming Markdown lists.
 //!
-//! Mirrors `render/chunks.rs` above [`LEAF_SIZE`] (`32`) items: items `0..n` live at permanent
-//! paths `g{k / 1024}/c{(k % 1024) / 32}/i{k}` inside role-less `col().w_full()` wrappers so
-//! container fan-out stays `<= 32` per level, `Commit` reuses whole flattened subtrees, and
-//! accessibility trees still expose `listitem`s directly under `list`.
+//! Mirrors `render/chunks.rs` above [`LEAF_SIZE`] (`32`) items (only for top-level lists where
+//! `saved_flow.lists == 0 && !saved_flow.quoted`, avoiding recursive chunking and capping added
+//! layout wrappers at `+2`): items `0..n` live at permanent paths
+//! `g{k / 1024}/c{(k % 1024) / 32}/i{k}` inside role-less `col().w_full()` wrappers so container
+//! fan-out stays `<= 32` per level, `Commit` reuses whole flattened subtrees, and accessibility
+//! trees still expose `listitem`s directly under `list`.
 
 use std::hash::Hash;
 use std::ops::Range;

@@ -505,7 +505,14 @@ impl Renderer<'_> {
                 }
                 RenderFrame::List { start, items, pre_items, item_maps, saved_flow, indent, space, open_tail, allow_memo, idx, col: list_col, pending_item, .. } => {
                     let n = items.len();
-                    if *idx == 0 && pending_item.is_none() && self.streaming && *allow_memo && n > LEAF_SIZE {
+                    if *idx == 0
+                        && pending_item.is_none()
+                        && self.streaming
+                        && *allow_memo
+                        && saved_flow.lists == 0
+                        && !saved_flow.quoted
+                        && n > LEAF_SIZE
+                    {
                         let Some(RenderFrame::List {
                             list_dir, start, items, pre_items, item_maps, saved_flow, indent, mut space, open_tail, col: list_col, ..
                         }) = stack.pop() else { unreachable!() };
