@@ -1,0 +1,382 @@
+//! Thin compile-time stub for `runtime::virtual_list`, `runtime::virtual_items`, and
+//! `runtime::commit::measure::virtuals` when the `virtual-list` feature is disabled outside
+//! unit-test builds.
+//!
+//! Keeps all public `El`/`Tx`/`Runtime` APIs, `VIRTUAL_HOOK` dispatch signatures, and
+//! non-virtual `El::growth` row-reorder animations (`runtime::motion::reorder::Reorder`) intact
+//! while omitting virtual windowing, fill pacing, enclosing-growth projection, and
+//! resize-proportion modules. Virtual-row text selection (`virtual_list/selection.rs`) stays
+//! mounted separately by `runtime::selection::selectable`.
+
+#![forbid(unsafe_code)]
+#![allow(dead_code, clippy::too_many_arguments)]
+
+use std::ops::Range;
+
+use crate::el::virtual_list::VirtualList;
+use crate::el::{El, InputSpec, Tx};
+use crate::growth::GrowTrack;
+use crate::input::key_diagnostics::KeyDiagnostics;
+use crate::runtime::motion::reorder::Reorder;
+use crate::runtime::motion::tracks::MotionState;
+use crate::runtime::types::NodePath;
+use crate::runtime::{
+    AppDriver, HashMap, HashSet, Measurement, Node, NodeId, NodeIndex, RuntimeCore, ScrollRequest,
+    ScrollReveal, ScrollState, Stack,
+};
+
+type Grows = HashMap<NodeId, GrowTrack>;
+type Scrolls = HashMap<NodeId, ScrollState>;
+type PathIds = HashMap<NodePath, NodeId>;
+type VL = VirtualList;
+
+pub(in crate::runtime) mod enclosing_growth {
+    use super::{MotionState, Node, Tx, VL};
+
+    #[derive(Clone, Copy)]
+    pub enum TreeGrowthMode<'a> {
+        Applied,
+        PreApply {
+            tx: Option<&'a Tx>,
+            first: bool,
+            reduced_motion: bool,
+            viewport: (f32, f32),
+        },
+    }
+
+    pub fn at_in_tree(
+        _: &[Node],
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
+    }
+
+    pub fn locate_in_tree(
+        _: &[Node],
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &mut VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
+    }
+
+    pub fn has_unsettled_enclosing_growth_for_cert(
+        _: &[Node],
+        _: usize,
+        _: usize,
+        _: &MotionState,
+    ) -> bool {
+        false
+    }
+}
+
+pub(super) mod fill {
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub(crate) struct Fill;
+
+    impl Fill {
+        #[inline]
+        pub fn resuming(&self, _: f64) -> bool {
+            false
+        }
+        #[inline]
+        pub fn is_active(&self) -> bool {
+            false
+        }
+    }
+}
+
+pub(super) mod row_reorder {
+    pub(in crate::runtime) use crate::runtime::motion::reorder::Reorder;
+
+    pub mod handoff {
+        use super::super::{Grows, Node, NodeId, NodeIndex, Scrolls};
+        use rune_motion::Scene;
+
+        #[derive(Clone, Copy, Debug, Default)]
+        pub struct Handoff;
+
+        impl Handoff {
+            #[inline]
+            pub fn row(&self) -> Option<NodeId> {
+                None
+            }
+            #[inline]
+            pub fn sync_row_heights(&mut self, _: &Grows) {}
+            #[inline]
+            pub fn place(
+                &mut self,
+                _: &mut Grows,
+                _: &mut Scene,
+                _: &[Node],
+                _: &NodeIndex,
+                _: &mut Scrolls,
+            ) -> bool {
+                false
+            }
+        }
+    }
+
+    pub mod joined {
+        #[derive(Clone, Copy, Debug)]
+        pub struct Seam;
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct LiveRow {
+        pub ink: bool,
+        pub shift: Option<f32>,
+        pub joins: bool,
+    }
+}
+
+pub(in crate::runtime) mod items_stub {
+    use std::borrow::Borrow;
+    use std::ops::Deref;
+    use std::rc::Rc;
+
+    use super::{El, HashMap, HashSet, KeyDiagnostics, Node, NodeIndex, PathIds};
+    use crate::VirtualItems;
+    use crate::el::el;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum ItemKey {}
+
+    impl ItemKey {
+        pub(crate) fn as_str(&self) -> &str {
+            match *self {}
+        }
+    }
+    impl Deref for ItemKey {
+        type Target = str;
+        fn deref(&self) -> &str {
+            match *self {}
+        }
+    }
+    impl Borrow<str> for ItemKey {
+        fn borrow(&self) -> &str {
+            match *self {}
+        }
+    }
+    impl AsRef<str> for ItemKey {
+        fn as_ref(&self) -> &str {
+            match *self {}
+        }
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct ItemContainer;
+
+    impl ItemContainer {
+        pub(crate) fn wants_window(&self, _: &str, _: Option<&str>) -> bool {
+            false
+        }
+    }
+
+    pub struct ItemsPlan {
+        pub path: String,
+        pub old_idx: usize,
+        pub subtree_end: usize,
+        pub mounted_items: HashMap<ItemKey, (usize, usize)>,
+        pub next_mounted: Vec<ItemKey>,
+        pub source: Rc<dyn VirtualItems>,
+        pub built_items: Vec<(usize, El)>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct VirtualItemsState;
+
+    pub(crate) fn build_item_el(
+        _: &dyn VirtualItems,
+        _: &str,
+        _: &str,
+        _: &mut KeyDiagnostics,
+    ) -> El {
+        el()
+    }
+
+    impl VirtualItemsState {
+        pub fn rest(&mut self) {}
+        pub(crate) fn is_empty(&self) -> bool {
+            true
+        }
+        pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &ItemContainer)> {
+            std::iter::empty()
+        }
+        pub(crate) fn keys(&self) -> impl Iterator<Item = &String> {
+            std::iter::empty()
+        }
+        pub fn mounted_keys(&self, _: &str) -> impl Iterator<Item = &str> {
+            std::iter::empty()
+        }
+        pub fn plan_remounts(
+            &mut self,
+            _: &[Node],
+            _: &PathIds,
+            _: &NodeIndex,
+            _: Option<&str>,
+            _: &mut KeyDiagnostics,
+            _: &mut HashSet<String>,
+            _: impl FnMut(&str) -> bool,
+        ) -> Vec<ItemsPlan> {
+            Vec::new()
+        }
+        pub(crate) fn commit_staged(&mut self) -> bool {
+            false
+        }
+        pub fn snapshot_under(&self, _: impl FnMut(&str) -> bool) -> Vec<(String, ItemContainer)> {
+            Vec::new()
+        }
+        pub fn restore_under(
+            &mut self,
+            _: impl FnMut(&str) -> bool,
+            _: Vec<(String, ItemContainer)>,
+        ) {
+        }
+        pub(crate) fn clear_staged(&mut self) {}
+        pub(crate) fn retain_matching(&mut self, _: impl FnMut(&str) -> bool) {}
+        pub(crate) fn reset_fill(&mut self) {}
+        pub(crate) fn fill_resuming(&self, _: f64) -> bool {
+            false
+        }
+    }
+}
+
+pub(in crate::runtime) mod measure_stub {
+    use std::marker::PhantomData;
+
+    use super::{El, HashMap, InputSpec, NodeId};
+
+    pub mod nested_anchor {
+        use super::super::{HashMap, VL};
+
+        pub fn list_may_own_anchor(_: &HashMap<String, VL>, _: &str, _: bool, _: f64) -> bool {
+            false
+        }
+    }
+
+    pub mod resize_proportion {
+        #[derive(Clone, Default)]
+        pub struct ResizeProportions;
+
+        impl ResizeProportions {
+            #[inline]
+            pub fn rest(&mut self) {}
+            #[inline]
+            pub fn is_empty(&self) -> bool {
+                true
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct ScrollCtx<'a>(PhantomData<&'a str>);
+
+    pub fn collect_virtual_inputs(
+        _: &El,
+        _: &str,
+        _: usize,
+        _: bool,
+        _: bool,
+        _: &mut HashMap<String, Box<InputSpec>>,
+    ) {
+    }
+    pub fn set_uniform_grid_cell_h(_: Option<(NodeId, u64, u32)>) {}
+    pub fn fixed_uniform_cell_height(_: &El) -> Option<f32> {
+        None
+    }
+}
+
+impl Measurement<'_> {
+    #[inline]
+    pub(in crate::runtime) fn measure_virtuals_matching(
+        &mut self,
+        _: &[Node],
+        _: bool,
+        _: Option<&Tx>,
+        _: impl FnMut(&str) -> bool,
+    ) -> bool {
+        false
+    }
+}
+
+impl RuntimeCore {
+    #[inline]
+    pub(in crate::runtime) fn note_drawn_rows(&mut self) {}
+    #[inline]
+    pub(in crate::runtime) fn virtual_viewport_uncovered(&self) -> bool {
+        false
+    }
+    #[inline]
+    pub(in crate::runtime) fn wants_window(&self, _: &str, _: &VL) -> bool {
+        false
+    }
+    #[inline]
+    pub(in crate::runtime) fn has_unhydrated_virtual_prefix(&self) -> bool {
+        false
+    }
+    #[inline]
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_offsets(
+        &mut self,
+        _: &mut dyn AppDriver,
+        _: &[ScrollRequest],
+    ) {
+    }
+    #[inline]
+    pub(in crate::runtime) fn hydrate_virtual_prefixes_for_reveal(
+        &mut self,
+        _: &mut dyn AppDriver,
+        _: &ScrollReveal,
+    ) {
+    }
+    #[inline]
+    pub(in crate::runtime) fn live_row(
+        &self,
+        _: &Node,
+        _: &Reorder,
+        _: bool,
+        _: bool,
+        _: &VL,
+        _: &Range<usize>,
+    ) -> Option<(NodeId, row_reorder::LiveRow)> {
+        None
+    }
+    #[inline]
+    pub(in crate::runtime) fn live_tail(
+        &self,
+        _: &[Node],
+        _: usize,
+        _: &Tx,
+        _: &mut Stack,
+    ) -> Option<Range<usize>> {
+        None
+    }
+    #[inline]
+    pub(in crate::runtime) fn join_live_rows(
+        &self,
+        _: &mut Stack,
+        _: &[Node],
+        _: &[usize],
+        _: &VL,
+        _: &Range<usize>,
+    ) {
+    }
+    #[inline]
+    pub(in crate::runtime) fn place_joined_rows(&mut self) {}
+    #[inline]
+    pub(in crate::runtime) fn capture_resize_proportions(&mut self, _: &Tx) {}
+    #[inline]
+    pub(in crate::runtime) fn finish_resize_proportions(&mut self) {}
+    #[inline]
+    pub(in crate::runtime) fn track_focused_rows(&mut self) {}
+}

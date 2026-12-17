@@ -1,9 +1,11 @@
 use super::*;
 use crate::el::ElFlags;
 
+#[cfg(any(feature = "virtual-list", test))]
 pub(in crate::runtime) mod virtuals;
-pub(in crate::runtime) use virtuals::collect_virtual_inputs;
-pub(in crate::runtime) use virtuals::resize_proportion::ResizeProportions;
+#[cfg(not(any(feature = "virtual-list", test)))]
+pub(in crate::runtime) use crate::runtime::virtual_list::measure_stub as virtuals;
+pub(in crate::runtime) use virtuals::{collect_virtual_inputs, resize_proportion::ResizeProportions};
 
 /// Which measurement pass a commit is on. The first pass trusts the last commit's geometry; a
 /// retry measures again because a virtual window fell short; past eight retries the pass is
