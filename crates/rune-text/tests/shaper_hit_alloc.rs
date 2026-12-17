@@ -22,7 +22,7 @@ use rune_text::{FontBlob, FontCollection, GenericFamily, Language};
 /// Serialize thread-allocation assertions across tests sharing the process-wide counting allocator.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-const INTER_REG: &[u8] = include_bytes!("../assets/Inter-Regular.ttf");
+const INTER_REG: &[u8] = include_bytes!("../../rune-text-fonts/assets/Inter-Regular.ttf");
 const INTER_VAR: &[u8] = include_bytes!("../../../themes/opencode/assets/fonts/InterVariable.ttf");
 
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \

@@ -1,0 +1,73 @@
+[package]
+name = "rune-text-fonts"
+version = "0.0.1"
+edition.workspace = true
+# Crate code is MIT; bundled Inter and IBM Plex Mono fonts under assets/ are OFL-1.1.
+license = "MIT AND OFL-1.1"
+description = "Font registration, family slots, OS discovery, fallback routing, tracking, locale collation, WOFF2 decoding, and bundled default fonts for Rune."
+
+[lib]
+# Re-exported doc examples reference `rune_text::` / `rune::`, which `rune-text-fonts` cannot
+# depend on without a cycle.
+doctest = false
+
+[features]
+default = ["embedded-fonts", "web-browser"]
+# Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
+# to when the app registers none. Enables both `embedded-sans` and `embedded-mono`.
+embedded-fonts = ["embedded-sans", "embedded-mono"]
+# Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
+# as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
+# first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
+# demand.
+embedded-sans = ["dep:rune-deflate"]
+# Alias for `embedded-sans`.
+embedded-inter = ["embedded-sans"]
+# Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
+# No effect on native or WASI targets (which discover installed monospace fonts on demand).
+embedded-mono = []
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
+# Off by default on native targets so minimal windows omit `rune-brotli` (and its
+# 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
+# enables WOFF2 decoding for fetched web fonts.
+woff2 = ["dep:rune-brotli"]
+# Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js` and
+# `fonts/collate/web.js`). Off (for example with `default-features = false`), `rune-text-fonts`
+# emits no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`. No effect on native or WASI.
+web-browser = ["dep:wasm-bindgen"]
+# Internal test hooks consumed by `rune-text`'s `[dev-dependencies]` integration tests.
+test-hooks = []
+
+[dependencies]
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-font = { workspace = true }
+rune-text-types = { workspace = true }
+# Unified Unicode 17.0.0 properties and script metadata.
+rune-unicode = { workspace = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
+# links it unconditionally below for fetched WOFF2 web fonts.
+rune-brotli = { workspace = true, default-features = false, optional = true }
+# Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
+# Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
+rune-deflate = { workspace = true, default-features = false, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
+rune-brotli = { workspace = true, default-features = false }
+wasm-bindgen = { workspace = true, optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# CoreFoundation and CoreText font fallback/family lookups and locale collation.
+rune-objc = { workspace = true, features = ["core-text"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

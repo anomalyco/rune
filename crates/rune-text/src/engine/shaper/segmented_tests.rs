@@ -23,9 +23,9 @@ use super::super::ascii_table::{
 use super::segmented::{CACHED_SPAN_BYTES, SEG_OVERSIZED_QUIET_LIMIT, SEG_SCRATCH_SHRINK_CAP};
 use super::total_retained_bytes;
 
-const INTER_REG: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
-const INTER_SEMI: &[u8] = include_bytes!("../../../assets/Inter-SemiBold.ttf");
-const IBM_MONO: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+const INTER_SEMI: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+const IBM_MONO: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
 
 /// Clean ASCII prose containing zero contextual/ligature pairs under `Inter-Regular`.
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \

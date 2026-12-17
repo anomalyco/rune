@@ -9,7 +9,7 @@ use rune_core::tok::{Family, TextStyle};
 use rune_font::FontRef;
 
 use crate::fonts::blob::FontBlob;
-use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
+use crate::fonts_tests::system_fonts::tests::{make_test_font, register_test_font};
 use crate::fonts::trak::{Traks, font_trak};
 use crate::layout::shape_styles::SpanLetterSpacings;
 use crate::{RichLayoutOptions, Span, SpanStyle, TextSystem, text_width};

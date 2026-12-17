@@ -158,7 +158,7 @@ fi
 CARGO_TARGET_HOST="$(to_host_path "$TARGET_DIR")"
 export CARGO_TARGET_DIR="$CARGO_TARGET_HOST"
 
-# 59-crate publish closure (core + public companion crates) in topological publish order:
+# 60-crate publish closure (core + public companion crates) in topological publish order:
 #   folder|repo_package|published_name|lib_name|license
 CRATES=(
   "crates/rune-wgsl|rune-wgsl|rune-ui-wgsl|rune_ui_wgsl|MIT"
@@ -204,7 +204,8 @@ CRATES=(
   "crates/rune-spell|rune-spell|rune-ui-spell|rune_ui_spell|MIT"
   "crates/rune-speech|rune-speech|rune-ui-speech|rune_ui_speech|MIT"
   "crates/rune-brotli|rune-brotli|rune-ui-brotli|rune_ui_brotli|MIT"
-  "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT AND BSD-3-Clause AND OFL-1.1"
+  "crates/rune-text-fonts|rune-text-fonts|rune-ui-text-fonts|rune_ui_text_fonts|MIT AND OFL-1.1"
+  "crates/rune-text|rune-text|rune-ui-text|rune_ui_text|MIT"
   "crates/rune-edit|rune-edit|rune-ui-edit|rune_ui_edit|MIT"
   "crates/rune-transfer|rune-transfer|rune-ui-transfer|rune_ui_transfer|MIT"
   "crates/rune-el|rune-el|rune-ui-el|rune_ui_el|MIT"
@@ -287,10 +288,10 @@ else
   exit 1
 fi
 
-# 2. Verify crate-local default fonts and OFL licenses in crates/rune-text/assets/
+# 2. Verify crate-local default fonts and OFL licenses in crates/rune-text-fonts/assets/
 #    exist and match crates/rune/assets/ byte-for-byte, and verify default_fonts.rs
 #    uses crate-local paths.
-echo "==> Verifying crate-local default fonts in staged rune-ui-text"
+echo "==> Verifying crate-local default fonts in staged rune-ui-text-fonts"
 FONT_FILES=(
   "Inter-Regular.ttf"
   "Inter-Medium.ttf"
@@ -307,17 +308,17 @@ FONT_FILES=(
 )
 for rel in "${FONT_FILES[@]}"; do
   src_f="$SRC/crates/rune/assets/$rel"
-  dst_f="$SRC/crates/rune-text/assets/$rel"
+  dst_f="$SRC/crates/rune-text-fonts/assets/$rel"
   [ -f "$src_f" ] || { printf 'error: expected font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
-  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-text font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-text-fonts font asset missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
   if ! cmp -s "$src_f" "$dst_f"; then
-    printf 'error: crates/rune-text/assets/%s differs from crates/rune/assets/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    printf 'error: crates/rune-text-fonts/assets/%s differs from crates/rune/assets/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
     exit 1
   fi
 done
 
-DEFAULT_FONTS_RS="$SRC/crates/rune-text/src/fonts/default_fonts.rs"
-[ -f "$DEFAULT_FONTS_RS" ] || { echo "error: missing crates/rune-text/src/fonts/default_fonts.rs" >&2; exit 1; }
+DEFAULT_FONTS_RS="$SRC/crates/rune-text-fonts/src/fonts/default_fonts.rs"
+[ -f "$DEFAULT_FONTS_RS" ] || { echo "error: missing crates/rune-text-fonts/src/fonts/default_fonts.rs" >&2; exit 1; }
 if grep -q '../../../rune/assets/' "$DEFAULT_FONTS_RS"; then
   echo "error: leftover ../../../rune/assets/ path in staged default_fonts.rs" >&2
   exit 1

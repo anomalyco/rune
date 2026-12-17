@@ -160,7 +160,7 @@ fn place_and_atlas_quad_canonicalize_negative_zero_y() {
 /// GIDs `12..=15` (`1400`/`2100` at 1000 UPEM), and installing `cmap` + `GSUB` `liga`
 /// (`ab`->12, `abc`->13, `אב`->14, `אבג`->15).
 fn build_rasterizable_ligature_sfnt() -> Vec<u8> {
-    const BASE: &[u8] = include_bytes!("../../assets/IBMPlexMono-Regular.ttf");
+    const BASE: &[u8] = include_bytes!("../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let b16 = |v: &mut Vec<u8>, s: &[u16]| for &x in s { v.extend_from_slice(&x.to_be_bytes()); };
     let b32 = |v: &mut Vec<u8>, s: &[u32]| for &x in s { v.extend_from_slice(&x.to_be_bytes()); };
     let num = u16::from_be_bytes([BASE[4], BASE[5]]) as usize;

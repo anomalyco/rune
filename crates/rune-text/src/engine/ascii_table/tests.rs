@@ -27,8 +27,8 @@ use super::context::{
 };
 use super::{ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, scan_plain_ascii};
 
-const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
-const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
 
 #[inline]
 const fn bit(byte: u8) -> u128 {

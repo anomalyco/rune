@@ -534,8 +534,8 @@ fn vm_rejects_infinite_loops_and_out_of_bounds() {
 #[test]
 fn bundled_inter_and_ibm_plex_mono_hint_cleanly() {
     for (rel, expected_fdefs, expected_gasp_16) in [
-        ("crates/rune-text/assets/Inter-Regular.ttf", 140usize, 0x000Fu16),
-        ("crates/rune-text/assets/IBMPlexMono-Regular.ttf", 10usize, 0x0007u16),
+        ("crates/rune-text-fonts/assets/Inter-Regular.ttf", 140usize, 0x000Fu16),
+        ("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf", 10usize, 0x0007u16),
     ] {
         let data = load_repo(rel);
         let font = FontRef::from_data(&data).unwrap();
@@ -590,7 +590,7 @@ fn bundled_inter_and_ibm_plex_mono_hint_cleanly() {
     }
 
     // Exercise IBMPlexMono at 8px where `prep` sets `INSTCTRL` bit 0 to disable glyph hinting.
-    let ibm_data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let ibm_data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let ibm = FontRef::from_data(&ibm_data).unwrap();
     let inst_8 = HintInstance::new(&ibm, 8.0, &[], HintMode::Vertical).unwrap();
     assert!(!inst_8.is_enabled());
@@ -696,7 +696,7 @@ fn build_var_gvar_1glyph(pp1_dx: i16) -> Vec<u8> {
 
 #[test]
 fn linear_advance_at_fractional_ppem_for_ibm_plex_mono() {
-    let data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let font = FontRef::from_data(&data).unwrap();
     let gid_h = font.cmap().unwrap().map('H').unwrap();
     let mut scratch = GlyphScratch::new();

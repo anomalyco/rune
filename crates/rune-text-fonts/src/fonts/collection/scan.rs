@@ -1,0 +1,364 @@
+//! Zero-copy SFNT and TrueType Collection (`.ttc`) face scanner over `rune_font`.
+
+use std::sync::Arc;
+
+use rune_font::{Cmap, FontRef, Head, Name, Tag, face_count, name_id, tags};
+
+use super::{AxisInfo, FaceInfo, FontInfoOverride, SourceId};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
+
+const COLOR_TAGS: [Tag; 3] = [tags::COLR, tags::CBDT, tags::SBIX];
+const HVGL_TAG: Tag = Tag::new(*b"hvgl");
+const MAC_STYLE_BOLD: u16 = 1 << 0;
+const MAC_STYLE_ITALIC: u16 = 1 << 1;
+
+/// Precomputed `cmap` subtable offset and encoding flags for fast codepoint-to-glyph lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CharmapIndex {
+    pub subtable_offset: u32,
+    pub is_symbol: bool,
+    pub is_mac_roman: bool,
+}
+
+impl CharmapIndex {
+    /// Locates the best Unicode/symbol/MacRoman `cmap` subtable inside `font`.
+    pub fn new(font: &FontRef<'_>) -> Option<Self> {
+        let cmap = font.cmap().ok()?;
+        let cmap_offset = font.table_record(tags::CMAP)?.offset;
+        let (subtable_offset, encoding) = cmap.primary_subtable_index(cmap_offset)?;
+        Some(Self {
+            subtable_offset,
+            is_symbol: encoding.is_symbol(),
+            is_mac_roman: encoding.is_mac_roman(),
+        })
+    }
+
+    /// Borrows a [`Charmap`] view into `font_data` at this subtable's precomputed offset.
+    pub fn charmap<'a>(self, font_data: &'a [u8]) -> Option<Charmap<'a>> {
+        let subtable = font_data.get(self.subtable_offset as usize..)?;
+        let format = u16::from_be_bytes([*subtable.first()?, *subtable.get(1)?]);
+        let (declared_len, min_len) = match format {
+            0 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 262),
+            4 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 16),
+            6 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 10),
+            10 => (u32::from_be_bytes(subtable.get(4..8)?.try_into().ok()?) as usize, 20),
+            12 | 13 => (u32::from_be_bytes(subtable.get(4..8)?.try_into().ok()?) as usize, 16),
+            _ => return None,
+        };
+        if declared_len < min_len || declared_len > subtable.len() {
+            return None;
+        }
+        Some(Charmap {
+            subtable: &subtable[..declared_len],
+            is_symbol: self.is_symbol,
+            is_mac_roman: self.is_mac_roman,
+        })
+    }
+}
+
+/// Zero-copy `cmap` subtable reader mapping Unicode codepoints to nominal glyph IDs.
+#[derive(Clone)]
+pub struct Charmap<'a> {
+    subtable: &'a [u8],
+    is_symbol: bool,
+    is_mac_roman: bool,
+}
+
+impl Charmap<'_> {
+    /// Maps a Unicode codepoint (or `char`) to its nominal glyph ID (`Some(0)` is `.notdef`).
+    pub fn map(&self, codepoint: impl Into<u32>) -> Option<u32> {
+        let mut c = codepoint.into();
+        if self.is_mac_roman {
+            c = u32::from(unicode_to_mac_roman(c)?);
+        }
+        let result = Cmap::map_subtable(self.subtable, c);
+        if result.is_none() && self.is_symbol && c <= 0x00FF {
+            return Cmap::map_subtable(self.subtable, 0xF000 + c)
+                .map(|gid| u32::from(gid.to_u16()));
+        }
+        result.map(|gid| u32::from(gid.to_u16()))
+    }
+}
+
+#[rustfmt::skip]
+static UNICODE_TO_MAC_ROMAN: [u16; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
+    0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF,
+    0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211,
+    0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA,
+    0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1,
+    0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+];
+
+fn unicode_to_mac_roman(c: u32) -> Option<u8> {
+    if c < 0x80 {
+        return Some(c as u8);
+    }
+    let u = u16::try_from(c).ok()?;
+    UNICODE_TO_MAC_ROMAN
+        .iter()
+        .position(|&m| m == u)
+        .map(|index| (0x80 + index) as u8)
+}
+
+enum NameLookup {
+    Absent,
+    EmptyOrInvalid,
+    Found(String),
+}
+
+/// Picks the best English (`0x0409`), language-0, or first matching record string for `id`,
+/// filtering to `id` before indexing so a non-English, nonzero-language `NameId(16)` record that
+/// decodes empty still rejects the face without falling back to `NameId(1)`.
+fn pick_english_or_first(names: &Name<'_>, id: u16) -> NameLookup {
+    let mut best_rank = -1i8;
+    let mut best_record = None;
+    for (i, record) in names.records().filter(|r| r.name_id == id).enumerate() {
+        let rank = match (i, record.language_id) {
+            (_, 0x0409) => {
+                best_record = Some(record);
+                break;
+            }
+            (_, 0) => 2,
+            (0, _) => 1,
+            _ => continue,
+        };
+        if rank > best_rank {
+            best_rank = rank;
+            best_record = Some(record);
+        }
+    }
+    let Some(record) = best_record else {
+        return NameLookup::Absent;
+    };
+    let Some(s) = names.decode_record(&record) else {
+        return NameLookup::EmptyOrInvalid;
+    };
+    if s.is_empty() {
+        NameLookup::EmptyOrInvalid
+    } else {
+        NameLookup::Found(s)
+    }
+}
+
+fn width_from_width_class(width_class: u16) -> FontWidth {
+    FontWidth::from_ratio(match width_class {
+        0..=1 => 0.5,
+        2 => 0.625,
+        3 => 0.75,
+        4 => 0.875,
+        5 => 1.0,
+        6 => 1.125,
+        7 => 1.25,
+        8 => 1.5,
+        _ => 2.0,
+    })
+}
+
+pub fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
+    if let Ok(os2) = font.os2() {
+        let width = width_from_width_class(os2.width_class);
+        let style = if os2.is_italic() {
+            FontStyle::Italic
+        } else if os2.is_oblique() {
+            let angle = font.post().ok().map(|p| {
+                let raw = -((p.italic_angle.to_raw() as f64 / 65536.0) as f32);
+                if raw == 0.0 { 0.0 } else { raw }
+            });
+            FontStyle::Oblique(angle)
+        } else {
+            FontStyle::Normal
+        };
+        let weight = FontWeight::new(f32::from(os2.weight_class));
+        (width, style, weight)
+    } else if let Ok(head) = font.head() {
+        read_head_attributes(&head)
+    } else {
+        (FontWidth::NORMAL, FontStyle::Normal, FontWeight::NORMAL)
+    }
+}
+
+fn read_head_attributes(head: &Head) -> (FontWidth, FontStyle, FontWeight) {
+    let style = if (head.mac_style & MAC_STYLE_ITALIC) != 0 {
+        FontStyle::Italic
+    } else {
+        FontStyle::Normal
+    };
+    let weight = if (head.mac_style & MAC_STYLE_BOLD) != 0 {
+        FontWeight::BOLD
+    } else {
+        FontWeight::NORMAL
+    };
+    (FontWidth::NORMAL, style, weight)
+}
+
+fn read_axes(font: &FontRef<'_>) -> Option<Arc<[AxisInfo]>> {
+    let fvar = font.fvar().ok()??;
+    if fvar.axis_count() == 0 {
+        return None;
+    }
+    let out: Vec<AxisInfo> = fvar
+        .axes()
+        .map(|a| AxisInfo {
+            tag: a.tag.to_bytes(),
+            min: (a.min_value.to_raw() as f64 / 65536.0) as f32,
+            default: (a.default_value.to_raw() as f64 / 65536.0) as f32,
+            max: (a.max_value.to_raw() as f64 / 65536.0) as f32,
+        })
+        .collect();
+    if out.is_empty() {
+        return None;
+    }
+    Some(Arc::from(out))
+}
+
+fn has_color_table(font: &FontRef<'_>) -> bool {
+    COLOR_TAGS.iter().any(|&tag| font.table_data(tag).is_some())
+}
+
+fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Option<String> {
+    if let Some(name) = override_name {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    let name_table = font.name().ok()?;
+    match pick_english_or_first(&name_table, name_id::TYPO_FAMILY) {
+        NameLookup::Found(s) => Some(s),
+        NameLookup::EmptyOrInvalid => None,
+        NameLookup::Absent => match pick_english_or_first(&name_table, name_id::FAMILY) {
+            NameLookup::Found(s) => Some(s),
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
+        },
+    }
+}
+
+/// One scanned face ready for insertion into [`super::FontCollection`].
+pub struct ScannedFace {
+    pub family_name: String,
+    pub face: FaceInfo,
+}
+
+fn scan_single_face(
+    font: &FontRef<'_>,
+    blob: &FontBlob,
+    index: u32,
+    source_id: SourceId,
+    override_info: Option<&FontInfoOverride>,
+) -> Option<ScannedFace> {
+    if font.table_data(HVGL_TAG).is_some() {
+        return None;
+    }
+    let family_name = resolve_family_name(
+        font,
+        override_info.and_then(|o| o.family_name.as_deref()),
+    )?;
+    let charmap_index = CharmapIndex::new(font)?;
+    let (mut width, mut style, mut weight) = read_attributes(font);
+    if let Some(ov) = override_info {
+        if let Some(w) = ov.width {
+            width = w;
+        }
+        if let Some(s) = ov.style {
+            style = s;
+        }
+        if let Some(w) = ov.weight {
+            weight = w;
+        }
+    }
+    let axes = read_axes(font);
+    let is_color = has_color_table(font);
+    let face = FaceInfo::new(
+        blob.clone(),
+        index,
+        source_id,
+        width,
+        style,
+        weight,
+        axes,
+        charmap_index,
+        is_color,
+    );
+    Some(ScannedFace { family_name, face })
+}
+
+/// Scans every registerable face in `blob` (single SFNT or `.ttc` collection).
+pub fn scan_blob(
+    blob: &FontBlob,
+    source_id: SourceId,
+    override_info: Option<&FontInfoOverride>,
+) -> Vec<ScannedFace> {
+    let data = blob.data();
+    let Ok(count) = face_count(data) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..count {
+        if let Ok(font) = FontRef::from_index(data, i)
+            && let Some(scanned) = scan_single_face(&font, blob, i, source_id, override_info)
+        {
+            out.push(scanned);
+        }
+    }
+    out
+}
+
+/// Probes `(family_name, width, style, native_weight)` for every registerable face in `data`.
+pub fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle, FontWeight)>> {
+    let count = face_count(data).ok()?;
+    let mut out = Vec::new();
+    for i in 0..count {
+        let Ok(face) = FontRef::from_index(data, i) else {
+            continue;
+        };
+        if face.table_data(HVGL_TAG).is_some() {
+            continue;
+        }
+        let Some(family) = resolve_family_name(&face, None) else {
+            continue;
+        };
+        if CharmapIndex::new(&face).is_none() {
+            continue;
+        }
+        let (width, style, weight) = read_attributes(&face);
+        out.push((family, width, style, weight));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Fast single-face probe stopping at the second valid face in a `.ttc`.
+/// Returns `None` if zero valid faces exist, `Some(Some((family, weight)))` for a single valid
+/// face, or `Some(None)` for multi-face collections.
+pub fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)>> {
+    let count = face_count(data).ok()?;
+    let mut first: Option<(String, FontWeight)> = None;
+    for i in 0..count {
+        let Ok(face) = FontRef::from_index(data, i) else {
+            continue;
+        };
+        if face.table_data(HVGL_TAG).is_some() {
+            continue;
+        }
+        let Some(family) = resolve_family_name(&face, None) else {
+            continue;
+        };
+        if CharmapIndex::new(&face).is_none() {
+            continue;
+        }
+        if first.is_some() {
+            return Some(None);
+        }
+        let (_, _, weight) = read_attributes(&face);
+        first = Some((family, weight));
+    }
+    first.map(Some)
+}

@@ -459,7 +459,7 @@ fn inject_sfnt_tables(base: &[u8], extra: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
 #[test]
 fn plain_ascii_plan_cache_marks_trak_font_ineligible_and_preserves_parity() {
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = (' '..='~').collect();
     let base = make_test_font("TrackedTestSans", &chars, false);

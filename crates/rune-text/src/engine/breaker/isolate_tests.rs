@@ -26,7 +26,7 @@ use super::super::{
 };
 use super::{IsolateCursor, apply_line_l1, last_isolate_visits, slice_advance};
 
-const INTER_REG: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
 
 struct Harness {
     collection: FontCollection,

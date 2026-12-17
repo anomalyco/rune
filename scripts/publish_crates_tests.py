@@ -61,7 +61,8 @@ EXPECTED_CRATES = [
     ("crates/rune-spell", "rune-spell", "rune-ui-spell", "rune_ui_spell", "MIT"),
     ("crates/rune-speech", "rune-speech", "rune-ui-speech", "rune_ui_speech", "MIT"),
     ("crates/rune-brotli", "rune-brotli", "rune-ui-brotli", "rune_ui_brotli", "MIT"),
-    ("crates/rune-text", "rune-text", "rune-ui-text", "rune_ui_text", "MIT AND BSD-3-Clause AND OFL-1.1"),
+    ("crates/rune-text-fonts", "rune-text-fonts", "rune-ui-text-fonts", "rune_ui_text_fonts", "MIT AND OFL-1.1"),
+    ("crates/rune-text", "rune-text", "rune-ui-text", "rune_ui_text", "MIT"),
     ("crates/rune-edit", "rune-edit", "rune-ui-edit", "rune_ui_edit", "MIT"),
     ("crates/rune-transfer", "rune-transfer", "rune-ui-transfer", "rune_ui_transfer", "MIT"),
     ("crates/rune-el", "rune-el", "rune-ui-el", "rune_ui_el", "MIT"),
@@ -85,7 +86,7 @@ EXPECTED_CRATES = [
     ("crates/rune-kit", "rune-kit", "rune-ui-kit", "rune_kit", "MIT"),
 ]
 
-COMPANIONS = EXPECTED_CRATES[53:]
+COMPANIONS = EXPECTED_CRATES[54:]
 
 FAKE_CARGO_PY = """\
 import io
@@ -207,10 +208,10 @@ class PublishCratesTests(unittest.TestCase):
                 f"STDOUT:\n{cls.result.stdout}\nSTDERR:\n{cls.result.stderr}"
             )
 
-    def test_staged_workspace_has_59_members_and_rewritten_deps(self) -> None:
+    def test_staged_workspace_has_60_members_and_rewritten_deps(self) -> None:
         root = tomllib.loads((self.stage_dir / "src" / "Cargo.toml").read_text(encoding="utf-8"))
         expected_dirs = [row[0] for row in EXPECTED_CRATES]
-        self.assertEqual(len(expected_dirs), 59)
+        self.assertEqual(len(expected_dirs), 60)
         self.assertEqual(root["workspace"]["members"], expected_dirs)
         self.assertEqual(root["workspace"]["default-members"], expected_dirs)
 
@@ -268,11 +269,14 @@ class PublishCratesTests(unittest.TestCase):
         self.assertEqual(core["package"]["license"], "MIT")
 
         text_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(text_pkg["package"]["license"], "MIT AND BSD-3-Clause AND OFL-1.1")
-        orig_text_pkg = tomllib.loads((REPO_ROOT / "crates" / "rune-text" / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(orig_text_pkg["package"]["license"], "MIT AND BSD-3-Clause AND OFL-1.1")
+        self.assertEqual(text_pkg["package"]["license"], "MIT")
 
-    def test_staged_rune_text_has_crate_local_font_assets_and_paths(self) -> None:
+        text_fonts_pkg = tomllib.loads((self.stage_dir / "src" / "crates" / "rune-text-fonts" / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(text_fonts_pkg["package"]["license"], "MIT AND OFL-1.1")
+        orig_text_fonts_pkg = tomllib.loads((REPO_ROOT / "crates" / "rune-text-fonts" / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(orig_text_fonts_pkg["package"]["license"], "MIT AND OFL-1.1")
+
+    def test_staged_rune_text_fonts_has_crate_local_font_assets_and_paths(self) -> None:
         expected_font_files = (
             "Inter-Regular.ttf",
             "Inter-Medium.ttf",
@@ -287,18 +291,18 @@ class PublishCratesTests(unittest.TestCase):
             "web/first/Inter-Medium.ttf",
             "web/first/Inter-SemiBold.ttf",
         )
-        staged_assets = self.stage_dir / "src" / "crates" / "rune-text" / "assets"
-        repo_text_assets = REPO_ROOT / "crates" / "rune-text" / "assets"
+        staged_assets = self.stage_dir / "src" / "crates" / "rune-text-fonts" / "assets"
+        repo_text_assets = REPO_ROOT / "crates" / "rune-text-fonts" / "assets"
         repo_rune_assets = REPO_ROOT / "crates" / "rune" / "assets"
         for rel in expected_font_files:
             staged_file = staged_assets / rel
-            self.assertTrue(staged_file.is_file(), f"missing staged rune-text font asset: {rel}")
+            self.assertTrue(staged_file.is_file(), f"missing staged rune-text-fonts font asset: {rel}")
             staged_bytes = staged_file.read_bytes()
-            self.assertEqual(staged_bytes, (repo_text_assets / rel).read_bytes(), f"staged mismatch vs rune-text: {rel}")
+            self.assertEqual(staged_bytes, (repo_text_assets / rel).read_bytes(), f"staged mismatch vs rune-text-fonts: {rel}")
             self.assertEqual(staged_bytes, (repo_rune_assets / rel).read_bytes(), f"staged mismatch vs rune: {rel}")
 
         default_fonts_rs = (
-            self.stage_dir / "src" / "crates" / "rune-text" / "src" / "fonts" / "default_fonts.rs"
+            self.stage_dir / "src" / "crates" / "rune-text-fonts" / "src" / "fonts" / "default_fonts.rs"
         ).read_text(encoding="utf-8")
         self.assertEqual(default_fonts_rs.count('include_bytes!("../../assets/'), 10)
         self.assertEqual(default_fonts_rs.count("../../../rune/assets/"), 0)

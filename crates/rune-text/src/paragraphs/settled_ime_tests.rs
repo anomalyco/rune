@@ -639,7 +639,7 @@ fn isolated_local_text_system() -> TextSystem {
 
 fn register_synthetic_cjk_fallback(ts: &mut TextSystem) {
     let blob = crate::FontBlob::from_vec(
-        crate::fonts::system_fonts::tests::make_test_font("Test CJK Settled IME", &['に', '日', '漢', '字'], false),
+        crate::fonts_tests::system_fonts::tests::make_test_font("Test CJK Settled IME", &['に', '日', '漢', '字'], false),
     );
     assert!(ts.register_cjk_entries(vec![(std::path::PathBuf::from("test-cjk-settled-ime-7264.ttf"), blob)]));
     ts.invalidate_for_system_fallback();

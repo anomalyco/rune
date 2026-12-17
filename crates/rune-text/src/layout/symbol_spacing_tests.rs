@@ -214,7 +214,7 @@ fn adjacent_emoji_keycaps_keep_clear_ink_gap() {
     use crate::fonts::blob::FontBlob as Blob;
 
     use crate::fonts::system_fonts::register_blob;
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     // Build a deterministic keycap font where U+20E3 (gid 6) is a zero-advance enclosing box
     // whose outline extends past the digit advance, mimicking Windows Segoe UI Emoji keycaps.
@@ -369,7 +369,7 @@ fn bitmap_keycaps_with_narrow_outline_and_wider_strike_keep_clear_ink_gap() {
 
     use super::glyph_x_bounds;
     use crate::fonts::system_fonts::register_blob;
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     // Hybrid font where U+20E3 (gid 6) has BOTH a narrow TrueType outline AND a much wider
     // embedded `sbix` PNG strike (1.6 em wide at ppem 100), so paint renders the wider bitmap.
@@ -642,7 +642,7 @@ fn streaming_run_mark_y_matches_reference_across_ltr_rtl_and_emitters() {
 #[test]
 fn run_mark_y_avoids_outline_bounds_on_ordinary_text_and_invisible_controls() {
     use super::{glyph_bounds_calls, reset_glyph_bounds_calls};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
         .chain(' '..='~')
@@ -718,7 +718,7 @@ fn run_mark_y_avoids_outline_bounds_on_ordinary_text_and_invisible_controls() {
 #[test]
 fn merge_symbol_spacing_skips_prose_and_matches_reference_lazily() {
     use super::{glyph_bounds_calls, merge_symbol_spacing, reset_glyph_bounds_calls};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let chars: Vec<char> = ('\u{0001}'..='\u{0003}')
         .chain(' '..='~')

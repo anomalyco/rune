@@ -20,7 +20,7 @@ fn clusters(buf: &ShapeBuffer) -> Vec<u32> {
 
 #[test]
 fn canonical_nfd_decomposition_for_missing_precomposed_ibm_plex_mono() {
-    let data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let font = FontRef::from_data(&data).expect("parse IBM Plex Mono");
     let cmap = font.cmap().unwrap();
     assert!(
@@ -171,7 +171,7 @@ fn default_ignorables_hidden_with_space_glyph_and_zeroed() {
 
     // IBM Plex Mono maps U+200C/U+200D to distinct glyphs with visible outlines; both must be
     // replaced with the empty space glyph at zero advance and zero offset.
-    let plex_data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let plex_data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let plex = FontRef::from_data(&plex_data).expect("parse IBM Plex Mono");
     let pcmap = plex.cmap().unwrap();
     let p_space = pcmap.map(' ').unwrap();
@@ -200,7 +200,7 @@ fn default_ignorables_hidden_with_space_glyph_and_zeroed() {
 
     // Inter leaves U+2060 unmapped while mapping U+0020; matching HarfRust
     // `hide_default_ignorables`, U+2060 is replaced with Inter's space glyph at zero advance.
-    let inter_data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let inter_data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let inter = FontRef::from_data(&inter_data).expect("parse Inter");
     let icmap = inter.cmap().unwrap();
     let i_space = icmap.map(' ').unwrap();
@@ -324,7 +324,7 @@ fn default_ignorables_hidden_with_space_glyph_and_zeroed() {
 
 #[test]
 fn buffer_allocated_bytes_tracks_retained_scratch_and_clear() {
-    let data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let font = FontRef::from_data(&data).expect("parse Inter");
     let sample = "The quick brown fox jumps over the lazy dog 0123456789";
 
@@ -363,7 +363,7 @@ fn buffer_allocated_bytes_tracks_retained_scratch_and_clear() {
 
 #[test]
 fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
-    let data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let font = FontRef::from_data(&data).expect("parse Inter");
     let cmap = font.cmap().unwrap();
     let gid_space = cmap.map(' ').unwrap();
@@ -620,7 +620,7 @@ fn hangul_fillers_not_hidden_and_unmatched_variation_selectors_retained() {
     assert_eq!(buf.glyphs()[1].x_advance, 500.0);
 
     // Unsupported U+FE0F stays in the buffer for GSUB, then hides to the space glyph if untouched.
-    let inter_data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let inter_data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let inter = FontRef::from_data(&inter_data).unwrap();
     let icmap = inter.cmap().unwrap();
     let i_space = icmap.map(' ').unwrap();
@@ -646,7 +646,7 @@ fn hangul_fillers_not_hidden_and_unmatched_variation_selectors_retained() {
 
 #[test]
 fn composed_diacritics_and_rlo_latin_match_harfrust_order() {
-    let data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let font = FontRef::from_data(&data).expect("parse IBM Plex Mono");
     let cmap = font.cmap().unwrap();
     let gid_a_dia = cmap.map('\u{00E4}').unwrap();

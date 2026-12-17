@@ -290,7 +290,7 @@ fn regression_512_deep_nested_groups_on_512kib_stack() {
 fn regression_mermaid_static_svg_and_isolated_text() {
     let font_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../rune-text/assets/Inter-Regular.ttf"
+        "/../rune-text-fonts/assets/Inter-Regular.ttf"
     );
     let Ok(inter_bytes) = std::fs::read(font_path) else {
         return;

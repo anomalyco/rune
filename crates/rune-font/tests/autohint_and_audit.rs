@@ -310,7 +310,7 @@ fn autohint_fallback_dispatches_and_hints_bundled_inter() {
     let ofb = HintInstance::new(&otto, 16.0, &[], HintMode::AutoFallback).unwrap();
     assert!(ofb.uses_autohint() && ofb.is_enabled() && ofb.effective_mode() == HintMode::AutoLight);
 
-    let inter_data = load_repo("crates/rune-text/assets/Inter-Regular.ttf");
+    let inter_data = load_repo("crates/rune-text-fonts/assets/Inter-Regular.ttf");
     let inter = FontRef::from_data(&inter_data).unwrap();
     let fb = HintInstance::new(&inter, 16.0, &[], HintMode::AutoFallback).unwrap();
     let vt = HintInstance::new(&inter, 16.0, &[], HintMode::Vertical).unwrap();
@@ -732,8 +732,8 @@ fn audit_gdef_gsub_gpos_and_truncations() {
 #[test]
 fn audit_walks_bundled_fonts_cleanly() {
     for rel in [
-        "crates/rune-text/assets/Inter-Regular.ttf",
-        "crates/rune-text/assets/IBMPlexMono-Regular.ttf",
+        "crates/rune-text-fonts/assets/Inter-Regular.ttf",
+        "crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf",
         "themes/opencode/assets/fonts/InterVariable.ttf",
     ] {
         let data = load_repo(rel);

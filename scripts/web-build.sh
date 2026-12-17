@@ -336,7 +336,7 @@ copy_inter_faces() {
         need_meta=$(python3 -c '
 import sys, tomllib
 pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
-font_pkgs = {"rune-text", "rune-ui-text", "rune", "rune-ui"}
+font_pkgs = {"rune-text-fonts", "rune-ui-text-fonts", "rune-text", "rune-ui-text", "rune", "rune-ui"}
 print("1" if any(p.get("name") in font_pkgs and p.get("source") for p in pkgs) else "0")
 ' "$root/Cargo.lock") || return 1
         need_meta=${need_meta%$'\r'}
@@ -384,7 +384,7 @@ while todo:
     if node is None:
         continue
     name = pkgs[cur]["name"]
-    if name in ("rune-text", "rune-ui-text"):
+    if name in ("rune-text-fonts", "rune-ui-text-fonts", "rune-text", "rune-ui-text"):
         text_pkgs.append((pkgs[cur], node))
     elif name in ("rune", "rune-ui"):
         rune_pkgs.append((pkgs[cur], node))
@@ -406,7 +406,7 @@ def with_embedded(entries):
     return [p for p, n in entries if any(f in n.get("features", []) for f in ("embedded-fonts", "embedded-sans")) and not (has_dep and p.get("source") is None)]
 text_embedded = with_embedded(text_pkgs)
 rune_embedded = with_embedded(rune_pkgs)
-# Prefer rune-text / rune-ui-text with crate-local assets/web (present in git, versioned vendor
+# Prefer rune-text-fonts / rune-ui-text-fonts (or legacy rune-text / rune-ui-text) with crate-local assets/web (present in git, versioned vendor
 # directories, and crates.io tarballs); fall back to rune / rune-ui if needed.
 text_dirs = {web_dir(p) for p in text_embedded if has_web_dir(web_dir(p))}
 if text_dirs:

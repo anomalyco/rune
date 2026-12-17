@@ -652,7 +652,7 @@ fn hint_mode_auto_fallback_lcd_resolves_smooth_lcd_or_auto_light() {
     assert!(!otto_lcd.uses_autohint() && !otto_lcd.is_enabled());
 
     // Real hinted TrueType font matches explicit SmoothLcd outlines identically.
-    let inter_data = load_repo("crates/rune-text/assets/Inter-Regular.ttf");
+    let inter_data = load_repo("crates/rune-text-fonts/assets/Inter-Regular.ttf");
     let inter = FontRef::from_data(&inter_data).unwrap();
     let gid = inter.cmap().unwrap().map('H').unwrap();
     let fb = HintInstance::new(&inter, 16.0, &[], HintMode::AutoFallbackLcd).unwrap();
