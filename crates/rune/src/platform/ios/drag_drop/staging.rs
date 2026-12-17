@@ -282,6 +282,14 @@ pub(crate) fn stage_dropped_file_capped(
     max_bytes: u64,
     remaining_budget: &mut u64,
 ) -> io::Result<PathBuf> {
+    // Windows `File::open` fails with `PermissionDenied` on directories; reject non-regular
+    // paths before opening and keep the post-open `file.metadata()` check against TOCTOU.
+    if !fs::metadata(src_path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dropped provider URL does not point to a regular file",
+        ));
+    }
     let mut file = File::open(src_path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {

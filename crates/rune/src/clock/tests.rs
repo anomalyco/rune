@@ -8,7 +8,13 @@ use super::*;
 fn unix_ns_and_system_time_round_trip_positive_and_negative() {
     let post = UNIX_EPOCH + Duration::new(1_768_435_200, 123_456_789);
     let post_ns = system_time_to_unix_ns(post);
-    assert_eq!(post_ns, 1_768_435_200_123_456_789);
+    // Windows `SystemTime` uses 100 ns `FILETIME` ticks and truncates sub-100 ns nanoseconds.
+    let expected_post_ns = if cfg!(target_os = "windows") {
+        1_768_435_200_123_456_700
+    } else {
+        1_768_435_200_123_456_789
+    };
+    assert_eq!(post_ns, expected_post_ns);
     assert_eq!(unix_ns_to_system_time(post_ns), post);
     assert_eq!(unix_ns_to_unix_ms(post_ns), 1_768_435_200_123);
 

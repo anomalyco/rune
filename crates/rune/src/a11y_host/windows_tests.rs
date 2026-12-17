@@ -353,9 +353,10 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
 #[test]
 fn rune_a11y_windows_exposes_table_headers() {
     let node_rs = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let patterns_rs = include_str!("../../../rune-a11y/src/windows/patterns.rs").replace("\r\n", "\n");
     let table_rs = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
     let util_rs = include_str!("../../../rune-a11y/src/windows/util.rs").replace("\r\n", "\n");
-    let combined = format!("{node_rs}\n{table_rs}\n{util_rs}");
+    let combined = format!("{node_rs}\n{patterns_rs}\n{table_rs}\n{util_rs}");
 
     for needle in [
         "ITableItemProvider",
@@ -363,12 +364,13 @@ fn rune_a11y_windows_exposes_table_headers() {
         "UIA_TableItemPatternId",
         "UIA_TablePatternId",
         "UIA_TableRowOrColumnMajorPropertyId",
-        "fn GetRowHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaderItems(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetRowHeaders(&self) -> Result<*mut SAFEARRAY>",
-        "fn GetColumnHeaders(&self) -> Result<*mut SAFEARRAY>",
+        "GetRowHeaderItems: table_item_get_row_header_items,",
+        "GetColumnHeaderItems: table_item_get_column_header_items,",
+        "GetRowHeaders: table_get_row_headers,",
+        "GetColumnHeaders: table_get_column_headers,",
         "RowOrColumnMajor_RowMajor",
-        "impl From<RowOrColumnMajor> for Variant",
+        "RowOrColumnMajor: table_row_or_column_major,",
+        "prop_getter!(table_row_or_column_major, 17, UIA_TablePatternId, table_row_or_column_major, RowOrColumnMajor);",
     ] {
         assert!(
             combined.contains(needle),
@@ -472,9 +474,9 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "GetModuleHandleW",
         "GetProcAddress",
         "fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing>",
-        "fn notification_display_string(wide: &[u16]) -> Option<BSTR>",
-        "fn notification_activity_id(node_id: NodeId) -> BSTR",
-        "fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void",
+        "fn notification_display_string(wide: &[u16]) -> Option<BStr>",
+        "fn notification_activity_id(node_id: NodeId) -> BStr",
+        "fn bstr_abi(value: &BStr) -> *mut core::ffi::c_void",
         "fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn>",
         "fn raise_notification_with(",
         "QueuedEvent::Notification {",
@@ -489,8 +491,8 @@ fn rune_a11y_windows_raises_uia_notification_events() {
         "pub(crate) fn as_slice(&self) -> &[u16]",
         "pub(crate) fn trim_notification_wide(wide: &[u16]) -> &[u16]",
         "Notification {",
-        "display_string: BSTR,",
-        "activity_id: BSTR,",
+        "display_string: BStr,",
+        "activity_id: BStr,",
     ] {
         assert!(
             util_rs.contains(needle),
