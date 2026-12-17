@@ -356,6 +356,8 @@ impl Host {
             && self.poll_deadline().is_some_and(|deadline| deadline <= crate::time::now())
             && !self.win.as_ref().is_some_and(Win::waits_for_slot)
         {
+            #[cfg(target_os = "windows")]
+            self.chores.note_frame_turn();
             let hidden = self.shown_win().is_none();
             if hidden && !(launcher && self.hidden_launcher_renders()) {
                 // Hidden or windowless: poll and due timers run, and the view waits for the

@@ -27,8 +27,8 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWind
 use rune_win32::core::BOOL;
 
 use super::{
-    ComApartmentState, ComInit, Effect, Event, RPC_E_CHANGED_MODE_HR, ScreenRect, State,
-    classify_com_init_hr, dpi_to_scale, run_com_guarded, step,
+    ComApartmentState, ComInit, Effect, Event, PreInitInputPane, RPC_E_CHANGED_MODE_HR, ScreenRect,
+    State, classify_com_init_hr, dpi_to_scale, run_com_guarded, step,
 };
 use crate::platform::win32::win_com::shell::{
     CLSID_FRAMEWORK_INPUT_PANE, IFrameworkInputPane, IFrameworkInputPaneHandler,
@@ -451,24 +451,57 @@ impl Drop for InputPane {
 
 /// Per-window lazy/cached slot for [`InputPane`] so unsupported SKUs, Wine, or headless runs fail
 /// once and never retry `CoCreateInstance` on subsequent frames or taps.
-#[derive(Default)]
 pub(crate) enum InputPaneSlot {
-    #[default]
-    Uninitialized,
+    Uninitialized { pre_init: PreInitInputPane },
     Active(InputPane),
     Unavailable,
 }
 
+impl Default for InputPaneSlot {
+    fn default() -> Self {
+        Self::Uninitialized {
+            pre_init: PreInitInputPane::default(),
+        }
+    }
+}
+
 impl InputPaneSlot {
-    /// Installs `InputPane` if not yet attempted; returns whether it is active.
+    /// Installs `InputPane` if not yet attempted; replays any latched pre-init hardware key press
+    /// and returns whether the pane is active.
     pub(crate) fn install(&mut self, window: &winit::window::Window) -> bool {
-        if matches!(self, Self::Uninitialized) {
+        if let Self::Uninitialized { pre_init } = self {
+            let saw_hardware_key = pre_init.take_hardware_key();
             *self = match InputPane::install(window) {
-                Some(pane) => Self::Active(pane),
+                Some(pane) => {
+                    if saw_hardware_key {
+                        pane.note_hardware_key();
+                    }
+                    Self::Active(pane)
+                }
                 None => Self::Unavailable,
             };
         }
         matches!(self, Self::Active(_))
+    }
+
+    /// Records a hardware key press before or after installation so subsequent touch taps do not
+    /// pop up the software keyboard while a physical keyboard is driving input.
+    pub(crate) fn note_hardware_key(&mut self) {
+        match self {
+            Self::Uninitialized { pre_init } => pre_init.note_hardware_key(),
+            Self::Active(pane) => pane.note_hardware_key(),
+            Self::Unavailable => {}
+        }
+    }
+
+    /// Clears hardware-keyboard suppression before or after installation after Windows enters
+    /// tablet/slate posture.
+    pub(crate) fn note_tablet_mode_entered(&mut self) {
+        match self {
+            Self::Uninitialized { pre_init } => pre_init.note_tablet_mode_entered(),
+            Self::Active(pane) => pane.note_tablet_mode_entered(),
+            Self::Unavailable => {}
+        }
     }
 
     /// Ensures `InputPane` has been initialized and returns it when active.
@@ -481,13 +514,13 @@ impl InputPaneSlot {
     pub(crate) fn active(&self) -> Option<&InputPane> {
         match self {
             Self::Active(pane) => Some(pane),
-            Self::Uninitialized | Self::Unavailable => None,
+            Self::Uninitialized { .. } | Self::Unavailable => None,
         }
     }
 
     /// Whether initialization has already been attempted.
     pub(crate) fn is_initialized(&self) -> bool {
-        !matches!(self, Self::Uninitialized)
+        !matches!(self, Self::Uninitialized { .. })
     }
 
     /// Drops any active [`InputPane`] immediately and prevents re-initialization during teardown.
