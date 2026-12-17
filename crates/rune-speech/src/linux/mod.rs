@@ -122,13 +122,16 @@ mod client {
         }
     }
     fn join_all(handles: Vec<JoinHandle<()>>) { for h in handles { join_if_not_current(Some(h)); } }
-
     fn retire_handles(dead: &mut Connection, retired: &mut Vec<JoinHandle<()>>) { retired.extend(dead.writer.take().into_iter().chain(dead.reader.take())); }
-
-    /// Drains `slot.retired` for external callers; defers all handles on any worker thread to
-    /// prevent self-joins and mutual `writer`/`reader` deadlocks.
+    /// Drains `slot.retired` for external callers; on worker threads reaps only already-finished
+    /// peer handles (`is_finished`, Rust 1.61+) and defers self and live workers.
     pub(super) fn take_joinable(slot: &mut ConnSlot) -> Vec<JoinHandle<()>> {
-        if slot.on_worker(thread::current().id()) { Vec::new() } else { std::mem::take(&mut slot.retired) }
+        let me = thread::current().id();
+        if !slot.on_worker(me) { return std::mem::take(&mut slot.retired); }
+        let is_ready = |h: &JoinHandle<()>| h.thread().id() != me && h.is_finished();
+        if !slot.retired.iter().any(is_ready) { return Vec::new(); }
+        let (ready, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut slot.retired).into_iter().partition(is_ready);
+        slot.retired = kept; ready
     }
 
     /// Marks `disconnected`, removes the matching active `Connection` (`Arc::ptr_eq`), and stashes
