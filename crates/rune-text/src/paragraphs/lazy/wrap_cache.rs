@@ -16,6 +16,8 @@ mod groups;
 #[cfg(test)]
 mod groups_tests;
 mod mutate;
+#[cfg(test)]
+mod mutate_tests;
 mod rebreak;
 mod rows;
 mod stage;

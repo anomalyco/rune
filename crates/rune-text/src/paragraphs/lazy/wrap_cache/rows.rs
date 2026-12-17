@@ -5,6 +5,8 @@
 
 #[cfg(test)]
 use std::any::Any;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 #[cfg(test)]
@@ -16,6 +18,11 @@ use super::groups::{FlatGroups, FlatGroupsBuilder, GroupBlock, WrapLineage, grou
 use super::builder::ChunkBuilder;
 use super::stage::{SlabStage, StagedRows, StagedSlab, from_slabs_to_flat, note_merge_peak};
 use super::{FixedWrapRow, WrapShiftSpan};
+
+#[cfg(test)]
+thread_local! { static ROW_CHUNK_ALLOCS: Cell<usize> = const { Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
 
 pub(super) const CHUNK_ROWS: usize = 16;
 const CHUNK_MIN_ROWS: usize = 512;
@@ -40,6 +47,8 @@ const PER_CHUNK_BYTES: usize = size_of::<Rc<RowChunk>>().saturating_add(row_chun
 impl RowChunk {
     pub(super) fn alloc(rows: [FixedWrapRow; CHUNK_ROWS], len: u8, groups: Option<Rc<GroupBlock>>, lineage: &Rc<WrapLineage>) -> Rc<Self> {
         debug_assert!(len > 0 && (len as usize) <= CHUNK_ROWS);
+        #[cfg(test)]
+        ROW_CHUNK_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
         let (bytes, mut lease) = (row_chunk_box_bytes(), CacheLease::default());
         lease.set(bytes);
         lineage.add(bytes);
@@ -139,7 +148,7 @@ impl ChunkedRows {
 #[inline] const fn max_chunks_for(row_budget: usize) -> usize { row_budget.saturating_sub(lineage_box_bytes()) / PER_CHUNK_BYTES }
 #[inline] const fn max_chunked_rows(row_budget: usize) -> usize { max_chunks_for(row_budget).saturating_mul(CHUNK_ROWS) }
 #[inline] const fn chunked_bytes_for(rows: usize) -> usize { lineage_box_bytes().saturating_add(rows.div_ceil(CHUNK_ROWS).saturating_mul(PER_CHUNK_BYTES)) }
-#[inline] const fn should_chunk(rows: usize, max_bytes: usize) -> bool { max_bytes >= CHUNK_MIN_BUDGET && rows > CHUNK_MIN_ROWS }
+#[inline] pub(super) const fn should_chunk(rows: usize, max_bytes: usize) -> bool { max_bytes >= CHUNK_MIN_BUDGET && rows > CHUNK_MIN_ROWS }
 
 fn downgrade_to_flat(cr: &ChunkedRows, keep: usize, row_budget: usize) -> RowStorage {
     if keep == 0 { return RowStorage::empty(); }
@@ -673,7 +682,7 @@ impl RowStorage {
         }
     }
 
-    #[cfg(test)] #[inline] pub(super) fn is_chunked(&self) -> bool { matches!(self, Self::Chunked(_)) }
+    #[inline] pub(super) fn is_chunked(&self) -> bool { matches!(self, Self::Chunked(_)) }
     #[cfg(test)] #[inline] pub(super) fn lineage_live_bytes(&self) -> Option<usize> { match self { Self::Chunked(cr) => Some(cr.lineage.live_bytes()), Self::Flat(_, _) => None } }
     #[cfg(test)] #[inline] pub(super) fn lineage_weak(&self) -> Option<Weak<dyn Any>> { match self { Self::Chunked(cr) => Some(Rc::downgrade(&cr.lineage) as Weak<dyn Any>), Self::Flat(_, _) => None } }
     #[cfg(test)] #[inline] pub(super) fn reserve(&mut self, extra_rows: usize) { match self { Self::Flat(v, _) => v.reserve(extra_rows), Self::Chunked(cr) => cr.chunks.reserve(extra_rows.div_ceil(CHUNK_ROWS)) } }
