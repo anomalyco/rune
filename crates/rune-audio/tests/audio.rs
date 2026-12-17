@@ -307,8 +307,8 @@ fn probe_detects_supported_and_unknown_magic() {
     assert_eq!(probe(b""), AudioFormat::Unknown);
     assert_eq!(probe(b"RIFF"), AudioFormat::Unknown);
 
-    assert_eq!(probe_info(b"ID3\x03\x00"), Err(AudioError::UnsupportedFormat));
-    assert_eq!(decode(b"\x00\x00\x00\x1cftypM4A "), Err(AudioError::UnsupportedFormat));
+    assert_eq!(probe_info(b"ID3\x03\x00"), Err(AudioError::UnexpectedEof));
+    assert_eq!(decode(b"\x00\x00\x00\x1cftypM4A "), Err(AudioError::UnexpectedEof));
     assert_eq!(decode(b"nope"), Err(AudioError::UnsupportedFormat));
 }
 

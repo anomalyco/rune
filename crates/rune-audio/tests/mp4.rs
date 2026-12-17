@@ -2,16 +2,13 @@
 
 extern crate alloc;
 
-#[path = "../src/mp4/mod.rs"]
-mod mp4;
-
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::error::Error;
 use core::fmt;
 
-use mp4::{
+use rune_audio::mp4::{
     MAX_BOX_DEPTH, MAX_SAMPLES, MAX_TABLE_ENTRIES, Mp4AudioInfo, Mp4AudioReader, Mp4Codec,
     Mp4Error, Mp4Sample, Mp4Trim, probe_mp4,
 };

@@ -302,6 +302,7 @@ pub const fn render_point(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
 
 /// Renders a Floor 1 Bresenham-style line segment into `out[x0..x1.min(out.len())]` using
 /// [`FLOOR1_FROMDB_INVERSE_TABLE`] (Vorbis I §9.2.7).
+#[allow(dead_code)] // Used by #[path] integration tests.
 pub fn render_line(x0: usize, y0: i32, x1: usize, y1: i32, out: &mut [f32]) {
     render_line_with(x0, i64::from(y0), x1, i64::from(y1), out, |dst, gain| {
         *dst = gain;

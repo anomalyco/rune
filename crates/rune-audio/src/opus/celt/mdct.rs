@@ -3,6 +3,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::f64::consts::TAU;
+use core::mem::size_of;
 
 use super::math::sin_cos_f64;
 use super::tables::WINDOW120;
@@ -12,6 +13,9 @@ const MAX_FFT: usize = MAX_FRAME_SIZE / 2; // 480
 const FULL_MDCT_N: usize = MAX_FRAME_SIZE * 2; // 1920
 const TRIG_TOTAL: usize = 480 + 240 + 120 + 60;
 const TRIG_OFFSETS: [usize; 4] = [0, 480, 720, 840];
+
+/// Fixed heap size in bytes of `MdctPlan`'s precomputed FFT and MDCT twiddle tables.
+pub(super) const MDCT_HEAP_BYTES: usize = (MAX_FFT + TRIG_TOTAL) * size_of::<(f32, f32)>();
 
 /// Precomputed twiddle tables for the 480/240/120/60-point FFTs and 1920/960/480/240-point IMDCTs.
 #[derive(Clone, Debug)]
@@ -91,6 +95,7 @@ impl MdctPlan {
 
     /// Computes an unscaled forward complex DFT of length `n` (`n` in `{60, 120, 240, 480}`)
     /// into `dst[..n]` using the Stockham auto-sort mixed-radix (2/3/5) algorithm.
+    #[allow(dead_code)] // Used by #[path] integration tests.
     pub fn fft_forward(&self, re: &[f32], im: &[f32], out_re: &mut [f32], out_im: &mut [f32]) {
         let n = re.len();
         let mut buf_a = [Cpx::default(); MAX_FFT];

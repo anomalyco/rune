@@ -80,6 +80,16 @@ impl<'a> RangeDecoder<'a> {
         self.error
     }
 
+    /// Shrinks the active buffer slice from the end (RFC 6716 §4.5.1 hybrid redundancy).
+    #[inline]
+    pub(super) fn shrink_storage(&mut self, bytes: usize) {
+        debug_assert_eq!(self.end_offs, 0);
+        debug_assert_eq!(self.nend_bits, 0);
+        let new_len = self.buf.len().saturating_sub(bytes);
+        self.buf = &self.buf[..new_len];
+        self.offs = self.offs.min(new_len);
+    }
+
     /// Returns whole bits consumed so far, rounded up (`ec_tell`, RFC 6716 §4.1.5).
     pub const fn tell(&self) -> i32 {
         self.nbits_total - ilog(self.rng) as i32

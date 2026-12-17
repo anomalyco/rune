@@ -1,23 +1,32 @@
-//! RFC 6716 Opus packet framing and arithmetic range decoder primitives.
+//! RFC 6716 Opus decoder (SILK, CELT, and Hybrid), packet framing, and arithmetic range decoder.
 //!
-//! Pure `#![no_std]` (no `std` or `alloc` items), zero-dependency, and `#![forbid(unsafe_code)]`:
+//! Pure `#![no_std]` + `alloc`, zero-dependency, and `#![forbid(unsafe_code)]`:
 //! - [`toc`]: RFC 6716 §3 TOC byte decoding and packet framing (codes 0–3, CBR/VBR, padding).
 //! - [`range`]: RFC 6716 §4.1 arithmetic range decoder matching libopus `entdec.c`, `entcode.c`,
 //!   and `laplace.c` bit-for-bit.
+//! - [`silk`]: RFC 6716 §4.2 SILK decoder and delay-compensated 48 kHz resampler.
+//! - [`celt`]: RFC 6716 §4.3 float-only CELT decoder (48 kHz, start bands `0` and `17`).
+//! - [`decoder`]: Full [`OpusDecoder`] combining SILK, CELT, Hybrid, and transition crossfading.
 
 #![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;
 
+pub mod celt;
+pub mod decoder;
 pub mod range;
+pub mod silk;
 pub mod toc;
 
+pub use self::celt::{CeltDecoder, CeltError};
+pub use self::decoder::{OpusDecoder, parse_dops};
 pub use self::range::{
     BITRES, EC_CODE_BITS, EC_CODE_BOT, EC_CODE_EXTRA, EC_CODE_SHIFT, EC_CODE_TOP, EC_MAX_RAW_BITS,
     EC_SYM_BITS, EC_SYM_MAX, EC_UINT_BITS, EC_WINDOW_SIZE, LAPLACE_LOG_MINP, LAPLACE_MINP,
     LAPLACE_NMIN, RangeDecoder,
 };
+pub use self::silk::{SilkBandwidth, SilkDecoder, SilkError, SilkFrameInfo};
 pub use self::toc::{
     FramePacking, MAX_FRAME_BYTES, MAX_FRAMES_PER_PACKET, MAX_PACKET_SAMPLES_48K, OpusPacket, Toc,
     parse_packet,

@@ -1,11 +1,8 @@
 #![forbid(unsafe_code)]
 
-#[path = "../src/opus/mod.rs"]
-mod opus;
-
 use core::error::Error;
 
-use opus::{
+use rune_audio::opus::{
     BITRES, EC_CODE_BITS, EC_CODE_BOT, EC_CODE_EXTRA, EC_CODE_SHIFT, EC_CODE_TOP, EC_MAX_RAW_BITS,
     EC_SYM_BITS, EC_SYM_MAX, EC_UINT_BITS, EC_WINDOW_SIZE, FramePacking, LAPLACE_LOG_MINP,
     LAPLACE_MINP, LAPLACE_NMIN, MAX_FRAME_BYTES, MAX_FRAMES_PER_PACKET, MAX_PACKET_SAMPLES_48K,
