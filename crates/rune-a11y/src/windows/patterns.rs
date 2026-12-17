@@ -113,6 +113,7 @@ impl PlatformNode {
                 UIA_SelectionItemPatternId => wrapper.is_selection_item_pattern_supported(),
                 UIA_SelectionPatternId => wrapper.is_selection_pattern_supported(),
                 UIA_TextPatternId | UIA_TextPattern2Id => wrapper.is_text_pattern_supported(),
+                UIA_TextChildPatternId => wrapper.is_text_child_pattern_supported(),
                 UIA_ExpandCollapsePatternId => wrapper.is_expand_collapse_pattern_supported(),
                 UIA_WindowPatternId => wrapper.is_window_pattern_supported(),
                 _ => false,

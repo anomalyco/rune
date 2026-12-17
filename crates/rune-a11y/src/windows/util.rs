@@ -255,12 +255,10 @@ impl From<LocaleName<'_>> for Variant {
     }
 }
 
-pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
-    let Some(tag) = value else {
-        return Variant::empty();
-    };
+pub(crate) fn locale_lcid(value: Option<&str>) -> Option<i32> {
+    let tag = value?;
     if tag.is_empty() || tag.bytes().any(|b| b == 0) {
-        return Variant::empty();
+        return None;
     }
     let mut buf = StringBuffer::acquire();
     buf.clear();
@@ -268,7 +266,11 @@ pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
     buf.push(0);
     // SAFETY: `buf` is a NUL-terminated UTF-16 string valid for the duration of the call.
     let lcid = unsafe { LocaleNameToLCID(buf.as_ptr(), LOCALE_ALLOW_NEUTRAL_NAMES) };
-    (lcid != 0).then_some(lcid.cast_signed()).into()
+    (lcid != 0).then_some(lcid.cast_signed())
+}
+
+pub(crate) fn locale_lcid_variant(value: Option<&str>) -> Variant {
+    locale_lcid(value).into()
 }
 
 pub(crate) fn range_culture_variant(value: TextRangePropertyValue<Option<&str>>) -> Variant {

@@ -1,0 +1,330 @@
+//! Unit tests for Windows UIA Document `TextPattern` slice 2 (`ITextChildProvider`, `StyleId`,
+//! `IsReadOnly`, `FindAttribute`, `FindText`, and `Role::RootWebArea` text-range parity).
+
+#![allow(non_upper_case_globals)]
+
+use core::ptr;
+use std::sync::Arc;
+
+use rune_core::com::{BStr, ComPtr, Variant};
+use rune_win32::Win32::{
+    System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_UNKNOWN},
+    UI::Accessibility::*,
+};
+
+use crate::roles::ListStyle;
+use crate::text::WeakPosition;
+use crate::{
+    A11yTree, ActionRequest, Node, NodeId, Rect, Role, TextSelection, TreeId, TreeInfo, TreeUpdate,
+    UpdateKind,
+};
+
+use super::com::{
+    IRawElementProviderSimple, ITextChildProvider, ITextProvider, ITextRangeProvider, test_client,
+};
+use super::context::{ActionHandlerNoMut, Context, WindowHandle};
+
+struct DummyActionHandler;
+
+impl ActionHandlerNoMut for DummyActionHandler {
+    fn do_action(&self, _request: ActionRequest) {}
+}
+
+fn make_context(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        false,
+    );
+    Context::new(WindowHandle(ptr::null_mut()), tree, Arc::new(DummyActionHandler), false)
+}
+
+fn text_run(s: &str) -> Node {
+    let mut n = Node::new(Role::TextRun);
+    n.set_value(s);
+    n.set_character_lengths(s.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+    n
+}
+
+fn container(role: Role, key: &str, children: Vec<NodeId>) -> Node {
+    let mut n = Node::new(role);
+    n.set_author_id(key);
+    n.set_children(children);
+    n.set_bounds(Rect::new(0.0, 0.0, 100.0, 20.0));
+    n
+}
+
+fn simple_of(ctx: &Arc<Context>, id: NodeId) -> ComPtr<IRawElementProviderSimple> {
+    ctx.get_or_create_platform_node(id).unwrap().into_simple()
+}
+
+fn text_provider_of(ctx: &Arc<Context>, id: NodeId) -> ComPtr<ITextProvider> {
+    let simple = simple_of(ctx, id);
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe { test_client::get_pattern_provider(&simple, UIA_TextPatternId) }
+        .unwrap()
+        .expect("expected TextPattern")
+        .cast::<ITextProvider>()
+        .unwrap()
+}
+
+fn doc_range(ctx: &Arc<Context>, id: NodeId) -> ComPtr<ITextRangeProvider> {
+    let tp = text_provider_of(ctx, id);
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe { test_client::document_range(&tp) }.unwrap()
+}
+
+fn text_child_of(ctx: &Arc<Context>, id: NodeId) -> Option<ComPtr<ITextChildProvider>> {
+    let simple = simple_of(ctx, id);
+    // SAFETY: in-process COM provider call in unit test.
+    let unk = unsafe { test_client::get_pattern_provider(&simple, UIA_TextChildPatternId) }.unwrap()?;
+    Some(unk.cast::<ITextChildProvider>().unwrap())
+}
+
+fn range_text(r: &ComPtr<ITextRangeProvider>) -> String {
+    // SAFETY: in-process COM provider call in unit test.
+    unsafe { test_client::range_get_text(r, -1) }.unwrap().to_string_lossy()
+}
+
+fn automation_id(el: &ComPtr<IRawElementProviderSimple>) -> String {
+    // SAFETY: in-process COM provider call in unit test.
+    let val: Variant = unsafe { test_client::get_property_value(el, UIA_AutomationIdPropertyId) }.unwrap();
+    assert_eq!(val.vt(), VT_BSTR);
+    // SAFETY: `vt() == VT_BSTR`; `ManuallyDrop` borrows `bstrVal` owned by `val`.
+    let bstr = unsafe {
+        core::mem::ManuallyDrop::new(BStr::from_raw(val.as_raw().Anonymous.Anonymous.Anonymous.bstrVal))
+    };
+    bstr.to_string_lossy()
+}
+
+fn attr_i32(r: &ComPtr<ITextRangeProvider>, id: UIA_TEXTATTRIBUTE_ID) -> i32 {
+    // SAFETY: in-process COM provider call in unit test.
+    let val = unsafe { test_client::range_get_attribute_value(r, id) }.unwrap();
+    assert_eq!(val.vt(), VT_I4);
+    // SAFETY: `vt() == VT_I4`.
+    unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.lVal }
+}
+
+fn attr_bool(r: &ComPtr<ITextRangeProvider>, id: UIA_TEXTATTRIBUTE_ID) -> bool {
+    // SAFETY: in-process COM provider call in unit test.
+    let val = unsafe { test_client::range_get_attribute_value(r, id) }.unwrap();
+    assert_eq!(val.vt(), VT_BOOL);
+    // SAFETY: `vt() == VT_BOOL`.
+    unsafe { val.as_raw().Anonymous.Anonymous.Anonymous.boolVal != 0 }
+}
+
+fn find_attr_text(
+    r: &ComPtr<ITextRangeProvider>,
+    id: UIA_TEXTATTRIBUTE_ID,
+    val: VARIANT,
+    backward: bool,
+) -> Option<String> {
+    // SAFETY: in-process COM provider call in unit test.
+    let hit = unsafe { test_client::range_find_attribute(r, id, val, backward) }.unwrap()?;
+    Some(range_text(&hit))
+}
+
+fn find_str(
+    r: &ComPtr<ITextRangeProvider>,
+    needle: &str,
+    backward: bool,
+    ignore_case: bool,
+) -> Option<String> {
+    let b = BStr::new(needle).unwrap();
+    // SAFETY: in-process COM provider call in unit test; `b` stays alive for the call.
+    let hit = unsafe { test_client::range_find_text(r, b.as_raw(), backward, ignore_case) }.unwrap()?;
+    Some(range_text(&hit))
+}
+
+#[test]
+fn text_child_pattern_and_root_web_area_parity() {
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1), NodeId(10), NodeId(20)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(6)])),
+        (NodeId(2), container(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), text_run("hello")),
+        (NodeId(4), container(Role::Button, "btn-in-doc", vec![NodeId(5)])),
+        (NodeId(5), text_run("click")),
+        (NodeId(6), container(Role::Document, "empty-inner", vec![NodeId(7)])),
+        (NodeId(7), container(Role::Button, "btn-in-empty-inner", vec![])),
+        (NodeId(10), container(Role::Button, "outside-btn", vec![])),
+        (NodeId(20), container(Role::RootWebArea, "web-root", vec![NodeId(21)])),
+        (NodeId(21), container(Role::Paragraph, "web-p", vec![NodeId(22)])),
+        (NodeId(22), text_run("web")),
+    ]);
+
+    // Root document, RootWebArea, and outside button do not expose TextChildPattern.
+    assert!(text_child_of(&ctx, NodeId(1)).is_none());
+    assert!(text_child_of(&ctx, NodeId(20)).is_none());
+    assert!(text_child_of(&ctx, NodeId(10)).is_none());
+
+    // Descendant of an empty nested document does not leak across the inner boundary.
+    assert!(text_child_of(&ctx, NodeId(7)).is_none());
+
+    // QueryInterface directly on canonical slot-0 succeeds for ITextChildProvider.
+    let p1_simple = simple_of(&ctx, NodeId(2));
+    let p1_child = p1_simple.cast::<ITextChildProvider>().unwrap();
+    // SAFETY: in-process COM provider call in unit test.
+    let c = unsafe { test_client::text_child_container(&p1_child) }.unwrap().unwrap();
+    assert_eq!(automation_id(&c), "doc");
+    // SAFETY: in-process COM provider call in unit test.
+    let r = unsafe { test_client::text_child_range(&p1_child) }.unwrap().unwrap();
+    assert_eq!(range_text(&r), "hello");
+
+    // GetPatternProvider(UIA_TextChildPatternId) works for button inside Document and RootWebArea child.
+    let btn_child = text_child_of(&ctx, NodeId(4)).unwrap();
+    // SAFETY: in-process COM provider call in unit test.
+    let bc = unsafe { test_client::text_child_container(&btn_child) }.unwrap().unwrap();
+    assert_eq!(automation_id(&bc), "doc");
+
+    let web_child = text_child_of(&ctx, NodeId(21)).unwrap();
+    // SAFETY: in-process COM provider call in unit test.
+    let wc = unsafe { test_client::text_child_container(&web_child) }.unwrap().unwrap();
+    assert_eq!(automation_id(&wc), "web-root");
+    assert_eq!(range_text(&doc_range(&ctx, NodeId(20))), "web");
+    assert!(attr_bool(&doc_range(&ctx, NodeId(1)), UIA_IsReadOnlyAttributeId));
+    assert!(attr_bool(&doc_range(&ctx, NodeId(20)), UIA_IsReadOnlyAttributeId));
+}
+
+#[test]
+fn style_id_and_find_attribute_forward_backward_and_miss() {
+    let mut nodes = vec![(NodeId(0), container(Role::Window, "win", vec![NodeId(1)]))];
+    let mut doc_children = Vec::new();
+    let mut next_id = 2u64;
+    for lvl in 0..6usize {
+        let mut h = container(Role::Heading, &format!("h{}", lvl + 1), vec![NodeId(next_id + 1)]);
+        h.set_level(lvl);
+        nodes.push((NodeId(next_id), h));
+        nodes.push((NodeId(next_id + 1), text_run(&format!("H{}", lvl + 1))));
+        doc_children.push(NodeId(next_id));
+        next_id += 2;
+    }
+    // Blockquote
+    nodes.push((NodeId(30), container(Role::Blockquote, "bq", vec![NodeId(31)])));
+    nodes.push((NodeId(31), text_run("quoted")));
+    doc_children.push(NodeId(30));
+    // Bulleted list item
+    nodes.push((NodeId(32), container(Role::List, "ul", vec![NodeId(33)])));
+    nodes.push((NodeId(33), container(Role::ListItem, "li-b", vec![NodeId(34)])));
+    nodes.push((NodeId(34), text_run("bullet")));
+    doc_children.push(NodeId(32));
+    // Numbered list item
+    let mut ol = container(Role::List, "ol", vec![NodeId(36)]);
+    ol.set_list_style(ListStyle::Numeric);
+    nodes.push((NodeId(35), ol));
+    nodes.push((NodeId(36), container(Role::ListItem, "li-n", vec![NodeId(37)])));
+    nodes.push((NodeId(37), text_run("one")));
+    doc_children.push(NodeId(35));
+    // Normal paragraph + second H1 at end
+    let mut p = container(Role::Paragraph, "p", vec![NodeId(39)]);
+    p.set_language("fr-FR");
+    nodes.push((NodeId(38), p));
+    nodes.push((NodeId(39), text_run("bonjour")));
+    doc_children.push(NodeId(38));
+    let mut h1_tail = container(Role::Heading, "h1-tail", vec![NodeId(41)]);
+    h1_tail.set_level(0);
+    nodes.push((NodeId(40), h1_tail));
+    nodes.push((NodeId(41), text_run("LastH1")));
+    doc_children.push(NodeId(40));
+    nodes.push((NodeId(1), container(Role::Document, "doc", doc_children)));
+
+    let ctx = make_context(nodes);
+    let full = doc_range(&ctx, NodeId(1));
+
+    // Whole document mixes multiple styles -> UIA mixed sentinel (VT_UNKNOWN).
+    // SAFETY: in-process COM provider call in unit test.
+    let mixed = unsafe { test_client::range_get_attribute_value(&full, UIA_StyleIdAttributeId) }.unwrap();
+    assert_eq!(mixed.vt(), VT_UNKNOWN);
+
+    // Individual child ranges report expected StyleId constants.
+    for (lvl, expected) in [
+        StyleId_Heading1,
+        StyleId_Heading2,
+        StyleId_Heading3,
+        StyleId_Heading4,
+        StyleId_Heading5,
+        StyleId_Heading6,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tc = text_child_of(&ctx, NodeId(2 + (lvl as u64) * 2)).unwrap();
+        // SAFETY: in-process COM provider call in unit test.
+        let r = unsafe { test_client::text_child_range(&tc) }.unwrap().unwrap();
+        assert_eq!(attr_i32(&r, UIA_StyleIdAttributeId), expected);
+    }
+    for (id, expected) in [
+        (NodeId(30), StyleId_Quote),
+        (NodeId(38), StyleId_Normal),
+        (NodeId(33), StyleId_BulletedList),
+        (NodeId(36), StyleId_NumberedList),
+    ] {
+        let tc = text_child_of(&ctx, id).unwrap();
+        // SAFETY: in-process COM provider call in unit test.
+        let r = unsafe { test_client::text_child_range(&tc) }.unwrap().unwrap();
+        assert_eq!(attr_i32(&r, UIA_StyleIdAttributeId), expected);
+    }
+
+    // FindAttribute: forward, backward, miss, culture, IsReadOnly.
+    assert_eq!(find_attr_text(&full, UIA_StyleIdAttributeId, *Variant::from_i32(StyleId_Heading1).as_raw(), false).as_deref(), Some("H1"));
+    assert_eq!(find_attr_text(&full, UIA_StyleIdAttributeId, *Variant::from_i32(StyleId_Heading1).as_raw(), true).as_deref(), Some("LastH1"));
+    assert_eq!(find_attr_text(&full, UIA_StyleIdAttributeId, *Variant::from_i32(StyleId_Heading9).as_raw(), false), None);
+    assert_eq!(find_attr_text(&full, UIA_CultureAttributeId, *Variant::from_i32(0x040C).as_raw(), false).as_deref(), Some("bonjour"));
+    assert!(find_attr_text(&full, UIA_IsReadOnlyAttributeId, *Variant::from_bool(true).as_raw(), false).is_some());
+    assert_eq!(find_attr_text(&full, UIA_IsReadOnlyAttributeId, *Variant::from_bool(false).as_raw(), false), None);
+}
+
+#[test]
+fn find_text_runs_long_text_case_and_unicode_boundaries() {
+    // Multi-TextRun document including length-changing Unicode case ('İ', 'ß') and repeated words.
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), container(Role::Document, "doc", vec![NodeId(2), NodeId(3), NodeId(4)])),
+        (NodeId(2), text_run("Hel")),
+        (NodeId(3), text_run("lo İx Straße ")),
+        (NodeId(4), text_run("aaa hello")),
+    ]);
+    let full = doc_range(&ctx, NodeId(1));
+
+    // Cross-run match, case sensitivity, forward vs backward, overlapping backward, empty, miss.
+    assert_eq!(find_str(&full, "Hello", false, false).as_deref(), Some("Hello"));
+    assert_eq!(find_str(&full, "hello", false, false).as_deref(), Some("hello"));
+    assert_eq!(find_str(&full, "hello", false, true).as_deref(), Some("Hello"));
+    assert_eq!(find_str(&full, "hello", true, true).as_deref(), Some("hello"));
+    assert_eq!(find_str(&full, "aa", true, false).as_deref(), Some("aa"));
+    assert_eq!(find_str(&full, "", false, false), None);
+    assert_eq!(find_str(&full, "missing", false, true), None);
+    // Null BSTR returns None safely.
+    // SAFETY: null BSTR is explicitly permitted and treated as empty.
+    assert!(unsafe { test_client::range_find_text(&full, ptr::null(), false, false) }.unwrap().is_none());
+
+    // Unicode length-changing case folding ('İ' and 'ß') maps back to exact original UTF-8 slices.
+    assert_eq!(find_str(&full, "İx", false, true).as_deref(), Some("İx"));
+    assert_eq!(find_str(&full, "x", false, true).as_deref(), Some("x"));
+    assert_eq!(find_str(&full, "i", false, true), None); // must not split 'İ' in half
+    assert_eq!(find_str(&full, "STRASSE", false, true).as_deref(), Some("Straße"));
+    assert_eq!(find_str(&full, "straße", false, true).as_deref(), Some("Straße"));
+
+    // long_text field search (forward, backward, ignore_case, miss, empty).
+    let mut lf = container(Role::MultilineTextInput, "lf", vec![]);
+    lf.set_value("Alpha beta ALPHA Straße");
+    lf.set_text_selection(TextSelection {
+        anchor: WeakPosition { node: NodeId(1), character_index: 0 },
+        focus: WeakPosition { node: NodeId(1), character_index: 0 },
+    });
+    let lctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), lf),
+    ]);
+    let lfull = doc_range(&lctx, NodeId(1));
+    assert_eq!(find_str(&lfull, "alpha", false, true).as_deref(), Some("Alpha"));
+    assert_eq!(find_str(&lfull, "alpha", true, true).as_deref(), Some("ALPHA"));
+    assert_eq!(find_str(&lfull, "STRASSE", false, true).as_deref(), Some("Straße"));
+    assert_eq!(find_str(&lfull, "nope", false, true), None);
+    assert_eq!(attr_i32(&lfull, UIA_StyleIdAttributeId), StyleId_Normal);
+}
