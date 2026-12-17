@@ -164,7 +164,7 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn preserved_prefix_ranges(
+pub(crate) fn preserved_prefix_ranges(
     last_text: &str,
     last_ranges: &[(usize, usize)],
     text: &str,
@@ -176,12 +176,17 @@ fn preserved_prefix_ranges(
     if prefix == 0 {
         return Vec::new();
     }
-    let bytes = text.as_bytes();
     last_ranges
         .iter()
         .copied()
         .filter(|&(a, b)| {
-            b <= prefix && a < b && bytes.get(b).is_none_or(|&ch| !ch.is_ascii_alphanumeric())
+            a < b
+                && b <= prefix
+                && text.get(a..b).is_some()
+                && text[b..]
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !ch.is_alphanumeric() && !matches!(ch, '\'' | '\u{2019}'))
         })
         .collect()
 }
@@ -321,7 +326,8 @@ impl SessionState {
     /// Returns cached replacement suggestions for `word`, or empty when none are cached or the
     /// word was learned.
     pub(crate) fn suggest(&self, word: &str) -> Vec<String> {
-        if self.learned.contains(word) {
+        let word = word.trim();
+        if word.is_empty() || self.learned.contains(word) {
             return Vec::new();
         }
         self.suggestions.get(word).cloned().unwrap_or_default()
@@ -330,6 +336,10 @@ impl SessionState {
     /// Marks `word` as learned so subsequent checks omit it and drops any cached suggestions and
     /// in-flight checks that might still flag it.
     pub(crate) fn learn(&mut self, word: &str) {
+        let word = word.trim();
+        if word.is_empty() {
+            return;
+        }
         if self.learned.len() >= MAX_LEARNED_WORDS {
             self.learned.clear();
         }
@@ -545,7 +555,13 @@ pub(super) fn suggest(word: &str) -> Vec<String> {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) fn learn(word: &str) {
+    let word = word.trim();
+    if word.is_empty() {
+        return;
+    }
     with_session(|session| session.learn(word));
+    ASYNC_DONE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ASYNC_HAS_DONE.store(false, Ordering::Release);
     ASYNC_STATE.with_borrow_mut(|st| {
         st.in_flight.clear();
         st.last_text.clear();

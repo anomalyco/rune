@@ -2,13 +2,15 @@
 //! conversion (ASCII, multi-byte UTF-8, astral emoji surrogate pairs, out-of-bounds clamping),
 //! suggestion deduplication/capping, learned words, and stale `request_id` discarding.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::android::{
     MAX_IN_FLIGHT, RawAndroidSpan, SessionState, Utf16SpanMapper, normalize_suggestions,
 };
 use super::MAX_SUGGESTIONS;
+
+static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn span(offset_utf16: i32, length_utf16: i32, suggestions: &[&str]) -> RawAndroidSpan {
     RawAndroidSpan {
@@ -275,6 +277,7 @@ fn unavailable_service_clears_in_flight_and_unknown_replies_are_dropped() {
         }
     }
 
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = ResetGuard;
     DISPATCH_AVAILABLE.store(false, Ordering::Release);
     DISPATCH_CALLS.store(0, Ordering::Release);
@@ -339,4 +342,119 @@ fn unavailable_service_clears_in_flight_and_unknown_replies_are_dropped() {
     assert!(!is_in_flight(key));
     assert_eq!(checked.get(&key).map(|r| r.to_vec()), Some(vec![(0, 3)]));
     assert_eq!(suggest("teh"), vec!["the"]);
+}
+
+#[test]
+fn preserved_prefix_ranges_respects_utf8_boundaries_and_word_continuations() {
+    use super::android::preserved_prefix_ranges;
+
+    // Non-ASCII letters, digits, and straight/curly apostrophes continue the word being edited.
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "café"), Vec::new());
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "cafα"), Vec::new());
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "caf2"), Vec::new());
+    assert_eq!(preserved_prefix_ranges("don", &[(0, 3)], "don't"), Vec::new());
+    assert_eq!(preserved_prefix_ranges("don", &[(0, 3)], "don\u{2019}t"), Vec::new());
+
+    // Whitespace, punctuation, and end-of-text keep finished prefix misspellings intact.
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "caf "), vec![(0, 3)]);
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "caf,"), vec![(0, 3)]);
+    assert_eq!(preserved_prefix_ranges("caf", &[(0, 3)], "caf"), vec![(0, 3)]);
+    assert_eq!(preserved_prefix_ranges("café ", &[(0, 5)], "café teh"), vec![(0, 5)]);
+
+    // Mid-UTF-8-char boundaries, empty/inverted ranges, and ranges past the common prefix are dropped safely.
+    assert_eq!(
+        preserved_prefix_ranges("é", &[(0, 1), (1, 2), (1, 1), (2, 1), (0, 5)], "é "),
+        Vec::new()
+    );
+    assert_eq!(preserved_prefix_ranges("hello", &[(0, 5)], "help"), Vec::new());
+}
+
+#[test]
+fn session_state_trims_learn_and_suggest_and_ignores_blank() {
+    let (wake, _) = counting_wake();
+    let mut state = SessionState::new();
+
+    let req = state.enqueue(0, 501, "qztrim".to_owned(), Arc::downgrade(&wake), false);
+    assert!(state.deliver(0, req, &[span(0, 6, &["trim"])]).is_some());
+    assert_eq!(state.suggest("  qztrim \t"), vec!["trim"]);
+    assert!(state.suggest("").is_empty());
+    assert!(state.suggest("   ").is_empty());
+
+    // Blank learn calls must not clear pending requests or cached suggestions.
+    let pending_req = state.enqueue(0, 502, "qzother".to_owned(), Arc::downgrade(&wake), false);
+    state.learn("");
+    state.learn(" \t\n ");
+    assert_eq!(state.pending_len(), 1);
+    assert_eq!(state.suggest("qztrim"), vec!["trim"]);
+
+    // Trimmed learn clears suggestions, invalidates pending requests, and filters future deliveries.
+    state.learn("  qztrim  ");
+    assert_eq!(state.pending_len(), 0);
+    assert!(state.deliver(0, pending_req, &[span(0, 7, &["other"])]).is_none());
+    assert!(state.suggest("qztrim").is_empty());
+    assert!(state.suggest(" qztrim ").is_empty());
+
+    let after = state.enqueue(0, 503, "qztrim qzother".to_owned(), Arc::downgrade(&wake), false);
+    let batch = state
+        .deliver(0, after, &[span(0, 6, &["trim"]), span(7, 7, &["other"])])
+        .expect("post-learn delivery");
+    assert_eq!(batch.ranges, vec![(7, 14)]);
+}
+
+#[test]
+fn android_learn_clears_queued_async_done_without_generation_bump() {
+    use std::sync::atomic::AtomicU64;
+
+    use super::android::{
+        deliver, drain_async, invalidate, is_in_flight, learn, request_misspelled,
+        session_pending_len, set_dispatcher, suggest,
+    };
+
+    static LAST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn accept_dispatch(request_id: u64, _text: &str, _max_suggestions: usize) -> bool {
+        LAST_ID.store(request_id, Ordering::Release);
+        true
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            set_dispatcher(None);
+            invalidate();
+        }
+    }
+
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = ResetGuard;
+    invalidate();
+    set_dispatcher(Some(accept_dispatch));
+
+    let (wake, _) = counting_wake();
+    let generation = super::generation();
+    let (key1, key2) = (0x5E11_0001_u64, 0x5E11_0002_u64);
+
+    assert!(request_misspelled(key1, generation, "qzasync", &wake).is_empty());
+    let req1 = LAST_ID.load(Ordering::Acquire);
+    assert!(request_misspelled(key2, generation, "qzpend", &wake).is_empty());
+    let req2 = LAST_ID.load(Ordering::Acquire);
+
+    // Queue a delivered result into ASYNC_DONE without draining it yet.
+    assert!(deliver(req1, &[span(0, 7, &["async"])]));
+    assert_eq!(session_pending_len(), 1);
+
+    // Blank learn leaves the pending request intact; trimmed learn wipes ASYNC_DONE and state.
+    learn("   ");
+    assert_eq!(session_pending_len(), 1);
+    learn("  qzasync  ");
+
+    let mut checked = crate::CheckedCache::default();
+    drain_async(generation, &mut checked);
+    assert!(checked.get(&key1).is_none());
+    assert!(!is_in_flight(key1));
+    assert!(!is_in_flight(key2));
+    assert_eq!(session_pending_len(), 0);
+    assert!(!deliver(req2, &[span(0, 6, &["pend"])]));
+    assert!(suggest("qzasync").is_empty());
+    assert!(suggest(" qzasync ").is_empty());
 }
