@@ -99,43 +99,53 @@ mod client {
         stream: Transport,
         shutting_down: Arc<AtomicBool>,
         pub(super) disconnected: Arc<AtomicBool>,
-        writer: Option<JoinHandle<()>>,
-        reader: Option<JoinHandle<()>>,
+        pub(super) writer: Option<JoinHandle<()>>,
+        pub(super) reader: Option<JoinHandle<()>>,
     }
 
-    fn join_if_not_current(handle: Option<JoinHandle<()>>) {
-        if let Some(h) = handle {
-            if h.thread().id() != thread::current().id() {
-                let _ok = h.join().is_ok();
-            }
+    fn join_if_not_current(handle: Option<JoinHandle<()>>) { if let Some(h) = handle && h.thread().id() != thread::current().id() { let _ok = h.join().is_ok(); } }
+
+    /// Shuts down and joins `dead` without setting `shutting_down` so `reader_loop` EOF still
+    /// reports `on_failed`. Must be called unlocked; drops `tx` before joining `writer`.
+    fn teardown_connection(mut dead: Connection) {
+        drop(dead.tx); dead.stream.shutdown_both();
+        join_if_not_current(dead.writer.take()); join_if_not_current(dead.reader.take());
+    }
+
+    #[derive(Default)]
+    pub(super) struct ConnSlot { pub(super) active: Option<Connection>, pub(super) retired: Vec<JoinHandle<()>> }
+    impl ConnSlot {
+        fn on_worker(&self, cur: thread::ThreadId) -> bool {
+            let is_cur = |h: &Option<JoinHandle<()>>| h.as_ref().is_some_and(|h| h.thread().id() == cur);
+            self.active.as_ref().is_some_and(|c| is_cur(&c.writer) || is_cur(&c.reader))
+                || self.retired.iter().any(|h| h.thread().id() == cur)
         }
     }
+    fn join_all(handles: Vec<JoinHandle<()>>) { for h in handles { join_if_not_current(Some(h)); } }
 
-    /// Shuts down and joins a `Connection` without setting `shutting_down` (reserved for
-    /// intentional `shutdown()`), so `reader_loop`'s EOF path still delivers `on_failed` for any
-    /// outstanding in-flight utterances. Must be called without holding `LinuxBackend::conn` so a
-    /// re-entrant `sink.on_failed` reconnect cannot deadlock.
-    fn teardown_connection(mut dead: Connection) {
-        // Drop `tx` BEFORE joining `writer` so it exits `cmd_rx.recv()` if handshake completed
-        // right as `recv_timeout` expired.
-        drop(dead.tx);
-        dead.stream.shutdown_both();
-        join_if_not_current(dead.writer.take());
-        join_if_not_current(dead.reader.take());
+    fn retire_handles(dead: &mut Connection, retired: &mut Vec<JoinHandle<()>>) { retired.extend(dead.writer.take().into_iter().chain(dead.reader.take())); }
+
+    /// Drains `slot.retired` for external callers; defers all handles on any worker thread to
+    /// prevent self-joins and mutual `writer`/`reader` deadlocks.
+    pub(super) fn take_joinable(slot: &mut ConnSlot) -> Vec<JoinHandle<()>> {
+        if slot.on_worker(thread::current().id()) { Vec::new() } else { std::mem::take(&mut slot.retired) }
     }
 
-    /// Marks `disconnected` and removes the matching `Connection` (`Arc::ptr_eq`) under
-    /// `conn_slot`, releasing the mutex before returning so teardown runs unlocked.
-    pub(super) fn detach_conn(conn_slot: &Mutex<Option<Connection>>, disconnected: &Arc<AtomicBool>) -> Option<Connection> {
+    /// Marks `disconnected`, removes the matching active `Connection` (`Arc::ptr_eq`), and stashes
+    /// its `writer` then `reader` handles into `retired` so teardown runs unlocked.
+    pub(super) fn detach_conn(conn_slot: &Mutex<ConnSlot>, disconnected: &Arc<AtomicBool>) -> Option<Connection> {
         let mut guard = conn_slot.lock().unwrap_or_else(|e| e.into_inner());
         disconnected.store(true, Ordering::Release);
-        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(&c.disconnected, disconnected)) { guard.take() } else { None }
+        if !guard.active.as_ref().is_some_and(|c| Arc::ptr_eq(&c.disconnected, disconnected)) { return None; }
+        let mut dead = guard.active.take()?;
+        retire_handles(&mut dead, &mut guard.retired);
+        Some(dead)
     }
 
     /// Sends `cmd` while holding `conn_slot` if live; returns `cmd` untouched when disconnected.
-    pub(super) fn try_send_on_slot(conn_slot: &Mutex<Option<Connection>>, cmd: Cmd) -> Result<(), (Cmd, &'static str)> {
+    pub(super) fn try_send_on_slot(conn_slot: &Mutex<ConnSlot>, cmd: Cmd) -> Result<(), (Cmd, &'static str)> {
         let guard = conn_slot.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(conn) = guard.as_ref().filter(|c| !c.disconnected.load(Ordering::Acquire)) else {
+        let Some(conn) = guard.active.as_ref().filter(|c| !c.disconnected.load(Ordering::Acquire)) else {
             return Err((cmd, "speech-dispatcher disconnected"));
         };
         conn.tx.send(cmd).map_err(|mpsc::SendError(returned)| {
@@ -155,7 +165,7 @@ mod client {
     pub(crate) struct LinuxBackend {
         sink: SpeechSink,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
-        conn: Arc<Mutex<Option<Connection>>>,
+        conn: Arc<Mutex<ConnSlot>>,
         spawn_attempted: AtomicBool,
         endpoint_override: Option<SsipEndpoint>,
         reply_timeout: Duration,
@@ -164,20 +174,13 @@ mod client {
     impl LinuxBackend {
         pub(crate) fn new(sink: SpeechSink) -> Arc<Self> {
             Arc::new(Self {
-                sink,
-                voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Arc::new(Mutex::new(None)),
-                spawn_attempted: AtomicBool::new(false),
-                endpoint_override: None,
-                reply_timeout: REPLY_TIMEOUT,
+                sink, voices: Arc::new(Mutex::new(Arc::from([]))), conn: Arc::new(Mutex::new(ConnSlot::default())),
+                spawn_attempted: AtomicBool::new(false), endpoint_override: None, reply_timeout: REPLY_TIMEOUT,
             })
         }
 
         #[cfg(test)]
-        pub(crate) fn with_endpoint(
-            endpoint: SsipEndpoint,
-            sink: SpeechSink,
-        ) -> Arc<dyn SpeechBackend> {
+        pub(crate) fn with_endpoint(endpoint: SsipEndpoint, sink: SpeechSink) -> Arc<dyn SpeechBackend> {
             Self::with_endpoint_and_timeout(endpoint, REPLY_TIMEOUT, sink)
         }
 
@@ -189,23 +192,32 @@ mod client {
         #[cfg(test)]
         pub(super) fn with_endpoint_and_timeout_arc(endpoint: SsipEndpoint, reply_timeout: Duration, sink: SpeechSink) -> Arc<Self> {
             Arc::new(Self {
-                sink, voices: Arc::new(Mutex::new(Arc::from([]))), conn: Arc::new(Mutex::new(None)),
+                sink, voices: Arc::new(Mutex::new(Arc::from([]))), conn: Arc::new(Mutex::new(ConnSlot::default())),
                 spawn_attempted: AtomicBool::new(true), endpoint_override: Some(endpoint), reply_timeout,
             })
         }
 
         #[cfg(test)]
-        pub(super) fn has_conn(&self) -> bool { self.conn.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
+        pub(super) fn has_conn(&self) -> bool { self.conn.lock().unwrap_or_else(|e| e.into_inner()).active.is_some() }
+
+        #[cfg(test)]
+        pub(super) fn conn_slot(&self) -> &Arc<Mutex<ConnSlot>> { &self.conn }
 
         fn ensure_connected(&self) -> Result<(), SpeechError> {
             loop {
-                let dead = {
+                let (live, dead, retired) = {
                     let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
-                        return Ok(());
+                    let (on_worker, retired) = (guard.on_worker(thread::current().id()), take_joinable(&mut guard));
+                    if guard.active.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
+                        (true, None, retired)
+                    } else {
+                        let mut dead = guard.active.take();
+                        if on_worker && let Some(d) = dead.as_mut() { retire_handles(d, &mut guard.retired); }
+                        (false, dead, retired)
                     }
-                    guard.take()
                 };
+                join_all(retired);
+                if live { return Ok(()); }
                 let Some(dead) = dead else { break };
                 teardown_connection(dead);
             }
@@ -262,17 +274,19 @@ mod client {
             // Slightly exceed `reply_timeout` so a single stalled init command surfaces its own error.
             match ready_rx.recv_timeout(reply_timeout.saturating_add(Duration::from_millis(100))) {
                 Ok(Ok(())) => {
-                    let obsolete = {
+                    let (obsolete, retired) = {
                         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
+                        let (on_worker, retired) = (guard.on_worker(thread::current().id()), take_joinable(&mut guard));
+                        let mut obsolete = if guard.active.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
                             Some(new_conn)
                         } else {
-                            guard.replace(new_conn)
-                        }
+                            guard.active.replace(new_conn)
+                        };
+                        if on_worker && let Some(d) = obsolete.as_mut() { retire_handles(d, &mut guard.retired); }
+                        (obsolete, retired)
                     };
-                    if let Some(dead) = obsolete {
-                        teardown_connection(dead);
-                    }
+                    join_all(retired);
+                    if let Some(dead) = obsolete { teardown_connection(dead); }
                     Ok(())
                 }
                 Ok(Err(err)) => {
@@ -368,42 +382,32 @@ mod client {
 
         fn stop(&self) {
             let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(conn) = guard.as_ref() && !conn.disconnected.load(Ordering::Acquire) {
+            if let Some(conn) = guard.active.as_ref() && !conn.disconnected.load(Ordering::Acquire) {
                 let _ok = conn.tx.send(Cmd::Stop).is_ok();
             }
         }
 
         fn shutdown(&self) {
-            // Enqueue `Cmd::Shutdown` under `self.conn` before unlocking so a concurrent
-            // `writer_loop` cannot detach `None` and run `drain_buffered()` before the send lands.
-            let taken = {
+            // Enqueue `Cmd::Shutdown` and defer/drain `retired` under `self.conn` before unlocking.
+            let (taken, retired) = {
                 let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                guard.take().map(|conn| {
+                let me = thread::current().id();
+                let (on_worker, retired) = (guard.on_worker(me), take_joinable(&mut guard));
+                let mut taken = guard.active.take().map(|conn| {
+                    let on_writer = conn.writer.as_ref().is_some_and(|w| w.thread().id() == me);
                     conn.shutting_down.store(true, Ordering::Release);
-                    let done_rx = if !conn.disconnected.load(Ordering::Acquire) {
-                        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-                        conn.tx.send(Cmd::Shutdown(done_tx)).ok().map(|()| done_rx)
-                    } else {
-                        None
-                    };
-                    (conn, done_rx)
-                })
+                    let done_rx = (!conn.disconnected.load(Ordering::Acquire)).then(|| mpsc::sync_channel::<()>(1))
+                        .and_then(|(tx, rx)| conn.tx.send(Cmd::Shutdown(tx)).ok().map(|()| rx));
+                    (conn, done_rx, on_writer)
+                });
+                if on_worker && let Some((conn, _, _)) = taken.as_mut() { retire_handles(conn, &mut guard.retired); }
+                (taken, retired)
             };
-            let Some((mut conn, done_rx)) = taken else {
-                return;
-            };
-            let on_writer = conn
-                .writer
-                .as_ref()
-                .is_some_and(|w| w.thread().id() == thread::current().id());
-            // Allow `writer_loop` to send and flush `CANCEL SELF` + `QUIT` before closing socket.
-            if let Some(done_rx) = done_rx && !on_writer {
-                let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok();
+            if let Some((conn, done_rx, on_writer)) = taken {
+                if let Some(done_rx) = done_rx && !on_writer { let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok(); }
+                teardown_connection(conn);
             }
-            drop(conn.tx);
-            conn.stream.shutdown_both();
-            join_if_not_current(conn.writer.take());
-            join_if_not_current(conn.reader.take());
+            join_all(retired);
         }
     }
 
@@ -594,7 +598,7 @@ mod client {
         cmd_rx: mpsc::Receiver<Cmd>,
         reply_rx: mpsc::Receiver<SsipReply>,
         pending_id: Arc<Mutex<Option<UtteranceId>>>,
-        conn_slot: Arc<Mutex<Option<Connection>>>,
+        conn_slot: Arc<Mutex<ConnSlot>>,
         disconnected: Arc<AtomicBool>,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
         sink: SpeechSink,
@@ -651,9 +655,11 @@ mod client {
             }
         };
         let disconnect = |s: &Transport| {
-            // Detach before dropping/shutdown/callbacks/drain so every Ok send is drained.
-            drop(detach_conn(&conn_slot, &disconnected));
+            // Shut down the socket before detaching so `reader_loop` wakes even if preempted
+            // before `shutdown()` joins the retired handles; detach before drain for TOCTOU.
+            disconnected.store(true, Ordering::Release);
             s.shutdown_both();
+            drop(detach_conn(&conn_slot, &disconnected));
         };
         let reset_conn = |s: &Transport| { disconnect(s); drain_buffered(); };
 
