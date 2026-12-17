@@ -299,27 +299,26 @@ impl VulkanCommandEncoder {
                 return Err(VulkanError::InvalidArgument("copy_texture_to_texture overlapping copy on same subresource"));
             }
         }
+        let same_3d_subresource = Arc::ptr_eq(&src.inner, &dst.inner) && src_mip == dst_mip && src_is_3d;
         let src_base_layer = if src_is_3d { 0 } else { src_origin.z };
         let dst_base_layer = if dst_is_3d { 0 } else { dst_origin.z };
         let src_layer_count = if src_is_3d { 1 } else { slices };
         let dst_layer_count = if dst_is_3d { 1 } else { slices };
 
-        self.transition_subresources(
-            src,
-            src_mip,
-            1,
-            src_base_layer,
-            src_layer_count,
-            state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-        );
-        self.transition_subresources(
-            dst,
-            dst_mip,
-            1,
-            dst_base_layer,
-            dst_layer_count,
-            state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
-        );
+        let (src_layout, dst_layout) = if same_3d_subresource {
+            self.transition_subresources(src, src_mip, 1, 0, 1, state_for_layout(vk::ImageLayout::GENERAL));
+            (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+        } else {
+            self.transition_subresources(
+                src, src_mip, 1, src_base_layer, src_layer_count,
+                state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+            );
+            self.transition_subresources(
+                dst, dst_mip, 1, dst_base_layer, dst_layer_count,
+                state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+            );
+            (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        };
 
         let region = vk::ImageCopy {
             src_subresource: vk::ImageSubresourceLayers {
@@ -356,14 +355,16 @@ impl VulkanCommandEncoder {
             self.shared.raw.cmd_copy_image(
                 self.active,
                 src.raw(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_layout,
                 dst.raw(),
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_layout,
                 &[region],
             );
         }
-        if let Some(layout) = src.post_write_shader_layout() {
-            self.transition_subresources(src, src_mip, 1, src_base_layer, src_layer_count, state_for_layout(layout));
+        if !same_3d_subresource {
+            if let Some(layout) = src.post_write_shader_layout() {
+                self.transition_subresources(src, src_mip, 1, src_base_layer, src_layer_count, state_for_layout(layout));
+            }
         }
         if let Some(layout) = dst.post_write_shader_layout() {
             self.transition_subresources(dst, dst_mip, 1, dst_base_layer, dst_layer_count, state_for_layout(layout));

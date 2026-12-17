@@ -1,0 +1,1 @@
+- Fixed Vulkan render pipelines and passes to preserve sparse `None` vertex-buffer, color-target, and color-attachment slot indices (with `ATTACHMENT_UNUSED` and limit checks), and transitioned same-texture same-mip 3D `copy_texture_to_texture` copies through `VK_IMAGE_LAYOUT_GENERAL`.
