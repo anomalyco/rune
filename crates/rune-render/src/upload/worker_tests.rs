@@ -1,13 +1,15 @@
 use rune_image::{BlockFormat, TailPageMeta};
 
 use crate::upload::tail_pool::{
-    checked_tail_page_dims, expected_tail_mip_dims, validate_tail_decoded_fallback,
+    checked_tail_page_dims, expected_tail_mip_dims, validate_block_fallback_source,
+    validate_tail_block_fallback_source, validate_tail_decoded_fallback,
     validate_tail_write_layout,
 };
 
 use super::encode::{
     checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_rgba_levels,
-    validate_block_mip_level, validate_rgba_mip_chain_header, validate_rgba_mip_level,
+    run_validated_head_before_tail, validate_block_mip_level, validate_rgba_mip_chain_header,
+    validate_rgba_mip_level,
 };
 use super::{UploadJob, UploadJobQueue};
 
@@ -319,4 +321,65 @@ fn tail_pool_layout_validators_reject_invalid_formats_overflow_and_oversized_tai
     assert_eq!(validate_tail_decoded_fallback(bc7, 64, 64, 65, 64, 512, 512, 512, 65 * 64 * 4), None);
     assert_eq!(validate_tail_decoded_fallback(bc7, 10, 6, 10, 6, 512, 512, 512, 239), None);
     assert_eq!(validate_tail_decoded_fallback(bc7, 32, 32, 32, 32, 16, 16, 512, 32 * 32 * 4), None);
+
+    // Fallback compressed-source validators reject truncated bytes before calling ASTC/BC7 decoders.
+    assert!(validate_block_fallback_source(BlockFormat::Bc7, 10, 6, 4096, 96));
+    assert!(!validate_block_fallback_source(BlockFormat::Bc7, 10, 6, 4096, 95));
+    assert!(!validate_block_fallback_source(BlockFormat::Astc { w: 0, h: 0 }, 4, 4, 4096, 16));
+    assert!(!validate_block_fallback_source(BlockFormat::Bc7, 0, 4, 4096, 16));
+    assert!(!validate_block_fallback_source(BlockFormat::Bc7, 16, 16, 8, 256));
+    assert!(!validate_block_fallback_source(BlockFormat::Bc7, u32::MAX, 4, u32::MAX, usize::MAX));
+    // Decoded RGBA8 target may sit at `max_dim` even when ASTC block-rounded width exceeds `max_dim`.
+    let astc12_8190 = (8190usize.div_ceil(12)) * (8190usize.div_ceil(12)) * 16;
+    assert!(validate_block_fallback_source(BlockFormat::Astc { w: 12, h: 12 }, 8190, 8190, 8192, astc12_8190));
+    assert!(!validate_block_fallback_source(BlockFormat::Astc { w: 12, h: 12 }, 8190, 8190, 8192, astc12_8190 - 1));
+
+    assert!(validate_tail_block_fallback_source(BlockFormat::Bc7, 10, 6, 512, 512, 512, 96));
+    assert!(!validate_tail_block_fallback_source(BlockFormat::Bc7, 10, 6, 512, 512, 512, 95));
+    assert!(!validate_tail_block_fallback_source(BlockFormat::Astc { w: 12, h: 12 }, 13, 13, 504, 504, 512, 63));
+    assert!(validate_tail_block_fallback_source(BlockFormat::Astc { w: 12, h: 12 }, 13, 13, 504, 504, 512, 64));
+    assert!(!validate_tail_block_fallback_source(BlockFormat::Astc { w: 12, h: 12 }, 13, 13, 24, 16, 512, 64));
+    assert!(!validate_tail_block_fallback_source(BlockFormat::Astc { w: 0, h: 4 }, 4, 4, 512, 512, 512, 16));
+    assert!(!validate_tail_block_fallback_source(BlockFormat::Bc7, 65, 64, 512, 512, 512, 17 * 16 * 16));
+}
+
+#[test]
+fn budgeted_upload_validates_head_before_allocating_tail() {
+    let trace = std::cell::RefCell::new(Vec::new());
+    let short = [0u8; 63];
+    assert!(run_validated_head_before_tail(
+        true,
+        || {
+            trace.borrow_mut().push("validate_head");
+            plan_rgba_levels(4, 4, 1, 4096, |_| Some((4, 4, &short[..])))
+        },
+        || trace.borrow_mut().push("ensure_tail"),
+    )
+    .is_none());
+    assert_eq!(*trace.borrow(), vec!["validate_head"]);
+
+    let full = [0u8; 64];
+    trace.borrow_mut().clear();
+    assert!(run_validated_head_before_tail(
+        true,
+        || {
+            trace.borrow_mut().push("validate_head");
+            plan_rgba_levels(4, 4, 1, 4096, |_| Some((4, 4, &full[..])))
+        },
+        || trace.borrow_mut().push("ensure_tail"),
+    )
+    .is_some());
+    assert_eq!(*trace.borrow(), vec!["validate_head", "ensure_tail"]);
+
+    trace.borrow_mut().clear();
+    assert!(run_validated_head_before_tail(
+        false,
+        || {
+            trace.borrow_mut().push("validate_head");
+            plan_rgba_levels(4, 4, 1, 4096, |_| Some((4, 4, &full[..])))
+        },
+        || trace.borrow_mut().push("ensure_tail"),
+    )
+    .is_some());
+    assert_eq!(*trace.borrow(), vec!["validate_head"]);
 }

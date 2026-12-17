@@ -101,6 +101,50 @@ pub(crate) fn validate_tail_write_layout(
     }
 }
 
+/// Validates the compressed source slice length for a software-decoded block mip before calling
+/// the ASTC/BC7 decoder (which silently skips truncated blocks). Uses `u32::MAX` for physical
+/// block rounding because the decoded target texture is RGBA8 (`w × h <= max_dim`), not a
+/// block-aligned GPU texture.
+#[inline]
+pub(crate) fn validate_block_fallback_source(
+    format: BlockFormat,
+    w: u32,
+    h: u32,
+    max_dim: u32,
+    bytes_len: usize,
+) -> bool {
+    w > 0
+        && h > 0
+        && w.max(h) <= max_dim
+        && checked_block_write_layout(format, w, h, u32::MAX, bytes_len).is_some()
+}
+
+/// Validates a compressed block tail's shelf bounds and source byte length before invoking the
+/// software ASTC/BC7 decoder (which silently skips truncated blocks).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn validate_tail_block_fallback_source(
+    format: BlockFormat,
+    tw: u32,
+    th: u32,
+    page_w: u32,
+    page_h: u32,
+    max_texture_dim: u32,
+    block_len: usize,
+) -> bool {
+    if page_w == 0
+        || page_h == 0
+        || page_w.max(page_h) > max_texture_dim
+        || tw > page_w
+        || th > page_h
+        || !rune_image::is_budget_tail_level(tw, th)
+    {
+        return false;
+    }
+    checked_block_write_layout(format, tw, th, max_texture_dim.min(page_w.max(page_h)), block_len)
+        .is_some_and(|(aw, ah, _, _)| aw <= page_w && ah <= page_h)
+}
+
 /// Validates a software-decoded RGBA8 fallback tail against its expected mip dimensions and target
 /// page bounds before allocating a shelf slot.
 #[allow(clippy::too_many_arguments)]
@@ -523,9 +567,15 @@ fn extract_tail_plan(
             let fmt = block_wgpu_format(info.format, info.srgb);
             Some((tail_lv, tw, th, meta, true, fmt, None))
         } else {
-            let (aw, ah) =
-                checked_block_phys_dims(info.format, tw, th, max_texture_dim.min(page_w.max(page_h)))?;
-            if aw > page_w || ah > page_h {
+            if !validate_tail_block_fallback_source(
+                info.format,
+                tw,
+                th,
+                page_w,
+                page_h,
+                max_texture_dim,
+                block_len,
+            ) {
                 return None;
             }
             let (dw, dh, rgba) = payload.decode_block_level_rgba(tail_lv)?;

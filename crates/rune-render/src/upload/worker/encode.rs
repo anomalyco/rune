@@ -12,6 +12,39 @@ use crate::upload::head_control::{
     checked_block_phys_dims, checked_block_write_layout, checked_rgba_write_layout,
     max_mip_level_count,
 };
+use crate::upload::tail_pool::validate_block_fallback_source;
+
+/// Validates a head-upload plan before invoking `ensure_tail` for a budgeted upload so an invalid
+/// head never allocates or publishes an orphaned shared tail.
+#[inline]
+pub(super) fn run_validated_head_before_tail<T>(
+    need_tail: bool,
+    validate_head: impl FnOnce() -> Option<T>,
+    ensure_tail: impl FnOnce(),
+) -> Option<T> {
+    let plan = validate_head()?;
+    if need_tail {
+        ensure_tail();
+    }
+    Some(plan)
+}
+
+/// Ensures the shared tail and releases `gpu_only` CPU bytes for a validated tail-only budgeted
+/// payload (`effective_mips == 0`) before cancelling the head upload slot.
+pub(super) fn finish_tail_only_payload(
+    worker: &ImageUploadWorker,
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    device_key: u64,
+    payload: &GpuUploadPayload,
+    budgeted: bool,
+) {
+    if budgeted && (payload.has_live_tail(device_key) || worker.ensure_tail(device, queue, payload))
+    {
+        payload.release_gpu_only_cpu();
+    }
+    payload.cancel(device_key);
+}
 
 /// Expected mip dimensions `(width, height)` for `level` of a `base_w × base_h` texture.
 #[inline]
@@ -205,28 +238,27 @@ pub(super) fn upload_payload(
         return;
     }
     let budgeted = rune_image::gpu_budget_active();
-    if budgeted && !payload.has_live_tail(device_key) {
-        let _ = worker.ensure_tail(device, queue, payload);
-    }
     if payload.is_blocks() {
-        upload_block_payload(worker, device, queue, payload);
+        upload_block_payload(worker, device, queue, payload, budgeted);
         return;
     }
     let total_mips = payload.mip_count();
-    if total_mips == 0 {
+    let base_size = payload.size();
+    if total_mips == 0
+        || base_size[0] == 0
+        || base_size[1] == 0
+        || total_mips > max_mip_level_count(base_size[0], base_size[1]) as usize
+    {
         payload.cancel(device_key);
         return;
     }
     let effective_mips = if budgeted {
-        rune_image::head_mip_count(payload.size(), total_mips)
+        rune_image::head_mip_count(base_size, total_mips)
     } else {
         total_mips
     };
     if effective_mips == 0 {
-        if budgeted {
-            payload.release_gpu_only_cpu();
-        }
-        payload.cancel(device_key);
+        finish_tail_only_payload(worker, device, queue, device_key, payload, budgeted);
         return;
     }
     let max_dim = worker.max_texture_dim();
@@ -253,12 +285,20 @@ pub(super) fn upload_payload(
         payload.cancel(device_key);
         return;
     };
-    let Some(levels) = plan_rgba_levels(base_dims.0, base_dims.1, gpu_mips, max_dim, |lv| {
-        if !worker.is_live() || !payload.is_alive() {
-            return None;
-        }
-        payload.rgba_mip(base_mip + lv as usize)
-    }) else {
+    let Some(levels) = run_validated_head_before_tail(
+        budgeted && !payload.has_live_tail(device_key),
+        || {
+            plan_rgba_levels(base_dims.0, base_dims.1, gpu_mips, max_dim, |lv| {
+                if !worker.is_live() || !payload.is_alive() {
+                    return None;
+                }
+                payload.rgba_mip(base_mip + lv as usize)
+            })
+        },
+        || {
+            let _ = worker.ensure_tail(device, queue, payload);
+        },
+    ) else {
         payload.cancel(device_key);
         return;
     };
@@ -359,6 +399,7 @@ fn upload_block_payload(
     device: &rune_gpu::Device,
     queue: &rune_gpu::Queue,
     payload: &GpuUploadPayload,
+    budgeted: bool,
 ) {
     let device_key = worker.device_key();
     let max_dim = worker.max_texture_dim();
@@ -376,7 +417,7 @@ fn upload_block_payload(
         payload.cancel(device_key);
         return;
     };
-    if info.mip_count > max_mip_level_count(phys_base_w, phys_base_h) {
+    if info.mip_count == 0 || info.mip_count > max_mip_level_count(phys_base_w, phys_base_h) {
         payload.cancel(device_key);
         return;
     }
@@ -387,17 +428,13 @@ fn upload_block_payload(
         BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
     };
     let target_format = block_wgpu_format(info.format, info.srgb);
-    let budgeted = rune_image::gpu_budget_active();
     let effective_mips = if budgeted {
         rune_image::head_mip_count(info.base_size, info.mip_count as usize) as u32
     } else {
         info.mip_count
     };
     if effective_mips == 0 {
-        if budgeted {
-            payload.release_gpu_only_cpu();
-        }
-        payload.cancel(device_key);
+        finish_tail_only_payload(worker, device, queue, device_key, payload, budgeted);
         return;
     }
     let multi_mip_ok = native_ok
@@ -412,17 +449,25 @@ fn upload_block_payload(
                 bh,
             ));
     if multi_mip_ok {
-        let Some(levels) = plan_block_levels(
-            info.format,
-            phys_base_w,
-            phys_base_h,
-            effective_mips,
-            max_dim,
-            |lv| {
-                if !worker.is_live() || !payload.is_alive() {
-                    return None;
-                }
-                payload.block_level(lv as usize)
+        let Some(levels) = run_validated_head_before_tail(
+            budgeted && !payload.has_live_tail(device_key),
+            || {
+                plan_block_levels(
+                    info.format,
+                    phys_base_w,
+                    phys_base_h,
+                    effective_mips,
+                    max_dim,
+                    |lv| {
+                        if !worker.is_live() || !payload.is_alive() {
+                            return None;
+                        }
+                        payload.block_level(lv as usize)
+                    },
+                )
+            },
+            || {
+                let _ = worker.ensure_tail(device, queue, payload);
             },
         ) else {
             payload.cancel(device_key);
@@ -498,16 +543,28 @@ fn upload_block_payload(
             payload.cancel(device_key);
             return;
         }
+        let Some((src_w, src_h, src_bytes)) = payload.block_level(lv) else {
+            payload.cancel(device_key);
+            return;
+        };
+        if decoded_levels.is_empty() && (src_w == 0 || src_h == 0 || src_w.max(src_h) > max_dim) {
+            base_mip = lv + 1;
+            continue;
+        }
+        if !validate_block_fallback_source(info.format, src_w, src_h, max_dim, src_bytes.len()) {
+            payload.cancel(device_key);
+            return;
+        }
         let Some((w, h, rgba)) = payload.decode_block_level_rgba(lv) else {
             payload.cancel(device_key);
             return;
         };
+        if (w, h) != (src_w, src_h) {
+            payload.cancel(device_key);
+            return;
+        }
         let (bw0, bh0) = match decoded_levels.first() {
             None => {
-                if w == 0 || h == 0 || w.max(h) > max_dim {
-                    base_mip = lv + 1;
-                    continue;
-                }
                 let remaining = (total_mips - lv) as u32;
                 if !validate_rgba_mip_chain_header(w, h, remaining, max_dim) {
                     payload.cancel(device_key);
@@ -525,13 +582,19 @@ fn upload_block_payload(
         };
         decoded_levels.push((w, h, bpr, rgba));
     }
-    let Some(&(bw0, bh0, _, _)) = decoded_levels.first() else {
-        payload.cancel(device_key);
-        return;
-    };
-    let (Some(gpu_mips), Some(base_mip_u32)) =
-        (u32::try_from(decoded_levels.len()).ok(), u32::try_from(base_mip).ok())
-    else {
+    let Some(((bw0, bh0), gpu_mips, base_mip_u32)) = run_validated_head_before_tail(
+        budgeted && !payload.has_live_tail(device_key),
+        || {
+            let &(bw0, bh0, _, _) = decoded_levels.first()?;
+            let gpu_mips = u32::try_from(decoded_levels.len()).ok()?;
+            let base_mip_u32 = u32::try_from(base_mip).ok()?;
+            validate_rgba_mip_chain_header(bw0, bh0, gpu_mips, max_dim)
+                .then_some(((bw0, bh0), gpu_mips, base_mip_u32))
+        },
+        || {
+            let _ = worker.ensure_tail(device, queue, payload);
+        },
+    ) else {
         payload.cancel(device_key);
         return;
     };
