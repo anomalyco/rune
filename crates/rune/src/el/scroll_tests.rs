@@ -473,3 +473,172 @@ fn on_scroll_offset_view_reads_shrink_recommits_same_frame_without_looping() {
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(rt.state.views.get(), views_after, "no extra rebuilds after settling");
 }
+#[test]
+fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_looping() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::{Cx, El, Env, Live, Runtime, ScrollPos, Tracked, el};
+
+    const ROW_H: f32 = 40.0;
+    const VP_H: f32 = 700.0;
+
+    // Part A: Two cascading shrinks (4000 -> 1200 -> 800) where the second `tell_scroll_offsets`
+    // invalidates `view_reads` again; both resolve on the same collapse frame via `PASSES`.
+    {
+        struct CascadeState {
+            phase: u8,
+            scroll_y: Rc<RefCell<Tracked<f32>>>,
+            views: Rc<Cell<usize>>,
+        }
+        fn view(s: &CascadeState, _: &mut Cx<CascadeState>) -> El {
+            s.views.set(s.views.get() + 1);
+            let y = **s.scroll_y.borrow();
+            let count = if s.phase == 0 { 100 } else if y > 600.0 { 30 } else { 20 };
+            let start = ((y / ROW_H).floor() as isize).max(0) as usize;
+            let end = (((y + VP_H) / ROW_H).ceil() as isize).max(start as isize) as usize;
+            let (start, end) = (start.min(count), end.min(count));
+            let custom = col()
+                .key("custom")
+                .w_full()
+                .h(count as f32 * ROW_H)
+                .children((start..end).map(|i| {
+                    el().key(format!("item-{i}")).absolute(0.0, i as f32 * ROW_H).size(240.0, ROW_H)
+                }));
+            let sy = Rc::clone(&s.scroll_y);
+            col()
+                .key("scroll")
+                .size(240.0, VP_H)
+                .scroll(ScrollSpec::default())
+                .on_scroll_offset(move |pos: ScrollPos| {
+                    Tracked::set(&mut *sy.borrow_mut(), pos.offset[1]);
+                })
+                .child(custom)
+        }
+        let mut rt = Runtime::new(
+            CascadeState { phase: 0, scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))), views: Rc::new(Cell::new(0)) },
+            view,
+            (240.0, VP_H),
+            Env::new(true, 1.0),
+        );
+        rt.core_mut().enable_view_reads();
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
+        rt.frame(1.0 / 60.0);
+        assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
+
+        rt.update(|s, tx| {
+            s.phase = 1;
+            tx.instant();
+        });
+        let views_before = rt.state.views.get();
+        let animating = rt.frame(1.0 / 60.0);
+        assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 100.0).abs() < 0.5);
+        assert!((rt.scroll_max_f64("scroll").expect("max").1 - 100.0).abs() < 0.5);
+        assert!((**rt.state.scroll_y.borrow() - 100.0).abs() < 0.5);
+        assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-19")));
+        assert!(!rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-20")));
+        assert!(rt.state.views.get() >= views_before + 3, "expected initial commit plus 2 cascading recommits");
+        assert!(!animating, "cascading shrink must settle without extra frames");
+        let views_after = rt.state.views.get();
+        assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.state.views.get(), views_after);
+    }
+
+    // Part B & C: Exhausted layout feedback budget defers a follow-up commit to the next frame
+    // so content does not stall blank, and a runaway observer terminates in finite frames.
+    {
+        struct BudgetState {
+            custom_h: Live<f32>,
+            scroll_y: Rc<RefCell<Tracked<f32>>>,
+            oscillate: Rc<Cell<bool>>,
+            views: Rc<Cell<usize>>,
+            bump: u32,
+        }
+        fn view(s: &BudgetState, _: &mut Cx<BudgetState>) -> El {
+            let _ = s.bump;
+            s.views.set(s.views.get() + 1);
+            let h = s.custom_h.get();
+            let count = (h / ROW_H) as usize;
+            let y = **s.scroll_y.borrow();
+            let start = ((y / ROW_H).floor() as isize).max(0) as usize;
+            let end = (((y + VP_H) / ROW_H).ceil() as isize).max(start as isize) as usize;
+            let (start, end) = (start.min(count), end.min(count));
+            let custom = col()
+                .key("custom")
+                .w_full()
+                .h(h)
+                .live_height(&s.custom_h)
+                .children((start..end).map(|i| {
+                    el().key(format!("item-{i}")).absolute(0.0, i as f32 * ROW_H).size(240.0, ROW_H)
+                }));
+            let sy = Rc::clone(&s.scroll_y);
+            let osc = Rc::clone(&s.oscillate);
+            col()
+                .key("scroll")
+                .size(240.0, VP_H)
+                .scroll(ScrollSpec::default())
+                .on_scroll_offset(move |pos: ScrollPos| {
+                    let next = if osc.get() { **sy.borrow() + 1.0 } else { pos.offset[1] };
+                    Tracked::set(&mut *sy.borrow_mut(), next);
+                })
+                .child(custom)
+        }
+        let mut rt = Runtime::new(
+            BudgetState {
+                custom_h: Live::new(4000.0),
+                scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))),
+                oscillate: Rc::new(Cell::new(false)),
+                views: Rc::new(Cell::new(0)),
+                bump: 0,
+            },
+            view,
+            (240.0, VP_H),
+            Env::new(true, 1.0),
+        );
+        rt.core_mut().enable_view_reads();
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
+        for _ in 0..4 {
+            let _ = rt.frame(1.0 / 60.0);
+        }
+        assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
+
+        // Exhaust layout feedback budget while keeping `other == false` via an in-place live_height shrink.
+        for _ in 0..8 {
+            rt.core_mut().count_layout_echo(true, false);
+        }
+        assert!(!rt.core().layout_feedback_open(), "feedback budget must be quiet");
+        let _ = rt.state.custom_h.snap(1200.0);
+        let views_before = rt.state.views.get();
+        let anim1 = rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.views.get(), views_before, "quiet feedback defers instead of re-committing inline");
+        assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 500.0).abs() < 0.5);
+        assert!(anim1 && rt.core().needs_commit(), "exhausted feedback must schedule a follow-up commit");
+
+        let anim2 = rt.frame(1.0 / 60.0);
+        assert!(!anim2 && !rt.core().needs_commit(), "follow-up frame must settle cleanly");
+        assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")));
+        assert!(!rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-30")));
+        let views_settled = rt.state.views.get();
+        assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.state.views.get(), views_settled);
+
+        // Runaway observer unconditionally bumping `Tracked` stops in finite frames and stays quiet.
+        rt.state.oscillate.set(true);
+        rt.update(|s, tx| {
+            s.bump += 1;
+            tx.instant();
+        });
+        let mut terminated = false;
+        for _ in 0..16 {
+            if !rt.frame(1.0 / 60.0) {
+                terminated = true;
+                break;
+            }
+        }
+        assert!(terminated, "unconditionally dirtying on_scroll_offset must terminate cleanly");
+        let views_stopped = rt.state.views.get();
+        assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.state.views.get(), views_stopped);
+    }
+}

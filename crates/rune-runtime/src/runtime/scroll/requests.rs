@@ -74,6 +74,7 @@ use crate::machine::{Attempt, Effects};
     /// Outer-frame ID (`FrameState::last_outer_frame_id`) stamped on any scroll motion or landing.
     #[doc(hidden)] pub scroll_motion_frame: u64,
     #[doc(hidden)] pub clamp_pending: bool,
+    #[doc(hidden)] pub tell_followups: u8,
 }
 
 impl ScrollTables {
@@ -102,6 +103,7 @@ impl ScrollTables {
             stop_reanchor: Vec::new(),
             scroll_motion_frame: 0,
             clamp_pending: false,
+            tell_followups: 0,
         }
     }
 

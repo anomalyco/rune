@@ -311,13 +311,22 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
+        let scroll_tell_deferred = self.scroll.tell_followups & super::motion::SCROLL_TELL_PENDING != 0;
+        self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
         let besides = self.commit.dirty
             || self.commit.relayout
             || settling
             || retained_dirty
             || (shifted && !defer_shift);
         let other = ran || besides;
-        self.count_layout_echo(ran_layout || read_moved, other);
+        let non_scroll_tell_other = other && (!scroll_tell_deferred || ran || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift));
+        if non_scroll_tell_other {
+            self.scroll.tell_followups = 0;
+        }
+        self.count_layout_echo(
+            ran_layout || read_moved || (scroll_tell_deferred && !non_scroll_tell_other),
+            non_scroll_tell_other,
+        );
         if other || ran_layout || read_moved {
             if self.commit.relayout && !ran && !self.commit.dirty {
                 if self.commit.is_viewport_stepped() {
