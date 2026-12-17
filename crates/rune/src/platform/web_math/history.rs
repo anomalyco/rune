@@ -71,14 +71,14 @@ pub(crate) fn parse_origin(url: &str) -> Option<Origin> {
     }
     let default_port = if canon_scheme == "http" { 80 } else { 443 };
     let port = match port_str {
-        Some(p) if !p.is_empty() => {
-            if !p.bytes().all(|b| b.is_ascii_digit()) {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let parsed = p.parse::<u16>().ok()?;
             (parsed != default_port).then_some(parsed)
         }
-        _ => None,
+        None => None,
     };
     Some(Origin { scheme: canon_scheme, host, port })
 }

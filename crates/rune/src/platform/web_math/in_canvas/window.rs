@@ -475,8 +475,13 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         self.shared.close_host();
         if let Some(rt) = &mut self.rt {
             rt.with_scoped_driver(|core, app| {
-                core.cancel_after_presented(app);
-                core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+                for _ in 0..16 {
+                    core.cancel_after_presented(app);
+                    core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+                    if !core.has_pending_after_presented() && !core.has_pending_frame_captures() {
+                        break;
+                    }
+                }
             });
         }
         self.rt = None;

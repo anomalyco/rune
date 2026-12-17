@@ -515,12 +515,12 @@ fn parse_origin_and_resolve_same_origin_reject_malformed_ipv6_ports_and_scheme_t
         "https://[::1]:+8443/a",
         "https://app.example:-1/a",
         "https://app.example:443:80/a",
+        "https://app.example:/a",
+        "https://[::1]:/a",
     ] {
         assert!(parse_origin(bad).is_none(), "expected None for {bad}");
     }
     assert!(origins_match("https://[::1]/a", "https://[::1]:443/b"));
-    assert!(origins_match("https://app.example:/a", "https://app.example/b"));
-    assert!(origins_match("https://[::1]:/a", "https://[::1]/b"));
 
     let base = Some("https://app.example/docs/start");
     for rejected in [

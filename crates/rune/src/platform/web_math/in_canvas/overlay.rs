@@ -281,8 +281,13 @@ impl<T: 'static> TypedInCanvasOverlay<T> {
             self.rt.update(|s, tx| f(s, crate::CommittedOutcome::NotCommitted, tx));
         }
         self.rt.with_scoped_driver(|core, app| {
-            core.cancel_after_presented(app);
-            core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+            for _ in 0..16 {
+                core.cancel_after_presented(app);
+                core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+                if !core.has_pending_after_presented() && !core.has_pending_frame_captures() {
+                    break;
+                }
+            }
         });
         self.wake = None;
         self.shared.core.finish_close();
