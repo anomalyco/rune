@@ -369,7 +369,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             let l = self.layers.plan[index];
             let Some(sfb_idx) = l.scroll_fade_blur else { continue };
             let Some(draw) = self.layers.pending_scroll_fade_blurs.get(sfb_idx).cloned() else { continue };
-            let layout = draw.strip_layout();
+            let layout = StripLayout::from_draw(&draw);
             if layout.active_count() == 0 {
                 self.layers.planner.dispositions[index] = Disposition::Inline;
                 continue;

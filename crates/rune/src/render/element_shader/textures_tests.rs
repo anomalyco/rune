@@ -167,12 +167,12 @@ fn element_shader_texture_slots_capacity_abi_and_equality() {
         0,
     )
     .with_textures(tex);
-    let block_bound = draw.uniform_block_with_bound([10.0, 20.0, 32.0, 44.0], true, 0b0001);
+    let block_bound = UniformBlock::from_draw_with_bound(&draw, [10.0, 20.0, 32.0, 44.0], true, 0b0001);
     assert_eq!(block_bound.tex[0].atlas_uv, [4.0, 8.0, 16.0, 12.0]);
     assert_eq!(block_bound.tex[0].place_rect, [0.0, 10.0, 32.0, 24.0]);
     assert_eq!(block_bound.tex[0].size, [16.0, 12.0]);
     assert_eq!(block_bound.tex[0].flags, 9);
-    let block_unbound = draw.uniform_block_with_bound([10.0, 20.0, 32.0, 44.0], true, 0);
+    let block_unbound = UniformBlock::from_draw_with_bound(&draw, [10.0, 20.0, 32.0, 44.0], true, 0);
     assert_eq!(block_unbound.tex[0], ShaderTexUniform::default());
     let hash_before = draw.state_hash;
     draw.translate(5.0, -3.0);
@@ -643,7 +643,7 @@ fn reused_atlas_slot_is_not_uploaded_until_page_sync() {
     let mask_before = u8::from(pb.is_image_slot_uploaded(pb_slot.page, tag_b));
     assert_eq!(mask_before, 0);
     assert_eq!(
-        draw.uniform_block_with_bound([0.0, 0.0, 4.0, 4.0], true, mask_before).tex[0],
+        UniformBlock::from_draw_with_bound(&draw, [0.0, 0.0, 4.0, 4.0], true, mask_before).tex[0],
         ShaderTexUniform::default(),
     );
 
@@ -654,7 +654,7 @@ fn reused_atlas_slot_is_not_uploaded_until_page_sync() {
     let mask_after = u8::from(pb.is_image_slot_uploaded(pb_slot.page, tag_b));
     assert_eq!(mask_after, 1);
     assert_eq!(
-        draw.uniform_block_with_bound([0.0, 0.0, 4.0, 4.0], true, mask_after).tex[0].atlas_uv,
+        UniformBlock::from_draw_with_bound(&draw, [0.0, 0.0, 4.0, 4.0], true, mask_after).tex[0].atlas_uv,
         pb_slot.rect.map(|v| v as f32),
     );
 }
