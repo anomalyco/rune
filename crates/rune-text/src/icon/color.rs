@@ -38,7 +38,7 @@ pub(crate) struct ColorIcons {
     /// scale; None when it can't rasterize.
     images: FxMap<(IconCacheKey, u32, Paint, u16), Entry>,
     bytes: usize,
-    gauge: crate::layout::cache::CacheLease,
+    gauge: crate::atlas::cache_gauge::CacheLease,
 }
 
 /// What an image's colours depend on beside the icon, as 8-bit sRGB.
@@ -98,7 +98,7 @@ struct Entry {
 impl ColorIcons {
     #[inline]
     pub(crate) fn estimated_bytes(&self) -> usize {
-        use crate::layout::cache::hashbrown_map_bytes;
+        use crate::atlas::cache_gauge::hashbrown_map_bytes;
         self.bytes
             .saturating_add(hashbrown_map_bytes(
                 self.images.capacity(),
