@@ -629,24 +629,7 @@ impl Measurement<'_> {
         {
             crate::el::virtual_list::SelectBudget::None
         } else {
-            let b = crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown);
-            match b {
-                crate::el::virtual_list::SelectBudget::LazyStationary(shown)
-                    if !tx.commit.lands()
-                        && (owned
-                            || v.last_committed_offset.is_some_and(|prev| {
-                                (f64::from_bits(prev) - post_offset).abs() > 1e-3
-                            })
-                            || self
-                                .path_ids
-                                .get(scroll_path)
-                                .and_then(|id| self.scrolls.get(id))
-                                .is_some_and(|s| s.moving())) =>
-                {
-                    crate::el::virtual_list::SelectBudget::Scroll(shown)
-                }
-                _ => b,
-            }
+            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
         };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
