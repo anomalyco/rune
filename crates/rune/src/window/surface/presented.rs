@@ -1,3 +1,5 @@
+use rune_runtime::native_view::{NativeViewDraw, NativeViewId, NativeViewPlacement};
+
 #[cfg(test)]
 use crate::compose::Compositor;
 use crate::runtime::{Runtime, RuntimeCore};
@@ -169,13 +171,13 @@ pub(crate) fn resting_app_runtime_eligible(rt: &RuntimeCore) -> bool {
 /// including `wasm32`, `ios`, and `android` where `window::shell_hooks` is not compiled.
 struct NativeViewStamp {
     id: rune_motion::NodeId,
-    view_id: crate::NativeViewId,
+    view_id: NativeViewId,
     rect: [f32; 4],
     clip: Option<[f32; 4]>,
     radius: f32,
     continuous: bool,
     opacity: f32,
-    placement: crate::NativeViewPlacement,
+    placement: NativeViewPlacement,
     inert: bool,
     ignores_invert_colors: bool,
     occluders: Vec<crate::Occluder>,
@@ -183,7 +185,7 @@ struct NativeViewStamp {
 
 impl NativeViewStamp {
     #[inline]
-    fn from_draw(draw: &crate::NativeViewDraw) -> Self {
+    fn from_draw(draw: &NativeViewDraw) -> Self {
         Self {
             id: draw.id,
             view_id: draw.view_id,
@@ -200,7 +202,7 @@ impl NativeViewStamp {
     }
 
     #[inline]
-    fn matches(&self, draw: &crate::NativeViewDraw) -> bool {
+    fn matches(&self, draw: &NativeViewDraw) -> bool {
         self.id == draw.id
             && self.view_id == draw.view_id
             && self.rect == draw.rect

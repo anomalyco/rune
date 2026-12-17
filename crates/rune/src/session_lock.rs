@@ -52,19 +52,18 @@ pub enum SessionLockEvent {
     Unsupported(String),
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use crate::window::shell_hooks::{HandleState, HubCommand, OnSessionLockEvent};
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[derive(Default)]
 pub(crate) struct HandleState {
     locked: AtomicBool,
 }
 
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl HandleState {
-    #[cfg_attr(
-        not(any(
-            test,
-            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
-        )),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::Release);
     }
@@ -131,10 +130,10 @@ pub fn session_lock_supported() -> bool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) type OnSessionLockEvent = Box<dyn FnMut(SessionLockEvent) + Send + 'static>;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) enum HubCommand {
     Lock {
         on_event: OnSessionLockEvent,

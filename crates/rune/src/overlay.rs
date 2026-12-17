@@ -354,10 +354,10 @@ struct Live {
     pacing: Option<crate::platform::display_link::DisplayLink>,
     /// `El::system_material` views behind the Metal layer.
     #[cfg(target_os = "macos")]
-    materials: crate::system_material::macos::Materials,
+    materials: crate::window::shell_hooks::MacosMaterials,
     /// Hosted `El::native_view` containers above the Metal layer.
     #[cfg(target_os = "macos")]
-    native_views: crate::native_view::macos::NativeViews,
+    native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Fn presses, which winit doesn't send, while the overlay wants modifier keys.
     #[cfg(target_os = "macos")]
     fn_key: Option<crate::input::fn_key::FnKey>,
@@ -369,10 +369,10 @@ struct Live {
     hidden_drawable: crate::window::HiddenDrawable,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-    materials: crate::system_material::windows::Materials,
+    materials: crate::window::shell_hooks::WindowsMaterials,
     /// Hosted `El::native_view` child `HWND` containers above the overlay's surface.
     #[cfg(target_os = "windows")]
-    native_views: crate::native_view::windows::NativeViews,
+    native_views: crate::window::shell_hooks::WindowsNativeViews,
     /// Opt-in Win11 `DCompositionWaitForCompositorClock` pacer; drops before `surface`.
     #[cfg(target_os = "windows")]
     compositor_pace: crate::window::CompositorPace,
@@ -547,7 +547,7 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) pointer_dispatch: crate::PointerDispatch,
     pub(in crate::overlay) frame_hold: crate::window::FrameHoldState,
     /// `OverlaySpec::on_materials`, called before each present.
-    on_materials: Option<crate::system_material::OnMaterials>,
+    on_materials: Option<crate::window::shell_hooks::OnMaterials>,
     /// `OverlaySpec::renderer` (defaults to `RendererKind::Gpu`).
     pub(in crate::overlay) requested_renderer: crate::RendererKind,
     /// Windows: latched once if layered CPU setup fails so the overlay falls back to GPU once.

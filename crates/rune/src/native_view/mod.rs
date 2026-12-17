@@ -503,3 +503,177 @@ impl NativeViewTestExt for crate::El {
         self
     }
 }
+
+#[cfg(target_os = "macos")]
+impl crate::window::shell_hooks::NativeViewsHost for macos::NativeViews {
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        macos::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        macos::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        macos::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        macos::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        macos::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn requires_sync(&self) -> bool {
+        macos::NativeViews::requires_sync(self)
+    }
+
+    fn requires_quiet_sync(
+        &self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        macos::NativeViews::requires_quiet_sync(self, draws, scale, ignore_live_resize)
+    }
+
+    fn presents_plainly(&self) -> bool {
+        macos::NativeViews::presents_plainly(self)
+    }
+
+    fn update_draws(
+        &mut self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::NativeViews::update_draws(self, draws, scale, window, surface)
+    }
+
+    fn present(&mut self, draws: &[NativeViewDraw], scale: f32, present: &mut dyn FnMut()) {
+        macos::NativeViews::present(self, draws, scale, present);
+    }
+
+    fn present_cpu(
+        &mut self,
+        window: &winit::window::Window,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        present: &mut dyn FnMut(),
+    ) {
+        macos::NativeViews::present_cpu(self, window, draws, scale, present);
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl crate::window::shell_hooks::NativeViewsHost for windows::NativeViews {
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        windows::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        windows::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        windows::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        windows::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        windows::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn has_active_under_visuals(&self) -> bool {
+        windows::NativeViews::has_active_under_visuals(self)
+    }
+
+    fn clear_under_visuals(
+        &mut self,
+        handover: Option<&crate::platform::win32::dcomp_handover::Handover>,
+    ) {
+        windows::NativeViews::clear_under_visuals(self, handover);
+    }
+
+    fn sync(&mut self, parent: rune_win32::Win32::Foundation::HWND, draws: &[NativeViewDraw]) {
+        windows::NativeViews::sync(self, parent, draws);
+    }
+
+    fn sync_with_handover(
+        &mut self,
+        parent: rune_win32::Win32::Foundation::HWND,
+        draws: &[NativeViewDraw],
+        handover: Option<&crate::platform::win32::dcomp_handover::Handover>,
+        defer_dcomp_commit: bool,
+    ) -> bool {
+        windows::NativeViews::sync_with_handover(
+            self,
+            parent,
+            draws,
+            handover,
+            defer_dcomp_commit,
+        )
+    }
+
+    fn detach_all(&mut self) {
+        windows::NativeViews::detach_all(self);
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(target_os = "ios"),
+    not(target_os = "android")
+))]
+impl crate::window::shell_hooks::NativeViewsHost for linux::NativeViews {
+    fn set_owned_display(&mut self, display: winit::event_loop::OwnedDisplayHandle) {
+        linux::NativeViews::set_owned_display(self, display);
+    }
+
+    fn set_wake(&self, wake: Rc<dyn Fn()>) {
+        linux::NativeViews::set_wake(self, wake);
+    }
+
+    fn schedule_focus(&self, cmd: rune_el::runtime_pods::native_view::ResponderCommand) {
+        linux::NativeViews::schedule_focus(self, cmd);
+    }
+
+    fn take_focus_events(&self) -> Vec<PlatformFocusEvent> {
+        linux::NativeViews::take_focus_events(self)
+    }
+
+    fn has_hosted_first_responder(&self) -> bool {
+        linux::NativeViews::has_hosted_first_responder(self)
+    }
+
+    fn schedule_reclaim_on_rune_press(&self) {
+        linux::NativeViews::schedule_reclaim_on_rune_press(self);
+    }
+
+    fn on_host_focus_change(&mut self, focused: bool) {
+        linux::NativeViews::on_host_focus_change(self, focused);
+    }
+
+    fn poll(&mut self) {
+        linux::NativeViews::poll(self);
+    }
+
+    fn sync(&mut self, window: &winit::window::Window, draws: &[NativeViewDraw], scale: f32) {
+        linux::NativeViews::sync(self, window, draws, scale);
+    }
+
+    fn detach_all(&mut self) {
+        linux::NativeViews::detach_all(self);
+    }
+
+    fn detach_destroyed(&mut self) {
+        linux::NativeViews::detach_destroyed(self);
+    }
+}

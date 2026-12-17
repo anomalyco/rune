@@ -548,7 +548,7 @@ impl<T: 'static> OverlaySpec<T> {
         ///     .options(OverlayOptions::default())
         ///     .max_native_materials(8);
         /// ```
-        max_native_materials(max: usize) => runtime.max_native_materials = crate::system_material::clamp_max_native_materials(max);
+        max_native_materials(max: usize) => runtime.max_native_materials = rune_el::runtime_pods::system_material::clamp_max_native_materials(max);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation in
         /// this overlay (`0.0`, default = full display rate; positive finite values clamp to at least
         /// `1.0` Hz, non-positive or non-finite values normalize to `0.0`), like

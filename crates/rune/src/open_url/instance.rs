@@ -573,35 +573,8 @@ mod linux {
 #[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod dbus;
 
-#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-fn update_windows_materials(
-    materials: &mut crate::system_material::windows::Materials,
-    hwnd: Option<isize>,
-    frame: crate::window::shell_hooks::WindowsMaterialFrame,
-    found: bool,
-    handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
-) -> bool {
-    let mut effects = crate::system_material::windows::current_policy();
-    effects.high_contrast |= frame.high_contrast;
-    let inputs = crate::system_material::windows::MaterialInputs {
-        transparent: frame.transparent,
-        build: frame.build,
-        swapchain: frame.swapchain,
-        alpha_mode: frame.alpha_mode,
-        cpu_painter: frame.cpu_painter,
-        renderer_kind: frame.renderer_kind,
-        device_type: frame.device_type,
-        window_backdrop: frame.window_backdrop,
-        mode: materials.mode(),
-        has_handover: frame.has_handover,
-        composition_topmost: frame.composition_topmost,
-        has_native_views: frame.has_native_views,
-        effects,
-    };
-    materials.update(hwnd, inputs, found, handover)
-}
-
-/// Lazily populates [`crate::window::shell_hooks`] on first use by desktop `crate::window`.
+/// Lazily populates [`crate::window::shell_hooks`] on first use by desktop `crate::window` and
+/// `crate::overlay`, registered through [`crate::window::shell_hooks::register_bootstrap`].
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn ensure_window_shell_hooks() {
     crate::window::shell_hooks::register(crate::window::shell_hooks::WindowShellHooks {
@@ -653,19 +626,77 @@ pub(crate) fn ensure_window_shell_hooks() {
         taskbar_remove_window: crate::taskbar::remove_window,
         #[cfg(all(feature = "desktop-shell", target_os = "linux"))]
         taskbar_register_window_app_id: crate::taskbar::linux::register_window_app_id,
+        #[cfg(target_os = "macos")]
+        new_materials: || Box::new(crate::system_material::macos::Materials::new()),
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        new_materials: || Box::new(crate::system_material::windows::Materials::new()),
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_set_policy_waker: crate::system_material::windows::set_policy_waker,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_windows_current_policy: crate::system_material::windows::current_policy,
-        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
-        system_material_windows_update: update_windows_materials,
         #[cfg(target_os = "macos")]
         system_material_present_draws: crate::system_material::present_draws,
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         system_material_windows_present_draws: crate::system_material::windows_present_draws,
+        system_material_announce: crate::system_material::announce,
+        #[cfg(target_os = "macos")]
+        new_native_views: |flag| Box::new(crate::native_view::macos::NativeViews::new(flag)),
+        #[cfg(target_os = "windows")]
+        new_native_views: || Box::new(crate::native_view::windows::NativeViews::default()),
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        new_native_views: || Box::new(crate::native_view::linux::NativeViews::default()),
         native_view_present_draws: crate::native_view::present_draws,
     });
 }
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+))]
+extern "C" fn register_window_shell_hooks_bootstrap_ctor() {
+    crate::window::shell_hooks::register_bootstrap(ensure_window_shell_hooks);
+}
+
+// SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the binary or shared
+// library loads (before `main`). `register_bootstrap` only stores a static `fn` pointer into an
+// uncontended `OnceLock` slot with zero heap allocation, TLS, or OS syscalls.
+#[cfg(any(
+    all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ),
+    all(target_os = "windows", not(target_env = "msvc")),
+))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP: extern "C" fn() =
+    register_window_shell_hooks_bootstrap_ctor;
+
+// SAFETY: Mach-O `__DATA,__mod_init_func` holds C-ABI function pointers invoked by dyld before
+// `main`. Never take `&REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP` (macOS 13+ `ld-prime` lowers it into
+// `__TEXT,__init_offsets`).
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP: extern "C" fn() =
+    register_window_shell_hooks_bootstrap_ctor;
+
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the MSVC CRT
+// before `main`. `register_bootstrap` only stores a static `fn` pointer into a `OnceLock` slot.
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+#[allow(unsafe_code)]
+#[used]
+#[unsafe(link_section = ".CRT$XCU")]
+static REGISTER_WINDOW_SHELL_HOOKS_BOOTSTRAP: extern "C" fn() =
+    register_window_shell_hooks_bootstrap_ctor;
 
 #[cfg(test)]
 mod tests;

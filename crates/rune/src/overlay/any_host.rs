@@ -195,7 +195,7 @@ impl AnyHost for OverlayHost {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     fn on_material_policy_changed(&mut self) {
         let contrast = crate::platform::preferences::contrast();
-        let mut effects = crate::system_material::windows::current_policy();
+        let mut effects = crate::window::shell_hooks::system_material_windows_current_policy();
         effects.high_contrast |= contrast.is_some();
         {
             let rt = self.app.rt_mut();

@@ -72,6 +72,10 @@ pub(crate) fn parse_power_setting(
 ///   desktop thread so GPU adapter checks remain authoritative).
 /// - `high_contrast`: `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` (`HCF_HIGHCONTRASTON`).
 /// - `remote_session`: `GetSystemMetrics(SM_REMOTESESSION) != 0`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use crate::window::shell_hooks::EffectsPolicy;
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EffectsPolicy {
     pub advanced_effects: bool,
@@ -81,6 +85,7 @@ pub(crate) struct EffectsPolicy {
     pub remote_session: bool,
 }
 
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl EffectsPolicy {
     /// All system conditions allowing DWM host backdrop blur.
     #[cfg(test)]
@@ -498,6 +503,72 @@ pub(crate) use controller::Controller;
 pub(crate) use policy::{advanced_effects_if_started, current_policy, notify_wm_setting_change, set_policy_waker};
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 pub(crate) use real::Materials;
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+impl crate::window::shell_hooks::MaterialsHost for Materials {
+    fn native(&self) -> bool {
+        Materials::native(self)
+    }
+
+    fn update(
+        &mut self,
+        hwnd: Option<isize>,
+        frame: crate::window::shell_hooks::WindowsMaterialFrame,
+        found: bool,
+        handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+    ) -> bool {
+        let mut effects = current_policy();
+        effects.high_contrast |= frame.high_contrast;
+        let inputs = MaterialInputs {
+            transparent: frame.transparent,
+            build: frame.build,
+            swapchain: frame.swapchain,
+            alpha_mode: frame.alpha_mode,
+            cpu_painter: frame.cpu_painter,
+            renderer_kind: frame.renderer_kind,
+            device_type: frame.device_type,
+            window_backdrop: frame.window_backdrop,
+            mode: Materials::mode(self),
+            has_handover: frame.has_handover,
+            composition_topmost: frame.composition_topmost,
+            has_native_views: frame.has_native_views,
+            effects,
+        };
+        Materials::update(self, hwnd, inputs, found, handover)
+    }
+
+    fn present(
+        &mut self,
+        draws: &[MaterialDraw],
+        dark: bool,
+        handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+        present: &mut dyn FnMut(),
+    ) -> bool {
+        Materials::present(self, draws, dark, handover, present)
+    }
+
+    fn on_policy_changed(
+        &mut self,
+        policy: EffectsPolicy,
+        handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+    ) -> bool {
+        Materials::on_policy_changed(self, policy, handover)
+    }
+
+    fn teardown(
+        &mut self,
+        handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+    ) {
+        Materials::teardown(self, handover);
+    }
+
+    fn on_device_loss(
+        &mut self,
+        handover: Option<&mut crate::platform::win32::dcomp_handover::Handover>,
+    ) {
+        Materials::on_device_loss(self, handover);
+    }
+}
 
 #[cfg(test)]
 mod acrylic_tests;

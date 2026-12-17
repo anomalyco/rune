@@ -331,7 +331,11 @@ pub(crate) fn materials_require_quiet_sync(
 /// a live resize, a synchronous non-live resize (such as macOS zoom / un-zoom animations), and a
 /// newly created window's order-in launch frame all need. One owner, so none turns it off under
 /// another.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use crate::window::shell_hooks::PresentFlag;
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PresentFlag {
     moving: bool,
@@ -344,7 +348,8 @@ pub(crate) struct PresentFlag {
     written: bool,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[allow(dead_code)]
 impl PresentFlag {
     /// Whether the layer presents with transactions.
     pub(crate) fn written(&self) -> bool {
@@ -576,4 +581,99 @@ pub(crate) fn backdrop_available(
     runtime_classes_present: bool,
 ) -> bool {
     feature_enabled && backdrop_env_enabled(env_value) && runtime_classes_present
+}
+
+#[cfg(target_os = "macos")]
+impl crate::window::shell_hooks::MaterialsHost for macos::Materials {
+    fn present_flag(&self) -> std::rc::Rc<std::cell::Cell<PresentFlag>> {
+        macos::Materials::present_flag(self)
+    }
+
+    fn native(&self) -> bool {
+        macos::Materials::native(self)
+    }
+
+    fn requires_sync(&self) -> bool {
+        macos::Materials::requires_sync(self)
+    }
+
+    fn requires_quiet_sync(
+        &self,
+        draws: &[MaterialDraw],
+        scale: f32,
+        ignore_live_resize: bool,
+    ) -> bool {
+        macos::Materials::requires_quiet_sync(self, draws, scale, ignore_live_resize)
+    }
+
+    fn note_frame_presented(&mut self, transactional: bool, resizing: bool, launch_waiting: bool) {
+        macos::Materials::note_frame_presented(self, transactional, resizing, launch_waiting);
+    }
+
+    fn reset_tx_flush(&mut self) {
+        macos::Materials::reset_tx_flush(self);
+    }
+
+    fn flush_pending_turn_transaction(&mut self) {
+        macos::Materials::flush_pending_turn_transaction(self);
+    }
+
+    fn presents_with_transaction(&self) -> bool {
+        macos::Materials::presents_with_transaction(self)
+    }
+
+    fn presents_plainly(&self) -> bool {
+        macos::Materials::presents_plainly(self)
+    }
+
+    fn set_moving(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_moving(self, surface, on);
+    }
+
+    fn set_launch(&mut self, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_launch(self, surface, on);
+    }
+
+    fn set_live(&mut self, window: &winit::window::Window, surface: &rune_gpu::Surface<'_>, on: bool) {
+        macos::Materials::set_live(self, window, surface, on);
+    }
+
+    fn set_sync_resize(&mut self, surface: Option<&rune_gpu::Surface<'_>>, on: bool) {
+        macos::Materials::set_sync_resize(self, surface, on);
+    }
+
+    fn update_cpu(
+        &mut self,
+        transparent: bool,
+        found: bool,
+        window: &winit::window::Window,
+        layer: &rune_objc::Retained<rune_objc::AnyObject>,
+    ) -> bool {
+        macos::Materials::update_cpu(self, transparent, found, window, layer)
+    }
+
+    fn update(
+        &mut self,
+        transparent: bool,
+        found: bool,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::Materials::update(self, transparent, found, window, surface)
+    }
+
+    fn update_draws(
+        &mut self,
+        transparent: bool,
+        draws: &[MaterialDraw],
+        scale: f32,
+        window: &winit::window::Window,
+        surface: &rune_gpu::Surface<'_>,
+    ) -> bool {
+        macos::Materials::update_draws(self, transparent, draws, scale, window, surface)
+    }
+
+    fn present(&mut self, draws: &[MaterialDraw], scale: f32, present: &mut dyn FnMut()) {
+        macos::Materials::present(self, draws, scale, present);
+    }
 }

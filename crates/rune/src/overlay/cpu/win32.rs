@@ -271,7 +271,7 @@ impl OverlayCore {
             self.apply_content_resize_cpu(app, Some(event_loop), next);
         }
         self.sync_cpu_after_step(app);
-        crate::system_material::announce(&mut self.on_materials, app.rt());
+        crate::window::shell_hooks::system_material_announce(&mut self.on_materials, app.rt());
         let origin = self.origin.map_or_else(|| self.cpu_window_origin(&window), |p| (p.x, p.y));
         let Some(hwnd) = crate::platform::win32::hwnd(&window) else {
             self.fallback_from_cpu_layered(app, event_loop, true, "overlay window has no HWND".into());
@@ -458,7 +458,7 @@ impl OverlayCore {
             self.apply_content_resize_cpu(app, event_loop, next);
         }
         self.sync_cpu_after_step(app);
-        crate::system_material::announce(&mut self.on_materials, app.rt());
+        crate::window::shell_hooks::system_material_announce(&mut self.on_materials, app.rt());
         let alpha = match self.presence {
             presence::Presence::FadingOut { until, length, .. } => {
                 fade_alpha(until, length, frame_now)
