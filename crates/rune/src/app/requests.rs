@@ -219,7 +219,7 @@ pub(crate) struct SharedCore {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     overlays: Mutex<OverlayQueue>,
     #[cfg(target_arch = "wasm32")]
-    web_overlays: Mutex<Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder>>,
+    web_overlays: Mutex<Vec<crate::platform::target_hooks::WebOverlayBuilder>>,
     /// Secondary-instance launch payloads queued for `App::on_open_args`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     open_args: Mutex<Vec<super::shell_hooks::LaunchArgs>>,
@@ -621,12 +621,12 @@ impl SharedCore {
 
     #[cfg(target_arch = "wasm32")]
     #[inline(never)]
-    pub(crate) fn push_web_overlay(&self, builder: crate::platform::web_math::in_canvas::WebOverlayBuilder) {
+    pub(crate) fn push_web_overlay(&self, builder: crate::platform::target_hooks::WebOverlayBuilder) {
         crate::sync::lock_unpoisoned(&self.web_overlays).push(builder);
         self.wake();
     }
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::web_math::in_canvas::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
+    pub(crate) fn take_web_overlays(&self) -> Vec<crate::platform::target_hooks::WebOverlayBuilder> { std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)) }
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) fn close_overlays(&self) {
         let dropped = std::mem::replace(
@@ -775,7 +775,7 @@ impl<S: 'static> AppHandle<S> {
         #[cfg(target_arch = "wasm32")]
         {
             if self.shared.core.is_closed() { return crate::overlay::OverlayHandle::disconnected(); }
-            let (builder, handle) = crate::platform::web_math::in_canvas::overlay::make_pending_web_overlay(build);
+            let (builder, handle) = crate::platform::target_hooks::make_pending_web_overlay(build);
             self.shared.core.push_web_overlay(builder);
             handle
         }

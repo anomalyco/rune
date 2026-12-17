@@ -226,7 +226,7 @@ pub(crate) fn configure_then(
         on_result(Err(error.message));
         return;
     }
-    if let Some(scopes) = crate::platform::web::health::Scopes::push(&gpu.device) {
+    if let Some(scopes) = crate::platform::target_hooks::web_push_owned_scopes(&gpu.device) {
         let (w, h, fmt, alpha, present) = (config.width, config.height, config.format, config.alpha_mode, config.present_mode);
         let key = std::ptr::from_ref(surface).addr();
         surface.configure(&gpu.device, config);

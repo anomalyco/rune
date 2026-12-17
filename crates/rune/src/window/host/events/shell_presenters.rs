@@ -45,7 +45,7 @@ use crate::window::{AnyHost, WakeEvent};
 #[inline(never)]
 fn run_bootstrap(slot: &OnceLock<fn()>) {
     if slot.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(boot) = slot.get() {
         boot();
@@ -352,7 +352,7 @@ pub(crate) fn register_file_dialog_window_focus(hook: fn(&Window, bool)) {
 #[inline]
 pub(crate) fn file_dialog_window_focus(window: &Window, focused: bool) {
     if FILE_DIALOG_WINDOW_FOCUS.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(hook) = FILE_DIALOG_WINDOW_FOCUS.get() {
         hook(window, focused);
@@ -372,7 +372,7 @@ pub(crate) fn register_file_dialog_window_hidden(hook: fn(&Window)) {
 #[inline]
 pub(crate) fn file_dialog_window_hidden(window: &Window) {
     if FILE_DIALOG_WINDOW_HIDDEN.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(hook) = FILE_DIALOG_WINDOW_HIDDEN.get() {
         hook(window);

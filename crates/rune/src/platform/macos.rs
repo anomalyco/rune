@@ -41,9 +41,6 @@ pub(crate) mod launch;
 pub(crate) mod launch_policy;
 pub(crate) mod lookup;
 mod pointer;
-#[cfg(feature = "desktop-shell")]
-#[allow(unused_imports)]
-pub(crate) use crate::popup::macos as popup;
 pub(crate) mod presence;
 mod presentation;
 pub(crate) mod restorable_state;

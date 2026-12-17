@@ -303,6 +303,28 @@ fn ensure_mobile_inspect_hooks() {
 pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
+    // Publish companion bootstrap pointers before primary app/window bootstraps.
+    crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        feature = "desktop-shell",
+    ))]
+    crate::platform::wayland::popup::register_bootstrap(
+        crate::popup::wayland::wire::ensure_event_hooks,
+    );
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::web::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "android")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::android::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "ios")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::ios::ensure_target_host_hooks,
+    );
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
     #[cfg(not(target_arch = "wasm32"))]
     crate::app::shell_hooks::register_clipboard_watch_bootstrap(

@@ -363,8 +363,8 @@ pub(crate) fn ensure_host_services() {
         crate::a11y_host::register_screen_reader_probe(crate::platform::win32::screen_reader);
         #[cfg(target_arch = "wasm32")]
         rune_render::register_web_host_services(rune_render::WebHostServices {
-            push_scopes: crate::platform::web::health::push_owned_scopes,
-            device_summary: crate::platform::web::health::summary,
+            push_scopes: crate::platform::target_hooks::web_push_owned_scopes,
+            device_summary: crate::platform::target_hooks::web_device_summary,
         });
     });
 }

@@ -24,8 +24,8 @@ mod pending;
 mod start;
 
 pub use pending::mount_island;
-pub(crate) use pending::{PendingIsland, pending_from_app};
-pub(super) use pending::pending_from_shared;
+#[allow(unused_imports)]
+pub(crate) use pending::{PendingIsland, pending_from_app, pending_from_erased};
 
 /// Shares an already-acquired WebGPU device with another `<canvas>` by creating a new
 /// `wgpu::Surface` from the same `wgpu::Instance` and reusing the same adapter, device, and queue

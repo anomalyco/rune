@@ -31,9 +31,9 @@ pub fn open_window<S: 'static>(spec: WindowSpec<S>) -> crate::WindowHandle {
 fn push_opened(opened: AnyWindowSpec) {
     OPENED.with(|o| o.borrow_mut().push(opened));
     #[cfg(target_os = "android")]
-    crate::platform::android::notify_opened();
+    crate::platform::target_hooks::android_notify_opened();
     #[cfg(target_arch = "wasm32")]
-    crate::platform::web::notify_opened();
+    crate::platform::target_hooks::web_notify_opened();
 }
 
 /// The windows `open_window` queued since the last call.
@@ -159,12 +159,12 @@ impl AnyWindowSpec {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn into_web_island(self) -> Result<crate::platform::web::PendingIsland, String> {
+    pub(crate) fn into_web_island(self) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
         self.0.into_web_island()
     }
 
     #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn into_web_in_canvas(self) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+    pub(crate) fn into_web_in_canvas(self) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String> {
         self.0.into_web_in_canvas()
     }
 }
@@ -203,9 +203,9 @@ trait ErasedWindow {
     #[cfg(target_arch = "wasm32")]
     fn has_canvas_id(&self) -> bool { false }
     #[cfg(target_arch = "wasm32")]
-    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String>;
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::target_hooks::ErasedWebIsland, String>;
     #[cfg(any(target_arch = "wasm32", test))]
-    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String>;
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String>;
 }
 
 struct Erased<S: 'static> {
@@ -358,16 +358,16 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(target_arch = "wasm32")]
     fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() }
     #[cfg(target_arch = "wasm32")]
-    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
         let Erased { mut spec, .. } = *self;
         let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
         spec.app.window_options = spec.options;
-        crate::platform::web::pending_island_from_app(canvas_id, spec.key, spec.app, control, false)
+        Ok((canvas_id, spec.key, crate::platform::target_hooks::ErasedWebApp::from_app(spec.app), control))
     }
     #[cfg(any(target_arch = "wasm32", test))]
-    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String> {
         let Erased { spec, handle, secondary } = *self;
-        Ok(crate::platform::web_math::in_canvas::PendingInCanvasWindow::from_spec(spec, handle, secondary))
+        Ok(crate::platform::target_hooks::PendingInCanvasWindow::from_spec(spec, handle, secondary))
     }
 }
 
@@ -415,11 +415,11 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
         crate::platform::android::stack::PageEntry::from_shared_spec(spec, shared_state, handle)
     }
     #[cfg(target_arch = "wasm32")]
-    fn into_web_island(self: Box<Self>) -> Result<crate::platform::web::PendingIsland, String> {
+    fn into_web_island(self: Box<Self>) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
         Err(shared_web_island_error())
     }
     #[cfg(any(target_arch = "wasm32", test))]
-    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String> {
         Err(reject_shared_web_in_canvas(&self.handle))
     }
 }
@@ -469,7 +469,7 @@ impl ErasedWindow for ErasedOverlay {
         unreachable!("overlays are never turned into Android stack pages")
     }
     #[cfg(any(target_arch = "wasm32", test))]
-    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::web_math::in_canvas::PendingInCanvasWindow, String> {
+    fn into_web_in_canvas(self: Box<Self>) -> Result<crate::platform::target_hooks::PendingInCanvasWindow, String> {
         let reason = "overlays are never turned into in-canvas windows".to_owned();
         self.0.reject_headless(reason.clone());
         Err(reason)

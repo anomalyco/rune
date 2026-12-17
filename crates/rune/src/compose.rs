@@ -246,7 +246,7 @@ pub(crate) use rune_core::offscreen_latch::{
 /// while an offscreen automation turn runs. Re-entrant and panic-safe.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn suppress_offscreen_dialogs() -> OffscreenGuard {
-    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
     rune_core::offscreen_latch::suppress_offscreen_dialogs()
 }
 

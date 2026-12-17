@@ -22,7 +22,7 @@ use rune_window::window::{CursorIcon, Window};
 use crate::cursor::CursorImage;
 use crate::cursor::image::{MAX_ENTRIES, format_css, web_prepare};
 #[cfg(target_arch = "wasm32")]
-use crate::platform::web::platform::{object_url, revoke_url, set_cursor};
+use crate::platform::target_hooks::{web_object_url as object_url, web_revoke_url as revoke_url, web_set_cursor as set_cursor};
 
 /// Bounded 32-entry LRU cache of CSS `cursor` strings and their backing PNG `Blob` URLs.
 /// `None` remembers a rejected or evicted image so it is logged once.

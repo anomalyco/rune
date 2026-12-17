@@ -30,6 +30,22 @@ use crate::app::IslandMemory;
 #[cfg(target_os = "android")]
 use crate::window::spec::{AnyWindowSpec, Display};
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod web;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::app::{ErasedWebApp, ErasedWebIsland};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::overlay::{
+    PendingWebOverlay, WebOverlayBuilder, WebOverlayDefaults, make_pending_web_overlay,
+};
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use web::window::PendingInCanvasWindow;
+
+/// Type-erased callback restoring Rune's web device-lost / uncaptured-error handlers.
+#[cfg(target_arch = "wasm32")]
+pub(crate) type WebRestoreHook = std::sync::Arc<dyn Fn(&rune_gpu::Device) + Send + Sync>;
+
 /// Negotiated WebGPU canvas swapchain format/usage profile from the detached-canvas probe.
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +114,12 @@ pub(crate) struct TargetHostHooks {
     pub(crate) web_hover_none: fn() -> bool,
     #[cfg(target_arch = "wasm32")]
     pub(crate) web_touch_controls: fn() -> bool,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_run_app: fn(ErasedWebApp) -> Result<(), String>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) web_report_island_error: fn(&str, &str),
+    #[cfg(all(target_arch = "wasm32", debug_assertions))]
+    pub(crate) web_take_dev_state: fn(&str) -> Option<Vec<u8>>,
     #[cfg(target_os = "android")]
     pub(crate) android_run_windows:
         fn(Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>, Option<String>) -> Result<(), String>,
@@ -145,17 +167,14 @@ fn get() -> Option<&'static TargetHostHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static TargetHostHooks> {
+    if BOOTSTRAP.get().is_none() {
+        #[cfg(target_arch = "wasm32")]
+        ensure_wasm_el_hooks();
+        #[cfg(not(target_arch = "wasm32"))]
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
+    }
     if let Some(boot) = BOOTSTRAP.get() {
         boot();
-    } else {
-        // Temporary fallback while `runtime/host_hooks_bootstrap.rs` and `lib.rs` stay outside
-        // this prep slice; remove once the facade calls `register_bootstrap`.
-        #[cfg(target_arch = "wasm32")]
-        crate::platform::web::ensure_target_host_hooks();
-        #[cfg(target_os = "android")]
-        crate::platform::android::ensure_target_host_hooks();
-        #[cfg(target_os = "ios")]
-        crate::platform::ios::ensure_target_host_hooks();
     }
     HOOKS.get()
 }
@@ -291,6 +310,39 @@ pub(crate) fn web_hover_none() -> bool {
 #[inline]
 pub(crate) fn web_touch_controls() -> bool {
     get().is_some_and(|hooks| (hooks.web_touch_controls)())
+}
+
+/// Runs the `crates/rune` facade bootstrap on `wasm32` where `wasm-ld` has no `.init_array`
+/// pre-main constructor. Kept as a single `wasm32`-only entry point until `crates/rune-host`
+/// extracts and the facade wires `wasm32` initialization directly so browser apps calling
+/// `App::new(spec).run()` without `rune::ensure_el_hooks()` continue registering host hooks.
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn ensure_wasm_el_hooks() {
+    crate::ensure_el_hooks();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn web_run_app(app: ErasedWebApp) -> Result<(), String> {
+    match get() {
+        Some(hooks) => (hooks.web_run_app)(app),
+        None => Err("web host is not registered".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+pub(crate) fn web_report_island_error(canvas_id: &str, msg: &str) {
+    if let Some(hooks) = get() {
+        (hooks.web_report_island_error)(canvas_id, msg);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", debug_assertions))]
+#[inline]
+pub(crate) fn web_take_dev_state(key: &str) -> Option<Vec<u8>> {
+    get().and_then(|hooks| (hooks.web_take_dev_state)(key))
 }
 
 #[cfg(target_os = "android")]

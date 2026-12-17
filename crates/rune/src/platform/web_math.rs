@@ -535,19 +535,7 @@ pub(crate) fn drain_runtime_updates<S: 'static>(
 
 /// Drains queued `AppHandle::update` / `update_if` closures and returns `(had_updates, any_changed)`
 /// so quiet no-op `update_if` batches never discard real `update_if` stale results.
-pub(crate) fn drain_runtime_updates_checked<S: 'static>(
-    rt: &mut crate::Runtime<S>,
-    shared: &crate::app::Shared<S>,
-) -> (bool, bool) {
-    let updates = shared.take_updates();
-    let had_updates = !updates.is_empty();
-    let mut any_changed = false;
-    for update in updates {
-        any_changed |= rt.update_if(update);
-    }
-    let title_changed = shared.menus.sync_app_menu_title(rt.core_mut());
-    (had_updates || title_changed, any_changed || title_changed)
-}
+pub(crate) use crate::platform::target_hooks::web::runtime_start::drain_runtime_updates_checked;
 
 /// Drains pre-start shortcut jobs and queued `AppHandle::update` / `update_if` closures on
 /// `target` under `shortcuts.receiving()`, then latches any pending `Tx::wake_after` /

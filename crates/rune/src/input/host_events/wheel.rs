@@ -264,7 +264,7 @@ pub(crate) fn web_wheel_suppressed_by_gesture(mods: crate::Mods, gesture_active:
 
 /// Forwards a Safari/WebKit `GestureEvent` (`Began` / `Moved` / `Ended`) at `point` (or `rt.pointer()`).
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn web_gesture(rt: &mut RuntimeCore, ev: crate::platform::web_math::pointer_telemetry::WebGestureEvent) -> bool {
+pub(crate) fn web_gesture(rt: &mut RuntimeCore, ev: crate::platform::target_hooks::WebGestureEvent) -> bool {
     let Some((x, y)) = ev.point.or_else(|| rt.pointer()) else { return false };
     let moved = ev.phase == crate::GesturePhase::Moved;
     let d = if ev.scale_delta.is_finite() { ev.scale_delta } else { 0.0 };

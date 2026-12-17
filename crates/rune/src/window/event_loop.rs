@@ -97,7 +97,7 @@ pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptio
     {
         let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
         let _ = (options, cpu_first);
-        crate::platform::android::run_windows(factory, inspect)
+        crate::platform::target_hooks::android_run_windows(factory, inspect)
     }
     #[cfg(target_os = "ios")]
     {

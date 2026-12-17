@@ -161,7 +161,7 @@ fn get() -> Option<&'static ToolingHooks> {
 #[inline(never)]
 fn register_default() -> Option<&'static ToolingHooks> {
     if BOOTSTRAP.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(boot) = BOOTSTRAP.get() {
         boot();

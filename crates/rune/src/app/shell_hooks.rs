@@ -704,6 +704,7 @@ pub(crate) type StatelessMenuFire = Arc<dyn Fn(Box<dyn FnOnce() -> bool + Send>)
 pub(crate) struct MenusHub<S: 'static> {
     core: OnceLock<ErasedShellCore>,
     hub: OnceLock<Box<dyn Any + Send + Sync>>,
+    actions: OnceLock<Box<dyn Any + Send + Sync>>,
     _marker: PhantomData<fn(&mut S)>,
 }
 
@@ -717,6 +718,7 @@ impl<S: 'static> Default for MenusHub<S> {
         Self {
             core: OnceLock::new(),
             hub: OnceLock::new(),
+            actions: OnceLock::new(),
             _marker: PhantomData,
         }
     }
@@ -730,6 +732,7 @@ impl<S: 'static> MenusHub<S> {
         Self {
             core: slot,
             hub: OnceLock::new(),
+            actions: OnceLock::new(),
             _marker: PhantomData,
         }
     }
@@ -744,6 +747,23 @@ impl<S: 'static> MenusHub<S> {
             .get_or_init(|| Box::new(init_hub(core)))
             .downcast_ref::<T>()
             .expect("MenusHub initialized with mismatched backing type")
+    }
+
+    pub(crate) fn core_or_init_with(
+        &self,
+        init_core: impl FnOnce() -> ErasedShellCore,
+    ) -> &ErasedShellCore {
+        self.core.get_or_init(init_core)
+    }
+
+    pub(crate) fn get_or_init_actions<T: Send + Sync + 'static>(
+        &self,
+        init: impl FnOnce() -> T,
+    ) -> &T {
+        self.actions
+            .get_or_init(|| Box::new(init()))
+            .downcast_ref::<T>()
+            .expect("MenusHub actions initialized with mismatched backing type")
     }
 
     fn core_or_init(&self, hooks: &AppShellHooks) -> &ErasedShellCore {
@@ -1151,7 +1171,7 @@ pub(crate) fn register_native_menu_bootstrap(boot: fn()) {
 #[inline(never)]
 fn run_bootstrap(slot: &OnceLock<fn()>) {
     if slot.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(boot) = slot.get() {
         boot();
@@ -1196,7 +1216,7 @@ pub(crate) fn clipboard_set_keep_alive(keep_alive: Option<Duration>) {
 #[cold]
 #[inline(never)]
 fn clipboard_set_keep_alive_cold(keep_alive: Option<Duration>) {
-    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
     rune_runtime::runtime::host_hooks::register_clipboard();
     if let Some(hook) = CLIPBOARD_KEEP_ALIVE_HOST.get() {
         hook(keep_alive);
