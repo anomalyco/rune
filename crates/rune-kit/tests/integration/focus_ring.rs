@@ -130,7 +130,7 @@ fn tab_focus_rings(kind: ControlKind, ring: Option<FocusRingMetrics>) -> Vec<(St
     visited
 }
 
-fn rings_for_suffix(stops: &[(String, Vec<(f32, f32)>)], suffix: &str) -> &[(f32, f32)] {
+fn rings_for_suffix<'a>(stops: &'a [(String, Vec<(f32, f32)>)], suffix: &str) -> &'a [(f32, f32)] {
     stops
         .iter()
         .find(|(path, _)| path.ends_with(suffix))
