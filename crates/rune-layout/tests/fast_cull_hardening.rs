@@ -387,30 +387,39 @@ fn scroll_cull_matches_fast_col_sizing_and_overflow_contribution() {
         assert_eq!(r.mat_y1.to_bits(), exp_y1.to_bits(), "sy={sy} ov={ov} pin={pin_bottom}");
     }
 
-    // (c) `known_dimensions` smaller than `inset_sum` bails out on width and height.
+    // (c) `known_dimensions` strictly smaller than `inset_sum` bails out on width and height.
+    //     `set_order(1)` keeps the parent on the general Flexbox solver (instead of `fast_row`,
+    //     which floors stretched cross height at `cpb_cross`) so the list receives exactly `20.0`.
     for (dir, vp_w, vp_h, lw, lh) in [
         (FlexDirection::Column, 20.0, 100.0, auto(), auto()),
         (FlexDirection::Row, 200.0, 20.0, length(200.0), auto()),
     ] {
-        let mut st = LayoutStore::new();
-        st.begin_commit();
-        let mut rows = Vec::with_capacity(70);
-        for i in 0..70u32 {
-            rows.push(add_node(&mut st, 100 + i as u64, 10 + i, fixed_style(10.0, 20.0), None, &[]));
+        for (pad, expect_bail) in [(5.0, false), (15.0, true)] {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut rows = Vec::with_capacity(70);
+            for i in 0..70u32 {
+                rows.push(add_node(&mut st, 100 + i as u64, 10 + i, fixed_style(10.0, 20.0), None, &[]));
+            }
+            let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+            ls.set_width(lw);
+            ls.set_height(lh);
+            ls.set_padding_all(pad);
+            ls.set_order(1);
+            let list = add_node(&mut st, 2, 1, ls, None, &rows);
+            let mut vps = fixed_style(vp_w, vp_h);
+            vps.set_flex_direction(dir);
+            vps.set_overflow(Overflow::Visible, Overflow::Scroll);
+            let vp = add_node(&mut st, 1, 0, vps, None, &[list]);
+            st.finish_flatten();
+            st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, vp, 0.0, 0.0, false, vec![])]);
+            st.compute_layout(vp, Size::MAX_CONTENT, def_leaf);
+            assert_eq!(
+                st.scroll_cull_targets()[0].result.is_none(),
+                expect_bail,
+                "dir={dir:?} pad={pad}",
+            );
         }
-        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
-        ls.set_width(lw);
-        ls.set_height(lh);
-        ls.set_padding_all(15.0);
-        let list = add_node(&mut st, 2, 1, ls, None, &rows);
-        let mut vps = fixed_style(vp_w, vp_h);
-        vps.set_flex_direction(dir);
-        vps.set_overflow(Overflow::Visible, Overflow::Scroll);
-        let vp = add_node(&mut st, 1, 0, vps, None, &[list]);
-        st.finish_flatten();
-        st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, vp, 0.0, 0.0, false, vec![])]);
-        st.compute_layout(vp, Size::MAX_CONTENT, def_leaf);
-        assert!(st.scroll_cull_targets()[0].result.is_none(), "known < inset_sum must bail out ({dir:?})");
     }
 
     // (d) Auto-height culled list ignores `min_height` under `ContentSize` (basis = 1400, not 2000),
@@ -710,6 +719,73 @@ fn non_finite_and_negative_insets_bail_out_of_cull_fast_row_and_fast_col() {
             assert!(fr.bit_eq(&sr), "{dir:?} neg_m={neg_m}: root {fr:?} != {sr:?}");
             assert!(f0.bit_eq(&s0), "{dir:?} neg_m={neg_m}: c0 {f0:?} != {s0:?}");
             assert!(f1.bit_eq(&s1), "{dir:?} neg_m={neg_m}: c1 {f1:?} != {s1:?}");
+        }
+
+        // Combined child size + margin summing past `f32::MAX` bails out cleanly with finite
+        // coordinates under start alignment and bit-exact fallback parity under end alignment.
+        for (cw, ch, ml, mt) in [(3.0e38f32, 20.0f32, 3.0e38f32, 0.0f32), (20.0, 3.0e38, 0.0, 3.0e38)] {
+            for align in [AlignItems::FLEX_START, AlignItems::FLEX_END] {
+                let build = |fallback: bool| {
+                    let mut s = LayoutStore::new();
+                    s.begin_commit();
+                    let mut cs = fixed_style(cw, ch);
+                    cs.set_margin_left(ml);
+                    cs.set_margin_top(mt);
+                    if fallback {
+                        cs.set_order(1);
+                    }
+                    let child = add_node(&mut s, 2, 1, cs, None, &[]);
+                    let mut rs = fixed_style(200.0, 100.0);
+                    rs.set_flex_direction(dir);
+                    rs.set_align_items(align);
+                    let root = add_node(&mut s, 1, 0, rs, None, &[child]);
+                    s.finish_flatten();
+                    s.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+                    (s.box_layout(root), s.box_layout(child))
+                };
+                let (fr, fc) = build(false);
+                let (sr, sc) = build(true);
+                assert!(fr.bit_eq(&sr), "{dir:?} {align:?} ({cw},{ch}): root {fr:?} != {sr:?}");
+                assert!(fc.bit_eq(&sc), "{dir:?} {align:?} ({cw},{ch}): child {fc:?} != {sc:?}");
+                if align == AlignItems::FLEX_START {
+                    assert!(
+                        fc.x.is_finite() && fc.y.is_finite() && fc.w.is_finite() && fc.h.is_finite(),
+                        "{dir:?} ({cw},{ch}): expected finite child BoxLayout, got {fc:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    // Same combined `width + margin_left` overflow bails out of `cull` (and inset + margin
+    // overflow when `cw + margin_h` is still finite).
+    for (align, list_w, pad_l, row_w, row_ml) in [
+        (AlignItems::FLEX_START, 200.0f32, 0.0f32, 3.0e38f32, 3.0e38f32),
+        (AlignItems::FLEX_END, 200.0, 0.0, 3.0e38, 3.0e38),
+        (AlignItems::FLEX_START, 3.0e38, 2.0e38, 1.0e38, 2.0e38),
+    ] {
+        let mut ls = base_cull();
+        ls.set_width(length(list_w));
+        ls.set_pad_left(pad_l);
+        ls.set_align_items(align);
+        let (mut st, list, rows) = build_scroll_list(70, 200.0, 20.0, ls, |i, rs| {
+            if i == 5 {
+                rs.set_width(length(row_w));
+                rs.set_margin_left(row_ml);
+            }
+        });
+        st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, list, 0.0, 0.0, false, vec![])]);
+        st.compute_layout(list, Size::MAX_CONTENT, def_leaf);
+        assert!(
+            st.scroll_cull_targets()[0].result.is_none(),
+            "cull must bail out for align={align:?} row_w={row_w} row_ml={row_ml}",
+        );
+        if align == AlignItems::FLEX_START && pad_l == 0.0 {
+            let b = st.box_layout(rows[5]);
+            assert!(
+                b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite(),
+                "expected finite culled-bailout row BoxLayout, got {b:?}",
+            );
         }
     }
 }

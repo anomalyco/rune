@@ -14,7 +14,9 @@ use crate::types::{
     RequestedAxis, RunMode, SizingMode,
 };
 
-use super::fast_row::{is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite};
+use super::fast_row::{
+    cross_pos_is_finite, is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite,
+};
 use super::resolve_normal_alignment;
 
 /// Minimum direct child count before offscreen column culling engages.
@@ -196,10 +198,9 @@ fn resolve_child_fixed(
         return None;
     }
     let margin = rm.resolve_or_zero(Some(inner_w));
-    if !is_finite_rect(margin)
-        || !margin.horizontal_axis_sum().is_finite()
-        || !margin.vertical_axis_sum().is_finite()
-    {
+    let margin_h = margin.horizontal_axis_sum();
+    let margin_v = margin.vertical_axis_sum();
+    if !is_finite_rect(margin) || !margin_h.is_finite() || !margin_v.is_finite() {
         return None;
     }
     let pad = fixed_rect_lp(cs.padding())?;
@@ -239,7 +240,7 @@ fn resolve_child_fixed(
         return None;
     }
     let cw = w.maybe_clamp(min_w, max_w).max(pb.width);
-    if !cw.is_finite() {
+    if !cw.is_finite() || !(cw + margin_h).is_finite() || !(v + margin_v).is_finite() {
         return None;
     }
     Some((cw, v, pad, border, margin, aself))
@@ -318,10 +319,22 @@ pub(super) fn try_enter_culled_column(
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
     let mut total_h = 0.0f32;
+    let mut cur_y = inset.top;
     for k in 0..count {
         let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        let (_, ch, _, _, margin, _) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
-        total_h += ch + margin.vertical_axis_sum();
+        let (cw, ch, _, _, margin, aself) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
+        if !cross_pos_is_finite(inset.left, inner_w, cw, margin.left, margin.right, aself) {
+            return None;
+        }
+        let gap_before = if k == 0 { 0.0 } else { gap };
+        let row_y = cur_y + gap_before + margin.top;
+        let row_end = row_y + ch;
+        let mv = margin.vertical_axis_sum();
+        cur_y += gap_before + mv + ch;
+        if !row_y.is_finite() || !row_end.is_finite() || !cur_y.is_finite() {
+            return None;
+        }
+        total_h += ch + mv;
     }
     total_h += sum_axis_gaps(gap, count);
     let content_h = total_h + inset_sum.height;

@@ -16,8 +16,8 @@ use crate::types::{
 };
 
 use super::fast_row::{
-    finish_fast_output, is_finite_non_neg_rect, opt_is_finite, resolve_fast_child,
-    size_opt_is_finite,
+    EXTREME_LAYOUT_COORD, cross_pos_is_finite, finish_fast_output, is_finite_non_neg_rect,
+    opt_is_finite, resolve_fast_child, size_opt_is_finite,
 };
 use super::resolve_normal_alignment;
 
@@ -140,7 +140,9 @@ pub(super) fn try_enter_fast_col(
 
     let mut total_h = 0.0f32;
     let mut max_w = inner_w.unwrap_or(0.0);
-    let mut min_margin_cross = 0.0f32;
+    let mut extreme = inset.left > EXTREME_LAYOUT_COORD
+        || inset.top > EXTREME_LAYOUT_COORD
+        || gap.abs() > EXTREME_LAYOUT_COORD;
     let mut active_count = 0usize;
     for k in 0..count {
         let cs_idx = solver.store.curr_children[c_start + k] as usize;
@@ -162,11 +164,23 @@ pub(super) fn try_enter_fast_col(
         if inner_h.is_none() && fc.main_clamped {
             return None;
         }
-        total_h += fc.main + fc.margin.vertical_axis_sum();
+        let mh = fc.margin.horizontal_axis_sum();
+        let mv = fc.margin.vertical_axis_sum();
+        total_h += fc.main + mv;
         if inner_w.is_none() {
-            let mc = fc.margin.horizontal_axis_sum();
-            min_margin_cross = min_margin_cross.min(mc);
-            max_w = max_w.max(fc.cross + mc);
+            max_w = max_w.max(fc.cross + mh);
+        }
+        if fc.main.abs() > EXTREME_LAYOUT_COORD
+            || fc.cross.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.left.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.right.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.top.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.bottom.abs() > EXTREME_LAYOUT_COORD
+            || mh.abs() > EXTREME_LAYOUT_COORD
+            || mv.abs() > EXTREME_LAYOUT_COORD
+            || total_h.abs() > EXTREME_LAYOUT_COORD
+        {
+            extreme = true;
         }
         active_count += 1;
     }
@@ -175,11 +189,10 @@ pub(super) fn try_enter_fast_col(
         return None;
     }
 
-    let outer_w = known
-        .width
-        .unwrap_or(max_w + inset_sum.width)
-        .maybe_clamp(min_sz.width, max_sz.width)
-        .max(pb_sum.width);
+    let outer_w = match known.width {
+        Some(w) => w,
+        None => (max_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(pb_sum.width),
+    };
     let outer_h = match known.height {
         Some(h) => h,
         None => {
@@ -199,12 +212,55 @@ pub(super) fn try_enter_fast_col(
     let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
     let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
     let free_main = eff_inner_h - total_h;
-    if !eff_inner_w.is_finite()
-        || !eff_inner_h.is_finite()
-        || !free_main.is_finite()
-        || (inner_w.is_none() && !(eff_inner_w - min_margin_cross).is_finite())
-    {
+    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() || !free_main.is_finite() {
         return None;
+    }
+    let jmode = apply_alignment_fallback(free_main, active_count, justify);
+    if extreme
+        || eff_inner_w > EXTREME_LAYOUT_COORD
+        || eff_inner_h > EXTREME_LAYOUT_COORD
+        || total_h.abs() > EXTREME_LAYOUT_COORD
+        || free_main.abs() > EXTREME_LAYOUT_COORD
+    {
+        let mut cursor_y = inset.top;
+        let mut active_k = 0usize;
+        for k in 0..count {
+            let cs_idx = solver.store.curr_children[c_start + k] as usize;
+            let cs = &solver.store.styles[cs_idx];
+            if cs.box_generation_mode() == BoxGenerationMode::None {
+                continue;
+            }
+            let fc = resolve_fast_child(
+                cs,
+                solver.store.meta[cs_idx],
+                inner_w,
+                main_pct,
+                inner_w,
+                Some(eff_inner_w),
+                align_items,
+                true,
+                whole_rows,
+            )?;
+            let off_m =
+                compute_alignment_offset(free_main, active_count, gap, jmode, false, active_k == 0);
+            let cy = cursor_y + off_m + fc.margin.top;
+            cursor_y += off_m + fc.margin.vertical_axis_sum() + fc.main;
+            if !off_m.is_finite()
+                || !cy.is_finite()
+                || !cursor_y.is_finite()
+                || !cross_pos_is_finite(
+                    inset.left,
+                    eff_inner_w,
+                    fc.cross,
+                    fc.margin.left,
+                    fc.margin.right,
+                    fc.aself,
+                )
+            {
+                return None;
+            }
+            active_k += 1;
+        }
     }
     let mut state = FastColResumeState {
         child_start: m.child_start,
@@ -228,7 +284,7 @@ pub(super) fn try_enter_fast_col(
         border,
         scrollbar_gutter,
         align_items,
-        jmode: apply_alignment_fallback(free_main, active_count, justify),
+        jmode,
         overflow_rect: Rect::ZERO,
         first_baseline: None,
         oof_candidates: OofCandidates::NONE,

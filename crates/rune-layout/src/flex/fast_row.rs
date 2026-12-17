@@ -53,6 +53,31 @@ pub(super) fn size_opt_is_finite(s: Size<Option<f32>>) -> bool {
     opt_is_finite(s.width) && opt_is_finite(s.height)
 }
 
+/// Threshold below which up to 7 additions/subtractions of coordinates cannot overflow `f32`.
+pub(super) const EXTREME_LAYOUT_COORD: f32 = f32::MAX * 0.125;
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) fn cross_pos_is_finite(
+    inset_start: f32,
+    eff_inner: f32,
+    cross: f32,
+    margin_start: f32,
+    margin_end: f32,
+    aself: AlignItems,
+) -> bool {
+    let outer = cross + (margin_start + margin_end);
+    let free_c = eff_inner - outer;
+    if !outer.is_finite() || !free_c.is_finite() {
+        return false;
+    }
+    let off_c = match resolve_self_alignment_safety(aself, free_c < 0.0) {
+        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => free_c,
+        AlignItemsKeyword::Center => free_c * 0.5,
+        _ => 0.0,
+    };
+    (inset_start + off_c + margin_start).is_finite()
+}
+
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn resolve_lp(lp: LengthPercentage, basis: Option<f32>) -> Option<f32> {
     let v = lp.maybe_resolve(basis)?;
@@ -140,10 +165,12 @@ pub(super) fn resolve_fast_child(
     };
     let padding = resolve_lp_rect(cs.padding(), inner_w)?;
     let cpb = (padding + border).sum_axes();
+    let margin_h = margin.horizontal_axis_sum();
+    let margin_v = margin.vertical_axis_sum();
     if !cpb.width.is_finite()
         || !cpb.height.is_finite()
-        || !margin.horizontal_axis_sum().is_finite()
-        || !margin.vertical_axis_sum().is_finite()
+        || !margin_h.is_finite()
+        || !margin_v.is_finite()
     {
         return None;
     }
@@ -240,7 +267,12 @@ pub(super) fn resolve_fast_child(
     } else {
         return None;
     };
-    if !main.is_finite() || !cross.is_finite() {
+    let margin_main = if is_col { margin_v } else { margin_h };
+    if !main.is_finite()
+        || !cross.is_finite()
+        || !(main + margin_main).is_finite()
+        || !(cross + margin_cross).is_finite()
+    {
         return None;
     }
     Some(FastChild {
@@ -408,7 +440,9 @@ pub(super) fn try_enter_fast_row(
 
     let mut total_w = 0.0f32;
     let mut max_h = 0.0f32;
-    let mut min_margin_cross = 0.0f32;
+    let mut extreme = inset.left > EXTREME_LAYOUT_COORD
+        || inset.top > EXTREME_LAYOUT_COORD
+        || gap.abs() > EXTREME_LAYOUT_COORD;
     let mut active_count = 0usize;
     let mut baseline_cnt = 0usize;
     for k in 0..count {
@@ -437,11 +471,23 @@ pub(super) fn try_enter_fast_row(
                 return None;
             }
         }
-        total_w += fc.main + fc.margin.horizontal_axis_sum();
+        let mh = fc.margin.horizontal_axis_sum();
+        let mv = fc.margin.vertical_axis_sum();
+        total_w += fc.main + mh;
         if inner_h.is_none() {
-            let mc = fc.margin.vertical_axis_sum();
-            min_margin_cross = min_margin_cross.min(mc);
-            max_h = max_h.max(fc.cross + mc);
+            max_h = max_h.max(fc.cross + mv);
+        }
+        if fc.main.abs() > EXTREME_LAYOUT_COORD
+            || fc.cross.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.left.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.right.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.top.abs() > EXTREME_LAYOUT_COORD
+            || fc.margin.bottom.abs() > EXTREME_LAYOUT_COORD
+            || mh.abs() > EXTREME_LAYOUT_COORD
+            || mv.abs() > EXTREME_LAYOUT_COORD
+            || total_w.abs() > EXTREME_LAYOUT_COORD
+        {
+            extreme = true;
         }
         active_count += 1;
     }
@@ -454,11 +500,10 @@ pub(super) fn try_enter_fast_row(
         Some(w) => w,
         None => (total_w + inset_sum.width).maybe_clamp(min_sz.width, max_sz.width).max(pb_sum.width),
     };
-    let outer_h = known
-        .height
-        .unwrap_or(max_h + inset_sum.height)
-        .maybe_clamp(min_sz.height, max_sz.height)
-        .max(pb_sum.height);
+    let outer_h = match known.height {
+        Some(h) => h,
+        None => (max_h + inset_sum.height).maybe_clamp(min_sz.height, max_sz.height).max(pb_sum.height),
+    };
     if !outer_w.is_finite() || !outer_h.is_finite() || outer_h < inset_sum.height {
         return None;
     }
@@ -472,12 +517,55 @@ pub(super) fn try_enter_fast_row(
     let eff_inner_w = (outer_w - inset_sum.width).max(0.0);
     let eff_inner_h = (outer_h - inset_sum.height).max(0.0);
     let free_main = eff_inner_w - total_w;
-    if !eff_inner_w.is_finite()
-        || !eff_inner_h.is_finite()
-        || !free_main.is_finite()
-        || (inner_h.is_none() && !(eff_inner_h - min_margin_cross).is_finite())
-    {
+    if !eff_inner_w.is_finite() || !eff_inner_h.is_finite() || !free_main.is_finite() {
         return None;
+    }
+    let jmode = apply_alignment_fallback(free_main, active_count, justify);
+    if extreme
+        || eff_inner_w > EXTREME_LAYOUT_COORD
+        || eff_inner_h > EXTREME_LAYOUT_COORD
+        || total_w.abs() > EXTREME_LAYOUT_COORD
+        || free_main.abs() > EXTREME_LAYOUT_COORD
+    {
+        let mut cursor_x = inset.left;
+        let mut active_k = 0usize;
+        for k in 0..count {
+            let cs_idx = solver.store.curr_children[c_start + k] as usize;
+            let cs = &solver.store.styles[cs_idx];
+            if cs.box_generation_mode() == BoxGenerationMode::None {
+                continue;
+            }
+            let fc = resolve_fast_child(
+                cs,
+                solver.store.meta[cs_idx],
+                inner_w,
+                main_pct,
+                inner_h,
+                Some(eff_inner_h),
+                align_items,
+                false,
+                false,
+            )?;
+            let off_m =
+                compute_alignment_offset(free_main, active_count, gap, jmode, false, active_k == 0);
+            let cx = cursor_x + off_m + fc.margin.left;
+            cursor_x += off_m + fc.margin.horizontal_axis_sum() + fc.main;
+            if !off_m.is_finite()
+                || !cx.is_finite()
+                || !cursor_x.is_finite()
+                || !cross_pos_is_finite(
+                    inset.top,
+                    eff_inner_h,
+                    fc.cross,
+                    fc.margin.top,
+                    fc.margin.bottom,
+                    fc.aself,
+                )
+            {
+                return None;
+            }
+            active_k += 1;
+        }
     }
     let mut state = FastRowResumeState {
         child_start: m.child_start,
@@ -501,7 +589,7 @@ pub(super) fn try_enter_fast_row(
         border,
         scrollbar_gutter,
         align_items,
-        jmode: apply_alignment_fallback(free_main, active_count, justify),
+        jmode,
         overflow_rect: Rect::ZERO,
         child0_baseline: None,
         participant_baseline: None,
