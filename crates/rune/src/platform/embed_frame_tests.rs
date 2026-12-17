@@ -502,6 +502,8 @@ fn run_embed_frame_at_none_matches_untimed_embed_frame_entry_point() {
     assert_eq!(s_plain.rt.core().frame.frame_target(), Some(s_plain.clock.last()));
 }
 
+// Partial-redraw tests skip adapters where `Gpu::forces_whole_frames()` is true (DX12 WARP and
+// legacy Intel DX12), matching `EmbedDamage::prepare` clearing `in_place` on those adapters.
 #[cfg(not(target_arch = "wasm32"))]
 mod damage_tests {
     use super::*;
@@ -719,7 +721,7 @@ mod damage_tests {
             | rune_gpu::TextureUsages::COPY_SRC;
         let blit_and_src = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
         for usage in [copy_and_src, blit_and_src] {
-            let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+            let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !g.forces_whole_frames()) else { return };
             let mut host = HeadlessEmbedSurface::new(
                 gpu,
                 (240, 240),
@@ -769,7 +771,7 @@ mod damage_tests {
 
     #[test]
     fn embed_damage_resets_on_explicit_reset_swap_resize_alpha_and_compositor() {
-        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !g.forces_whole_frames()) else { return };
         let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST;
         let mut host = HeadlessEmbedSurface::new(
             gpu,
@@ -821,7 +823,7 @@ mod damage_tests {
 
     #[test]
     fn embed_damage_rejects_root_blur_without_copy_src_and_resets_baseline() {
-        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !g.forces_whole_frames()) else { return };
         // Android GLES swapchain lacking COPY_SRC.
         let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
         let mut host = HeadlessEmbedSurface::new(
@@ -843,7 +845,7 @@ mod damage_tests {
 
     #[test]
     fn embed_damage_wide_color_rgba16float_uses_blit_partial_redraw() {
-        let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+        let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !g.forces_whole_frames()) else { return };
         // Metal wide-color (Rgba16Float, linear blend) with framebufferOnly (RENDER_ATTACHMENT only).
         let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT;
         let mut host = HeadlessEmbedSurface::new(
@@ -874,7 +876,7 @@ mod damage_tests {
             rb.read(&gpu.device)
         };
         for usage in [copy_and_src, blit_and_src] {
-            let Some(gpu) = Gpu::test_headless() else { return };
+            let Some(gpu) = Gpu::test_headless().filter(|g| !g.forces_whole_frames()) else { return };
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             renderer.attach_gpu(&gpu);
             let mut damage = EmbedDamage::default();
@@ -936,7 +938,7 @@ mod damage_tests {
     #[test]
     fn embed_damage_recovers_after_mid_frame_panic_even_after_reset() {
         for reset_before_retry in [false, true] {
-            let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+            let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !g.forces_whole_frames()) else { return };
             let usage = rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST;
             let mut host = HeadlessEmbedSurface::new(
                 gpu, (160, 120), OFFSCREEN_FORMAT, usage, true,
