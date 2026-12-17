@@ -19,7 +19,11 @@ import {
     WORKER_MAX_MEMORY_BYTES,
     WORKER_RECYCLE_MEMORY_BYTES,
     buildHighlightsWorkerScript,
+    FUEL_BASE,
+    FUEL_PER_BYTE,
     disableEmbeddedAliases,
+    highlightsFuelBudget,
+    instrumentHighlightsFuel,
     isIdContinueBytes,
     isIdStartBytes,
     postHighlightsWorkerRequest,
@@ -190,6 +194,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
 
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const compiledModule = await WebAssembly.compile(wasmBytes);
+    const fueledModule = await WebAssembly.compile(instrumentHighlightsFuel(wasmBytes));
 
     // Direct reference instances for bit-exact output comparison.
     function makeRefInstance() {
@@ -315,7 +320,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
             const readyP = new Promise((r) => { readyResolve = r; });
 
             const handle = spawnHighlightsWorker(
-                compiledModule,
+                fueledModule,
                 () => readyResolve(true),
                 () => readyResolve(false),
                 (frame, fatal) => {
@@ -440,7 +445,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
     }, async () => {
         let initErrCalled = false;
         const h = spawnHighlightsWorker(
-            compiledModule,
+            fueledModule,
             () => {},
             () => { initErrCalled = true; },
             () => {},
@@ -455,7 +460,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
     await withGlobals({ Worker: undefined }, async () => {
         assert.equal(supportsHighlightsWorker(), false);
         let initErrCalled = false;
-        const h = spawnHighlightsWorker(compiledModule, () => {}, () => { initErrCalled = true; }, () => {}, () => {});
+        const h = spawnHighlightsWorker(fueledModule, () => {}, () => { initErrCalled = true; }, () => {}, () => {});
         assert.equal(h, null);
         assert.equal(initErrCalled, true);
     });
@@ -466,6 +471,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
 test('disableEmbeddedAliases patches only disabled lexer entries and prevents worker stalls', async () => {
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const mod = await WebAssembly.compile(wasmBytes);
+    const fueledMod = await WebAssembly.compile(instrumentHighlightsFuel(wasmBytes));
     assert.equal(disableEmbeddedAliases(new Uint8Array(0)), false);
     assert.equal(disableEmbeddedAliases(new Uint8Array(128)), false);
 
@@ -554,7 +560,7 @@ test('disableEmbeddedAliases patches only disabled lexer entries and prevents wo
         },
     };
     new Function('self', script)(workerSelf);
-    workerSelf.onmessage({ data: { kind: 'init', module: mod } });
+    workerSelf.onmessage({ data: { kind: 'init', module: fueledMod } });
     await ready;
     const call = (reqId, op, lang, src) => new Promise((resolve) => {
         replies.set(reqId, resolve);
@@ -598,11 +604,78 @@ test('disableEmbeddedAliases patches only disabled lexer entries and prevents wo
                 postMessage(msg) { initKind = msg.kind; r(); },
             };
             new Function('self', script)(ws);
-            ws.onmessage({ data: { kind: 'init', module: mod } });
+            ws.onmessage({ data: { kind: 'init', module: fueledMod } });
         });
         await done;
         assert.equal(initKind, 'init_err');
     } finally {
         WebAssembly.instantiate = origInst;
+    }
+});
+
+test('instrumentHighlightsFuel bounds lexers that never return without changing any output', async () => {
+    const rtRs = fs.readFileSync(path.join(HERE, 'rt.rs'), 'utf8');
+    const rsConst = (name) => {
+        const m = rtRs.match(new RegExp(`const ${name}: i64 = ([^;]+);`));
+        assert.ok(m, `${name} in rt.rs`);
+        return Number(new Function(`return (${m[1]});`)());
+    };
+    assert.equal(FUEL_BASE, rsConst('FUEL_BASE'), 'FUEL_BASE must match src/rt.rs');
+    assert.equal(FUEL_PER_BYTE, rsConst('FUEL_PER_BYTE'), 'FUEL_PER_BYTE must match src/rt.rs');
+    assert.equal(highlightsFuelBudget(1 << 30), 0x7fffffff);
+
+    const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
+    const fueled = instrumentHighlightsFuel(wasmBytes);
+    assert.ok(fueled && WebAssembly.validate(fueled));
+    assert.deepEqual(instrumentHighlightsFuel(wasmBytes), fueled, 'instrumentation is deterministic');
+    assert.equal(instrumentHighlightsFuel(fueled), null, 'refuses to instrument twice');
+    assert.equal(instrumentHighlightsFuel(new Uint8Array(16)), null);
+    assert.equal(instrumentHighlightsFuel(wasmBytes.subarray(0, wasmBytes.length - 7)), null);
+    const exportsOf = (m) => WebAssembly.Module.exports(m).map((e) => `${e.name}:${e.kind}`).sort();
+    const rawMod = await WebAssembly.compile(wasmBytes);
+    const fueledMod = await WebAssembly.compile(fueled);
+    assert.deepEqual(exportsOf(fueledMod), [...exportsOf(rawMod), 'fuel:global'].sort());
+
+    const env = { is_id_start: () => 0, is_id_continue: () => 0, fence_language: () => 0, fence_lex: () => 0, lex_line: () => 0 };
+    const make = async (m) => (await WebAssembly.instantiate(m, { env })).exports;
+    const run = (ex, lang, src) => {
+        const b = Buffer.from(src, 'utf8');
+        const input = Number(ex.inputPtr.value);
+        const u8 = new Uint8Array(ex.memory.buffer);
+        u8.set(b, input);
+        u8[input + b.length] = 0;
+        u8[0] = lang;
+        u8[1] = 3;
+        new DataView(ex.memory.buffer).setUint32(2, b.length, true);
+        if (ex.fuel) ex.fuel.value = highlightsFuelBudget(ex.memory.buffer.byteLength);
+        ex.highlight();
+        const dv = new DataView(ex.memory.buffer);
+        return Buffer.from(new Uint8Array(ex.memory.buffer, dv.getUint32(6, true), dv.getUint32(10, true))).toString('hex');
+    };
+    const raw = await make(rawMod);
+    const fuel = await make(fueledMod);
+    const sample = fs.readFileSync(path.join(HERE, 'lib.rs'), 'utf8').slice(0, 16_000)
+        + fs.readFileSync(path.join(HERE, 'web.js'), 'utf8').slice(0, 16_000);
+    for (let id = 1; id <= 190; id++) {
+        if (DISABLED_LANG_IDS.includes(id)) continue;
+        assert.equal(run(fuel, id, sample), run(raw, id, sample), `lang ${id} output must not change`);
+    }
+
+    // The Worker refuses a module without the fuel counter.
+    const script = buildHighlightsWorkerScript();
+    const initKind = await new Promise((resolve) => {
+        const ws = { onmessage: null, postMessage(msg) { resolve(msg.kind); } };
+        new Function('self', script)(ws);
+        ws.onmessage({ data: { kind: 'init', module: rawMod } });
+    });
+    assert.equal(initKind, 'init_err');
+
+    // The real hangs, on instances where imba (80) and marko (105) are not disabled.
+    for (const [id, src] of [[80, '<[----'], [105, '<a ==\x0c']]) {
+        const ex = await make(fueledMod);
+        const t = performance.now();
+        assert.throws(() => run(ex, id, src), WebAssembly.RuntimeError);
+        assert.ok(ex.fuel.value < 0, `lang ${id} must stop by running out of fuel`);
+        assert.ok(performance.now() - t < 2000, `lang ${id} must stop within the budget`);
     }
 });

@@ -10,6 +10,10 @@
 //! `match` per signature over the module's one table. Imports become calls to
 //! `env::<name>(&mut mem, ..)`.
 //!
+//! Every function entry and loop iteration spends one unit of `Wasm::fuel` (`m.tick()`), and every
+//! exported entry point refills it (`self.refuel()`) from a budget proportional to linear memory, so
+//! a lexer that never returns traps instead of hanging its caller.
+//!
 //! Only what Highlights uses is supported: `i32`, `i64` and `v128` values, one memory, one
 //! table, active data and element segments, single-result functions and blocks, and the
 //! integer, memory and `i8x16` instructions below. Anything else fails the build, so a new
@@ -32,11 +36,11 @@ pub fn translate(wasm: &[u8]) -> Result<String, String> {
     for (at, bytes) in &m.data {
         writeln!(out, "    ({at}, b\"{}\"),", escape(bytes)).ok();
     }
-    out.push_str("];\n\n#[derive(Clone)]\npub struct Wasm {\n    pub mem: Vec<u8>,\n");
+    out.push_str("];\n\n#[derive(Clone)]\npub struct Wasm {\n    pub mem: Vec<u8>,\n    pub fuel: i64,\n");
     for (i, (t, _)) in m.globals.iter().enumerate() {
         writeln!(out, "    g{i}: {},", t.rust()).ok();
     }
-    out.push_str("}\n\nimpl Wasm {\n    pub fn new() -> Wasm {\n        let mut mem = vec![0u8; PAGES * PAGE];\n        for (at, bytes) in DATA {\n            mem[*at..*at + bytes.len()].copy_from_slice(bytes);\n        }\n        Wasm {\n            mem,\n");
+    out.push_str("}\n\nimpl Wasm {\n    pub fn new() -> Wasm {\n        let mut mem = vec![0u8; PAGES * PAGE];\n        for (at, bytes) in DATA {\n            mem[*at..*at + bytes.len()].copy_from_slice(bytes);\n        }\n        Wasm {\n            mem,\n            fuel: 0,\n");
     for (i, (_, init)) in m.globals.iter().enumerate() {
         writeln!(out, "            g{i}: {init},").ok();
     }
@@ -47,7 +51,7 @@ pub fn translate(wasm: &[u8]) -> Result<String, String> {
     }
     for (name, f) in &m.exports {
         let sig = m.sig_of(*f);
-        writeln!(out, "\n    pub fn {}(&mut self{}){} {{\n        f{f}(self{})\n    }}", snake(name), params(&sig.params, ""), ret(&sig.results)?, args(sig.params.len())).ok();
+        writeln!(out, "\n    pub fn {}(&mut self{}){} {{\n        self.refuel();\n        f{f}(self{})\n    }}", snake(name), params(&sig.params, ""), ret(&sig.results)?, args(sig.params.len())).ok();
     }
     out.push_str("}\n\n");
     let mut indirect = BTreeSet::new();
@@ -299,6 +303,7 @@ impl<'m> Func<'m> {
         f.labels.push(Label { kind: Kind::Func, id: 0, height: 0, params: vec![], results: sig.results.clone() });
         f.line("'l0: {".into());
         f.indent += 1;
+        f.line("m.tick();".into());
         let mut ops = body.get_operators_reader().map_err(|e| e.to_string())?;
         // After an unconditional branch: how many blocks deep the skipped code is.
         let mut dead: Option<usize> = None;
@@ -466,6 +471,7 @@ impl<'m> Func<'m> {
                 let id = self.open(Kind::Loop, blockty)?;
                 self.line(format!("'l{id}: loop {{"));
                 self.indent += 1;
+                self.line("m.tick();".into());
             }
             O::If { blockty } => {
                 let c = self.pop()?;

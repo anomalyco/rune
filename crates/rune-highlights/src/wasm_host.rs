@@ -3,10 +3,14 @@
 //! main application module.
 //!
 //! - On the first non-`PLAIN`, non-`AUTO` highlight/session request, fetches `highlights.wasm`
-//!   (configurable via [`crate::set_web_highlights_url`]), compiles it with
-//!   `WebAssembly.compileStreaming` when available (falling back to `Response.arrayBuffer` +
-//!   `\0asm` header validation + `WebAssembly.compile` if streaming/MIME checks fail), and
-//!   validates all required exports and imports before transitioning to ready.
+//!   (configurable via [`crate::set_web_highlights_url`]), reads it with `Response.arrayBuffer`,
+//!   checks the `\0asm` header, adds a fuel counter with `instrumentHighlightsFuel` (`web.js`),
+//!   compiles it with `WebAssembly.compile`, and validates all required exports and imports before
+//!   transitioning to ready.
+//! - Fuel: every function entry and loop iteration of the instrumented module spends one unit of
+//!   its exported `fuel` global, which [`Wasm::invoke`] refills before every call from
+//!   [`crate::rt::fuel_budget`] (the same budget as native). A lexer that never returns traps
+//!   instead of freezing the page; the Worker in `web.js` does the same.
 //! - Zero shadow copy: never mirrors `WebAssembly.Memory` into a host `Vec<u8>`. Validates every
 //!   guest `(ptr, len)` range against `WebAssembly.Memory` BEFORE reserving local scratch (`<= 64 KiB`
 //!   hysteresis via fallible `try_reserve`), writes staged input directly to guest linear memory,
@@ -23,10 +27,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
+use js_sys::{ArrayBuffer, Function, Object, Reflect, Uint8Array, WebAssembly};
 use rune_core::fx::FxHashMap;
 use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{RequestInit, RequestMode, Response};
 
@@ -35,6 +40,12 @@ use crate::web_state::{
     ALL_EXPORTS_MASK, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
     bump_ready_generation, is_supported_import, is_valid_wasm_header, required_export_bit,
 };
+
+#[wasm_bindgen(module = "/src/web.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = instrumentHighlightsFuel)]
+    fn instrument_highlights_fuel(bytes: &Uint8Array) -> JsValue;
+}
 
 /// Maximum scratch capacity (`64 KiB`) retained on `Wasm` across small staging/line reads.
 const SCRATCH_MAX_KEEP: usize = 64 * 1024;
@@ -58,6 +69,7 @@ struct LoaderState {
 
 struct JsInstance {
     memory: WebAssembly::Memory,
+    fuel: WebAssembly::Global,
     input_ptr: usize,
     live_stage: Function,
     live_init_doc: Function,
@@ -195,16 +207,6 @@ fn reflect_str(obj: &JsValue, key: &str) -> Option<String> {
         .and_then(|v| v.as_string())
 }
 
-fn supports_compile_streaming() -> bool {
-    let global = js_sys::global();
-    let Ok(wasm_ns) = Reflect::get(&global, &JsValue::from_str("WebAssembly")) else {
-        return false;
-    };
-    wasm_ns.is_object()
-        && Reflect::get(&wasm_ns, &JsValue::from_str("compileStreaming"))
-            .is_ok_and(|v| v.is_instance_of::<Function>())
-}
-
 fn validate_compiled_module(module: &WebAssembly::Module) -> bool {
     let exports = WebAssembly::Module::exports(module);
     let mut mask = 0u32;
@@ -246,27 +248,13 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
         return None;
     }
 
-    // Prefer streaming compilation on a cloned response when the host exposes
-    // `WebAssembly.compileStreaming`, falling back to `arrayBuffer` + `WebAssembly.compile`
-    // without a second network request if MIME checks reject or streaming is absent.
-    if supports_compile_streaming()
-        && let Ok(cloned) = response.clone()
-    {
-        let cloned_val: &JsValue = cloned.as_ref();
-        let resolved = Promise::resolve(cloned_val);
-        if let Ok(val) = JsFuture::from(WebAssembly::compile_streaming(&resolved)).await
-            && let Ok(module) = val.dyn_into::<WebAssembly::Module>()
-        {
-            return validate_compiled_module(&module).then_some(module);
-        }
-    }
-
     let ab_promise = response.array_buffer().ok()?;
     let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
     if !has_valid_wasm_header(&buf) {
         return None;
     }
-    let module = JsFuture::from(WebAssembly::compile(buf.as_ref()))
+    let instrumented: Uint8Array = instrument_highlights_fuel(&Uint8Array::new(buf.as_ref())).dyn_into().ok()?;
+    let module = JsFuture::from(WebAssembly::compile(instrumented.as_ref()))
         .await
         .ok()?
         .dyn_into::<WebAssembly::Module>()
@@ -360,6 +348,10 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
         .map(|n| n as u32 as usize)?;
+    let fuel: WebAssembly::Global = Reflect::get(&exports, &JsValue::from_str("fuel"))
+        .ok()?
+        .dyn_into()
+        .ok()?;
     let raw = memory.buffer();
     let view = Uint8Array::new(&raw);
     let (start, end) = validate_guest_range(
@@ -378,6 +370,7 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
 
     let js_inst = JsInstance {
         memory,
+        fuel,
         input_ptr,
         live_stage: get_export_fn(&exports, "liveStage")?,
         live_init_doc: get_export_fn(&exports, "liveInitDoc")?,
@@ -545,7 +538,7 @@ impl Drop for Wasm {
 
 impl Wasm {
     /// Synchronously instantiates a fresh, memory-isolated `WebAssembly.Instance` when
-    /// `highlights.wasm` is already compiled and validated; otherwise starts streaming compilation
+    /// `highlights.wasm` is already compiled and validated; otherwise starts fetching and compiling it
     /// (if unloaded) and returns `None` so callers delegate to [`crate::Lang::AUTO`].
     pub(crate) fn try_new() -> Option<Wasm> {
         apply_stamped_if_needed();
@@ -572,10 +565,20 @@ impl Wasm {
         if self.poisoned {
             crate::rt::trap();
         }
-        match with_instance(self.id, f) {
+        let result = with_instance(self.id, |inst| {
+            let budget = crate::rt::fuel_budget(guest_byte_len(&inst.memory)).min(i64::from(i32::MAX));
+            inst.fuel.set_value(&JsValue::from_f64(budget as f64));
+            f(inst)
+        });
+        match result {
             Ok(v) => v,
             Err(_) => self.trap_poisoned(),
         }
+    }
+
+    /// True right after a call trapped because it ran out of fuel (until the next call refuels).
+    pub(crate) fn out_of_fuel(&self) -> bool {
+        with_instance(self.id, |inst| inst.fuel.value().as_f64().is_some_and(|v| v < 0.0))
     }
 
     fn call0_i32(&mut self, select: fn(&JsInstance) -> &Function) -> i32 {

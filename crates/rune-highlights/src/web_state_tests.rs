@@ -305,6 +305,7 @@ fn module_export_and_import_validation_matches_vendored_abi() {
         ("highlight", "function"),
         ("highlightStream", "function"),
         ("inputPtr", "global"),
+        ("fuel", "global"),
     ];
     let full_mask = full_exports.iter().fold(0u32, |acc, &(name, kind)| {
         acc | required_export_bit(name, kind)

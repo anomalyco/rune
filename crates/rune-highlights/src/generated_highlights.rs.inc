@@ -32,7 +32,7 @@ pub(crate) const GENERATED_WASM_LEN: usize = 397_364;
 #[cfg(test)]
 pub(crate) const GENERATED_WASM_SHA256: &str = "522209e3b15305ec34483a671a7b6771f3597460aff473048b64dd7377f0c4d4";
 #[cfg(test)]
-pub(crate) const GENERATED_TRANSLATE_SHA256: &str = "2bd531789e46eee582112fbc234e9b75163f60288918b29f7a90737a881fc918";
+pub(crate) const GENERATED_TRANSLATE_SHA256: &str = "cfab348fdf840e94dfa637b1e12da20aacf06d0f8719fed0d8d266e778645b8f";
 #[allow(warnings, clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 mod generated {
 use super::env;
@@ -279,6 +279,7 @@ static DATA: &[(usize, &[u8])] = &[
 #[derive(Clone)]
 pub struct Wasm {
     pub mem: Vec<u8>,
+    pub fuel: i64,
     g0: i32,
     g1: i32,
     g2: i32,
@@ -436,6 +437,7 @@ impl Wasm {
         }
         Wasm {
             mem,
+            fuel: 0,
             g0: 0i32,
             g1: 0i32,
             g2: 0i32,
@@ -595,66 +597,82 @@ impl Wasm {
     }
 
     pub fn emit(&mut self) {
+        self.refuel();
         f95(self)
     }
 
     pub fn live_stage(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f780(self, a0)
     }
 
     pub fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
+        self.refuel();
         f781(self, a0, a1, a2)
     }
 
     pub fn live_apply_edits(&mut self, a0: i32, a1: i32) {
+        self.refuel();
         f793(self, a0, a1)
     }
 
     pub fn live_run(&mut self, a0: i32, a1: i32, a2: i32) -> i32 {
+        self.refuel();
         f794(self, a0, a1, a2)
     }
 
     pub fn live_line_count(&mut self) -> i32 {
+        self.refuel();
         f795(self)
     }
 
     pub fn live_line_len(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f796(self, a0)
     }
 
     pub fn live_line_byte_len(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f797(self, a0)
     }
 
     pub fn live_line_text_ptr(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f798(self, a0)
     }
 
     pub fn live_line_flags(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f799(self, a0)
     }
 
     pub fn live_line_tok_ptr(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f800(self, a0)
     }
 
     pub fn live_line_tok_count(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f801(self, a0)
     }
 
     pub fn live_changes_ptr(&mut self) -> i32 {
+        self.refuel();
         f802(self)
     }
 
     pub fn live_stats(&mut self, a0: i32) -> i32 {
+        self.refuel();
         f803(self, a0)
     }
 
     pub fn highlight(&mut self) {
+        self.refuel();
         f804(self)
     }
 
     pub fn highlight_stream(&mut self, a0: i32) {
+        self.refuel();
         f807(self, a0)
     }
 }
@@ -667,6 +685,7 @@ fn f5(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s2i = l0;
@@ -675,6 +694,7 @@ fn f5(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = if s2i != 0 { s0i } else { s1i };
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -706,6 +726,7 @@ fn f6(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g7;
         s1i = m.g6;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -732,6 +753,7 @@ fn f7(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g0;
         s2i = m.g1;
@@ -752,7 +774,9 @@ fn f8(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s2v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -806,7 +830,9 @@ fn f9(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s2v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -878,6 +904,7 @@ fn f10(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4:
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -907,6 +934,7 @@ fn f10(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4:
         s0v = [s0i as u8; 16];
         l9 = s0v;
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -965,6 +993,7 @@ fn f11(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s2v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -1016,6 +1045,7 @@ fn f11(m: &mut Wasm) {
             return;
         } }
         'l5: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -1079,6 +1109,7 @@ fn f12(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -1086,6 +1117,7 @@ fn f12(m: &mut Wasm, mut a0: i32) {
             return;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = m.g0;
                 s0v = m.ld128(s0i, 0);
@@ -1167,6 +1199,7 @@ fn f13(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32 
     let mut s2v: V128 = [0u8; 16];
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -1175,6 +1208,7 @@ fn f13(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32 
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -1230,6 +1264,7 @@ fn f14(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = s0i.wrapping_add(s1i);
@@ -1241,6 +1276,7 @@ fn f14(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             l1 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s1i = l1;
@@ -1278,6 +1314,7 @@ fn f14(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
 fn f15(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g22 = s0i;
         s0i = 0i32;
@@ -1299,6 +1336,7 @@ fn f16(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g22;
         s1i = 32i32;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -1320,6 +1358,7 @@ fn f17(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g22;
         s1i = 32i32;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -1345,6 +1384,7 @@ fn f18(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g22;
         s1i = 32i32;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -1372,6 +1412,7 @@ fn f19(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g59;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -1391,6 +1432,7 @@ fn f20(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g20;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -1410,7 +1452,9 @@ fn f21(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -1458,6 +1502,7 @@ fn f22(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 32i32;
         s0i = (s0i == s1i) as i32;
@@ -1476,6 +1521,7 @@ fn f23(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 48i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -1490,6 +1536,7 @@ fn f24(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13152);
         s1i = 1i32;
@@ -1504,6 +1551,7 @@ fn f25(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -1533,6 +1581,7 @@ fn f26(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -1557,6 +1606,7 @@ fn f27(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13152);
         s1i = 1i32;
@@ -1573,6 +1623,7 @@ fn f28(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = m.ld16u(s0i, 0);
         s1i = 8192i32;
@@ -1599,7 +1650,9 @@ fn f29(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -1688,6 +1741,7 @@ fn f30(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         f28(m);
@@ -1746,6 +1800,7 @@ fn f30(m: &mut Wasm, mut a0: i32) {
                     s0i = s0i.wrapping_add(s1i);
                     l0 = s0i;
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s0i = l0;
                             s1i = m.g1;
@@ -1838,6 +1893,7 @@ fn f31(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
@@ -1886,7 +1942,9 @@ fn f32(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32 
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -1980,6 +2038,7 @@ fn f33(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.g0;
@@ -2032,6 +2091,7 @@ fn f34(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32 
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g1;
         s2i = l0;
@@ -2081,6 +2141,7 @@ fn f35(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.g0;
@@ -2126,6 +2187,7 @@ fn f36(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
@@ -2188,6 +2250,7 @@ fn f36(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 l1 = s0i;
                 'l6: loop {
+                    m.tick();
                     s0i = l1;
                     s1i = m.g1;
                     s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -2233,6 +2296,7 @@ fn f36(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = ((s0i as u32) <= (s1i as u32)) as i32;
             'l7: { if s0i != 0 {
                 'l8: loop {
+                    m.tick();
                     s0i = l1;
                     s1i = m.g1;
                     s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -2284,7 +2348,9 @@ fn f37(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32 
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -2386,6 +2452,7 @@ fn f38(m: &mut Wasm) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s0i = m.ld8u(s0i, 0);
@@ -2415,7 +2482,9 @@ fn f39(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g12;
@@ -2462,6 +2531,7 @@ fn f40(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = l0;
@@ -2490,6 +2560,7 @@ fn f41(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
@@ -2521,6 +2592,7 @@ fn f42(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
@@ -2575,6 +2647,7 @@ fn f43(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g9;
         s1i = m.g0;
         s2i = m.g19;
@@ -2609,6 +2682,7 @@ fn f44(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 10048i32;
         s1i = l0;
         m.st32(s0i, 0, s1i);
@@ -2629,6 +2703,7 @@ fn f45(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g9;
         s1i = m.g0;
         s2i = m.g19;
@@ -2662,6 +2737,7 @@ fn f46(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         l1 = s0i;
@@ -2676,6 +2752,7 @@ fn f46(m: &mut Wasm, mut a0: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s1i = m.g1;
@@ -2744,6 +2821,7 @@ fn f47(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -2807,6 +2885,7 @@ fn f48(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g9;
         s1i = m.g0;
         s2i = m.g19;
@@ -2839,6 +2918,7 @@ fn f49(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g9;
         s1i = m.g0;
         s2i = m.g19;
@@ -2865,11 +2945,13 @@ fn f50(m: &mut Wasm) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 10048i32;
@@ -2886,6 +2968,7 @@ fn f50(m: &mut Wasm) -> i32 {
                 l1 = s0i;
                 s0i = 0i32;
                 'l3: loop {
+                    m.tick();
                     s1i = m.g15;
                     s2i = l1;
                     s1i = ((s1i as u32) > (s2i as u32)) as i32;
@@ -2981,6 +3064,7 @@ fn f51(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2v: V128 = [0u8; 16];
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l1;
         s0v = [s0i as u8; 16];
         l3 = s0v;
@@ -2998,8 +3082,10 @@ fn f51(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0v = [s0i as u8; 16];
         l6 = s0v;
         'l1: loop {
+            m.tick();
             'l2: {
                 'l3: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = m.g1;
                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -3094,6 +3180,7 @@ fn f52(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.g0;
@@ -3135,11 +3222,13 @@ fn f53(m: &mut Wasm) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l4 = s0i;
         s0i = m.g0;
         l1 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g1;
             s1i = l1;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -3151,6 +3240,7 @@ fn f53(m: &mut Wasm) -> i32 {
                 s0i = s0i & s1i;
                 'l3: { if s0i != 0 {
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s0i = l0;
                             s1i = m.g1;
@@ -3193,6 +3283,7 @@ fn f53(m: &mut Wasm) -> i32 {
                 s0i = 0i32;
                 l3 = s0i;
                 'l6: loop {
+                    m.tick();
                     s0i = l2;
                     s0i = (s0i == 0) as i32;
                     s1i = l3;
@@ -3283,6 +3374,7 @@ fn f53(m: &mut Wasm) -> i32 {
                     } }
                 } }
                 'l14: loop {
+                    m.tick();
                     'l15: {
                         s0i = l1;
                         s1i = m.g1;
@@ -3343,6 +3435,7 @@ fn f54(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s0i = m.g13;
@@ -3472,7 +3565,9 @@ fn f55(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -3514,11 +3609,13 @@ fn f56(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1l: i64 = 0i64;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s1i = l2;
@@ -3587,6 +3684,7 @@ fn f56(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             s0i = s0i & s1i;
             if s0i != 0 { break 'l3; }
             'l5: loop {
+                m.tick();
                 'l6: {
                     s0i = l1;
                     s1i = l2;
@@ -3635,6 +3733,7 @@ fn f56(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             l2 = s0i;
             'l8: loop {
+                m.tick();
                 s0i = l1;
                 s1i = l2;
                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -3700,6 +3799,7 @@ fn f57(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4:
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -3841,6 +3941,7 @@ fn f58(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4:
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = l2;
@@ -3884,6 +3985,7 @@ fn f59(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -3895,6 +3997,7 @@ fn f59(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l1;
             s1i = l2;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -3946,6 +4049,7 @@ fn f60(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2v: V128 = [0u8; 16];
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -3954,6 +4058,7 @@ fn f60(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -4007,6 +4112,7 @@ fn f61(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -4015,6 +4121,7 @@ fn f61(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -4059,7 +4166,9 @@ fn f62(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -4104,7 +4213,9 @@ fn f63(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -4146,6 +4257,7 @@ fn f64(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -4156,6 +4268,7 @@ fn f64(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -4205,6 +4318,7 @@ fn f65(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         s1i = 0i32;
@@ -4223,6 +4337,7 @@ fn f66(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 44i32;
         s1i = l0;
         s2i = m.g0;
@@ -4266,6 +4381,7 @@ fn f67(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = l2;
@@ -4344,6 +4460,7 @@ fn f67(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             m.g0 = s0i;
             'l5: loop {
+                m.tick();
                 s0i = 95i32;
                 f12(m, s0i);
                 s0i = m.g0;
@@ -4401,6 +4518,7 @@ fn f68(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_shl(s1i as u32);
@@ -4418,6 +4536,7 @@ fn f69(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g113;
         s1i = m.g8;
         s2i = l0;
@@ -4461,6 +4580,7 @@ fn f70(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = 2i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -4504,6 +4624,7 @@ fn f71(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = -1i32;
@@ -4534,6 +4655,7 @@ fn f72(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = 6i32;
         s1i = m.ld32(s1i, 0);
@@ -4554,6 +4676,7 @@ fn f73(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = l0;
         s2i = 4i32;
@@ -4582,6 +4705,7 @@ fn f74(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = 35i32;
         m.st8(s0i, 0, s1i);
@@ -4622,6 +4746,7 @@ fn f75(m: &mut Wasm, mut a0: i32) {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld32(s0i, 0);
         f74(m, s0i);
@@ -4635,6 +4760,7 @@ fn f76(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = 1538i32;
         s1i = m.ld32(s1i, 0);
@@ -4691,6 +4817,7 @@ fn f77(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4:
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g8;
         s1i = l1;
         s2i = 1i32;
@@ -4759,6 +4886,7 @@ fn f78(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 66i32;
         s0i = s0i.wrapping_mul(s1i);
@@ -4994,6 +5122,7 @@ fn f79(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         m.g93 = s0i;
         s0i = m.g114;
@@ -5028,6 +5157,7 @@ fn f79(m: &mut Wasm, mut a0: i32) {
                     s0i = 1i32;
                     l2 = s0i;
                     'l6: loop {
+                        m.tick();
                         s0l = l7;
                         s1i = l3;
                         s2i = l0;
@@ -5238,6 +5368,7 @@ fn f79(m: &mut Wasm, mut a0: i32) {
                             f87(m, s0i, s1i, s2i);
                         } else {
                             'l18: loop {
+                                m.tick();
                                 s0i = l1;
                                 s1i = l1;
                                 s2i = l0;
@@ -5435,6 +5566,7 @@ fn f80(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = 6i32;
         s0i = m.ld32(s0i, 0);
         l6 = s0i;
@@ -5464,6 +5596,7 @@ fn f80(m: &mut Wasm) {
         s0i = -1i32;
         l7 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l6;
             s1i = l9;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -5498,6 +5631,7 @@ fn f80(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     l0 = s0i;
                     'l4: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = l11;
                         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -5646,6 +5780,7 @@ fn f80(m: &mut Wasm) {
                                 l7 = s0i;
                             } else {
                                 'l14: loop {
+                                    m.tick();
                                     s0i = l2;
                                     s0v = m.ld128(s0i, 0);
                                     l12 = s0v;
@@ -5705,6 +5840,7 @@ fn f80(m: &mut Wasm) {
                             s0i = l2;
                             l0 = s0i;
                             'l16: loop {
+                                m.tick();
                                 s0i = m.g19;
                                 s1i = l0;
                                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -5818,6 +5954,7 @@ fn f81(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l2;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -5866,6 +6003,7 @@ fn f81(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
         s0i = if s2i != 0 { s0i } else { s1i };
         l0 = s0i;
         'l4: loop {
+            m.tick();
             s0i = l1;
             s1i = l2;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -5896,6 +6034,7 @@ fn f81(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                     f69(m, s0i);
                 } }
                 'l7: loop {
+                    m.tick();
                     'l8: {
                         s0i = l3;
                         s1i = l1;
@@ -6016,6 +6155,7 @@ fn f82(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -6083,6 +6223,7 @@ fn f83(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g142;
         s1i = l0;
         s2i = 384i32;
@@ -6102,6 +6243,7 @@ fn f84(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g54;
         s1i = l0;
         s2i = 4i32;
@@ -6120,6 +6262,7 @@ fn f85(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f84(m, s0i);
         l1 = s0i;
@@ -6146,6 +6289,7 @@ fn f86(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s0i = m.ld32(s0i, 0);
         l1 = s0i;
@@ -6197,6 +6341,7 @@ fn f87(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 16i32;
         s0i = s0i & s1i;
@@ -6300,6 +6445,7 @@ fn f88(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s1l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = l0;
@@ -6341,6 +6487,7 @@ fn f89(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = (s0i == s1i) as i32;
@@ -6389,7 +6536,9 @@ fn f90(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1v: V128 = [0u8; 16];
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = m.g8;
             s1i = l2;
             s0i = s0i.wrapping_add(s1i);
@@ -6422,7 +6571,9 @@ fn f91(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             'l2: { if s0i != 0 {
                 s0i = l1;
@@ -6499,6 +6650,7 @@ fn f92(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = 1i32;
         s0i = m.ld8u(s0i, 0);
         s1i = 1i32;
@@ -6751,6 +6903,7 @@ fn f92(m: &mut Wasm) {
         s0i = (s0i == 0) as i32;
         'l11: { if s0i != 0 {
             'l12: loop {
+                m.tick();
                 s0v = l3;
                 s1i = l0;
                 s2i = -64i32;
@@ -6904,6 +7057,7 @@ fn f93(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g87;
         s1i = l0;
         s2i = 3i32;
@@ -6936,6 +7090,7 @@ fn f94(m: &mut Wasm) {
     let mut s1l: i64 = 0i64;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g60;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -7010,6 +7165,7 @@ fn f95(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 22i32;
         s0i = m.ld32(s0i, 0);
         l4 = s0i;
@@ -7036,6 +7192,7 @@ fn f95(m: &mut Wasm) {
             s0i = l4;
             l0 = s0i;
             'l2: loop {
+                m.tick();
                 s0i = l0;
                 s1i = l6;
                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -7108,6 +7265,7 @@ fn f95(m: &mut Wasm) {
         s0i = -1i32;
         l5 = s0i;
         'l7: loop {
+            m.tick();
             s0i = l4;
             s1i = l6;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -7247,6 +7405,7 @@ fn f95(m: &mut Wasm) {
                                 l5 = s0i;
                             } }
                             'l19: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = l2;
                                 s1v = m.ld128(s1i, 0);
@@ -7396,7 +7555,9 @@ fn f96(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 45i32;
                 f12(m, s0i);
@@ -7471,7 +7632,9 @@ fn f97(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -7559,6 +7722,7 @@ fn f98(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         l2 = s0i;
         s0i = m.g0;
@@ -7568,6 +7732,7 @@ fn f98(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -7697,6 +7862,7 @@ fn f99(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1l: i64 = 0i64;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld32(s0i, 0);
         l2 = s0i;
@@ -7808,6 +7974,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4v: V128 = [0u8; 16];
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g1;
@@ -7848,12 +8015,14 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
             } }
         } }
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = l2;
                 s1i = l3;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
                 if s0i != 0 { break 'l5; }
                 'l6: loop {
+                    m.tick();
                     'l7: {
                         s0i = l2;
                         s0v = m.ld128(s0i, 0);
@@ -8129,6 +8298,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
                         s0i = s0i.wrapping_add(s1i);
                         l2 = s0i;
                         'l24: loop {
+                            m.tick();
                             s0i = l2;
                             s1i = l3;
                             s2i = 42i32;
@@ -8211,6 +8381,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 l2 = s0i;
                 'l29: loop {
+                    m.tick();
                     'l30: {
                         s0i = l3;
                         s1i = l2;
@@ -8286,6 +8457,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = m.g0;
             l0 = s0i;
             'l34: loop {
+                m.tick();
                 'l35: {
                     s0i = l0;
                     s1i = l3;
@@ -8318,6 +8490,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
                 break 'l34;
             }
             'l36: loop {
+                m.tick();
                 'l37: {
                     s0i = l0;
                     s1i = l3;
@@ -8363,6 +8536,7 @@ fn f100(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = l1;
             l0 = s0i;
             'l38: loop {
+                m.tick();
                 'l39: {
                     s0i = l0;
                     s1i = l3;
@@ -8408,6 +8582,7 @@ fn f101(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g24 = s0i;
         s0i = 0i32;
@@ -8419,6 +8594,7 @@ fn f102(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g24 = s0i;
         s0i = 0i32;
@@ -8430,6 +8606,7 @@ fn f103(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         m.g24 = s0i;
         s0i = 0i32;
@@ -8441,6 +8618,7 @@ fn f104(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         m.g24 = s0i;
         s0i = 0i32;
@@ -8452,6 +8630,7 @@ fn f105(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 4i32;
         m.g24 = s0i;
         f107(m);
@@ -8494,6 +8673,7 @@ fn f106(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -8633,6 +8813,7 @@ fn f106(m: &mut Wasm, mut a0: i32) -> i32 {
             } }
         } }
         'l7: loop {
+            m.tick();
             'l8: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -9775,6 +9956,7 @@ fn f106(m: &mut Wasm, mut a0: i32) -> i32 {
                                 s0i = m.g0;
                                 l2 = s0i;
                                 'l64: loop {
+                                    m.tick();
                                     'l65: {
                                         s0i = l2;
                                         s1i = m.g1;
@@ -9816,6 +9998,7 @@ fn f106(m: &mut Wasm, mut a0: i32) -> i32 {
                                     s0i = l2;
                                     m.g0 = s0i;
                                     'l67: loop {
+                                        m.tick();
                                         'l68: {
                                             s0i = m.g0;
                                             s1i = m.g1;
@@ -9927,6 +10110,7 @@ fn f106(m: &mut Wasm, mut a0: i32) -> i32 {
                             s0i = m.g0;
                             l2 = s0i;
                             'l74: loop {
+                                m.tick();
                                 'l75: {
                                     s0i = l2;
                                     s1i = m.g1;
@@ -10288,6 +10472,7 @@ fn f107(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l20 = s0i;
         s0i = 0i32;
@@ -10392,6 +10577,7 @@ fn f107(m: &mut Wasm) {
             } }
         } }
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -11595,6 +11781,7 @@ fn f107(m: &mut Wasm) {
                                 s0i = m.g0;
                                 l1 = s0i;
                                 'l64: loop {
+                                    m.tick();
                                     'l65: {
                                         s0i = l1;
                                         s1i = m.g1;
@@ -11636,6 +11823,7 @@ fn f107(m: &mut Wasm) {
                                     s0i = l1;
                                     m.g0 = s0i;
                                     'l67: loop {
+                                        m.tick();
                                         'l68: {
                                             s0i = m.g0;
                                             s1i = m.g1;
@@ -11747,6 +11935,7 @@ fn f107(m: &mut Wasm) {
                             s0i = m.g0;
                             l1 = s0i;
                             'l74: loop {
+                                m.tick();
                                 'l75: {
                                     s0i = l1;
                                     s1i = m.g1;
@@ -12047,6 +12236,7 @@ fn f108(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -12077,7 +12267,9 @@ fn f109(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 45i32;
                 f12(m, s0i);
@@ -12115,6 +12307,7 @@ fn f110(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = l0;
         s0i = f61(m, s0i, s1i);
@@ -12159,6 +12352,7 @@ fn f111(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s1i = 3i32;
         s0i = (s0i == s1i) as i32;
@@ -12193,6 +12387,7 @@ fn f111(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
             m.g0 = s0i;
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -12226,6 +12421,7 @@ fn f111(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
                     l1 = s0i;
                 } }
                 'l7: loop {
+                    m.tick();
                     s0i = l1;
                     'l8: { if s0i != 0 {
                         s0i = m.g0;
@@ -12314,10 +12510,12 @@ fn f112(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         l5 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l3;
                 s1i = m.g1;
@@ -12541,6 +12739,7 @@ fn f113(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = l0;
@@ -12549,6 +12748,7 @@ fn f113(m: &mut Wasm, mut a0: i32) -> i32 {
             l0 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -12678,6 +12878,7 @@ fn f113(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 m.g0 = s0i;
                 'l12: loop {
+                    m.tick();
                     'l13: {
                         s0i = m.g0;
                         s1i = m.g1;
@@ -12731,6 +12932,7 @@ fn f114(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l4 = s0i;
         s0i = 0i32;
@@ -12757,6 +12959,7 @@ fn f114(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -12806,6 +13009,7 @@ fn f114(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l8: loop {
+                            m.tick();
                             'l9: {
                                 s0i = m.g0;
                                 s1i = l1;
@@ -13024,6 +13228,7 @@ fn f115(m: &mut Wasm) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g26;
         'l1: { if s0i != 0 {
             s0i = m.g0;
@@ -13063,6 +13268,7 @@ fn f116(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s2l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -13115,6 +13321,7 @@ fn f117(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 7i32;
         s1i = 6i32;
         s2i = l1;
@@ -13199,6 +13406,7 @@ fn f118(m: &mut Wasm) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -13217,6 +13425,7 @@ fn f118(m: &mut Wasm) -> i32 {
             l0 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s1i = m.g0;
@@ -13304,6 +13513,7 @@ fn f118(m: &mut Wasm) -> i32 {
                 return s0i;
             } }
             'l7: loop {
+                m.tick();
                 s0i = l2;
                 s1i = l1;
                 s1i = m.ld8u(s1i, 0);
@@ -13360,6 +13570,7 @@ fn f119(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 4i32;
         s2i = 1i32;
@@ -13379,11 +13590,13 @@ fn f120(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
         l3 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l3;
                 s1i = 62i32;
@@ -13458,6 +13671,7 @@ fn f121(m: &mut Wasm, mut a0: i32) {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = l0;
@@ -13473,6 +13687,7 @@ fn f121(m: &mut Wasm, mut a0: i32) {
             s0i = s0i.wrapping_add(s1i);
             l2 = s0i;
             'l2: loop {
+                m.tick();
                 s0i = l3;
                 s1i = l2;
                 s2i = 62i32;
@@ -13561,7 +13776,9 @@ fn f122(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -13591,7 +13808,9 @@ fn f123(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -13627,6 +13846,7 @@ fn f124(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 63i32;
         s0i = s0i & s1i;
@@ -13683,6 +13903,7 @@ fn f125(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 64i32;
         s0i = s0i & s1i;
@@ -13897,6 +14118,7 @@ fn f126(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         'l1: { if s0i != 0 {
             s0i = l1;
@@ -13905,6 +14127,7 @@ fn f126(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
             l1 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -14161,6 +14384,7 @@ fn f127(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 42i32;
         s0i = (s0i == s1i) as i32;
@@ -14206,6 +14430,7 @@ fn f128(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = 1i32;
@@ -14218,6 +14443,7 @@ fn f128(m: &mut Wasm, mut a0: i32) {
         s0i = if s2i != 0 { s0i } else { s1i };
         l4 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 60i32;
@@ -14336,6 +14562,7 @@ fn f129(m: &mut Wasm, mut a0: i32) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -14403,6 +14630,7 @@ fn f130(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 3i32;
         s0i = s0i & s1i;
@@ -14432,7 +14660,9 @@ fn f131(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -14564,6 +14794,7 @@ fn f132(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g5 = s0i;
         f7(m);
@@ -14596,6 +14827,7 @@ fn f133(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         s1i = m.g0;
@@ -14638,6 +14870,7 @@ fn f134(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g3 = s0i;
         s0i = m.g21;
@@ -14671,6 +14904,7 @@ fn f135(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -14753,7 +14987,9 @@ fn f136(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -14819,7 +15055,9 @@ fn f137(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 123i32;
@@ -14876,6 +15114,7 @@ fn f138(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         'l1: { if s0i != 0 {
             s0i = l0;
@@ -14914,6 +15153,7 @@ fn f138(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     s0i = s0i.wrapping_add(s1i);
                     l3 = s0i;
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s0i = l3;
                             s1i = m.g1;
@@ -14992,7 +15232,9 @@ fn f139(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g1;
                 s1i = m.g0;
@@ -15084,6 +15326,7 @@ fn f140(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s2i = 65280i32;
@@ -15122,9 +15365,11 @@ fn f141(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s0i = f137(m, s0i);
@@ -15223,6 +15468,7 @@ fn f142(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 58i32;
         s1i = l0;
         s2i = l1;
@@ -15255,6 +15501,7 @@ fn f143(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 63i32;
         s0i = s0i & s1i;
@@ -15282,6 +15529,7 @@ fn f143(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = (s0i as u32).wrapping_shr(s1i as u32) as i32;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -15696,6 +15944,7 @@ fn f144(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g5 = s0i;
         f7(m);
@@ -15733,6 +15982,7 @@ fn f145(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 4i32;
         s0i = (s0i == s1i) as i32;
@@ -15755,6 +16005,7 @@ fn f145(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = m.g0;
         l6 = s0i;
         'l2: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -15866,6 +16117,7 @@ fn f145(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
                 'l10: { if s0i != 0 {
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = m.g0;
                             s1i = 62i32;
@@ -16095,6 +16347,7 @@ fn f145(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l24: loop {
+                            m.tick();
                             'l25: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -16295,6 +16548,7 @@ fn f146(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g55;
         s1i = 1i32;
         s0i = s0i & s1i;
@@ -16306,6 +16560,7 @@ fn f147(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g55;
         s1i = 4i32;
         s0i = s0i & s1i;
@@ -16319,6 +16574,7 @@ fn f148(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g55;
         s1i = 8i32;
         s0i = s0i & s1i;
@@ -16333,6 +16589,7 @@ fn f149(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g25;
         s1i = 1024i32;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -16354,6 +16611,7 @@ fn f150(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g65 = s0i;
         s0i = m.g25;
@@ -16384,6 +16642,7 @@ fn f151(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g25;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -16415,6 +16674,7 @@ fn f152(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 127i32;
         s1i = l0;
         s2i = l0;
@@ -16456,6 +16716,7 @@ fn f153(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 194i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -16486,6 +16747,7 @@ fn f154(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: {
             s0i = l1;
             s1i = l0;
@@ -16617,9 +16879,12 @@ fn f155(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 'l3: loop {
+                    m.tick();
                     s0i = m.g0;
                     s0v = m.ld128(s0i, 0);
                     l1 = s0v;
@@ -16718,6 +16983,7 @@ fn f156(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g38;
         s0i = m.ld8u(s0i, 0);
         s1i = 48i32;
@@ -16733,6 +16999,7 @@ fn f156(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = s0i & s1i;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -16814,7 +17081,9 @@ fn f157(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -16903,6 +17172,7 @@ fn f158(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -16921,7 +17191,9 @@ fn f159(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 96i32;
@@ -17022,6 +17294,7 @@ fn f160(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 63i32;
         s0i = (s0i == s1i) as i32;
@@ -17108,6 +17381,7 @@ fn f161(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 63i32;
         s0i = (s0i == s1i) as i32;
@@ -17151,6 +17425,7 @@ fn f162(m: &mut Wasm) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g30 = s0i;
         s0i = m.g49;
@@ -17161,6 +17436,7 @@ fn f162(m: &mut Wasm) -> i32 {
             m.g102 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -17200,6 +17476,7 @@ fn f162(m: &mut Wasm) -> i32 {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l6: loop {
+                        m.tick();
                         'l7: {
                             s0i = m.g0;
                             s1i = 8i32;
@@ -17781,6 +18058,7 @@ fn f162(m: &mut Wasm) -> i32 {
                                                                                                     m.g0 = s0i;
                                                                                                     'l65: {
                                                                                                         'l66: loop {
+                                                                                                            m.tick();
                                                                                                             s0i = m.g0;
                                                                                                             s1i = m.g1;
                                                                                                             s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -17855,6 +18133,7 @@ fn f162(m: &mut Wasm) -> i32 {
                                                                                                             break 'l66;
                                                                                                         }
                                                                                                         'l70: loop {
+                                                                                                            m.tick();
                                                                                                             'l71: {
                                                                                                                 s0i = m.g0;
                                                                                                                 s1i = m.g1;
@@ -18228,6 +18507,7 @@ fn f163(m: &mut Wasm) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = f162(m);
         l0 = s0i;
         s0i = m.g0;
@@ -18334,6 +18614,7 @@ fn f164(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -18381,6 +18662,7 @@ fn f164(m: &mut Wasm, mut a0: i32) -> i32 {
             l0 = s1i;
         } else {
             'l3: loop {
+                m.tick();
                 'l4: {
                     s1i = f175(m);
                     l0 = s1i;
@@ -18500,7 +18782,9 @@ fn f165(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l2;
             s1i = l1;
             s2i = l2;
@@ -18598,7 +18882,9 @@ fn f166(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -18647,6 +18933,7 @@ fn f167(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         l6 = s0i;
         s0i = l0;
@@ -18894,12 +19181,14 @@ fn f168(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s1i = l0;
         l5 = s1i;
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = l2;
             s2i = l1;
@@ -18970,6 +19259,7 @@ fn f168(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
                 if s0i != 0 { continue 'l1; }
                 'l5: loop {
+                    m.tick();
                     s0i = l1;
                     s1i = l2;
                     s2i = 1i32;
@@ -19088,6 +19378,7 @@ fn f168(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                     s1i = 1i32;
                     l6 = s1i;
                     'l10: loop {
+                        m.tick();
                         s1i = l1;
                         s2i = l3;
                         s1i = ((s1i as u32) <= (s2i as u32)) as i32;
@@ -19173,6 +19464,7 @@ fn f168(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                         l6 = s0i;
                         l3 = s0i;
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = l1;
                                 s1i = l3;
@@ -19252,6 +19544,7 @@ fn f169(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 2i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -19276,6 +19569,7 @@ fn f170(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
@@ -19300,6 +19594,7 @@ fn f171(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f213(m, s0i);
     }
@@ -19311,6 +19606,7 @@ fn f172(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         s1i = l0;
         f214(m, s0i, s1i);
@@ -19324,6 +19620,7 @@ fn f173(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g28;
         s1i = 512i32;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -19352,6 +19649,7 @@ fn f174(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g28;
         s1i = 1i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -19374,6 +19672,7 @@ fn f174(m: &mut Wasm) -> i32 {
 fn f175(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g28;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -19392,6 +19691,7 @@ fn f176(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -19410,6 +19710,7 @@ fn f177(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g28;
         'l1: { if s0i != 0 {
             s0i = m.g28;
@@ -19457,6 +19758,7 @@ fn f178(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g103;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -19475,6 +19777,7 @@ fn f179(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g103;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -19491,6 +19794,7 @@ fn f180(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -19515,6 +19819,7 @@ fn f181(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13408);
         s1i = 7i32;
@@ -19528,7 +19833,9 @@ fn f182(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -19559,7 +19866,9 @@ fn f183(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -19603,6 +19912,7 @@ fn f184(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -19800,9 +20110,11 @@ fn f185(m: &mut Wasm) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -19895,6 +20207,7 @@ fn f186(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = f163(m);
         s0i = m.g42;
         s1i = m.g38;
@@ -19933,6 +20246,7 @@ fn f187(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g0;
         s1i = f183(m, s1i);
@@ -20188,6 +20502,7 @@ fn f187(m: &mut Wasm) {
         s0i = f180(m, s0i);
         'l20: { if s0i != 0 {
             'l21: loop {
+                m.tick();
                 'l22: {
                     s0i = m.g0;
                     s1i = 1i32;
@@ -20243,6 +20558,7 @@ fn f188(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: {
             s0i = m.g0;
             s1i = m.g0;
@@ -20290,6 +20606,7 @@ fn f189(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g28;
         s0i = (s0i == 0) as i32;
         s1i = m.g28;
@@ -20321,7 +20638,9 @@ fn f190(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = 1i32;
             s0i = (s0i == s1i) as i32;
@@ -20345,6 +20664,7 @@ fn f190(m: &mut Wasm, mut a0: i32) {
                             l2 = s0i;
                             l0 = s0i;
                             'l6: loop {
+                                m.tick();
                                 'l7: {
                                     s0i = l0;
                                     s1i = 60i32;
@@ -20466,6 +20786,7 @@ fn f191(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = f147(m);
         l5 = s0i;
         s0i = m.g0;
@@ -20487,6 +20808,7 @@ fn f191(m: &mut Wasm) {
                 } }
             } }
             'l4: loop {
+                m.tick();
                 s0i = l5;
                 'l5: { if s0i != 0 {
                     s0i = m.g0;
@@ -20497,6 +20819,7 @@ fn f191(m: &mut Wasm) {
                         s0i = m.g1;
                     } else {
                         'l7: loop {
+                            m.tick();
                             'l8: {
                                 s0i = l0;
                                 s0v = m.ld128(s0i, 0);
@@ -20587,6 +20910,7 @@ fn f191(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     l0 = s0i;
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = l0;
                             s1i = m.g1;
@@ -20704,6 +21028,7 @@ fn f191(m: &mut Wasm) {
                     l2 = s0i;
                     l0 = s0i;
                     'l18: loop {
+                        m.tick();
                         'l19: {
                             s0i = l0;
                             s1i = m.g1;
@@ -20780,6 +21105,7 @@ fn f191(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l24: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = l6;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -20953,6 +21279,7 @@ fn f192(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         f213(m, s0i);
     }
@@ -20964,6 +21291,7 @@ fn f193(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 26i32;
         s0i = (s0i == s1i) as i32;
@@ -20989,6 +21317,7 @@ fn f194(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s0l = m.ld64(s0i, 0);
         l2 = s0l;
@@ -21075,7 +21404,9 @@ fn f195(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g12;
@@ -21113,6 +21444,7 @@ fn f196(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g12;
         s0i = ((s0i as u32) <= (s1i as u32)) as i32;
@@ -21133,6 +21465,7 @@ fn f197(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f195(m, s0i);
         l0 = s0i;
@@ -21164,6 +21497,7 @@ fn f198(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = f146(m);
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -21184,6 +21518,7 @@ fn f198(m: &mut Wasm) -> i32 {
         s0i = 1i32;
         l2 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = l1;
                 s1i = l3;
@@ -21278,6 +21613,7 @@ fn f199(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s0i = m.ld8u(s0i, 22608);
         s1i = 32i32;
@@ -21580,6 +21916,7 @@ fn f200(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 26i32;
         s0i = (s0i != s1i) as i32;
@@ -21961,6 +22298,7 @@ fn f200(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                 'l18: { if s0i != 0 {
                     'l19: {
                         'l20: loop {
+                            m.tick();
                             s0i = l3;
                             s0i = f196(m, s0i);
                             s1i = 46i32;
@@ -21971,6 +22309,7 @@ fn f200(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                                 s0i = s0i.wrapping_sub(s1i);
                                 l3 = s0i;
                                 'l22: loop {
+                                    m.tick();
                                     s0i = l3;
                                     s0i = f196(m, s0i);
                                     l0 = s0i;
@@ -22551,6 +22890,7 @@ fn f200(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                     s0i = l3;
                     l1 = s0i;
                     'l64: loop {
+                        m.tick();
                         s0i = 1i32;
                         s1i = l1;
                         s2i = l4;
@@ -22734,6 +23074,7 @@ fn f201(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 0i32;
@@ -22847,6 +23188,7 @@ fn f202(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f213(m, s0i);
     }
@@ -22858,6 +23200,7 @@ fn f203(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         s1i = l0;
         f214(m, s0i, s1i);
@@ -22875,6 +23218,7 @@ fn f204(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i64 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 8i32;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -22904,6 +23248,7 @@ fn f205(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f180(m, s0i);
         s1i = l0;
@@ -22928,6 +23273,7 @@ fn f206(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = f154(m, s0i, s1i);
@@ -22983,6 +23329,7 @@ fn f207(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = 8i32;
         s2i = 7i32;
@@ -23068,6 +23415,7 @@ fn f208(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f183(m, s0i);
         l0 = s0i;
@@ -23120,6 +23468,7 @@ fn f209(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 18i32;
         s1i = l0;
         s2i = l0;
@@ -23138,6 +23487,7 @@ fn f210(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 7i32;
         f213(m, s0i);
     }
@@ -23146,6 +23496,7 @@ fn f210(m: &mut Wasm) {
 fn f211(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g29 = s0i;
         s0i = 0i32;
@@ -23211,6 +23562,7 @@ fn f212(m: &mut Wasm, mut a0: i32) {
     let mut s5i: i32 = 0i32;
     let mut s5l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -23406,6 +23758,7 @@ fn f212(m: &mut Wasm, mut a0: i32) {
         } }
         l12 = s0i;
         'l13: loop {
+            m.tick();
             'l14: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -23986,6 +24339,7 @@ fn f212(m: &mut Wasm, mut a0: i32) {
                     s0i = s0i.wrapping_sub(s1i);
                     l4 = s0i;
                     'l54: loop {
+                        m.tick();
                         'l55: {
                             s0i = l0;
                             s1i = l4;
@@ -24005,6 +24359,7 @@ fn f212(m: &mut Wasm, mut a0: i32) {
                         break 'l54;
                     }
                     'l56: loop {
+                        m.tick();
                         'l57: {
                             s0i = l0;
                             s1i = l4;
@@ -24146,6 +24501,7 @@ fn f213(m: &mut Wasm, mut a0: i32) {
     let mut l1: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         m.g55 = s0i;
         s0i = 0i32;
@@ -24163,6 +24519,7 @@ fn f214(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut l2: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         m.g55 = s0i;
         s0i = 0i32;
@@ -24178,6 +24535,7 @@ fn f215(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         f213(m, s0i);
     }
@@ -24189,6 +24547,7 @@ fn f216(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         s1i = l0;
         f214(m, s0i, s1i);
@@ -24206,6 +24565,7 @@ fn f217(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         m.g55 = s0i;
         s0i = m.g9;
@@ -24253,7 +24613,9 @@ fn f218(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -24292,6 +24654,7 @@ fn f219(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -24337,7 +24700,9 @@ fn f220(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -24379,6 +24744,7 @@ fn f221(m: &mut Wasm) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = m.g15;
         s0i = f220(m, s0i, s1i);
@@ -24410,6 +24776,7 @@ fn f222(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -24480,9 +24847,11 @@ fn f223(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = m.g0;
         l5 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -24626,6 +24995,7 @@ fn f223(m: &mut Wasm, mut a0: i32) {
             break 'l1;
         }
         'l9: loop {
+            m.tick();
             'l10: {
                 s0i = m.g0;
                 s1i = l5;
@@ -24676,6 +25046,7 @@ fn f224(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -24714,6 +25085,7 @@ fn f224(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -24792,6 +25164,7 @@ fn f224(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l10: loop {
+                        m.tick();
                         'l11: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -24885,6 +25258,7 @@ fn f224(m: &mut Wasm) {
                         f33(m, s0i, s1i, s2i);
                     } else {
                         'l15: loop {
+                            m.tick();
                             'l16: {
                                 s0i = l2;
                                 s1i = 1i32;
@@ -24945,6 +25319,7 @@ fn f224(m: &mut Wasm) {
                 s0i = s0i | s1i;
                 'l18: { if s0i != 0 {
                     'l19: loop {
+                        m.tick();
                         'l20: {
                             s0i = m.g0;
                             s1i = 1i32;
@@ -25135,6 +25510,7 @@ fn f224(m: &mut Wasm) {
                                 s1i = s1i.wrapping_add(s2i);
                                 l7 = s1i;
                                 'l30: loop {
+                                    m.tick();
                                     'l31: {
                                         s1i = l7;
                                         s2i = m.g1;
@@ -25209,6 +25585,7 @@ fn f224(m: &mut Wasm) {
                                 s1i = l9;
                                 l0 = s1i;
                                 'l34: loop {
+                                    m.tick();
                                     'l35: {
                                         s1i = l0;
                                         s2i = m.g12;
@@ -25237,6 +25614,7 @@ fn f224(m: &mut Wasm) {
                                 s1i = f218(m, s1i);
                                 l1 = s1i;
                                 'l36: loop {
+                                    m.tick();
                                     'l37: {
                                         s1i = l1;
                                         s1i = m.ld8u(s1i, 0);
@@ -25541,6 +25919,7 @@ fn f225(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g5 = s0i;
         f7(m);
@@ -25572,6 +25951,7 @@ fn f226(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 10i32;
         s2i = 13i32;
@@ -25587,6 +25967,7 @@ fn f227(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -25629,6 +26010,7 @@ fn f228(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = m.ld32(s0i, 0);
         s1i = 2960685i32;
@@ -25674,7 +26056,9 @@ fn f229(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = m.g1;
             s1i = l0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -25719,6 +26103,7 @@ fn f230(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -25748,6 +26133,7 @@ fn f231(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g5 = s0i;
         f7(m);
@@ -25829,6 +26215,7 @@ fn f232(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 12i32;
         s0i = s0i.wrapping_mul(s1i);
@@ -25841,6 +26228,7 @@ fn f232(m: &mut Wasm, mut a0: i32) -> i32 {
 fn f233(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g47;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -25862,6 +26250,7 @@ fn f234(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g47;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -25894,6 +26283,7 @@ fn f235(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g47;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -25928,6 +26318,7 @@ fn f236(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g67 = s0i;
         s0i = l1;
@@ -25992,6 +26383,7 @@ fn f236(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
                 s0i = l1;
                 l3 = s0i;
                 'l6: loop {
+                    m.tick();
                     s0i = l0;
                     s1i = l5;
                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -26199,7 +26591,9 @@ fn f237(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s0i = (s0i == 0) as i32;
@@ -26273,6 +26667,7 @@ fn f238(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 104i32;
         s0i = (s0i != s1i) as i32;
@@ -26291,6 +26686,7 @@ fn f238(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
             s1i = 1i32;
             m.g9 = s1i;
             'l2: loop {
+                m.tick();
                 s1i = l1;
                 s2i = l2;
                 s1i = ((s1i as u32) < (s2i as u32)) as i32;
@@ -26381,6 +26777,7 @@ fn f239(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = f226(m, s0i);
         l2 = s0i;
@@ -26404,6 +26801,7 @@ fn f240(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13664);
         s1i = 3i32;
@@ -26431,6 +26829,7 @@ fn f241(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = f242(m, s0i, s1i);
@@ -26439,6 +26838,7 @@ fn f241(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_sub(s1i);
         l3 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = l2;
             s2i = l1;
@@ -26476,10 +26876,12 @@ fn f242(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = 1i32;
             s0i = s0i.wrapping_add(s1i);
@@ -26506,6 +26908,7 @@ fn f243(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         l1 = s0i;
@@ -26528,6 +26931,7 @@ fn f243(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = l0;
         l1 = s0i;
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l1;
                 s1i = m.g1;
@@ -26582,7 +26986,9 @@ fn f244(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s1i = 3i32;
@@ -26631,9 +27037,11 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g105 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g1;
             s1i = l0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -26646,6 +27054,7 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                 s0i = l3;
                 l6 = s0i;
                 'l3: loop {
+                    m.tick();
                     s0i = l6;
                     'l4: { if s0i != 0 {
                         s0i = l5;
@@ -26696,6 +27105,7 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                 l6 = s0i;
                 'l7: {
                     'l8: loop {
+                        m.tick();
                         s0i = l4;
                         s1i = l6;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -26748,6 +27158,7 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                     l5 = s0i;
                     l6 = s0i;
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = l5;
                             s1i = l7;
@@ -26773,6 +27184,7 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
                     if s0i != 0 { break 'l7; }
                     'l13: loop {
+                        m.tick();
                         'l14: {
                             s0i = l5;
                             s1i = l7;
@@ -26819,6 +27231,7 @@ fn f245(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
 fn f246(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g16 = s0i;
         s0i = 0i32;
@@ -26856,6 +27269,7 @@ fn f247(m: &mut Wasm) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g47;
         'l1: { if s0i != 0 {
             s0i = m.g47;
@@ -26894,6 +27308,7 @@ fn f247(m: &mut Wasm) -> i32 {
                     s0i = m.g0;
                     l1 = s0i;
                     'l6: loop {
+                        m.tick();
                         'l7: {
                             s0i = l1;
                             s1i = m.g1;
@@ -27043,6 +27458,7 @@ fn f248(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -27124,6 +27540,7 @@ fn f248(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 return s0i;
             } }
             'l6: loop {
+                m.tick();
                 'l7: {
                     s0i = l2;
                     s1i = 45i32;
@@ -27177,6 +27594,7 @@ fn f248(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l10: loop {
+            m.tick();
             'l11: {
                 s0i = l1;
                 s1i = l2;
@@ -27240,6 +27658,7 @@ fn f248(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             l0 = s0i;
             'l16: { if s0i != 0 {
                 'l17: loop {
+                    m.tick();
                     'l18: {
                         s0i = l2;
                         s1i = 60i32;
@@ -27298,6 +27717,7 @@ fn f249(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 32i32;
         s1i = l0;
         s2i = l0;
@@ -27324,6 +27744,7 @@ fn f250(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 32i32;
         s1i = l0;
         s2i = l0;
@@ -27367,6 +27788,7 @@ fn f251(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l3;
         l5 = s0i;
         s0i = m.ld8u(s0i, 0);
@@ -27443,6 +27865,7 @@ fn f251(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0i = l4;
         l7 = s0i;
         'l6: loop {
+            m.tick();
             s0i = l4;
             s1i = l5;
             s0i = ((s0i as u32) <= (s1i as u32)) as i32;
@@ -27450,6 +27873,7 @@ fn f251(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
                 s0i = l4;
             } else {
                 'l8: loop {
+                    m.tick();
                     'l9: {
                         s0i = l5;
                         s0v = m.ld128(s0i, 0);
@@ -27541,6 +27965,7 @@ fn f251(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
             s0i = l6;
             l0 = s0i;
             'l15: loop {
+                m.tick();
                 s0i = l0;
                 s1i = 1i32;
                 s0i = s0i.wrapping_sub(s1i);
@@ -27620,6 +28045,7 @@ fn f252(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l1;
         m.g1 = s1i;
@@ -27663,6 +28089,7 @@ fn f253(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -27770,6 +28197,7 @@ fn f253(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l7: loop {
+            m.tick();
             'l8: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -27859,6 +28287,7 @@ fn f253(m: &mut Wasm) {
                         s0i = 0i32;
                         l1 = s0i;
                         'l14: loop {
+                            m.tick();
                             'l15: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -27915,6 +28344,7 @@ fn f253(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l18: loop {
+                            m.tick();
                             'l19: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -27958,6 +28388,7 @@ fn f253(m: &mut Wasm) {
                             l0 = s0i;
                             s0i = m.g0;
                             'l21: loop {
+                                m.tick();
                                 'l22: {
                                     s1i = m.g0;
                                     s2i = l0;
@@ -28000,6 +28431,7 @@ fn f253(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l24: loop {
+                            m.tick();
                             'l25: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -28044,6 +28476,7 @@ fn f253(m: &mut Wasm) {
                                     if s0i != 0 { break 'l27; }
                                 } }
                                 'l29: loop {
+                                    m.tick();
                                     'l30: {
                                         s0i = l0;
                                         s1i = l5;
@@ -28092,6 +28525,7 @@ fn f253(m: &mut Wasm) {
                                 s0i = l0;
                                 l1 = s0i;
                                 'l33: loop {
+                                    m.tick();
                                     'l34: {
                                         s0i = l0;
                                         s1i = l5;
@@ -28299,6 +28733,7 @@ fn f253(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             l0 = s0i;
                             'l45: loop {
+                                m.tick();
                                 'l46: {
                                     s0i = l0;
                                     s1i = l2;
@@ -28368,6 +28803,7 @@ fn f253(m: &mut Wasm) {
                             s0i = s0i & s1i;
                             'l47: { if s0i != 0 {
                                 'l48: loop {
+                                    m.tick();
                                     s0i = l2;
                                     s1i = l0;
                                     s2i = 1i32;
@@ -28419,6 +28855,7 @@ fn f253(m: &mut Wasm) {
                             s0i = l0;
                             l1 = s0i;
                             'l50: loop {
+                                m.tick();
                                 s0i = l2;
                                 s1i = l0;
                                 s2i = 1i32;
@@ -28689,6 +29126,7 @@ fn f253(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l62: loop {
+                            m.tick();
                             'l63: {
                                 s0i = l0;
                                 s1i = l6;
@@ -28767,6 +29205,7 @@ fn f253(m: &mut Wasm) {
                                 s0i = 0i32;
                                 l1 = s0i;
                                 'l68: loop {
+                                    m.tick();
                                     'l69: {
                                         s0i = l0;
                                         s1i = l2;
@@ -28872,6 +29311,7 @@ fn f253(m: &mut Wasm) {
                         s0i = if s2i != 0 { s0i } else { s1i };
                         l1 = s0i;
                         'l73: loop {
+                            m.tick();
                             s0i = l1;
                             'l74: { if s0i != 0 {
                                 s0i = l3;
@@ -28990,6 +29430,7 @@ fn f253(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l79: loop {
+                        m.tick();
                         s0i = m.g1;
                         s1i = l0;
                         s0i = s0i.wrapping_sub(s1i);
@@ -29067,6 +29508,7 @@ fn f253(m: &mut Wasm) {
                         break 'l79;
                     }
                     'l82: loop {
+                        m.tick();
                         'l83: {
                             s0i = l0;
                             s1i = m.g1;
@@ -29132,6 +29574,7 @@ fn f254(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = l0;
@@ -29154,6 +29597,7 @@ fn f255(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         f211(m);
         s0i = 0i32;
         m.g56 = s0i;
@@ -29195,6 +29639,7 @@ fn f256(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g3;
         s1i = m.g1;
         s2i = m.g10;
@@ -29315,6 +29760,7 @@ fn f257(m: &mut Wasm) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g16;
         l0 = s0i;
         s1i = 9i32;
@@ -29523,6 +29969,7 @@ fn f257(m: &mut Wasm) -> i32 {
             s0i = s0i | s1i;
             'l12: { if s0i != 0 {
                 'l13: loop {
+                    m.tick();
                     'l14: {
                         s0i = l1;
                         s1i = 60i32;
@@ -29559,6 +30006,7 @@ fn f257(m: &mut Wasm) -> i32 {
                 }
             } else {
                 'l16: loop {
+                    m.tick();
                     s0i = m.g1;
                     s1i = l1;
                     s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -29641,6 +30089,7 @@ fn f258(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -29648,6 +30097,7 @@ fn f258(m: &mut Wasm, mut a0: i32) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -29726,6 +30176,7 @@ fn f259(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s5l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -29776,6 +30227,7 @@ fn f259(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -29816,6 +30268,7 @@ fn f259(m: &mut Wasm) {
                     s0i = 0i32;
                     l3 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             s1i = 124i32;
@@ -30425,6 +30878,7 @@ fn f260(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -30469,6 +30923,7 @@ fn f260(m: &mut Wasm) {
         } }
         l0 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -30603,6 +31058,7 @@ fn f260(m: &mut Wasm) {
                     'l14: { if s0i != 0 {
                         'l15: {
                             'l16: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -30916,6 +31372,7 @@ fn f260(m: &mut Wasm) {
                     s0i = 25i32;
                     l5 = s0i;
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -30994,6 +31451,7 @@ fn f261(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13920);
         s1i = 6i32;
@@ -31029,6 +31487,7 @@ fn f262(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -31098,6 +31557,7 @@ fn f262(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -31143,6 +31603,7 @@ fn f262(m: &mut Wasm) {
                         s2i = m.g0;
                         l0 = s2i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s2i = m.g0;
                                 s3i = m.g1;
@@ -32074,6 +32535,7 @@ fn f263(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g116 = s0i;
         f262(m);
@@ -32084,6 +32546,7 @@ fn f264(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g116 = s0i;
         f262(m);
@@ -32104,6 +32567,7 @@ fn f265(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -32166,6 +32630,7 @@ fn f266(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l0;
         s1i = m.ld8u(s1i, 0);
@@ -32177,6 +32642,7 @@ fn f266(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -32230,7 +32696,9 @@ fn f267(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -32293,7 +32761,9 @@ fn f268(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -32339,6 +32809,7 @@ fn f269(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -32385,6 +32856,7 @@ fn f269(m: &mut Wasm) {
             'l4: { if s0i != 0 {
                 'l5: {
                     'l6: loop {
+                        m.tick();
                         'l7: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -32449,6 +32921,7 @@ fn f269(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l10: loop {
+            m.tick();
             'l11: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -32483,6 +32956,7 @@ fn f269(m: &mut Wasm) {
                         s0i = l0;
                         l1 = s0i;
                         'l15: loop {
+                            m.tick();
                             s0i = l1;
                             s0i = m.ld8u(s0i, 0);
                             l3 = s0i;
@@ -32547,6 +33021,7 @@ fn f269(m: &mut Wasm) {
                     l3 = s0i;
                     l1 = s0i;
                     'l17: loop {
+                        m.tick();
                         'l18: {
                             s0i = l1;
                             s1i = l4;
@@ -32608,6 +33083,7 @@ fn f269(m: &mut Wasm) {
                     s1i = l1;
                     s0i = s0i.wrapping_sub(s1i);
                     'l22: loop {
+                        m.tick();
                         'l23: {
                             s1i = m.g0;
                             s2i = l3;
@@ -32616,6 +33092,7 @@ fn f269(m: &mut Wasm) {
                             s1i = m.g0;
                             l1 = s1i;
                             'l24: loop {
+                                m.tick();
                                 'l25: {
                                     s1i = l1;
                                     s2i = l3;
@@ -32700,6 +33177,7 @@ fn f269(m: &mut Wasm) {
                     f81(m, s0i, s1i, s2i);
                     'l30: {
                         'l31: loop {
+                            m.tick();
                             'l32: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -32862,6 +33340,7 @@ fn f270(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -32900,6 +33379,7 @@ fn f270(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -33132,6 +33612,7 @@ fn f270(m: &mut Wasm) {
                     s2i = m.g0;
                     f81(m, s0i, s1i, s2i);
                     'l19: loop {
+                        m.tick();
                         'l20: {
                             s0i = m.g0;
                             l2 = s0i;
@@ -33172,6 +33653,7 @@ fn f270(m: &mut Wasm) {
                                 f81(m, s0i, s1i, s2i);
                             } else {
                                 'l23: loop {
+                                    m.tick();
                                     'l24: {
                                         s0i = m.g0;
                                         s0i = f65(m, s0i);
@@ -33217,6 +33699,7 @@ fn f270(m: &mut Wasm) {
                     continue 'l4;
                 } }
                 'l25: loop {
+                    m.tick();
                     'l26: {
                         s0i = m.g0;
                         s1i = m.g1;
@@ -33344,6 +33827,7 @@ fn f270(m: &mut Wasm) {
                     s0i = m.g0;
                     l3 = s0i;
                     'l33: loop {
+                        m.tick();
                         s0i = l2;
                         s1i = m.g0;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -33486,6 +33970,7 @@ fn f271(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -33532,6 +34017,7 @@ fn f271(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -33653,6 +34139,7 @@ fn f271(m: &mut Wasm) {
                         s0i = (s0i == s1i) as i32;
                         'l14: { if s0i != 0 {
                             'l15: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = m.g1;
                                 s2i = 187i32;
@@ -34265,6 +34752,7 @@ fn f272(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         s1i = l3;
         s2i = 1i32;
@@ -34284,6 +34772,7 @@ fn f272(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s2i = l2;
@@ -34357,7 +34846,9 @@ fn f273(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -34392,6 +34883,7 @@ fn f274(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         l2 = s0i;
@@ -34417,6 +34909,7 @@ fn f274(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s1i = l1;
@@ -34471,7 +34964,9 @@ fn f275(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l2;
@@ -34521,6 +35016,7 @@ fn f276(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s4v: V128 = [0u8; 16];
     let mut s5v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -34538,6 +35034,7 @@ fn f276(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0v = [s0i as u8; 16];
         l8 = s0v;
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -34621,7 +35118,9 @@ fn f277(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -34684,6 +35183,7 @@ fn f278(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -34749,6 +35249,7 @@ fn f278(m: &mut Wasm) {
         } }
         l11 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -34991,6 +35492,7 @@ fn f278(m: &mut Wasm) {
                             s0i = l1;
                             l2 = s0i;
                             'l17: loop {
+                                m.tick();
                                 s0i = l2;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -35137,6 +35639,7 @@ fn f278(m: &mut Wasm) {
                         s0i = s0i | s1i;
                         'l24: { if s0i != 0 {
                             'l25: loop {
+                                m.tick();
                                 'l26: {
                                     s0i = 45i32;
                                     f12(m, s0i);
@@ -35322,6 +35825,7 @@ fn f278(m: &mut Wasm) {
                         l1 = s0i;
                         l4 = s0i;
                         'l34: loop {
+                            m.tick();
                             'l35: {
                                 s0i = l1;
                                 s1i = l3;
@@ -35782,6 +36286,7 @@ fn f278(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l62: loop {
+                        m.tick();
                         'l63: {
                             s0i = 45i32;
                             f12(m, s0i);
@@ -35989,6 +36494,7 @@ fn f279(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -36042,6 +36548,7 @@ fn f279(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -36346,6 +36853,7 @@ fn f279(m: &mut Wasm) {
                             s0i = l1;
                             l0 = s0i;
                             'l18: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -36511,6 +37019,7 @@ fn f279(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l26: { if s0i != 0 {
                         'l27: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -36533,6 +37042,7 @@ fn f279(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l30: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -36697,6 +37207,7 @@ fn f279(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l36: loop {
+                        m.tick();
                         s0i = l3;
                         s1i = l0;
                         s2i = l3;
@@ -36710,6 +37221,7 @@ fn f279(m: &mut Wasm) {
                             s0i = l4;
                             l0 = s0i;
                             'l38: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -37168,6 +37680,7 @@ fn f280(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         s1i = 32i32;
@@ -37435,6 +37948,7 @@ fn f281(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -37473,6 +37987,7 @@ fn f281(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -37785,6 +38300,7 @@ fn f281(m: &mut Wasm) {
                     s0i = l1;
                     'l18: { if s0i != 0 {
                         'l19: loop {
+                            m.tick();
                             'l20: {
                                 s0i = m.g1;
                                 s1i = m.g0;
@@ -37952,6 +38468,7 @@ fn f282(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -37996,6 +38513,7 @@ fn f282(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -38074,6 +38592,7 @@ fn f282(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l10: loop {
+                        m.tick();
                         'l11: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -38337,6 +38856,7 @@ fn f282(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l23: { if s0i != 0 {
                     'l24: loop {
+                        m.tick();
                         'l25: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -38439,6 +38959,7 @@ fn f283(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = l0;
@@ -38450,6 +38971,7 @@ fn f283(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = s0i & s1i;
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s0i = (s0i == 0) as i32;
@@ -38508,6 +39030,7 @@ fn f283(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
                 'l6: { if s0i != 0 {
                     'l7: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = m.g1;
                         s2i = l1;
@@ -38589,6 +39112,7 @@ fn f284(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s0i = m.g0;
@@ -38640,6 +39164,7 @@ fn f285(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
@@ -38798,7 +39323,9 @@ fn f286(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s0i = (s0i == 0) as i32;
@@ -38935,7 +39462,9 @@ fn f287(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l2;
             'l2: { if s0i != 0 {
                 s0i = l2;
@@ -38975,6 +39504,7 @@ fn f288(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 0i32;
         s0i = (s0i < s1i) as i32;
@@ -39016,6 +39546,7 @@ fn f288(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = m.g0;
         l4 = s0i;
         'l3: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -39025,6 +39556,7 @@ fn f288(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = l2;
                 'l5: { if s0i != 0 {
                     'l6: loop {
+                        m.tick();
                         'l7: {
                             s0i = l3;
                             s1i = m.g1;
@@ -39199,6 +39731,7 @@ fn f289(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -39330,6 +39863,7 @@ fn f289(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l8: loop {
+            m.tick();
             'l9: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -39778,6 +40312,7 @@ fn f289(m: &mut Wasm) {
                             s0i = m.g0;
                             l2 = s0i;
                             'l30: loop {
+                                m.tick();
                                 'l31: {
                                     s0i = m.g0;
                                     s1i = m.g1;
@@ -39908,6 +40443,7 @@ fn f289(m: &mut Wasm) {
                             m.g0 = s0i;
                         } }
                         'l38: loop {
+                            m.tick();
                             'l39: {
                                 s0i = 45i32;
                                 f12(m, s0i);
@@ -40600,6 +41136,7 @@ fn f290(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -40656,6 +41193,7 @@ fn f290(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -40796,6 +41334,7 @@ fn f290(m: &mut Wasm) {
                                     s0i = s0i.wrapping_add(s1i);
                                     l0 = s0i;
                                     'l15: loop {
+                                        m.tick();
                                         'l16: {
                                             s0i = l0;
                                             s0i = f65(m, s0i);
@@ -40810,6 +41349,7 @@ fn f290(m: &mut Wasm) {
                                                 s0i = s0i.wrapping_add(s1i);
                                                 l0 = s0i;
                                                 'l18: loop {
+                                                    m.tick();
                                                     s0i = l0;
                                                     s0i = f65(m, s0i);
                                                     s0i = f27(m, s0i);
@@ -40915,6 +41455,7 @@ fn f290(m: &mut Wasm) {
                             } }
                         } }
                         'l23: loop {
+                            m.tick();
                             'l24: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -40996,6 +41537,7 @@ fn f290(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l29: loop {
+                        m.tick();
                         'l30: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -41310,11 +41852,14 @@ fn f291(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 l2 = s0i;
                 'l3: loop {
+                    m.tick();
                     s0i = m.g1;
                     s1i = l2;
                     s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -41397,6 +41942,7 @@ fn f291(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     s0i = ((s0i as u32) <= (s1i as u32)) as i32;
                     'l7: { if s0i != 0 {
                         'l8: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -41513,6 +42059,7 @@ fn f292(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -41576,6 +42123,7 @@ fn f292(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -41800,6 +42348,7 @@ fn f292(m: &mut Wasm) {
                 s0i = (s0i == s1i) as i32;
                 'l16: { if s0i != 0 {
                     'l17: loop {
+                        m.tick();
                         'l18: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -41950,7 +42499,9 @@ fn f293(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -42115,6 +42666,7 @@ fn f294(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -42171,6 +42723,7 @@ fn f294(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -42284,6 +42837,7 @@ fn f294(m: &mut Wasm) {
                         s0i = 0i32;
                         l1 = s0i;
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = m.g0;
                                 s1i = 39i32;
@@ -42589,6 +43143,7 @@ fn f294(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l29: { if s0i != 0 {
                     'l30: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         l1 = s0i;
@@ -42674,6 +43229,7 @@ fn f295(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         s2i = 3i32;
@@ -42741,7 +43297,9 @@ fn f296(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 60i32;
@@ -42781,6 +43339,7 @@ fn f297(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s0i = m.ld16u(s0i, 0);
         s1i = 14906i32;
@@ -42832,6 +43391,7 @@ fn f298(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 512i32;
         s0i = s0i.wrapping_add(s1i);
@@ -42843,6 +43403,7 @@ fn f298(m: &mut Wasm, mut a0: i32) -> i32 {
             l2 = s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s1i = l2;
@@ -42905,6 +43466,7 @@ fn f299(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 40i32;
         s1i = l0;
         s2i = l1;
@@ -42964,7 +43526,9 @@ fn f300(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 45i32;
                 f12(m, s0i);
@@ -43005,6 +43569,7 @@ fn f301(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 0i32;
         s0i = (s0i < s1i) as i32;
@@ -43018,6 +43583,7 @@ fn f301(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = m.g0;
                 l0 = s0i;
                 'l3: loop {
+                    m.tick();
                     'l4: {
                         s0i = l0;
                         s1i = m.g12;
@@ -43092,6 +43658,7 @@ fn f301(m: &mut Wasm, mut a0: i32) -> i32 {
             l0 = s0i;
         } }
         'l7: loop {
+            m.tick();
             'l8: {
                 s0i = l0;
                 s1i = 1i32;
@@ -43387,7 +43954,9 @@ fn f302(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l0;
@@ -43671,9 +44240,11 @@ fn f303(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         l4 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l4;
                 s1i = m.g1;
@@ -43699,6 +44270,7 @@ fn f303(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
                     s1i = (s1i == 0) as i32;
                     if s1i != 0 { break 'l3; }
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s0i = l8;
                             s1i = 8i32;
@@ -43847,6 +44419,7 @@ fn f304(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g15;
         'l1: { if s0i != 0 {
             s0i = m.g0;
@@ -43881,7 +44454,9 @@ fn f305(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -44002,6 +44577,7 @@ fn f306(m: &mut Wasm, mut a0: i32) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = m.g68;
@@ -44016,6 +44592,7 @@ fn f306(m: &mut Wasm, mut a0: i32) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 f11(m);
@@ -44230,6 +44807,7 @@ fn f306(m: &mut Wasm, mut a0: i32) {
                         s1i = l0;
                         m.g1 = s1i;
                         'l16: loop {
+                            m.tick();
                             s1i = m.g0;
                             s2i = 63i32;
                             s1i = f61(m, s1i, s2i);
@@ -44364,6 +44942,7 @@ fn f306(m: &mut Wasm, mut a0: i32) {
                             s0i = l0;
                             l4 = s0i;
                             'l23: loop {
+                                m.tick();
                                 'l24: {
                                     s0i = l0;
                                     s1i = m.g1;
@@ -45228,6 +45807,7 @@ fn f307(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g5 = s0i;
         f7(m);
@@ -45287,6 +45867,7 @@ fn f307(m: &mut Wasm) {
                 s0i = m.g0;
                 l0 = s0i;
                 'l6: loop {
+                    m.tick();
                     'l7: {
                         s0i = l0;
                         s1i = m.g1;
@@ -45377,6 +45958,7 @@ fn f307(m: &mut Wasm) {
                         s0i = (s0i as u32).wrapping_shr(s1i as u32) as i32;
                         l1 = s0i;
                         'l12: loop {
+                            m.tick();
                             s0i = l1;
                             s1i = l0;
                             s2i = l5;
@@ -45419,6 +46001,7 @@ fn f307(m: &mut Wasm) {
                 } }
             } }
             'l16: loop {
+                m.tick();
                 'l17: {
                     s0i = l1;
                     s0i = (s0i == 0) as i32;
@@ -45509,6 +46092,7 @@ fn f308(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 10i32;
         s0i = f61(m, s0i, s1i);
@@ -45535,6 +46119,7 @@ fn f309(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -45582,6 +46167,7 @@ fn f310(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -45628,6 +46214,7 @@ fn f311(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s3v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -45636,6 +46223,7 @@ fn f311(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = l0;
                 s0v = m.ld128(s0i, 0);
@@ -45703,6 +46291,7 @@ fn f312(m: &mut Wasm, mut a0: i32, mut a1: i64, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0l = -1i64;
         s1i = 8i32;
         s2i = l2;
@@ -45713,6 +46302,7 @@ fn f312(m: &mut Wasm, mut a0: i32, mut a1: i64, mut a2: i32) -> i32 {
         s0l = (s0l as u64).wrapping_shr(s1l as u32) as i64;
         l3 = s0l;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1l = l1;
@@ -45766,6 +46356,7 @@ fn f313(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s1i = l0;
@@ -45802,6 +46393,7 @@ fn f313(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
 fn f314(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g16 = s0i;
         f255(m);
@@ -45827,6 +46419,7 @@ fn f315(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 64i32;
         s1i = 123i32;
         s2i = l1;
@@ -45843,6 +46436,7 @@ fn f315(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = if s2i != 0 { s0i } else { s1i };
         l7 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -45861,6 +46455,7 @@ fn f315(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s1i = l3;
                 m.g1 = s1i;
                 'l3: loop {
+                    m.tick();
                     'l4: {
                         s1i = l1;
                         s2i = 60i32;
@@ -46035,6 +46630,7 @@ fn f316(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 64i32;
         l8 = s0i;
         s0i = 64i32;
@@ -46072,6 +46668,7 @@ fn f316(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         l10 = s0i;
         'l2: {
             'l3: loop {
+                m.tick();
                 'l4: {
                     s0i = m.g0;
                     s1i = m.g1;
@@ -46728,6 +47325,7 @@ fn f317(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 1i32;
         s0i = s0i & s1i;
@@ -46745,6 +47343,7 @@ fn f317(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         l7 = s0i;
         'l1: {
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = m.g0;
                     s1i = m.g1;
@@ -47385,7 +47984,9 @@ fn f318(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1l = 7093843922227455296i64;
@@ -47449,6 +48050,7 @@ fn f319(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -47535,6 +48137,7 @@ fn f319(m: &mut Wasm) {
             s0i = l9;
             if s0i != 0 { break 'l7; }
             'l8: loop {
+                m.tick();
                 s0i = m.g0;
                 s1i = m.g11;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -47596,6 +48199,7 @@ fn f319(m: &mut Wasm) {
                         s0i = (s0i as u32).wrapping_shr(s1i as u32) as i32;
                         l7 = s0i;
                         'l12: loop {
+                            m.tick();
                             'l13: {
                                 s0i = l1;
                                 'l14: { if s0i != 0 {
@@ -47788,6 +48392,7 @@ fn f319(m: &mut Wasm) {
                         } }
                     } }
                     'l28: loop {
+                        m.tick();
                         s1i = 1i32;
                         f306(m, s1i);
                         s1i = m.g0;
@@ -47879,6 +48484,7 @@ fn f319(m: &mut Wasm) {
                 s0i = 0i32;
                 l0 = s0i;
                 'l34: loop {
+                    m.tick();
                     s0i = l5;
                     s1i = 7i32;
                     s0i = s0i & s1i;
@@ -48295,6 +48901,7 @@ fn f320(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -48379,6 +48986,7 @@ fn f321(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 14944);
         s1i = 1i32;
@@ -48400,12 +49008,14 @@ fn f322(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         l2 = s0i;
         s0i = m.g0;
         l1 = s0i;
         m.g1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 47i32;
@@ -48508,7 +49118,9 @@ fn f323(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l2;
             'l2: { if s0i != 0 {
                 s0i = m.g0;
@@ -48580,6 +49192,7 @@ fn f324(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         s1i = l0;
         f41(m, s0i, s1i);
@@ -48609,6 +49222,7 @@ fn f325(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -48644,9 +49258,11 @@ fn f326(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f30(m, s0i);
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -48704,6 +49320,7 @@ fn f327(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -48755,6 +49372,7 @@ fn f327(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -49045,6 +49663,7 @@ fn f327(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l21: loop {
+                        m.tick();
                         'l22: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -49132,6 +49751,7 @@ fn f328(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 33936i32;
@@ -49208,6 +49828,7 @@ fn f329(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -49259,6 +49880,7 @@ fn f329(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -49849,6 +50471,7 @@ fn f330(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 14944);
         s1i = 2i32;
@@ -49863,7 +50486,9 @@ fn f331(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -49895,11 +50520,13 @@ fn f332(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l3 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = l3;
             s2i = 1i32;
@@ -49954,6 +50581,7 @@ fn f333(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -49998,6 +50626,7 @@ fn f333(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -50713,11 +51342,13 @@ fn f334(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l0;
             s0i = f65(m, s0i);
             s1i = 61i32;
@@ -50762,6 +51393,7 @@ fn f335(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = l0;
@@ -50813,11 +51445,13 @@ fn f336(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l0;
             s0i = f65(m, s0i);
             l1 = s0i;
@@ -50857,6 +51491,7 @@ fn f337(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.g0;
@@ -50864,6 +51499,7 @@ fn f337(m: &mut Wasm) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s0i = f65(m, s0i);
             s1i = 65i32;
@@ -50889,6 +51525,7 @@ fn f337(m: &mut Wasm) {
         s0i = if s2i != 0 { s0i } else { s1i };
         l4 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -50954,7 +51591,9 @@ fn f338(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 34i32;
@@ -51042,6 +51681,7 @@ fn f339(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f27(m, s0i);
         s1i = l0;
@@ -51078,6 +51718,7 @@ fn f340(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -51134,6 +51775,7 @@ fn f340(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -51379,6 +52021,7 @@ fn f340(m: &mut Wasm) {
                 s0i = f339(m, s0i);
                 'l23: { if s0i != 0 {
                     'l24: loop {
+                        m.tick();
                         'l25: {
                             s0i = 45i32;
                             f12(m, s0i);
@@ -51618,6 +52261,7 @@ fn f341(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s2l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f55(m, s0i);
         s1i = l0;
@@ -51671,6 +52315,7 @@ fn f341(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l4: loop {
+            m.tick();
             s0i = l2;
             s1i = l0;
             s2i = 1i32;
@@ -51734,6 +52379,7 @@ fn f342(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -51790,6 +52436,7 @@ fn f342(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -51874,6 +52521,7 @@ fn f342(m: &mut Wasm) {
                         s0i = l6;
                         if s0i != 0 { break 'l10; }
                         'l11: loop {
+                            m.tick();
                             s0i = l0;
                             s0i = f65(m, s0i);
                             l4 = s0i;
@@ -52109,6 +52757,7 @@ fn f342(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l19: { if s0i != 0 {
                     'l20: loop {
+                        m.tick();
                         'l21: {
                             s0i = m.g0;
                             s1i = 1i32;
@@ -52232,6 +52881,7 @@ fn f342(m: &mut Wasm) {
                     s0i = if s2i != 0 { s0i } else { s1i };
                     m.g0 = s0i;
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             s1i = l1;
@@ -52543,9 +53193,11 @@ fn f343(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 47i32;
                 f12(m, s0i);
@@ -52628,6 +53280,7 @@ fn f344(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l4 = s0i;
         s0i = 0i32;
@@ -52666,6 +53319,7 @@ fn f344(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -52774,6 +53428,7 @@ fn f344(m: &mut Wasm) {
                     s2i = m.g0;
                     f81(m, s0i, s1i, s2i);
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -52868,6 +53523,7 @@ fn f345(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -52906,6 +53562,7 @@ fn f345(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -53315,6 +53972,7 @@ fn f346(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f55(m, s0i);
         l0 = s0i;
@@ -53323,6 +53981,7 @@ fn f346(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = (s0i == s1i) as i32;
         'l1: { if s0i != 0 {
             'l2: loop {
+                m.tick();
                 s0i = l0;
                 s1i = 1i32;
                 s0i = s0i.wrapping_add(s1i);
@@ -53409,6 +54068,7 @@ fn f347(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l17 = s0i;
         s0i = 0i32;
@@ -53495,6 +54155,7 @@ fn f347(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -53554,10 +54215,12 @@ fn f347(m: &mut Wasm) {
                         s0i = (s0i as u32).wrapping_shr(s1i as u32) as i32;
                         l1 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = m.g0;
                                 l2 = s0i;
                                 'l11: loop {
+                                    m.tick();
                                     'l12: {
                                         s0i = l2;
                                         s1i = m.g1;
@@ -53693,6 +54356,7 @@ fn f347(m: &mut Wasm) {
                         s0i = m.g0;
                         l4 = s0i;
                         'l17: loop {
+                            m.tick();
                             'l18: {
                                 s0i = m.g0;
                                 s1i = l0;
@@ -53917,6 +54581,7 @@ fn f347(m: &mut Wasm) {
                         s0i = 0i32;
                         l2 = s0i;
                         'l30: loop {
+                            m.tick();
                             'l31: {
                                 s0i = l4;
                                 s1i = 35i32;
@@ -54105,6 +54770,7 @@ fn f347(m: &mut Wasm) {
                                 s0i = 0i32;
                                 l5 = s0i;
                                 'l42: loop {
+                                    m.tick();
                                     'l43: {
                                         s0i = m.g0;
                                         s1i = 1i32;
@@ -54562,6 +55228,7 @@ fn f347(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l70: { if s0i != 0 {
                         'l71: loop {
+                            m.tick();
                             'l72: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -54691,7 +55358,9 @@ fn f348(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3v: V128 = [0u8; 16];
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 1i32;
@@ -54716,6 +55385,7 @@ fn f348(m: &mut Wasm, mut a0: i32) -> i32 {
                     continue 'l1;
                 } }
                 'l4: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = m.g1;
                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -54850,6 +55520,7 @@ fn f349(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -54922,6 +55593,7 @@ fn f349(m: &mut Wasm) {
             } }
         } }
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -55328,6 +56000,7 @@ fn f349(m: &mut Wasm) {
                     s0i = s0i | s1i;
                     'l27: { if s0i != 0 {
                         'l28: loop {
+                            m.tick();
                             'l29: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -55495,6 +56168,7 @@ fn f350(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 256i32;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -55513,6 +56187,7 @@ fn f350(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             s0i = s0i & s1i;
             l2 = s0i;
             'l3: loop {
+                m.tick();
                 s0i = m.g0;
                 l3 = s0i;
                 f8(m);
@@ -55624,6 +56299,7 @@ fn f351(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f352(m, s0i);
     }
@@ -55657,6 +56333,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
     let mut s6l: i64 = 0i64;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -55748,6 +56425,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
         } }
         l9 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -55998,6 +56676,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
                                                 l4 = s0i;
                                                 l1 = s0i;
                                                 'l22: loop {
+                                                    m.tick();
                                                     'l23: {
                                                         s0i = l1;
                                                         s1i = m.g1;
@@ -56044,6 +56723,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
                                                 s0i = s0i.wrapping_add(s1i);
                                                 m.g0 = s0i;
                                                 'l24: loop {
+                                                    m.tick();
                                                     'l25: {
                                                         s0i = m.g0;
                                                         s1i = 41i32;
@@ -56065,6 +56745,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
                                                             s0i = 0i32;
                                                             l5 = s0i;
                                                             'l27: loop {
+                                                                m.tick();
                                                                 s0i = l2;
                                                                 s1i = l5;
                                                                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -56486,6 +57167,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
                                     s0i = 0i32;
                                     l4 = s0i;
                                     'l49: loop {
+                                        m.tick();
                                         'l50: {
                                             s0i = m.g0;
                                             s1i = m.g1;
@@ -56762,6 +57444,7 @@ fn f352(m: &mut Wasm, mut a0: i32) {
                                 s0i = s0i.wrapping_add(s1i);
                                 m.g0 = s0i;
                                 'l64: loop {
+                                    m.tick();
                                     'l65: {
                                         s0i = m.g0;
                                         s1i = m.g1;
@@ -56872,6 +57555,7 @@ fn f353(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s0i = (s0i == 0) as i32;
         s1i = l1;
@@ -56883,6 +57567,7 @@ fn f353(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
         s0i = s0i & s1i;
         l9 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l9;
                 s1i = l0;
@@ -57177,9 +57862,11 @@ fn f354(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l2;
             s0i = f65(m, s0i);
             s1i = l1;
@@ -57237,6 +57924,7 @@ fn f355(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l21 = s0i;
         s0i = 0i32;
@@ -57343,6 +58031,7 @@ fn f355(m: &mut Wasm) {
         } }
         l15 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -57803,6 +58492,7 @@ fn f355(m: &mut Wasm) {
                     s0i = 0i32;
                     l3 = s0i;
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -58376,6 +59066,7 @@ fn f355(m: &mut Wasm) {
                             s0i = m.g0;
                             l2 = s0i;
                             'l56: loop {
+                                m.tick();
                                 s0i = l2;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -58926,6 +59617,7 @@ fn f356(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 44i32;
         s1i = 1i32;
         f358(m, s0i, s1i);
@@ -58937,6 +59629,7 @@ fn f357(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 9i32;
         s1i = 0i32;
         f358(m, s0i, s1i);
@@ -58965,6 +59658,7 @@ fn f358(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -59015,6 +59709,7 @@ fn f358(m: &mut Wasm, mut a0: i32, mut a1: i32) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -59249,6 +59944,7 @@ fn f359(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f352(m, s0i);
     }
@@ -59272,6 +59968,7 @@ fn f360(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -59316,6 +60013,7 @@ fn f360(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -59643,6 +60341,7 @@ fn f360(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l20: { if s0i != 0 {
                     'l21: loop {
+                        m.tick();
                         'l22: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -59739,7 +60438,9 @@ fn f361(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -59811,9 +60512,11 @@ fn f362(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l4 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 16i32;
@@ -59826,6 +60529,7 @@ fn f362(m: &mut Wasm, mut a0: i32) -> i32 {
                         s0i = (s0i == s1i) as i32;
                         'l5: { if s0i != 0 {
                             'l6: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = m.g1;
                                 s2i = 34i32;
@@ -59900,6 +60604,7 @@ fn f362(m: &mut Wasm, mut a0: i32) -> i32 {
                             break 'l2;
                         } }
                         'l9: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = m.g1;
                             s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -60032,6 +60737,7 @@ fn f362(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = (s0i == s1i) as i32;
                 'l16: { if s0i != 0 {
                     'l17: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = m.g1;
                         s2i = 39i32;
@@ -60136,6 +60842,7 @@ fn f363(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -60192,6 +60899,7 @@ fn f363(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -60470,6 +61178,7 @@ fn f363(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l23: loop {
+                            m.tick();
                             'l24: {
                                 s0i = l0;
                                 s1i = l2;
@@ -60872,6 +61581,7 @@ fn f363(m: &mut Wasm) {
                     s0i = 25i32;
                     l2 = s0i;
                     'l48: loop {
+                        m.tick();
                         'l49: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -61010,6 +61720,7 @@ fn f364(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -61084,6 +61795,7 @@ fn f364(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -61155,6 +61867,7 @@ fn f364(m: &mut Wasm) {
                         s0i = m.g0;
                         l2 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = l2;
@@ -62113,6 +62826,7 @@ fn f365(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l4 = s0i;
         s0i = 0i32;
@@ -62139,6 +62853,7 @@ fn f365(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -62232,6 +62947,7 @@ fn f365(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     l0 = s0i;
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = l0;
                             s1i = m.g1;
@@ -62354,6 +63070,7 @@ fn f365(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l17: loop {
+                        m.tick();
                         'l18: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -62448,7 +63165,9 @@ fn f366(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -62478,7 +63197,9 @@ fn f367(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -62529,6 +63250,7 @@ fn f368(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s6l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -62720,6 +63442,7 @@ fn f368(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l10: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g11;
             s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -62875,6 +63598,7 @@ fn f368(m: &mut Wasm) {
                                 s0i = s0i.wrapping_add(s1i);
                                 l0 = s0i;
                                 'l21: loop {
+                                    m.tick();
                                     'l22: {
                                         s0i = l0;
                                         s1i = l3;
@@ -62940,6 +63664,7 @@ fn f368(m: &mut Wasm) {
                                 s0i = s0i.wrapping_add(s1i);
                                 l2 = s0i;
                                 'l26: loop {
+                                    m.tick();
                                     'l27: {
                                         s0i = l2;
                                         s1i = l3;
@@ -63047,6 +63772,7 @@ fn f368(m: &mut Wasm) {
                                     s0i = l0;
                                     l1 = s0i;
                                     'l30: loop {
+                                        m.tick();
                                         'l31: {
                                             s0i = l0;
                                             s1i = l3;
@@ -63582,6 +64308,7 @@ fn f368(m: &mut Wasm) {
                     s0i = l1;
                     l2 = s0i;
                     'l44: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = l2;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -63633,6 +64360,7 @@ fn f368(m: &mut Wasm) {
                 }
                 s0i = m.g0;
                 'l47: loop {
+                    m.tick();
                     'l48: {
                         s1i = m.g0;
                         s2i = m.g1;
@@ -63702,6 +64430,7 @@ fn f369(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 20320i32;
         s1i = l0;
         s2i = l1;
@@ -63730,6 +64459,7 @@ fn f370(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = f55(m, s0i);
         m.g0 = s0i;
@@ -63777,6 +64507,7 @@ fn f370(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
         s0i = m.g0;
         l6 = s0i;
         'l4: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -63798,6 +64529,7 @@ fn f370(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
                 s0i = 0i32;
                 l4 = s0i;
                 'l7: loop {
+                    m.tick();
                     s0i = l5;
                     s0i = (s0i == 0) as i32;
                     s1i = l2;
@@ -63879,6 +64611,7 @@ fn f371(m: &mut Wasm) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -63950,6 +64683,7 @@ fn f372(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 123i32;
         s0i = (s0i == s1i) as i32;
@@ -63999,6 +64733,7 @@ fn f373(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15200);
         s1i = 4i32;
@@ -64034,6 +64769,7 @@ fn f374(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -64104,6 +64840,7 @@ fn f374(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -64467,6 +65204,7 @@ fn f374(m: &mut Wasm) {
                                 s0i = s0i.wrapping_add(s1i);
                                 m.g0 = s0i;
                                 'l30: loop {
+                                    m.tick();
                                     'l31: {
                                         s0i = m.g0;
                                         s1i = m.g1;
@@ -64695,6 +65433,7 @@ fn f374(m: &mut Wasm) {
                         s0i = f373(m, s0i);
                         'l44: { if s0i != 0 {
                             'l45: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s0i = f373(m, s0i);
@@ -64806,6 +65545,7 @@ fn f375(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s1i = 1i32;
@@ -64909,7 +65649,9 @@ fn f376(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l3;
                 s1i = m.g0;
@@ -65015,6 +65757,7 @@ fn f377(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -65075,6 +65818,7 @@ fn f377(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -65190,6 +65934,7 @@ fn f377(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l12: loop {
+                            m.tick();
                             s0i = 46i32;
                             f12(m, s0i);
                             s0i = m.g0;
@@ -65269,6 +66014,7 @@ fn f377(m: &mut Wasm) {
                 s0i = l2;
                 l0 = s0i;
                 'l16: loop {
+                    m.tick();
                     'l17: {
                         s0i = l0;
                         s1i = m.g1;
@@ -65350,6 +66096,7 @@ fn f377(m: &mut Wasm) {
                 s0i = 2i32;
                 l3 = s0i;
                 'l21: loop {
+                    m.tick();
                     'l22: {
                         s0i = m.g0;
                         s1i = l1;
@@ -65420,6 +66167,7 @@ fn f378(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 40i32;
         s0i = (s0i == s1i) as i32;
@@ -65473,6 +66221,7 @@ fn f379(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = l0;
@@ -65512,6 +66261,7 @@ fn f379(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = s0i.wrapping_sub(s1i);
         l8 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l7;
@@ -65761,6 +66511,7 @@ fn f380(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15200);
         s1i = 5i32;
@@ -65803,6 +66554,7 @@ fn f381(m: &mut Wasm) {
     let mut s8i: i32 = 0i32;
     let mut s9i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -65883,6 +66635,7 @@ fn f381(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -66244,6 +66997,7 @@ fn f381(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l19: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             s0i = f380(m, s0i);
@@ -66595,6 +67349,7 @@ fn f381(m: &mut Wasm) {
                                     s5i = l4;
                                     l0 = s5i;
                                     'l36: loop {
+                                        m.tick();
                                         'l37: {
                                             s5i = l0;
                                             s6i = m.g1;
@@ -66794,6 +67549,7 @@ fn f381(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l47: { if s0i != 0 {
                     'l48: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 15200);
@@ -66900,6 +67656,7 @@ fn f382(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -66968,6 +67725,7 @@ fn f382(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -67006,6 +67764,7 @@ fn f382(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -67408,6 +68167,7 @@ fn f382(m: &mut Wasm) {
                                             s0i = l8;
                                             m.g0 = s0i;
                                             'l32: loop {
+                                                m.tick();
                                                 s0i = m.g0;
                                                 s0i = f55(m, s0i);
                                                 m.g0 = s0i;
@@ -67579,9 +68339,11 @@ fn f383(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l6 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -67600,6 +68362,7 @@ fn f383(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
                     s0i = 0i32;
                     l4 = s0i;
                     'l5: loop {
+                        m.tick();
                         s0i = l1;
                         s1i = l4;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -67739,6 +68502,7 @@ fn f384(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l28 = s0i;
         s0i = 0i32;
@@ -67889,6 +68653,7 @@ fn f384(m: &mut Wasm) {
         } }
         l12 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -68064,6 +68829,7 @@ fn f384(m: &mut Wasm) {
                         s0i = m.g0;
                         l1 = s0i;
                         'l14: loop {
+                            m.tick();
                             'l15: {
                                 s0i = m.g0;
                                 s1i = l3;
@@ -68778,6 +69544,7 @@ fn f384(m: &mut Wasm) {
                                         s0i = s0i.wrapping_add(s1i);
                                         m.g0 = s0i;
                                         'l52: loop {
+                                            m.tick();
                                             s0i = m.g0;
                                             s0i = f65(m, s0i);
                                             s0i = f261(m, s0i);
@@ -69177,6 +69944,7 @@ fn f384(m: &mut Wasm) {
                                                                         s0i = l0;
                                                                         l2 = s0i;
                                                                         'l74: loop {
+                                                                            m.tick();
                                                                             'l75: {
                                                                                 s0i = l2;
                                                                                 s1i = m.g1;
@@ -69458,6 +70226,7 @@ fn f384(m: &mut Wasm) {
                                 s0i = s0i | s1i;
                                 'l88: { if s0i != 0 {
                                     'l89: loop {
+                                        m.tick();
                                         s0i = m.g0;
                                         s0i = f65(m, s0i);
                                         l2 = s0i;
@@ -69626,7 +70395,9 @@ fn f385(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 60i32;
@@ -69677,6 +70448,7 @@ fn f386(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -69694,6 +70466,7 @@ fn f387(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -69726,9 +70499,11 @@ fn f388(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s1i = 37i32;
@@ -69875,6 +70650,7 @@ fn f389(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s1i = 2i32;
@@ -69940,7 +70716,9 @@ fn f390(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g1;
                 s1i = m.g0;
@@ -70000,6 +70778,7 @@ fn f391(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l3 = s0i;
         s0i = 0i32;
@@ -70030,6 +70809,7 @@ fn f391(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -70146,6 +70926,7 @@ fn f392(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -70161,6 +70942,7 @@ fn f392(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             l1 = s0i;
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = l1;
                     s1i = l0;
@@ -70253,6 +71035,7 @@ fn f393(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: {
             s0i = l1;
             s1i = 1i32;
@@ -70265,6 +71048,7 @@ fn f393(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = (s0i == s1i) as i32;
                 'l3: { if s0i != 0 {
                     'l4: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = m.g1;
                         s2i = l1;
@@ -70316,6 +71100,7 @@ fn f393(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     trap();
                 } }
                 'l6: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = m.g1;
                     s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -70325,6 +71110,7 @@ fn f393(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     l3 = s0i;
                     l2 = s0i;
                     'l7: loop {
+                        m.tick();
                         s0i = l2;
                         s0i = f65(m, s0i);
                         s1i = 34i32;
@@ -70383,6 +71169,7 @@ fn f393(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 trap();
             } }
             'l12: loop {
+                m.tick();
                 s0i = m.g0;
                 s1i = m.g1;
                 s2i = 34i32;
@@ -70438,6 +71225,7 @@ fn f394(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15456);
         s1i = 1i32;
@@ -70471,6 +71259,7 @@ fn f395(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -70530,6 +71319,7 @@ fn f395(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -70632,6 +71422,7 @@ fn f395(m: &mut Wasm) {
                             s1i = s1i.wrapping_add(s2i);
                             l1 = s1i;
                             'l13: loop {
+                                m.tick();
                                 s1i = l1;
                                 s1i = f65(m, s1i);
                                 s2i = 34i32;
@@ -71094,6 +71885,7 @@ fn f395(m: &mut Wasm) {
                     s0i = s0i | s1i;
                     'l35: { if s0i != 0 {
                         'l36: loop {
+                            m.tick();
                             'l37: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -71198,6 +71990,7 @@ fn f395(m: &mut Wasm) {
                                 s1i = l1;
                                 l0 = s1i;
                                 'l41: loop {
+                                    m.tick();
                                     s1i = l1;
                                     s1i = f65(m, s1i);
                                     s2i = 34i32;
@@ -71342,9 +72135,11 @@ fn f396(m: &mut Wasm) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = 1i32;
             s0i = s0i.wrapping_add(s1i);
@@ -71374,6 +72169,7 @@ fn f396(m: &mut Wasm) -> i32 {
             s0i = m.g0;
             l0 = s0i;
             'l4: loop {
+                m.tick();
                 s0i = l0;
                 s1i = 1i32;
                 s0i = s0i.wrapping_add(s1i);
@@ -71429,6 +72225,7 @@ fn f397(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -71485,6 +72282,7 @@ fn f397(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -71518,6 +72316,7 @@ fn f397(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = l7;
                                 s1i = 34i32;
@@ -71895,6 +72694,7 @@ fn f397(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l27: { if s0i != 0 {
                     'l28: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -71956,6 +72756,7 @@ fn f397(m: &mut Wasm) {
                 s0i = m.g0;
                 l1 = s0i;
                 'l30: loop {
+                    m.tick();
                     'l31: {
                         s0i = m.g0;
                         s1i = m.g1;
@@ -72184,6 +72985,7 @@ fn f398(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 20325i32;
         s0i = (s0i == s1i) as i32;
@@ -72251,6 +73053,7 @@ fn f399(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -72327,6 +73130,7 @@ fn f399(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -72697,6 +73501,7 @@ fn f399(m: &mut Wasm) {
                     s0i = 0i32;
                     l3 = s0i;
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -72903,6 +73708,7 @@ fn f399(m: &mut Wasm) {
                     s0i = 0i32;
                     l2 = s0i;
                     'l40: loop {
+                        m.tick();
                         'l41: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -73154,6 +73960,7 @@ fn f400(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g129 = s0i;
         s0i = 0i32;
@@ -73166,6 +73973,7 @@ fn f401(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g129 = s0i;
         s0i = 0i32;
@@ -73184,6 +73992,7 @@ fn f402(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 41120i32;
@@ -73202,6 +74011,7 @@ fn f403(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         s2i = 1i32;
@@ -73253,6 +74063,7 @@ fn f404(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
@@ -73319,6 +74130,7 @@ fn f404(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = s0i | s1i;
         'l5: { if s0i != 0 {
             'l6: loop {
+                m.tick();
                 s0i = l1;
                 s0i = f65(m, s0i);
                 s0i = f23(m, s0i);
@@ -73360,6 +74172,7 @@ fn f405(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
@@ -73367,6 +74180,7 @@ fn f405(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -73467,6 +74281,7 @@ fn f406(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4v: V128 = [0u8; 16];
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l5 = s0i;
         s0i = 5i32;
@@ -73483,6 +74298,7 @@ fn f406(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s1i = s1i.wrapping_add(s2i);
         m.g0 = s1i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s1i = l1;
                 s2i = 1i32;
@@ -73587,6 +74403,7 @@ fn f406(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     continue 'l1;
                 } }
                 'l9: loop {
+                    m.tick();
                     s1i = m.g0;
                     s2i = m.g1;
                     s1i = ((s1i as u32) < (s2i as u32)) as i32;
@@ -73792,6 +74609,7 @@ fn f407(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15712);
         s1i = 1i32;
@@ -73827,6 +74645,7 @@ fn f408(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -73912,6 +74731,7 @@ fn f408(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -74234,6 +75054,7 @@ fn f408(m: &mut Wasm) {
                                 s0i = s0i.wrapping_add(s1i);
                                 m.g0 = s0i;
                                 'l28: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     s1i = l1;
@@ -74559,6 +75380,7 @@ fn f408(m: &mut Wasm) {
                             s0i = f407(m, s0i);
                             'l44: { if s0i != 0 {
                                 'l45: loop {
+                                    m.tick();
                                     'l46: {
                                         s0i = m.g0;
                                         s1i = m.g1;
@@ -74715,6 +75537,7 @@ fn f409(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = f65(m, s0i);
         s1i = 46i32;
@@ -74748,6 +75571,7 @@ fn f410(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f25(m, s0i);
         s1i = l0;
@@ -74770,7 +75594,9 @@ fn f411(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -74815,6 +75641,7 @@ fn f412(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 1i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -74850,6 +75677,7 @@ fn f412(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l2: loop {
+            m.tick();
             'l3: {
                 s0i = m.g0;
                 s1i = 124i32;
@@ -74868,6 +75696,7 @@ fn f412(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                     s0i = 1i32;
                     l1 = s0i;
                     'l5: loop {
+                        m.tick();
                         'l6: {
                             s0i = l1;
                             s1i = l2;
@@ -74941,6 +75770,7 @@ fn f413(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         l1 = s0i;
@@ -74999,6 +75829,7 @@ fn f414(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 40736i32;
@@ -75028,6 +75859,7 @@ fn f415(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i & s1i;
@@ -75045,6 +75877,7 @@ fn f415(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = s0i.wrapping_sub(s1i);
         l3 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l3;
@@ -75272,6 +76105,7 @@ fn f416(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -75374,6 +76208,7 @@ fn f416(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -75583,6 +76418,7 @@ fn f416(m: &mut Wasm) {
                 s0i = m.g0;
                 l3 = s0i;
                 'l16: loop {
+                    m.tick();
                     'l17: {
                         s0i = l3;
                         s0i = f65(m, s0i);
@@ -75761,6 +76597,7 @@ fn f416(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l3 = s0i;
                         'l29: loop {
+                            m.tick();
                             'l30: {
                                 s0i = l3;
                                 s1i = m.g1;
@@ -75997,6 +76834,7 @@ fn f416(m: &mut Wasm) {
                                                                 'l46: { if s2i != 0 {
                                                                     s2i = l0;
                                                                     'l47: loop {
+                                                                        m.tick();
                                                                         'l48: {
                                                                             s3i = l0;
                                                                             s4i = m.g1;
@@ -76267,6 +77105,7 @@ fn f416(m: &mut Wasm) {
                             s0i = f407(m, s0i);
                             'l57: { if s0i != 0 {
                                 'l58: loop {
+                                    m.tick();
                                     'l59: {
                                         s0i = m.g0;
                                         s1i = m.g1;
@@ -76472,7 +77311,9 @@ fn f417(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l10;
@@ -76768,6 +77609,7 @@ fn f418(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l5 = s0i;
         s0i = m.g0;
@@ -76879,6 +77721,7 @@ fn f419(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -76955,6 +77798,7 @@ fn f419(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -77119,6 +77963,7 @@ fn f419(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l14: loop {
+                        m.tick();
                         'l15: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -77193,6 +78038,7 @@ fn f419(m: &mut Wasm) {
                             s0i = l1;
                             l0 = s0i;
                             'l20: loop {
+                                m.tick();
                                 'l21: {
                                     s0i = l0;
                                     s1i = m.g0;
@@ -77992,6 +78838,7 @@ fn f420(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 1i32;
         s0i = s0i.wrapping_sub(s1i);
@@ -78098,6 +78945,7 @@ fn f421(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -78154,6 +79002,7 @@ fn f421(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -78348,6 +79197,7 @@ fn f421(m: &mut Wasm) {
                         s0i = 36i32;
                         f12(m, s0i);
                         'l15: loop {
+                            m.tick();
                             'l16: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -78670,6 +79520,7 @@ fn f422(m: &mut Wasm) {
     let mut s8i: i32 = 0i32;
     let mut s9i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -78714,6 +79565,7 @@ fn f422(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -78810,6 +79662,7 @@ fn f422(m: &mut Wasm) {
                         s0i = (s0i == 0) as i32;
                         'l12: { if s0i != 0 {
                             'l13: loop {
+                                m.tick();
                                 'l14: {
                                     s0i = 36i32;
                                     f12(m, s0i);
@@ -78883,6 +79736,7 @@ fn f422(m: &mut Wasm) {
                         s0i = 36i32;
                         f12(m, s0i);
                         'l18: loop {
+                            m.tick();
                             'l19: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -79064,6 +79918,7 @@ fn f423(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 42224i32;
@@ -79328,6 +80183,7 @@ fn f424(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f425(m, s0i);
     }
@@ -79358,6 +80214,7 @@ fn f425(m: &mut Wasm, mut a0: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -79424,6 +80281,7 @@ fn f425(m: &mut Wasm, mut a0: i32) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -79478,6 +80336,7 @@ fn f425(m: &mut Wasm, mut a0: i32) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -79542,6 +80401,7 @@ fn f425(m: &mut Wasm, mut a0: i32) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l11: loop {
+                        m.tick();
                         'l12: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -80071,6 +80931,7 @@ fn f425(m: &mut Wasm, mut a0: i32) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l44: loop {
+                        m.tick();
                         'l45: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -80154,6 +81015,7 @@ fn f426(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f425(m, s0i);
     }
@@ -80180,6 +81042,7 @@ fn f427(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -80218,6 +81081,7 @@ fn f427(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -80609,7 +81473,9 @@ fn f428(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -80698,6 +81564,7 @@ fn f429(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13920);
         s1i = 5i32;
@@ -80731,6 +81598,7 @@ fn f430(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -80805,6 +81673,7 @@ fn f430(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -81244,6 +82113,7 @@ fn f430(m: &mut Wasm) {
                 s0i = f429(m, s0i);
                 'l27: { if s0i != 0 {
                     'l28: loop {
+                        m.tick();
                         'l29: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -81375,7 +82245,9 @@ fn f431(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 l0 = s0i;
@@ -81454,6 +82326,7 @@ fn f432(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -81507,6 +82380,7 @@ fn f432(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -82076,6 +82950,7 @@ fn f432(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l37: { if s0i != 0 {
                     'l38: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 13920);
@@ -82147,6 +83022,7 @@ fn f433(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15968);
         s1i = 1i32;
@@ -82178,6 +83054,7 @@ fn f434(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -82234,6 +83111,7 @@ fn f434(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -82782,6 +83660,7 @@ fn f435(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -82826,6 +83705,7 @@ fn f435(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -82900,6 +83780,7 @@ fn f435(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = l0;
                                 s1i = 34i32;
@@ -83361,6 +84242,7 @@ fn f436(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -83416,7 +84298,9 @@ fn f437(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -83496,6 +84380,7 @@ fn f438(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -83552,6 +84437,7 @@ fn f438(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -83705,6 +84591,7 @@ fn f438(m: &mut Wasm) {
                             s0i = l11;
                             'l14: { if s0i != 0 {
                                 'l15: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     s1i = 94i32;
@@ -84138,6 +85025,7 @@ fn f439(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 14432);
         s1i = 2i32;
@@ -84178,6 +85066,7 @@ fn f440(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -84266,6 +85155,7 @@ fn f440(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -84356,6 +85246,7 @@ fn f440(m: &mut Wasm) {
                         s0i = m.g0;
                         l5 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = l5;
@@ -85148,6 +86039,7 @@ fn f440(m: &mut Wasm) {
                         s0i = 0i32;
                         l2 = s0i;
                         'l51: loop {
+                            m.tick();
                             s0i = m.g12;
                             s1i = l1;
                             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -85276,6 +86168,7 @@ fn f440(m: &mut Wasm) {
                         } }
                     } }
                     'l56: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         l1 = s0i;
@@ -85432,6 +86325,7 @@ fn f441(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g79 = s0i;
         s0i = 0i32;
@@ -85508,6 +86402,7 @@ fn f442(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s2i = 10i32;
@@ -85524,6 +86419,7 @@ fn f443(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -85570,6 +86466,7 @@ fn f444(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -85701,9 +86598,11 @@ fn f445(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l3;
                 s1i = m.g1;
@@ -85848,6 +86747,7 @@ fn f446(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -85870,6 +86770,7 @@ fn f447(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l1;
         s2i = 40i32;
@@ -85879,6 +86780,7 @@ fn f447(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l5 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l2;
@@ -85920,6 +86822,7 @@ fn f447(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = s0i | s1i;
                 'l4: { if s0i != 0 {
                     'l5: loop {
+                        m.tick();
                         'l6: {
                             s0i = m.g0;
                             s1i = l2;
@@ -85976,6 +86879,7 @@ fn f448(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -85984,6 +86888,7 @@ fn f448(m: &mut Wasm, mut a0: i32) {
         s1i = m.g0;
         l1 = s1i;
         'l1: loop {
+            m.tick();
             s1i = l0;
             s2i = l1;
             s3i = 35i32;
@@ -86076,6 +86981,7 @@ fn f449(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         f446(m, s0i);
         s0i = l0;
@@ -86096,7 +87002,9 @@ fn f450(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g0;
@@ -86159,6 +87067,7 @@ fn f450(m: &mut Wasm, mut a0: i32) -> i32 {
                     continue 'l1;
                 } }
                 'l6: loop {
+                    m.tick();
                     s0i = m.g0;
                     s0i = f65(m, s0i);
                     l1 = s0i;
@@ -86233,7 +87142,9 @@ fn f451(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l0;
@@ -86274,6 +87185,7 @@ fn f451(m: &mut Wasm, mut a0: i32) -> i32 {
                     s0i = l4;
                     m.g0 = s0i;
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -86401,6 +87313,7 @@ fn f452(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = f65(m, s0i);
@@ -86485,6 +87398,7 @@ fn f453(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -86535,6 +87449,7 @@ fn f453(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -86883,6 +87798,7 @@ fn f454(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 45i32;
         s0i = (s0i == s1i) as i32;
@@ -86927,6 +87843,7 @@ fn f455(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 2i32;
         s0i = (s0i != s1i) as i32;
@@ -86997,6 +87914,7 @@ fn f456(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 3i32;
         s0i = (s0i == s1i) as i32;
@@ -87061,7 +87979,9 @@ fn f457(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 123i32;
@@ -87142,6 +88062,7 @@ fn f458(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = l0;
@@ -87220,9 +88141,11 @@ fn f459(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s2i = 34i32;
@@ -87268,6 +88191,7 @@ fn f459(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = if s2i != 0 { s0i } else { s1i };
         l6 = s0i;
         'l3: loop {
+            m.tick();
             s0i = l4;
             s1i = l6;
             s2i = 35i32;
@@ -87390,6 +88314,7 @@ fn f460(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 7i32;
         s0i = s0i & s1i;
@@ -87416,6 +88341,7 @@ fn f460(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = m.g1;
                 m.g0 = s0i;
                 'l3: loop {
+                    m.tick();
                     'l4: {
                         s0i = l2;
                         s1i = 35i32;
@@ -87495,6 +88421,7 @@ fn f460(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 break 'l1;
             } }
             'l8: loop {
+                m.tick();
                 s0i = m.g0;
                 l2 = s0i;
                 f11(m);
@@ -88202,6 +89129,7 @@ fn f460(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                         s1i = s1i.wrapping_add(s2i);
                         l2 = s1i;
                         'l50: loop {
+                            m.tick();
                             s1i = l2;
                             s2i = 37i32;
                             s1i = f61(m, s1i, s2i);
@@ -88258,6 +89186,7 @@ fn f460(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     s0i = s0i & s1i;
                     'l53: { if s0i != 0 {
                         'l54: loop {
+                            m.tick();
                             'l55: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -88343,6 +89272,7 @@ fn f461(m: &mut Wasm, mut a0: i32) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -88390,6 +89320,7 @@ fn f461(m: &mut Wasm, mut a0: i32) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -88459,6 +89390,7 @@ fn f461(m: &mut Wasm, mut a0: i32) {
                         s0i = m.g0;
                         l1 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = l1;
                                 s1i = 123i32;
@@ -89004,6 +89936,7 @@ fn f462(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f461(m, s0i);
     }
@@ -89013,6 +89946,7 @@ fn f463(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         f461(m, s0i);
     }
@@ -89023,6 +89957,7 @@ fn f464(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15968);
         s1i = 6i32;
@@ -89047,7 +89982,9 @@ fn f465(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -89107,6 +90044,7 @@ fn f465(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     s0i = s0i | s1i;
                     'l6: { if s0i != 0 {
                         'l7: loop {
+                            m.tick();
                             s0i = l2;
                             s0i = f65(m, s0i);
                             s0i = f23(m, s0i);
@@ -89145,6 +90083,7 @@ fn f465(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                         s0i = 2i32;
                         l3 = s0i;
                         'l10: loop {
+                            m.tick();
                             s0i = l2;
                             s0i = f65(m, s0i);
                             l4 = s0i;
@@ -89201,6 +90140,7 @@ fn f465(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = s0i | s1i;
                 'l12: { if s0i != 0 {
                     'l13: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         l3 = s0i;
@@ -89273,6 +90213,7 @@ fn f466(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -89282,6 +90223,7 @@ fn f466(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             l0 = s0i;
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = l0;
                     s1i = m.g1;
@@ -89352,6 +90294,7 @@ fn f466(m: &mut Wasm, mut a0: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             l1 = s0i;
             'l7: loop {
+                m.tick();
                 'l8: {
                     s0i = l1;
                     s1i = m.g1;
@@ -89402,6 +90345,7 @@ fn f466(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 l2 = s0i;
                 'l11: loop {
+                    m.tick();
                     s0i = l1;
                     s1i = l2;
                     s2i = l1;
@@ -89452,6 +90396,7 @@ fn f466(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = m.g0;
         l0 = s0i;
         'l13: loop {
+            m.tick();
             'l14: {
                 s0i = l0;
                 s1i = 124i32;
@@ -89531,6 +90476,7 @@ fn f467(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -89623,6 +90569,7 @@ fn f467(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l6: loop {
+                        m.tick();
                         s0i = l0;
                         s0i = f65(m, s0i);
                         l3 = s0i;
@@ -89682,6 +90629,7 @@ fn f467(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l10: loop {
+            m.tick();
             'l11: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -89830,6 +90778,7 @@ fn f467(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l18: loop {
+                            m.tick();
                             'l19: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -90218,6 +91167,7 @@ fn f467(m: &mut Wasm) {
                 s0i = f464(m, s0i);
                 'l40: { if s0i != 0 {
                     'l41: loop {
+                        m.tick();
                         'l42: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -90360,6 +91310,7 @@ fn f468(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -90422,6 +91373,7 @@ fn f468(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -90462,6 +91414,7 @@ fn f468(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = m.g0;
                                 s1i = l4;
@@ -90681,6 +91634,7 @@ fn f468(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l21: loop {
+                            m.tick();
                             'l22: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -90791,6 +91745,7 @@ fn f468(m: &mut Wasm) {
                                 l3 = s0i;
                             } }
                             'l27: loop {
+                                m.tick();
                                 'l28: {
                                     s0i = l3;
                                     s0i = f65(m, s0i);
@@ -91094,6 +92049,7 @@ fn f468(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l46: { if s0i != 0 {
                         'l47: loop {
+                            m.tick();
                             'l48: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -91213,6 +92169,7 @@ fn f469(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -91290,6 +92247,7 @@ fn f469(m: &mut Wasm) {
         } }
         l11 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -91470,6 +92428,7 @@ fn f469(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l12: loop {
+                        m.tick();
                         'l13: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -92101,6 +93060,7 @@ fn f470(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f473(m, s0i);
     }
@@ -92110,6 +93070,7 @@ fn f471(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f473(m, s0i);
     }
@@ -92119,6 +93080,7 @@ fn f472(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         f473(m, s0i);
     }
@@ -92142,6 +93104,7 @@ fn f473(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -92215,6 +93178,7 @@ fn f473(m: &mut Wasm, mut a0: i32) {
         } }
         l6 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -92256,6 +93220,7 @@ fn f473(m: &mut Wasm, mut a0: i32) {
                 s0i = (s0i == s1i) as i32;
                 'l8: { if s0i != 0 {
                     'l9: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = l1;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -92530,6 +93495,7 @@ fn f473(m: &mut Wasm, mut a0: i32) {
                     s0i = l5;
                     'l27: { if s0i != 0 {
                         'l28: loop {
+                            m.tick();
                             s0i = 36i32;
                             f12(m, s0i);
                             s0i = m.g0;
@@ -92556,6 +93522,7 @@ fn f473(m: &mut Wasm, mut a0: i32) {
                         }
                     } else {
                         'l30: loop {
+                            m.tick();
                             'l31: {
                                 s0i = m.g0;
                                 s1i = 1i32;
@@ -92702,6 +93669,7 @@ fn f474(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -92789,7 +93757,9 @@ fn f475(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s1i = 34i32;
@@ -92924,6 +93894,7 @@ fn f476(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = m.ld8u(s0i, 0);
         l0 = s0i;
@@ -93005,7 +93976,9 @@ fn f477(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -93073,7 +94046,9 @@ fn f478(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = m.g0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -93174,6 +94149,7 @@ fn f479(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = f55(m, s0i);
         l0 = s0i;
@@ -93195,6 +94171,7 @@ fn f480(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = m.ld32(s0i, 0);
         s1i = 1347703880i32;
@@ -93264,6 +94241,7 @@ fn f481(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         l6 = s0i;
         'l1: {
@@ -93277,6 +94255,7 @@ fn f481(m: &mut Wasm, mut a0: i32, mut a1: i32) {
             s0i = (s0i == s1i) as i32;
             l4 = s0i;
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = l4;
                     'l4: { if s0i != 0 {
@@ -93342,6 +94321,7 @@ fn f481(m: &mut Wasm, mut a0: i32, mut a1: i32) {
                             s0i = s0i & s1i;
                             'l8: { if s0i != 0 {
                                 'l9: loop {
+                                    m.tick();
                                     s0i = m.g12;
                                     s1i = l3;
                                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -93528,12 +94508,14 @@ fn f482(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         l4 = s0i;
         'l1: {
             s0i = m.g0;
             l2 = s0i;
             'l2: loop {
+                m.tick();
                 s0i = m.g1;
                 s1i = l2;
                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -93678,6 +94660,7 @@ fn f483(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -93722,6 +94705,7 @@ fn f483(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -93756,6 +94740,7 @@ fn f483(m: &mut Wasm) {
                     s0i = (s0i == s1i) as i32;
                     l1 = s0i;
                     'l8: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = l0;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -93900,6 +94885,7 @@ fn f483(m: &mut Wasm) {
                     s0i = l2;
                     l0 = s0i;
                     'l16: loop {
+                        m.tick();
                         'l17: {
                             s0i = l0;
                             s1i = l1;
@@ -94093,6 +95079,7 @@ fn f483(m: &mut Wasm) {
                             s0i = m.g0;
                             l1 = s0i;
                             'l27: loop {
+                                m.tick();
                                 'l28: {
                                     s0i = l1;
                                     s1i = 3i32;
@@ -94217,6 +95204,7 @@ fn f483(m: &mut Wasm) {
                     s0i = l2;
                     l1 = s0i;
                     'l34: loop {
+                        m.tick();
                         'l35: {
                             s0i = l1;
                             s1i = l5;
@@ -94324,6 +95312,7 @@ fn f484(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -94380,6 +95369,7 @@ fn f484(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -94424,6 +95414,7 @@ fn f484(m: &mut Wasm) {
                         s0i = 1i32;
                         l3 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = l0;
                                 'l11: { if s0i != 0 {
@@ -94494,6 +95485,7 @@ fn f484(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         l0 = s0i;
                         'l14: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = m.g1;
                             s2i = l0;
@@ -94986,6 +95978,7 @@ fn f485(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         s1i = 16i32;
@@ -95061,6 +96054,7 @@ fn f486(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 14944);
         s1i = 7i32;
@@ -95100,6 +96094,7 @@ fn f487(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l19 = s0i;
         s0i = 0i32;
@@ -95200,6 +96195,7 @@ fn f487(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -95294,6 +96290,7 @@ fn f487(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = l2;
@@ -95659,6 +96656,7 @@ fn f487(m: &mut Wasm) {
                     } }
                     l0 = s0i;
                     'l30: loop {
+                        m.tick();
                         'l31: {
                             s0i = l0;
                             s1i = m.g0;
@@ -95769,6 +96767,7 @@ fn f487(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l36: loop {
+                            m.tick();
                             'l37: {
                                 s0i = l0;
                                 s0v = m.ld128(s0i, 0);
@@ -96088,6 +97087,7 @@ fn f487(m: &mut Wasm) {
                                         s1i = (s1i == 0) as i32;
                                         if s1i != 0 { break 'l53; }
                                         'l54: loop {
+                                            m.tick();
                                             s0i = l0;
                                             s1i = l7;
                                             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -96133,6 +97133,7 @@ fn f487(m: &mut Wasm) {
                                                         s2i = 0i32;
                                                         l2 = s2i;
                                                         'l61: loop {
+                                                            m.tick();
                                                             'l62: {
                                                                 s2i = l0;
                                                                 s3i = m.g1;
@@ -96468,6 +97469,7 @@ fn f487(m: &mut Wasm) {
                     s0i = s0i | s1i;
                     'l77: { if s0i != 0 {
                         'l78: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             l0 = s0i;
@@ -96586,6 +97588,7 @@ fn f488(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 47i32;
         s1i = 44i32;
         s2i = l0;
@@ -96599,6 +97602,7 @@ fn f488(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = m.g0;
         l1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -96718,9 +97722,11 @@ fn f489(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s1i = m.g0;
@@ -96878,6 +97884,7 @@ fn f490(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -96960,6 +97967,7 @@ fn f490(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -97253,6 +98261,7 @@ fn f490(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l21: { if s0i != 0 {
                         'l22: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -97359,6 +98368,7 @@ fn f490(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l28: { if s0i != 0 {
                         'l29: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -97404,6 +98414,7 @@ fn f490(m: &mut Wasm) {
                     s0i = f5(m, s0i, s1i);
                     m.g0 = s0i;
                     'l30: loop {
+                        m.tick();
                         'l31: {
                             s0i = 45i32;
                             f12(m, s0i);
@@ -97773,6 +98784,7 @@ fn f490(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l49: { if s0i != 0 {
                     'l50: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -97862,11 +98874,13 @@ fn f491(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = l0;
         s0i = s0i.wrapping_add(s1i);
         l1 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s0i = f65(m, s0i);
             s1i = 35i32;
@@ -97934,7 +98948,9 @@ fn f492(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 34i32;
@@ -97951,6 +98967,7 @@ fn f492(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = 0i32;
                 l2 = s0i;
                 'l3: loop {
+                    m.tick();
                     'l4: {
                         s0i = l0;
                         s1i = l2;
@@ -98010,7 +99027,9 @@ fn f493(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -98152,6 +99171,7 @@ fn f494(m: &mut Wasm) {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -98208,6 +99228,7 @@ fn f494(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -98430,6 +99451,7 @@ fn f494(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             l0 = s0i;
                             'l19: loop {
+                                m.tick();
                                 s0i = l0;
                                 s0i = f65(m, s0i);
                                 s0i = f27(m, s0i);
@@ -98789,6 +99811,7 @@ fn f494(m: &mut Wasm) {
                         s0i = (s0i == s1i) as i32;
                         'l41: { if s0i != 0 {
                             'l42: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -99144,6 +100167,7 @@ fn f495(m: &mut Wasm) {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -99200,6 +100224,7 @@ fn f495(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -99750,6 +100775,7 @@ fn f495(m: &mut Wasm) {
                         s0i = (s0i == s1i) as i32;
                         'l38: { if s0i != 0 {
                             'l39: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -100095,7 +101121,9 @@ fn f496(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 45i32;
                 f12(m, s0i);
@@ -100131,6 +101159,7 @@ fn f497(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld32(s0i, 0);
         l2 = s0i;
@@ -100197,6 +101226,7 @@ fn f498(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -100259,6 +101289,7 @@ fn f498(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -100468,6 +101499,7 @@ fn f498(m: &mut Wasm) {
                             l10 = s0i;
                             l3 = s0i;
                             'l18: loop {
+                                m.tick();
                                 s0i = l3;
                                 s0i = f65(m, s0i);
                                 s1i = 35i32;
@@ -100715,6 +101747,7 @@ fn f498(m: &mut Wasm) {
                             s0i = m.g0;
                             l2 = s0i;
                             'l33: loop {
+                                m.tick();
                                 'l34: {
                                     s0i = m.g0;
                                     s1i = m.g1;
@@ -100901,6 +101934,7 @@ fn f499(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16224);
         s1i = 1i32;
@@ -100937,6 +101971,7 @@ fn f500(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -101011,6 +102046,7 @@ fn f500(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -101074,6 +102110,7 @@ fn f500(m: &mut Wasm) {
                         s0i = m.g0;
                         l2 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = l2;
@@ -101475,6 +102512,7 @@ fn f500(m: &mut Wasm) {
                             s1i = -1i32;
                             'l33: {
                                 'l34: loop {
+                                    m.tick();
                                     s2i = l0;
                                     s2i = f65(m, s2i);
                                     l3 = s2i;
@@ -101813,6 +102851,7 @@ fn f500(m: &mut Wasm) {
                         s0i = f499(m, s0i);
                         'l53: { if s0i != 0 {
                             'l54: loop {
+                                m.tick();
                                 'l55: {
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
@@ -101853,6 +102892,7 @@ fn f500(m: &mut Wasm) {
                                 s0i = l1;
                                 l0 = s0i;
                                 'l57: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s1i = l0;
                                     s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -101898,6 +102938,7 @@ fn f500(m: &mut Wasm) {
                             s0i = m.g0;
                             l0 = s0i;
                             'l61: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -102026,7 +103067,9 @@ fn f501(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -102061,6 +103104,7 @@ fn f502(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = l1;
@@ -102122,6 +103166,7 @@ fn f503(m: &mut Wasm) {
     let mut s5v: V128 = [0u8; 16];
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -102214,6 +103259,7 @@ fn f503(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -102264,6 +103310,7 @@ fn f503(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = l0;
                             s1i = 92i32;
@@ -102338,6 +103385,7 @@ fn f503(m: &mut Wasm) {
                 s0i = l1;
                 l0 = s0i;
                 'l11: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = l0;
                     s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -102775,6 +103823,7 @@ fn f503(m: &mut Wasm) {
                         s0i = l0;
                         l1 = s0i;
                         'l37: loop {
+                            m.tick();
                             s0i = l1;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -103026,6 +104075,7 @@ fn f503(m: &mut Wasm) {
                                 s0i = l0;
                                 l9 = s0i;
                                 'l48: loop {
+                                    m.tick();
                                     'l49: {
                                         s0i = l1;
                                         s1i = 8i32;
@@ -103118,6 +104168,7 @@ fn f503(m: &mut Wasm) {
                     l0 = s0i;
                     s0i = m.g1;
                     'l50: loop {
+                        m.tick();
                         s1i = m.g1;
                         s2i = l0;
                         s1i = ((s1i as u32) > (s2i as u32)) as i32;
@@ -103280,6 +104331,7 @@ fn f504(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         l1 = s0i;
@@ -103376,6 +104428,7 @@ fn f505(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 215i32;
         s0i = (s0i != s1i) as i32;
@@ -103468,6 +104521,7 @@ fn f506(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = (s0i == s1i) as i32;
@@ -103517,6 +104571,7 @@ fn f507(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -103585,6 +104640,7 @@ fn f507(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -103648,6 +104704,7 @@ fn f507(m: &mut Wasm) {
                     s0i = (s0i == s1i) as i32;
                     'l9: { if s0i != 0 {
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = 34i32;
@@ -103724,6 +104781,7 @@ fn f507(m: &mut Wasm) {
                         continue 'l4;
                     } }
                     'l15: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = m.g1;
                         s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -103837,6 +104895,7 @@ fn f507(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l2 = s0i;
                         'l21: loop {
+                            m.tick();
                             s0i = l2;
                             s0i = f65(m, s0i);
                             s1i = 35i32;
@@ -103996,6 +105055,7 @@ fn f507(m: &mut Wasm) {
                 s0i = f505(m, s0i);
                 'l30: { if s0i != 0 {
                     'l31: loop {
+                        m.tick();
                         'l32: {
                             s0i = m.g0;
                             s1i = 1i32;
@@ -104351,6 +105411,7 @@ fn f508(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         f461(m, s0i);
     }
@@ -104360,7 +105421,9 @@ fn f509(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -104396,7 +105459,9 @@ fn f510(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -104597,6 +105662,7 @@ fn f511(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16224);
         s1i = 5i32;
@@ -104632,6 +105698,7 @@ fn f512(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -104689,6 +105756,7 @@ fn f512(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -105376,6 +106444,7 @@ fn f512(m: &mut Wasm) {
                         s1i = (s1i as u32).wrapping_shr(s2i as u32) as i32;
                         if s1i != 0 { break 'l40; }
                         'l42: loop {
+                            m.tick();
                             s0i = l7;
                             s1i = l9;
                             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -105807,7 +106876,9 @@ fn f513(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 46i32;
                 f12(m, s0i);
@@ -105846,6 +106917,7 @@ fn f514(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -105853,6 +106925,7 @@ fn f514(m: &mut Wasm) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -105953,6 +107026,7 @@ fn f515(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -105979,6 +107053,7 @@ fn f515(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -106316,6 +107391,7 @@ fn f515(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             l0 = s0i;
                             'l23: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = l4;
                                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -106459,6 +107535,7 @@ fn f516(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13920);
         s1i = 3i32;
@@ -106503,6 +107580,7 @@ fn f517(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -106533,6 +107611,7 @@ fn f517(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -106600,6 +107679,7 @@ fn f517(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l8: { if s0i != 0 {
                             'l9: loop {
+                                m.tick();
                                 'l10: {
                                     s0i = m.g0;
                                     s1i = 1i32;
@@ -106622,6 +107702,7 @@ fn f517(m: &mut Wasm) {
                                 break 'l9;
                             }
                             'l11: loop {
+                                m.tick();
                                 'l12: {
                                     s0i = m.g0;
                                     s1i = l6;
@@ -106901,6 +107982,7 @@ fn f517(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l21: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = l0;
                             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -106936,6 +108018,7 @@ fn f517(m: &mut Wasm) {
                         s0i = 0i32;
                         f12(m, s0i);
                         'l24: loop {
+                            m.tick();
                             'l25: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -107092,6 +108175,7 @@ fn f518(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = l0;
         s0i = s0i.wrapping_add(s1i);
@@ -107115,6 +108199,7 @@ fn f518(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = l0;
                 s1i = m.g1;
@@ -107156,6 +108241,7 @@ fn f518(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = 93i32;
@@ -107172,6 +108258,7 @@ fn f518(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = 0i32;
                 l3 = s0i;
                 'l8: loop {
+                    m.tick();
                     'l9: {
                         s0i = l2;
                         s1i = l3;
@@ -107278,7 +108365,9 @@ fn f519(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l1;
             s0i = (s0i == 0) as i32;
             'l2: { if s0i != 0 {
@@ -107314,6 +108403,7 @@ fn f519(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = m.g0;
                 l3 = s0i;
                 'l6: loop {
+                    m.tick();
                     'l7: {
                         s0i = l2;
                         s1i = l3;
@@ -107363,6 +108453,7 @@ fn f519(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = 0i32;
                 l4 = s0i;
                 'l9: loop {
+                    m.tick();
                     'l10: {
                         s0i = l2;
                         s1i = l3;
@@ -107459,6 +108550,7 @@ fn f520(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -107523,6 +108615,7 @@ fn f520(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -107933,10 +109026,12 @@ fn f521(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l1;
         m.g1 = s1i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s1i = m.g0;
                 s2i = 96i32;
@@ -108020,6 +109115,7 @@ fn f522(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -108099,6 +109195,7 @@ fn f522(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -108980,6 +110077,7 @@ fn f523(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld32(s0i, 0);
         s1i = 1701080677i32;
@@ -109004,6 +110102,7 @@ fn f524(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16224);
         s1i = 6i32;
@@ -109020,7 +110119,9 @@ fn f525(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -109072,6 +110173,7 @@ fn f526(m: &mut Wasm, mut a0: i32) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -109238,6 +110340,7 @@ fn f526(m: &mut Wasm, mut a0: i32) {
         s0i = m.g0;
         l1 = s0i;
         'l11: loop {
+            m.tick();
             'l12: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -109354,6 +110457,7 @@ fn f527(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -109362,6 +110466,7 @@ fn f527(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -109436,6 +110541,7 @@ fn f528(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15456);
         s1i = 3i32;
@@ -109477,6 +110583,7 @@ fn f529(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l18 = s0i;
         s0i = 0i32;
@@ -109570,6 +110677,7 @@ fn f529(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -109615,6 +110723,7 @@ fn f529(m: &mut Wasm) {
                 s0i = m.g0;
                 l0 = s0i;
                 'l8: loop {
+                    m.tick();
                     'l9: {
                         s0i = l0;
                         s1i = l15;
@@ -109742,6 +110851,7 @@ fn f529(m: &mut Wasm) {
                                 s0i = 0i32;
                                 l4 = s0i;
                                 'l19: loop {
+                                    m.tick();
                                     'l20: {
                                         s0i = l0;
                                         s1i = m.g1;
@@ -109856,6 +110966,7 @@ fn f529(m: &mut Wasm) {
                                                 l1 = s2i;
                                                 l0 = s2i;
                                                 'l27: loop {
+                                                    m.tick();
                                                     'l28: {
                                                         s2i = l0;
                                                         s3i = m.g1;
@@ -110185,6 +111296,7 @@ fn f529(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             m.g0 = s0i;
                             'l47: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s1i = 58i32;
@@ -110340,6 +111452,7 @@ fn f529(m: &mut Wasm) {
                         s0i = f528(m, s0i);
                         'l60: { if s0i != 0 {
                             'l61: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s0i = f528(m, s0i);
@@ -110449,6 +111562,7 @@ fn f529(m: &mut Wasm) {
                                 s0i = f55(m, s0i);
                                 l0 = s0i;
                                 'l69: loop {
+                                    m.tick();
                                     s0i = l0;
                                     s0i = f65(m, s0i);
                                     s0i = m.ld8u(s0i, 16480);
@@ -110621,6 +111735,7 @@ fn f530(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f55(m, s0i);
         l0 = s0i;
@@ -110645,6 +111760,7 @@ fn f531(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16480);
         s1i = 4i32;
@@ -110683,6 +111799,7 @@ fn f532(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -110760,6 +111877,7 @@ fn f532(m: &mut Wasm) {
         } }
         l11 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -110863,6 +111981,7 @@ fn f532(m: &mut Wasm) {
                             l1 = s0i;
                             f8(m);
                             'l11: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = m.g1;
                                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -111371,6 +112490,7 @@ fn f532(m: &mut Wasm) {
                         continue 'l4;
                     } }
                     'l36: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = f531(m, s0i);
@@ -111413,6 +112533,7 @@ fn f532(m: &mut Wasm) {
                             l1 = s0i;
                             f8(m);
                             'l41: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = m.g1;
                                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -111545,6 +112666,7 @@ fn f533(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -111568,6 +112690,7 @@ fn f534(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l1: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f226(m, s0i);
         s0i = f227(m, s0i);
@@ -111584,6 +112707,7 @@ fn f535(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         s2i = 1i32;
@@ -111641,12 +112765,14 @@ fn f536(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g19;
         s1i = m.g9;
         l3 = s1i;
         s1i = 1i32;
         m.g9 = s1i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s1i = l0;
                 s2i = m.g1;
@@ -111736,6 +112862,7 @@ fn f537(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         l4 = s0i;
         s0i = m.g19;
@@ -111747,6 +112874,7 @@ fn f537(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s2i = m.g0;
         l2 = s2i;
         'l1: loop {
+            m.tick();
             s2i = l0;
             s3i = l2;
             s2i = ((s2i as u32) > (s3i as u32)) as i32;
@@ -111834,6 +112962,7 @@ fn f538(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -111924,6 +113053,7 @@ fn f538(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -111978,6 +113108,7 @@ fn f538(m: &mut Wasm) {
                     l6 = s0i;
                 } }
                 'l10: loop {
+                    m.tick();
                     'l11: {
                         s0i = l3;
                         s1i = l6;
@@ -111997,6 +113128,7 @@ fn f538(m: &mut Wasm) {
                             s0i = 0i32;
                             l5 = s0i;
                             'l13: loop {
+                                m.tick();
                                 'l14: {
                                     s0i = l0;
                                     s1i = m.g1;
@@ -112071,6 +113203,7 @@ fn f538(m: &mut Wasm) {
                             s0i = l0;
                             l1 = s0i;
                             'l17: loop {
+                                m.tick();
                                 'l18: {
                                     s0i = l1;
                                     s1i = m.g1;
@@ -112254,6 +113387,7 @@ fn f538(m: &mut Wasm) {
                     l0 = s0i;
                 } }
                 'l26: loop {
+                    m.tick();
                     s0i = l3;
                     s1i = l0;
                     s2i = l3;
@@ -112267,6 +113401,7 @@ fn f538(m: &mut Wasm) {
                         s0i = l2;
                         l0 = s0i;
                         'l28: loop {
+                            m.tick();
                             'l29: {
                                 s0i = l0;
                                 s1i = l4;
@@ -112315,6 +113450,7 @@ fn f538(m: &mut Wasm) {
                             s0i = s0i.wrapping_sub(s1i);
                             l7 = s0i;
                             'l33: loop {
+                                m.tick();
                                 s0i = l9;
                                 s1i = l0;
                                 s2i = l9;
@@ -112541,6 +113677,7 @@ fn f538(m: &mut Wasm) {
                                     break 'l45;
                                 } }
                                 'l49: loop {
+                                    m.tick();
                                     'l50: {
                                         s3i = l0;
                                         s4i = m.g1;
@@ -112707,6 +113844,7 @@ fn f538(m: &mut Wasm) {
                             s1i = l2;
                             l1 = s1i;
                             'l59: loop {
+                                m.tick();
                                 'l60: {
                                     s1i = l1;
                                     s2i = m.g12;
@@ -112753,6 +113891,7 @@ fn f538(m: &mut Wasm) {
                             s1i = s1i.wrapping_add(s2i);
                             l1 = s1i;
                             'l63: loop {
+                                m.tick();
                                 'l64: {
                                     s1i = l1;
                                     s2i = m.g1;
@@ -112884,6 +114023,7 @@ fn f538(m: &mut Wasm) {
                                 s0i = l1;
                                 m.g0 = s0i;
                                 'l72: loop {
+                                    m.tick();
                                     'l73: {
                                         s0i = m.g0;
                                         s1i = l4;
@@ -112942,6 +114082,7 @@ fn f538(m: &mut Wasm) {
                                 s2i = m.g0;
                                 f81(m, s0i, s1i, s2i);
                                 'l74: loop {
+                                    m.tick();
                                     s0i = l4;
                                     s1i = m.g0;
                                     s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -112954,6 +114095,7 @@ fn f538(m: &mut Wasm) {
                                         s0i = f22(m, s0i);
                                         'l76: { if s0i != 0 {
                                             'l77: loop {
+                                                m.tick();
                                                 'l78: {
                                                     s0i = m.g0;
                                                     s1i = l4;
@@ -113014,6 +114156,7 @@ fn f538(m: &mut Wasm) {
                         s0i = l7;
                         l0 = s0i;
                         'l80: loop {
+                            m.tick();
                             'l81: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -113101,7 +114244,9 @@ fn f539(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 34i32;
@@ -113189,9 +114334,11 @@ fn f540(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s0i = f65(m, s0i);
@@ -113327,6 +114474,7 @@ fn f541(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -113432,6 +114580,7 @@ fn f541(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l8: loop {
+            m.tick();
             'l9: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -113775,6 +114924,7 @@ fn f541(m: &mut Wasm) {
                                 s0i = l2;
                                 l0 = s0i;
                                 'l27: loop {
+                                    m.tick();
                                     s0i = l0;
                                     s1i = 45i32;
                                     s2i = 61i32;
@@ -113846,6 +114996,7 @@ fn f541(m: &mut Wasm) {
                                 s0i = l2;
                                 l0 = s0i;
                                 'l34: loop {
+                                    m.tick();
                                     s0i = l0;
                                     s1i = 1i32;
                                     s0i = s0i.wrapping_add(s1i);
@@ -113960,6 +115111,7 @@ fn f541(m: &mut Wasm) {
                         s0i = l2;
                         l0 = s0i;
                         'l38: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = m.g0;
                             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -114075,6 +115227,7 @@ fn f541(m: &mut Wasm) {
                                 s0i = 95i32;
                                 f12(m, s0i);
                                 'l48: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     s1i = 45i32;
@@ -114287,6 +115440,7 @@ fn f541(m: &mut Wasm) {
                         s0i = l2;
                         l0 = s0i;
                         'l58: loop {
+                            m.tick();
                             s0i = l0;
                             s0i = f65(m, s0i);
                             l1 = s0i;
@@ -114383,6 +115537,7 @@ fn f541(m: &mut Wasm) {
                             m.g0 = s0i;
                         } }
                         'l62: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             s0i = m.ld8u(s0i, 13408);
@@ -114495,7 +115650,9 @@ fn f542(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -114662,6 +115819,7 @@ fn f543(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -114712,6 +115870,7 @@ fn f543(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -114919,6 +116078,7 @@ fn f543(m: &mut Wasm) {
                             continue 'l4;
                         } }
                         'l18: loop {
+                            m.tick();
                             'l19: {
                                 s0i = 95i32;
                                 f12(m, s0i);
@@ -115230,6 +116390,7 @@ fn f543(m: &mut Wasm) {
                             s0i = (s0i == s1i) as i32;
                             'l36: { if s0i != 0 {
                                 'l37: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s1i = 1i32;
                                     s0i = s0i.wrapping_add(s1i);
@@ -115489,6 +116650,7 @@ fn f543(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l57: { if s0i != 0 {
                             'l58: loop {
+                                m.tick();
                                 'l59: {
                                     s0i = m.g0;
                                     s1i = 1i32;
@@ -115604,6 +116766,7 @@ fn f544(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -115662,6 +116825,7 @@ fn f544(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -115789,6 +116953,7 @@ fn f544(m: &mut Wasm) {
                     s0i = l2;
                     m.g0 = s0i;
                     'l14: loop {
+                        m.tick();
                         'l15: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -115898,6 +117063,7 @@ fn f544(m: &mut Wasm) {
                 s0i = s0i | s1i;
                 'l19: { if s0i != 0 {
                     'l20: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         l1 = s0i;
@@ -115947,6 +117113,7 @@ fn f544(m: &mut Wasm) {
                     continue 'l5;
                 } }
                 'l22: loop {
+                    m.tick();
                     'l23: {
                         s0i = m.g0;
                         s1i = m.g1;
@@ -116034,6 +117201,7 @@ fn f544(m: &mut Wasm) {
                         s4i = 0i32;
                         l10 = s4i;
                         'l27: loop {
+                            m.tick();
                             'l28: {
                                 s4i = 1i32;
                                 s5i = l0;
@@ -116164,6 +117332,7 @@ fn f545(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -116240,6 +117409,7 @@ fn f545(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 l0 = s0i;
                 'l7: loop {
+                    m.tick();
                     s0i = l0;
                     s0i = f65(m, s0i);
                     s0i = f23(m, s0i);
@@ -116271,9 +117441,11 @@ fn f546(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         l1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 34i32;
@@ -116286,6 +117458,7 @@ fn f546(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = m.g0;
                 l2 = s0i;
                 'l3: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = 1i32;
                     s0i = s0i.wrapping_add(s1i);
@@ -116327,6 +117500,7 @@ fn f547(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 65535i32;
         s0i = s0i & s1i;
@@ -116397,6 +117571,7 @@ fn f548(m: &mut Wasm) {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -116490,6 +117665,7 @@ fn f548(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -116670,6 +117846,7 @@ fn f548(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l17: loop {
+                            m.tick();
                             'l18: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -116882,6 +118059,7 @@ fn f548(m: &mut Wasm) {
                                 s0i = s0i.wrapping_add(s1i);
                                 m.g0 = s0i;
                                 'l29: loop {
+                                    m.tick();
                                     'l30: {
                                         s0i = m.g0;
                                         s1i = m.g1;
@@ -117398,6 +118576,7 @@ fn f548(m: &mut Wasm) {
                             break 'l9;
                         } }
                         'l64: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -117503,6 +118682,7 @@ fn f549(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f27(m, s0i);
         s1i = l0;
@@ -117521,6 +118701,7 @@ fn f550(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16992);
         s1i = 1i32;
@@ -117556,6 +118737,7 @@ fn f551(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l16 = s0i;
         s0i = 0i32;
@@ -117642,6 +118824,7 @@ fn f551(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -117705,6 +118888,7 @@ fn f551(m: &mut Wasm) {
                         s0i = if s2i != 0 { s0i } else { s1i };
                         l0 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = l10;
                                 s1i = 1i32;
@@ -118067,6 +119251,7 @@ fn f551(m: &mut Wasm) {
                         m.g0 = s0i;
                     } }
                     'l32: loop {
+                        m.tick();
                         'l33: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -118107,6 +119292,7 @@ fn f551(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     l4 = s0i;
                     'l35: loop {
+                        m.tick();
                         s0i = l4;
                         s0i = f65(m, s0i);
                         s0i = f549(m, s0i);
@@ -118145,6 +119331,7 @@ fn f551(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l38: { if s0i != 0 {
                     'l39: loop {
+                        m.tick();
                         s0i = 45i32;
                         f12(m, s0i);
                         s0i = m.g0;
@@ -118181,6 +119368,7 @@ fn f551(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l41: { if s0i != 0 {
                         'l42: loop {
+                            m.tick();
                             'l43: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -118613,6 +119801,7 @@ fn f551(m: &mut Wasm) {
                 s0i = f550(m, s0i);
                 'l63: { if s0i != 0 {
                     'l64: loop {
+                        m.tick();
                         'l65: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -118731,6 +119920,7 @@ fn f552(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 52240i32;
@@ -118892,6 +120082,7 @@ fn f553(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l17 = s0i;
         s0i = 0i32;
@@ -118991,6 +120182,7 @@ fn f553(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -119710,6 +120902,7 @@ fn f554(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -119762,6 +120955,7 @@ fn f554(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l4: loop {
+            m.tick();
             s0i = l1;
             s1i = 2i32;
             s0i = s0i.wrapping_sub(s1i);
@@ -119846,7 +121040,9 @@ fn f555(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = m.g1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -119935,6 +121131,7 @@ fn f556(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = m.g0;
@@ -120000,6 +121197,7 @@ fn f557(m: &mut Wasm) {
     let mut s12i: i32 = 0i32;
     let mut s13i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -120050,6 +121248,7 @@ fn f557(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -120660,6 +121859,7 @@ fn f557(m: &mut Wasm) {
                                             m.g0 = s0i;
                                         } }
                                         'l47: loop {
+                                            m.tick();
                                             s0i = m.g0;
                                             s0i = f65(m, s0i);
                                             s0i = f23(m, s0i);
@@ -120984,6 +122184,7 @@ fn f558(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -121034,6 +122235,7 @@ fn f558(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -121443,6 +122645,7 @@ fn f559(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = f65(m, s0i);
         s1i = 58i32;
@@ -121478,6 +122681,7 @@ fn f560(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16992);
         s1i = 3i32;
@@ -121516,6 +122720,7 @@ fn f561(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -121602,6 +122807,7 @@ fn f561(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -121708,6 +122914,7 @@ fn f561(m: &mut Wasm) {
                     s0i = l6;
                     'l9: { if s0i != 0 {
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = 42i32;
@@ -121786,6 +122993,7 @@ fn f561(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l16: loop {
+                        m.tick();
                         'l17: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -122393,6 +123601,7 @@ fn f561(m: &mut Wasm) {
                 s0i = f560(m, s0i);
                 'l52: { if s0i != 0 {
                     'l53: loop {
+                        m.tick();
                         'l54: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -122504,6 +123713,7 @@ fn f562(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 15968);
         s1i = 1i32;
@@ -122549,6 +123759,7 @@ fn f563(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l23 = s0i;
         s0i = 0i32;
@@ -122673,6 +123884,7 @@ fn f563(m: &mut Wasm) {
         } }
         l18 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -122830,6 +124042,7 @@ fn f563(m: &mut Wasm) {
                     s0i = m.g0;
                     l5 = s0i;
                     'l13: loop {
+                        m.tick();
                         'l14: {
                             s0i = m.g0;
                             s1i = l5;
@@ -123443,6 +124656,7 @@ fn f563(m: &mut Wasm) {
                                         s0i = f27(m, s0i);
                                         'l47: { if s0i != 0 {
                                             'l48: loop {
+                                                m.tick();
                                                 s0i = 36i32;
                                                 f12(m, s0i);
                                                 s0i = m.g0;
@@ -124048,6 +125262,7 @@ fn f563(m: &mut Wasm) {
                                 s0i = f562(m, s0i);
                                 'l75: { if s0i != 0 {
                                     'l76: loop {
+                                        m.tick();
                                         'l77: {
                                             s0i = m.g0;
                                             s0i = f65(m, s0i);
@@ -124213,6 +125428,7 @@ fn f564(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         'l1: {
             'l2: {
                 'l3: {
@@ -124840,6 +126056,7 @@ fn f565(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -124878,6 +126095,7 @@ fn f565(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -125111,6 +126329,7 @@ fn f565(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l17: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = l0;
                             s0i = f61(m, s0i, s1i);
@@ -125307,6 +126526,7 @@ fn f565(m: &mut Wasm) {
                         s1i = s1i & s2i;
                         if s1i != 0 { break 'l26; }
                         'l27: loop {
+                            m.tick();
                             'l28: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -125359,6 +126579,7 @@ fn f565(m: &mut Wasm) {
                         s0i = l4;
                         m.g0 = s0i;
                         'l29: loop {
+                            m.tick();
                             'l30: {
                                 s0i = m.g0;
                                 s1i = 36i32;
@@ -125393,6 +126614,7 @@ fn f565(m: &mut Wasm) {
                                     s0i = 0i32;
                                     l4 = s0i;
                                     'l33: loop {
+                                        m.tick();
                                         s0i = l0;
                                         s1i = l4;
                                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -125694,6 +126916,7 @@ fn f565(m: &mut Wasm) {
                             s2i = l1;
                             l0 = s2i;
                             'l54: loop {
+                                m.tick();
                                 'l55: {
                                     s2i = l0;
                                     s3i = m.g12;
@@ -125715,6 +126938,7 @@ fn f565(m: &mut Wasm) {
                             }
                         } }
                         'l56: loop {
+                            m.tick();
                             'l57: {
                                 s2i = l0;
                                 s3i = m.g12;
@@ -125741,6 +126965,7 @@ fn f565(m: &mut Wasm) {
                         }
                         s2i = l0;
                         'l58: loop {
+                            m.tick();
                             'l59: {
                                 s3i = l0;
                                 s4i = m.g12;
@@ -125981,6 +127206,7 @@ fn f566(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g130 = s0i;
         f565(m);
@@ -125991,6 +127217,7 @@ fn f567(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g130 = s0i;
         f565(m);
@@ -126007,6 +127234,7 @@ fn f568(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i64) -> i32 {
     let mut s1l: i64 = 0i64;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0l = l2;
         s1i = l0;
         s2i = l1;
@@ -126047,6 +127275,7 @@ fn f569(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l4 = s0i;
         s0i = m.g0;
@@ -126054,6 +127283,7 @@ fn f569(m: &mut Wasm) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -126066,6 +127296,7 @@ fn f569(m: &mut Wasm) {
                 s1i = l1;
                 m.g1 = s1i;
                 'l3: loop {
+                    m.tick();
                     s1i = m.g0;
                     s2i = 37i32;
                     s3i = 123i32;
@@ -126089,6 +127320,7 @@ fn f569(m: &mut Wasm) {
                                 s2i = (s2i == s3i) as i32;
                                 'l7: { if s2i != 0 {
                                     'l8: loop {
+                                        m.tick();
                                         'l9: {
                                             s2i = l0;
                                             s3i = l1;
@@ -126167,6 +127399,7 @@ fn f569(m: &mut Wasm) {
                                 s2i = l0;
                                 l7 = s2i;
                                 'l11: loop {
+                                    m.tick();
                                     'l12: {
                                         s2i = l0;
                                         s3i = l1;
@@ -126201,6 +127434,7 @@ fn f569(m: &mut Wasm) {
                                 s2i = l0;
                                 l3 = s2i;
                                 'l13: loop {
+                                    m.tick();
                                     'l14: {
                                         s2i = l0;
                                         s3i = l1;
@@ -126357,6 +127591,7 @@ fn f570(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s6l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l3 = s0i;
         s0i = 0i32;
@@ -126383,6 +127618,7 @@ fn f570(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -126435,6 +127671,7 @@ fn f570(m: &mut Wasm) {
                         l1 = s1i;
                         m.g0 = s0i;
                         'l8: loop {
+                            m.tick();
                             'l9: {
                                 s0i = m.g0;
                                 s1i = l1;
@@ -126603,7 +127840,9 @@ fn f571(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = 34i32;
             s2i = 35i32;
@@ -126654,6 +127893,7 @@ fn f571(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = (s0i == s1i) as i32;
                 'l5: { if s0i != 0 {
                     'l6: loop {
+                        m.tick();
                         s0i = l1;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -126733,6 +127973,7 @@ fn f572(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -126788,6 +128029,7 @@ fn f572(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -126916,6 +128158,7 @@ fn f572(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l16: loop {
+                            m.tick();
                             'l17: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -126948,6 +128191,7 @@ fn f572(m: &mut Wasm) {
                         m.g0 = s0i;
                     } else {
                         'l18: loop {
+                            m.tick();
                             s0i = 95i32;
                             f12(m, s0i);
                             s0i = m.g0;
@@ -127103,6 +128347,7 @@ fn f572(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -127244,6 +128489,7 @@ fn f573(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 20320i32;
         s1i = l0;
         s2i = l1;
@@ -127265,11 +128511,13 @@ fn f574(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -127330,6 +128578,7 @@ fn f575(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 34i32;
         s1i = 39i32;
         s2i = l0;
@@ -127339,6 +128588,7 @@ fn f575(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = if s2i != 0 { s0i } else { s1i };
         l5 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l8;
                 'l3: { if s0i != 0 {
@@ -127577,6 +128827,7 @@ fn f576(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16992);
         s1i = 5i32;
@@ -127611,6 +128862,7 @@ fn f577(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -127693,6 +128945,7 @@ fn f577(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -127870,6 +129123,7 @@ fn f577(m: &mut Wasm) {
                     s0i = 0i32;
                     l3 = s0i;
                     'l16: loop {
+                        m.tick();
                         'l17: {
                             s0i = l0;
                             s1i = 35i32;
@@ -128268,6 +129522,7 @@ fn f577(m: &mut Wasm) {
                             l3 = s0i;
                             l1 = s0i;
                             'l40: loop {
+                                m.tick();
                                 s0i = l1;
                                 s0i = f65(m, s0i);
                                 l4 = s0i;
@@ -128605,6 +129860,7 @@ fn f577(m: &mut Wasm) {
                         s0i = f576(m, s0i);
                         'l58: { if s0i != 0 {
                             'l59: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s0i = f576(m, s0i);
@@ -128735,6 +129991,7 @@ fn f578(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -128791,6 +130048,7 @@ fn f578(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -129157,6 +130415,7 @@ fn f579(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 16992);
         s1i = 6i32;
@@ -129184,6 +130443,7 @@ fn f580(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -129222,6 +130482,7 @@ fn f580(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -129501,6 +130762,7 @@ fn f580(m: &mut Wasm) {
                 s0i = f579(m, s0i);
                 'l23: { if s0i != 0 {
                     'l24: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = f579(m, s0i);
@@ -129610,6 +130872,7 @@ fn f581(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -129654,6 +130917,7 @@ fn f581(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -130037,6 +131301,7 @@ fn f582(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -130093,6 +131358,7 @@ fn f582(m: &mut Wasm) {
         } }
         l0 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -130497,6 +131763,7 @@ fn f583(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -130520,7 +131787,9 @@ fn f584(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -130541,6 +131810,7 @@ fn f584(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = s0i | s1i;
                 'l3: { if s0i != 0 {
                     'l4: loop {
+                        m.tick();
                         s0i = l1;
                         s1i = l0;
                         s2i = 1i32;
@@ -130672,7 +131942,9 @@ fn f585(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g0;
@@ -130752,6 +132024,7 @@ fn f585(m: &mut Wasm, mut a0: i32) -> i32 {
                     if s1i != 0 { break 'l2; }
                 } else {
                     'l6: loop {
+                        m.tick();
                         'l7: {
                             s0i = m.g0;
                             s1i = l0;
@@ -130820,6 +132093,7 @@ fn f586(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -130828,6 +132102,7 @@ fn f586(m: &mut Wasm, mut a0: i32) {
         s1i = m.g0;
         l3 = s1i;
         'l1: loop {
+            m.tick();
             s1i = l0;
             s2i = l3;
             s3i = 35i32;
@@ -130964,9 +132239,11 @@ fn f587(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l0;
@@ -131039,7 +132316,9 @@ fn f588(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = m.g0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -131076,6 +132355,7 @@ fn f588(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     s1i = l4;
                     m.g0 = s1i;
                     'l4: loop {
+                        m.tick();
                         'l5: {
                             s1i = m.g0;
                             s1i = f65(m, s1i);
@@ -131304,6 +132584,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s0i = f65(m, s0i);
@@ -131543,6 +132824,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
                     s0i = (s0i == s1i) as i32;
                     l2 = s0i;
                     'l16: loop {
+                        m.tick();
                         'l17: {
                             s0i = m.g0;
                             s1i = m.g0;
@@ -131634,6 +132916,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
                     s2i = m.g0;
                     f81(m, s0i, s1i, s2i);
                     'l21: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = m.g0;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -131719,6 +133002,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
                 s0i = s0i & s1i;
                 'l26: { if s0i != 0 {
                     'l27: loop {
+                        m.tick();
                         'l28: {
                             s0i = m.g0;
                             l1 = s0i;
@@ -131808,6 +133092,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
                     s0i = m.g0;
                     l1 = s0i;
                     'l32: loop {
+                        m.tick();
                         'l33: {
                             s0i = l0;
                             s1i = l1;
@@ -131824,6 +133109,7 @@ fn f589(m: &mut Wasm, mut a0: i32) -> i32 {
                             s0i = s0i | s1i;
                             'l34: { if s0i != 0 {
                                 'l35: loop {
+                                    m.tick();
                                     s0i = l1;
                                     s1i = 1i32;
                                     s0i = s0i.wrapping_add(s1i);
@@ -131912,6 +133198,7 @@ fn f590(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -131962,6 +133249,7 @@ fn f590(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -132189,7 +133477,9 @@ fn f591(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 95i32;
                 f12(m, s0i);
@@ -132224,6 +133514,7 @@ fn f592(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s1i = 1i32;
@@ -132258,6 +133549,7 @@ fn f593(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s1i = 1i32;
@@ -132333,6 +133625,7 @@ fn f594(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -132389,6 +133682,7 @@ fn f594(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -132424,6 +133718,7 @@ fn f594(m: &mut Wasm) {
                         s2i = m.g0;
                         l0 = s2i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s2i = l6;
                                 s3i = 34i32;
@@ -132632,6 +133927,7 @@ fn f594(m: &mut Wasm) {
                             s0i = m.g0;
                             l0 = s0i;
                             'l22: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = m.g1;
                                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -132701,6 +133997,7 @@ fn f594(m: &mut Wasm) {
                                     s0i = s0i & s1i;
                                     'l28: { if s0i != 0 {
                                         'l29: loop {
+                                            m.tick();
                                             'l30: {
                                                 s0i = m.g0;
                                                 s1i = m.g1;
@@ -132862,6 +134159,7 @@ fn f594(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l39: loop {
+                            m.tick();
                             'l40: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -132994,6 +134292,7 @@ fn f594(m: &mut Wasm) {
                         l0 = s0i;
                         l7 = s0i;
                         'l46: loop {
+                            m.tick();
                             'l47: {
                                 s0i = l0;
                                 s1i = l7;
@@ -133043,6 +134342,7 @@ fn f594(m: &mut Wasm) {
                         s0i = s0i.wrapping_sub(s1i);
                         l3 = s0i;
                         'l48: loop {
+                            m.tick();
                             'l49: {
                                 s0i = l0;
                                 s1i = m.g1;
@@ -133243,6 +134543,7 @@ fn f594(m: &mut Wasm) {
                         s0i = l2;
                         l0 = s0i;
                         'l56: loop {
+                            m.tick();
                             'l57: {
                                 s0i = l0;
                                 s1i = m.g12;
@@ -133363,6 +134664,7 @@ fn f594(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l61: { if s0i != 0 {
                     'l62: loop {
+                        m.tick();
                         'l63: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -133466,6 +134768,7 @@ fn f595(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -133534,6 +134837,7 @@ fn f595(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -133585,6 +134889,7 @@ fn f595(m: &mut Wasm) {
                             s0i = 0i32;
                             l1 = s0i;
                             'l10: loop {
+                                m.tick();
                                 'l11: {
                                     s0i = l0;
                                     s1i = m.g1;
@@ -133663,6 +134968,7 @@ fn f595(m: &mut Wasm) {
                                         continue 'l10;
                                     } }
                                     'l16: loop {
+                                        m.tick();
                                         s0i = l0;
                                         s1i = m.g1;
                                         s2i = l3;
@@ -134313,6 +135619,7 @@ fn f595(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l45: { if s0i != 0 {
                     'l46: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 13920);
@@ -134398,6 +135705,7 @@ fn f596(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 17248);
         s1i = 4i32;
@@ -134434,6 +135742,7 @@ fn f597(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -134490,6 +135799,7 @@ fn f597(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -134631,6 +135941,7 @@ fn f597(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l10 = s0i;
                         'l12: loop {
+                            m.tick();
                             s0i = l10;
                             s0i = f65(m, s0i);
                             s1i = 45i32;
@@ -135150,6 +136461,7 @@ fn f597(m: &mut Wasm) {
                 s0i = f596(m, s0i);
                 'l39: { if s0i != 0 {
                     'l40: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = f596(m, s0i);
@@ -135227,6 +136539,7 @@ fn f598(m: &mut Wasm, mut a0: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         m.g1 = s1i;
@@ -135249,6 +136562,7 @@ fn f599(m: &mut Wasm, mut a0: i64, mut a1: i32) -> i64 {
     let mut s3i: i32 = 0i32;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0l = l0;
         s1l = 1152921504606846976i64;
         s0i = ((s0l as u64) >= (s1l as u64)) as i32;
@@ -135278,6 +136592,7 @@ fn f600(m: &mut Wasm, mut a0: i64) -> i64 {
     let mut s2l: i64 = 0i64;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0l = l0;
         s1l = 2i64;
         s0l = (s0l as u64).wrapping_shr(s1l as u32) as i64;
@@ -135303,7 +136618,9 @@ fn f601(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -135341,6 +136658,7 @@ fn f601(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = s0i | s1i;
                 'l3: { if s0i != 0 {
                     'l4: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = m.g1;
                         s2i = l3;
@@ -135429,7 +136747,9 @@ fn f602(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = 34i32;
             s0i = f61(m, s0i, s1i);
@@ -135487,6 +136807,7 @@ fn f603(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -135574,6 +136895,7 @@ fn f603(m: &mut Wasm) {
             l16 = s0i;
             if s0i != 0 { break 'l1; }
             'l6: loop {
+                m.tick();
                 s0i = m.g0;
                 s1i = m.g11;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -135867,6 +137189,7 @@ fn f603(m: &mut Wasm) {
                                 s1i = 0i32;
                                 l7 = s1i;
                                 'l22: loop {
+                                    m.tick();
                                     'l23: {
                                         s1i = l0;
                                         s2i = m.g1;
@@ -136144,6 +137467,7 @@ fn f603(m: &mut Wasm) {
                                                                                 s1i = 0i32;
                                                                                 l2 = s1i;
                                                                                 'l41: loop {
+                                                                                    m.tick();
                                                                                     s1i = l0;
                                                                                     s2i = 1i32;
                                                                                     s1i = s1i.wrapping_add(s2i);
@@ -136210,6 +137534,7 @@ fn f603(m: &mut Wasm) {
                                                                                     s1i = s1i & s2i;
                                                                                     'l46: { if s1i != 0 {
                                                                                         'l47: loop {
+                                                                                            m.tick();
                                                                                             s1i = l0;
                                                                                             s2i = 1i32;
                                                                                             s1i = s1i.wrapping_add(s2i);
@@ -136242,6 +137567,7 @@ fn f603(m: &mut Wasm) {
                                                                                 continue 'l22;
                                                                             } }
                                                                             'l49: loop {
+                                                                                m.tick();
                                                                                 s1i = l0;
                                                                                 s2i = 1i32;
                                                                                 s1i = s1i.wrapping_add(s2i);
@@ -136497,6 +137823,7 @@ fn f603(m: &mut Wasm) {
                             s0i = 0i32;
                             l0 = s0i;
                             'l61: loop {
+                                m.tick();
                                 s0i = l9;
                                 'l62: { if s0i != 0 {
                                     s0i = l11;
@@ -136848,6 +138175,7 @@ fn f603(m: &mut Wasm) {
                                         } }
                                         s0i = m.g0;
                                         'l80: loop {
+                                            m.tick();
                                             'l81: {
                                                 s1i = l0;
                                                 m.g0 = s1i;
@@ -136856,6 +138184,7 @@ fn f603(m: &mut Wasm) {
                                                 s1i = m.g0;
                                                 l0 = s1i;
                                                 'l82: loop {
+                                                    m.tick();
                                                     s1i = l0;
                                                     s1i = f65(m, s1i);
                                                     l1 = s1i;
@@ -137030,6 +138359,7 @@ fn f604(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f608(m, s0i);
     }
@@ -137039,6 +138369,7 @@ fn f605(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f608(m, s0i);
     }
@@ -137052,7 +138383,9 @@ fn f606(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = 45i32;
                 f12(m, s0i);
@@ -137128,7 +138461,9 @@ fn f607(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -137248,6 +138583,7 @@ fn f608(m: &mut Wasm, mut a0: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -137309,6 +138645,7 @@ fn f608(m: &mut Wasm, mut a0: i32) {
         } }
         l7 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -137411,6 +138748,7 @@ fn f608(m: &mut Wasm, mut a0: i32) {
                         s0i = m.g0;
                         l5 = s0i;
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = l5;
                                 s0i = f65(m, s0i);
@@ -137951,6 +139289,7 @@ fn f609(m: &mut Wasm) {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -137989,6 +139328,7 @@ fn f609(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -138235,6 +139575,7 @@ fn f609(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l15: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = m.g0;
                         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -138309,6 +139650,7 @@ fn f610(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -138353,6 +139695,7 @@ fn f610(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -138445,6 +139788,7 @@ fn f610(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l10: { if s0i != 0 {
                             'l11: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s1i = l0;
@@ -138722,11 +140066,13 @@ fn f611(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
         l0 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l0;
             s0i = f65(m, s0i);
             s0i = f23(m, s0i);
@@ -138775,6 +140121,7 @@ fn f612(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -138837,6 +140184,7 @@ fn f612(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -138870,6 +140218,7 @@ fn f612(m: &mut Wasm) {
                 s0i = l10;
                 'l7: { if s0i != 0 {
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             f11(m);
@@ -139025,6 +140374,7 @@ fn f612(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l17: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -139313,6 +140663,7 @@ fn f612(m: &mut Wasm) {
                         s1i = l2;
                         l0 = s1i;
                         'l30: loop {
+                            m.tick();
                             'l31: {
                                 s1i = l0;
                                 s1i = (s1i == 0) as i32;
@@ -139645,6 +140996,7 @@ fn f612(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l44: loop {
+                        m.tick();
                         'l45: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -139804,6 +141156,7 @@ fn f613(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 13920);
         s1i = 1i32;
@@ -139839,6 +141192,7 @@ fn f614(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l15 = s0i;
         s0i = 0i32;
@@ -139907,6 +141261,7 @@ fn f614(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -139971,6 +141326,7 @@ fn f614(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = m.g0;
                                 s1i = l0;
@@ -140264,6 +141620,7 @@ fn f614(m: &mut Wasm) {
                         s0i = (s0i == s1i) as i32;
                         'l25: { if s0i != 0 {
                             'l26: loop {
+                                m.tick();
                                 s0i = l7;
                                 s0i = f65(m, s0i);
                                 l2 = s0i;
@@ -140759,6 +142116,7 @@ fn f614(m: &mut Wasm) {
                 s0i = f613(m, s0i);
                 'l53: { if s0i != 0 {
                     'l54: loop {
+                        m.tick();
                         'l55: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -140881,10 +142239,12 @@ fn f615(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s4l: i64 = 0i64;
     let mut s5l: i64 = 0i64;
     'l0: {
+        m.tick();
         'l1: {
             s0i = m.g0;
             l2 = s0i;
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = l2;
                     s1i = 69i32;
@@ -141036,6 +142396,7 @@ fn f616(m: &mut Wasm) {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -141066,6 +142427,7 @@ fn f616(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -141346,6 +142708,7 @@ fn f616(m: &mut Wasm) {
                             s0i = l1;
                             l0 = s0i;
                             'l22: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = l3;
                                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -141491,6 +142854,7 @@ fn f617(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -141535,6 +142899,7 @@ fn f617(m: &mut Wasm) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -141778,6 +143143,7 @@ fn f617(m: &mut Wasm) {
                         s0i = 0i32;
                         l1 = s0i;
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = l3;
                                 s1i = l5;
@@ -142037,6 +143403,7 @@ fn f618(m: &mut Wasm) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         s1i = 1i32;
@@ -142051,6 +143418,7 @@ fn f618(m: &mut Wasm) -> i32 {
             s0i = l1;
             l0 = s0i;
             'l2: loop {
+                m.tick();
                 'l3: {
                     s0i = l2;
                     s1i = 1i32;
@@ -142176,6 +143544,7 @@ fn f619(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l18 = s0i;
         s0i = 0i32;
@@ -142297,6 +143666,7 @@ fn f619(m: &mut Wasm) {
             } }
         } }
         'l7: loop {
+            m.tick();
             'l8: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -142393,6 +143763,7 @@ fn f619(m: &mut Wasm) {
                         s0i = m.g0;
                         l3 = s0i;
                         'l15: loop {
+                            m.tick();
                             s0i = l2;
                             s0i = m.ld8u(s0i, 0);
                             l0 = s0i;
@@ -142606,6 +143977,7 @@ fn f619(m: &mut Wasm) {
                         s1i = 1i32;
                         l8 = s1i;
                         'l25: loop {
+                            m.tick();
                             'l26: {
                                 s1i = m.g0;
                                 s2i = 34i32;
@@ -142773,6 +144145,7 @@ fn f619(m: &mut Wasm) {
                         s1i = (s1i as u32).wrapping_shr(s2i as u32) as i32;
                         if s1i != 0 { break 'l33; }
                         'l34: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -143178,6 +144551,7 @@ fn f619(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l58: loop {
+                        m.tick();
                         'l59: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -143366,9 +144740,11 @@ fn f620(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s0i = f65(m, s0i);
             s1i = 35i32;
@@ -143457,6 +144833,7 @@ fn f621(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l19 = s0i;
         s0i = 0i32;
@@ -143546,6 +144923,7 @@ fn f621(m: &mut Wasm) {
         } }
         l16 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -143606,6 +144984,7 @@ fn f621(m: &mut Wasm) {
                     s0i = (s0i < s1i) as i32;
                     'l8: { if s0i != 0 {
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = m.g0;
                                 s1i = 47i32;
@@ -143622,6 +145001,7 @@ fn f621(m: &mut Wasm) {
                                 s0i = m.g0;
                                 l0 = s0i;
                                 'l11: loop {
+                                    m.tick();
                                     s0i = l0;
                                     s1i = m.g0;
                                     s0i = s0i.wrapping_sub(s1i);
@@ -143678,6 +145058,7 @@ fn f621(m: &mut Wasm) {
                         s2i = s2i & s3i;
                         l6 = s2i;
                         'l14: loop {
+                            m.tick();
                             'l15: {
                                 s2i = m.g0;
                                 s3i = 34i32;
@@ -143702,6 +145083,7 @@ fn f621(m: &mut Wasm) {
                                     s2i = 0i32;
                                     l1 = s2i;
                                     'l17: loop {
+                                        m.tick();
                                         'l18: {
                                             s2i = l1;
                                             s3i = l2;
@@ -143776,6 +145158,7 @@ fn f621(m: &mut Wasm) {
                                     s2i = 0i32;
                                     l1 = s2i;
                                     'l22: loop {
+                                        m.tick();
                                         'l23: {
                                             s2i = l1;
                                             s3i = l2;
@@ -143898,6 +145281,7 @@ fn f621(m: &mut Wasm) {
                     s0i = 0i32;
                     l1 = s0i;
                     'l29: loop {
+                        m.tick();
                         'l30: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -144088,6 +145472,7 @@ fn f621(m: &mut Wasm) {
                                 s0i = 0i32;
                                 l4 = s0i;
                                 'l42: loop {
+                                    m.tick();
                                     s0i = m.g12;
                                     s1i = l0;
                                     s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -144116,6 +145501,7 @@ fn f621(m: &mut Wasm) {
                                     s0i = s0i.wrapping_add(s1i);
                                     l7 = s0i;
                                     'l45: loop {
+                                        m.tick();
                                         'l46: {
                                             s0i = l0;
                                             s1i = m.g12;
@@ -144207,6 +145593,7 @@ fn f621(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             l0 = s0i;
                             'l48: loop {
+                                m.tick();
                                 s0i = l0;
                                 s0i = f65(m, s0i);
                                 s1i = 35i32;
@@ -144296,6 +145683,7 @@ fn f621(m: &mut Wasm) {
                         break 'l36;
                     }
                     'l54: loop {
+                        m.tick();
                         'l55: {
                             s0i = l0;
                             s0i = f65(m, s0i);
@@ -144360,6 +145748,7 @@ fn f621(m: &mut Wasm) {
                             s0i = l0;
                             l1 = s0i;
                             'l58: loop {
+                                m.tick();
                                 s0i = l1;
                                 s0i = f65(m, s0i);
                                 s1i = 35i32;
@@ -144522,6 +145911,7 @@ fn f621(m: &mut Wasm) {
                         s2i = l0;
                         l1 = s2i;
                         'l69: loop {
+                            m.tick();
                             s2i = l1;
                             s2i = f65(m, s2i);
                             l4 = s2i;
@@ -144856,6 +146246,7 @@ fn f621(m: &mut Wasm) {
                     s0i = l5;
                     'l90: { if s0i != 0 {
                         'l91: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -145181,6 +146572,7 @@ fn f621(m: &mut Wasm) {
                 s0i = f261(m, s0i);
                 'l113: { if s0i != 0 {
                     'l114: loop {
+                        m.tick();
                         'l115: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -145392,6 +146784,7 @@ fn f622(m: &mut Wasm) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s1i = 1i32;
@@ -145470,6 +146863,7 @@ fn f623(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -145538,6 +146932,7 @@ fn f623(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -145581,6 +146976,7 @@ fn f623(m: &mut Wasm) {
                         s0i = 0i32;
                         l1 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = l0;
                                 s1i = m.g0;
@@ -145858,6 +147254,7 @@ fn f623(m: &mut Wasm) {
                         m.g0 = s0i;
                     } }
                     'l26: loop {
+                        m.tick();
                         f591(m);
                         s0i = m.g0;
                         s0i = f65(m, s0i);
@@ -146081,6 +147478,7 @@ fn f623(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l39: { if s0i != 0 {
                     'l40: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 14432);
@@ -146172,6 +147570,7 @@ fn f624(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i & s1i;
@@ -146224,6 +147623,7 @@ fn f624(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = m.g0;
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -146258,6 +147658,7 @@ fn f624(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                         s0i = l1;
                         l3 = s0i;
                         'l9: loop {
+                            m.tick();
                             'l10: {
                                 s0i = l2;
                                 s1i = l4;
@@ -146310,6 +147711,7 @@ fn f624(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 l3 = s1i;
                 m.g0 = s0i;
                 'l12: loop {
+                    m.tick();
                     'l13: {
                         s0i = m.g1;
                         s1i = l3;
@@ -146449,6 +147851,7 @@ fn f625(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -146517,6 +147920,7 @@ fn f625(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -146627,6 +148031,7 @@ fn f625(m: &mut Wasm) {
                             s2i = m.g0;
                             l0 = s2i;
                             'l15: loop {
+                                m.tick();
                                 'l16: {
                                     s2i = m.g0;
                                     s3i = l2;
@@ -147270,10 +148675,12 @@ fn f626(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         l2 = s0i;
         l4 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g1;
             s1i = l0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -147328,6 +148735,7 @@ fn f627(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -147355,6 +148763,7 @@ fn f628(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 1);
         s1i = 48i32;
@@ -147395,6 +148804,7 @@ fn f629(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f628(m, s0i);
         s1i = l1;
@@ -147414,6 +148824,7 @@ fn f630(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 2i32;
         s0i = s0i.wrapping_add(s1i);
@@ -147447,7 +148858,9 @@ fn f631(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -147518,6 +148931,7 @@ fn f632(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l3;
         'l1: { if s0i != 0 {
             s0i = m.g0;
@@ -147540,6 +148954,7 @@ fn f632(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
             l3 = s0i;
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -147585,6 +149000,7 @@ fn f632(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
                     s0i = 0i32;
                     l4 = s0i;
                     'l7: loop {
+                        m.tick();
                         'l8: {
                             s0i = l4;
                             s1i = 5i32;
@@ -147696,6 +149112,7 @@ fn f632(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
                             s0i = s0i.wrapping_add(s1i);
                             l4 = s0i;
                             'l15: loop {
+                                m.tick();
                                 'l16: {
                                     s0i = l4;
                                     s1i = m.g1;
@@ -147818,6 +149235,7 @@ fn f633(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g9;
         s1i = m.g0;
         s2i = m.g1;
@@ -147846,7 +149264,9 @@ fn f634(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 39i32;
@@ -147859,6 +149279,7 @@ fn f634(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = 0i32;
                 l2 = s0i;
                 'l3: loop {
+                    m.tick();
                     'l4: {
                         s0i = l2;
                         s1i = 5i32;
@@ -147931,6 +149352,7 @@ fn f635(m: &mut Wasm) {
     let mut s4v: V128 = [0u8; 16];
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -147983,6 +149405,7 @@ fn f635(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -148011,6 +149434,7 @@ fn f635(m: &mut Wasm) {
                 s1i = 0i32;
                 l0 = s1i;
                 'l7: loop {
+                    m.tick();
                     'l8: {
                         s1i = m.g0;
                         s2i = m.g1;
@@ -148207,6 +149631,7 @@ fn f635(m: &mut Wasm) {
                     l0 = s0i;
                     s0i = m.g1;
                     'l18: loop {
+                        m.tick();
                         s1i = m.g1;
                         s2i = l0;
                         s1i = ((s1i as u32) > (s2i as u32)) as i32;
@@ -148732,6 +150157,7 @@ fn f635(m: &mut Wasm) {
                         s0i = l0;
                         l1 = s0i;
                         'l47: loop {
+                            m.tick();
                             'l48: {
                                 s0i = l1;
                                 s1i = m.g1;
@@ -148943,6 +150369,7 @@ fn f635(m: &mut Wasm) {
                 s0i = l2;
                 m.g0 = s0i;
                 'l61: loop {
+                    m.tick();
                     'l62: {
                         s0i = m.g0;
                         s1i = m.g1;
@@ -149018,6 +150445,7 @@ fn f636(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f461(m, s0i);
     }
@@ -149032,7 +150460,9 @@ fn f637(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = 96i32;
@@ -149045,6 +150475,7 @@ fn f637(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                 s0i = m.g0;
                 l2 = s0i;
                 'l3: loop {
+                    m.tick();
                     s0i = m.g0;
                     s1i = 1i32;
                     s0i = s0i.wrapping_add(s1i);
@@ -149090,7 +150521,9 @@ fn f638(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -149211,6 +150644,7 @@ fn f639(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -149292,6 +150726,7 @@ fn f639(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l6: loop {
+            m.tick();
             'l7: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -149343,6 +150778,7 @@ fn f639(m: &mut Wasm) {
                 s0i = ((s0i as u32) > (s1i as u32)) as i32;
                 'l10: { if s0i != 0 {
                     'l11: loop {
+                        m.tick();
                         s0l = l13;
                         s1l = 7i64;
                         s0l = s0l & s1l;
@@ -149509,6 +150945,7 @@ fn f639(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l20: { if s0i != 0 {
                         'l21: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             s1i = 96i32;
@@ -149599,6 +151036,7 @@ fn f639(m: &mut Wasm) {
                             s0i = (s0i == s1i) as i32;
                             'l28: { if s0i != 0 {
                                 'l29: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     s1i = 61i32;
@@ -149639,6 +151077,7 @@ fn f639(m: &mut Wasm) {
                             s0i = f23(m, s0i);
                             'l32: { if s0i != 0 {
                                 'l33: loop {
+                                    m.tick();
                                     s0i = l4;
                                     s0i = f65(m, s0i);
                                     s0i = f23(m, s0i);
@@ -149953,6 +151392,7 @@ fn f639(m: &mut Wasm) {
                                 break 'l19;
                             }
                             'l51: loop {
+                                m.tick();
                                 s0i = 45i32;
                                 f12(m, s0i);
                                 s0i = m.g0;
@@ -150012,6 +151452,7 @@ fn f639(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l55: loop {
+                            m.tick();
                             s0i = m.g1;
                             s1i = l0;
                             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -150162,6 +151603,7 @@ fn f639(m: &mut Wasm) {
                         s0i = ((s0i as u32) < (s1i as u32)) as i32;
                         'l61: { if s0i != 0 {
                             'l62: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 l1 = s0i;
@@ -150191,6 +151633,7 @@ fn f639(m: &mut Wasm) {
                                 break 'l62;
                             }
                             'l64: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_sub(s1i);
@@ -150280,6 +151723,7 @@ fn f639(m: &mut Wasm) {
                             s0i = l3;
                             m.g0 = s0i;
                             'l73: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -150338,6 +151782,7 @@ fn f639(m: &mut Wasm) {
                         s0i = f23(m, s0i);
                         'l75: { if s0i != 0 {
                             'l76: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 l1 = s0i;
@@ -150560,6 +152005,7 @@ fn f639(m: &mut Wasm) {
                                         break 'l19;
                                     } }
                                     'l88: loop {
+                                        m.tick();
                                         s0l = l13;
                                         s1l = 7i64;
                                         s0l = s0l & s1l;
@@ -150825,6 +152271,7 @@ fn f640(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 61328i32;
@@ -150951,6 +152398,7 @@ fn f641(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -150996,6 +152444,7 @@ fn f641(m: &mut Wasm) {
         } }
         l7 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -151110,6 +152559,7 @@ fn f641(m: &mut Wasm) {
                 s0i = s0i & s1i;
                 'l14: { if s0i != 0 {
                     'l15: loop {
+                        m.tick();
                         'l16: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -151516,6 +152966,7 @@ fn f641(m: &mut Wasm) {
                         s0i = 25i32;
                         l2 = s0i;
                         'l40: loop {
+                            m.tick();
                             'l41: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -151611,6 +153062,7 @@ fn f642(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.g0;
@@ -151618,6 +153070,7 @@ fn f642(m: &mut Wasm, mut a0: i32, mut a1: i32) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -151688,6 +153141,7 @@ fn f643(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -151726,6 +153180,7 @@ fn f643(m: &mut Wasm) {
         } }
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -152038,6 +153493,7 @@ fn f643(m: &mut Wasm) {
                     s2i = m.g0;
                     l1 = s2i;
                     'l27: loop {
+                        m.tick();
                         s2i = l1;
                         s3i = m.g1;
                         s4i = 92i32;
@@ -152108,6 +153564,7 @@ fn f643(m: &mut Wasm) {
                     s0i = 25i32;
                     l1 = s0i;
                     'l32: loop {
+                        m.tick();
                         'l33: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -152239,6 +153696,7 @@ fn f644(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -152295,6 +153753,7 @@ fn f644(m: &mut Wasm) {
         } }
         l1 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -152515,6 +153974,7 @@ fn f644(m: &mut Wasm) {
                     s0i = (s0i == s1i) as i32;
                     'l19: { if s0i != 0 {
                         'l20: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             l0 = s0i;
@@ -153035,6 +154495,7 @@ fn f644(m: &mut Wasm) {
                                 s0i = m.g0;
                                 l3 = s0i;
                                 'l53: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     l0 = s0i;
@@ -153107,6 +154568,7 @@ fn f644(m: &mut Wasm) {
                             s0i = s0i | s1i;
                             'l57: { if s0i != 0 {
                                 'l58: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
                                     l0 = s0i;
@@ -153155,6 +154617,7 @@ fn f644(m: &mut Wasm) {
                                         s0i = 0i32;
                                         l0 = s0i;
                                         'l62: loop {
+                                            m.tick();
                                             s0i = m.g0;
                                             s0i = f55(m, s0i);
                                             l2 = s0i;
@@ -153164,6 +154627,7 @@ fn f644(m: &mut Wasm) {
                                             s0i = l2;
                                             m.g0 = s0i;
                                             'l63: loop {
+                                                m.tick();
                                                 s0i = m.g0;
                                                 s0i = f65(m, s0i);
                                                 s1i = 32i32;
@@ -153368,6 +154832,7 @@ fn f645(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -153394,6 +154859,7 @@ fn f646(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -153422,6 +154888,7 @@ fn f647(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l1;
         m.g1 = s1i;
@@ -153452,6 +154919,7 @@ fn f648(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 3i32;
         s0i = (s0i == s1i) as i32;
@@ -153459,6 +154927,7 @@ fn f648(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
         s0i = s0i & s1i;
         l6 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -153823,7 +155292,9 @@ fn f649(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = 123i32;
@@ -153900,6 +155371,7 @@ fn f650(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l4 = s0i;
         s0i = 0i32;
@@ -153930,6 +155402,7 @@ fn f650(m: &mut Wasm) {
         } }
         l0 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -154089,7 +155562,9 @@ fn f651(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 f12(m, s0i);
@@ -154152,6 +155627,7 @@ fn f652(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s6l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -154178,6 +155654,7 @@ fn f652(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -154244,6 +155721,7 @@ fn f652(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             s1i = 40i32;
@@ -154335,6 +155813,7 @@ fn f652(m: &mut Wasm) {
                     s0i = 0i32;
                     l0 = s0i;
                     'l13: loop {
+                        m.tick();
                         'l14: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -154618,6 +156097,7 @@ fn f652(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             l0 = s0i;
                             'l28: loop {
+                                m.tick();
                                 s0i = l0;
                                 s0i = m.ld8u(s0i, 0);
                                 s0i = f24(m, s0i);
@@ -154669,6 +156149,7 @@ fn f652(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l30: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = l3;
                             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -154778,6 +156259,7 @@ fn f653(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l8 = s0i;
         s0i = 0i32;
@@ -154822,6 +156304,7 @@ fn f653(m: &mut Wasm) {
         } }
         l3 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -155373,6 +156856,7 @@ fn f654(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s1i = 36i32;
         f12(m, s1i);
@@ -155392,7 +156876,9 @@ fn f655(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s0i = (s0i == 0) as i32;
@@ -155446,7 +156932,9 @@ fn f656(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -155495,6 +156983,7 @@ fn f656(m: &mut Wasm, mut a0: i32) {
                         s0i = s0i.wrapping_add(s1i);
                         l1 = s0i;
                         'l6: loop {
+                            m.tick();
                             s0i = l1;
                             s0i = f65(m, s0i);
                             l4 = s0i;
@@ -155600,6 +157089,7 @@ fn f657(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -155635,6 +157125,7 @@ fn f657(m: &mut Wasm) {
             } }
         } }
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -155945,6 +157436,7 @@ fn f657(m: &mut Wasm) {
                         s0i = l2;
                         l0 = s0i;
                         'l27: loop {
+                            m.tick();
                             f654(m);
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -156073,6 +157565,7 @@ fn f657(m: &mut Wasm) {
                             s0i = l2;
                             l0 = s0i;
                             'l32: loop {
+                                m.tick();
                                 'l33: {
                                     s0i = l0;
                                     s1i = m.g12;
@@ -156160,7 +157653,9 @@ fn f657(m: &mut Wasm) {
                                             s2i = 0i32;
                                             l0 = s2i;
                                             'l40: loop {
+                                                m.tick();
                                                 'l41: loop {
+                                                    m.tick();
                                                     s2i = 0i32;
                                                     s3i = l3;
                                                     s4i = m.g1;
@@ -156369,6 +157864,7 @@ fn f657(m: &mut Wasm) {
                             s0i = 32i32;
                         } else {
                             'l48: loop {
+                                m.tick();
                                 'l49: {
                                     s0i = m.g0;
                                     s1i = m.g1;
@@ -156483,6 +157979,7 @@ fn f658(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -156512,8 +158009,10 @@ fn f659(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = m.g1;
         'l1: loop {
+            m.tick();
             s1i = m.g1;
             s2i = l0;
             s1i = ((s1i as u32) > (s2i as u32)) as i32;
@@ -156581,6 +158080,7 @@ fn f660(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f24(m, s0i);
         s1i = l0;
@@ -156605,9 +158105,11 @@ fn f661(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -156669,6 +158171,7 @@ fn f662(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l2 = s0i;
         s0i = m.g0;
@@ -156676,6 +158179,7 @@ fn f662(m: &mut Wasm, mut a0: i32, mut a1: i32) {
         s0i = s0i.wrapping_add(s1i);
         m.g0 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -156839,6 +158343,7 @@ fn f663(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l17 = s0i;
         s0i = 0i32;
@@ -156943,6 +158448,7 @@ fn f663(m: &mut Wasm) {
         } }
         l9 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -157476,6 +158982,7 @@ fn f663(m: &mut Wasm) {
                                             s0i = s0i.wrapping_add(s1i);
                                             l0 = s0i;
                                             'l32: loop {
+                                                m.tick();
                                                 s0i = l0;
                                                 s1i = l6;
                                                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -158087,6 +159594,7 @@ fn f663(m: &mut Wasm) {
                         s0i = f261(m, s0i);
                         'l67: { if s0i != 0 {
                             'l68: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = m.ld8u(s0i, 0);
                                 l0 = s0i;
@@ -158309,6 +159817,7 @@ fn f664(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -158360,6 +159869,7 @@ fn f665(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -158428,6 +159938,7 @@ fn f665(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -158572,6 +160083,7 @@ fn f665(m: &mut Wasm) {
                             s0i = f13(m, s0i, s1i, s2i, s3i);
                             l0 = s0i;
                             'l15: loop {
+                                m.tick();
                                 s0i = 0i32;
                                 s1i = l0;
                                 s1i = f65(m, s1i);
@@ -158606,6 +160118,7 @@ fn f665(m: &mut Wasm) {
                             break 'l13;
                         } }
                         'l16: loop {
+                            m.tick();
                             s0i = l0;
                             s0i = f65(m, s0i);
                             s0i = m.ld8u(s0i, 17504);
@@ -158625,6 +160138,7 @@ fn f665(m: &mut Wasm) {
                             break 'l16;
                         }
                         'l18: loop {
+                            m.tick();
                             'l19: {
                                 s0i = l0;
                                 s0i = f65(m, s0i);
@@ -158939,6 +160453,7 @@ fn f665(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l35: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 17504);
@@ -158984,6 +160499,7 @@ fn f665(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l38: loop {
+                        m.tick();
                         'l39: {
                             s0i = m.g0;
                             s1i = l3;
@@ -159156,6 +160672,7 @@ fn f665(m: &mut Wasm) {
                             s0i = 0i32;
                             l0 = s0i;
                             'l49: loop {
+                                m.tick();
                                 s0i = l3;
                                 s0i = f65(m, s0i);
                                 l4 = s0i;
@@ -159393,6 +160910,7 @@ fn f665(m: &mut Wasm) {
                     s0i = 25i32;
                     l2 = s0i;
                     'l61: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         s0i = m.ld8u(s0i, 17248);
@@ -159469,6 +160987,7 @@ fn f666(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         l1 = s0i;
@@ -159536,6 +161055,7 @@ fn f667(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 95i32;
         s0i = (s0i == s1i) as i32;
@@ -159578,7 +161098,9 @@ fn f668(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s0i = f65(m, s0i);
@@ -159625,6 +161147,7 @@ fn f669(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         s1i = 194i32;
@@ -159662,6 +161185,7 @@ fn f670(m: &mut Wasm) {
     let mut s9i: i32 = 0i32;
     let mut s10i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -159700,6 +161224,7 @@ fn f670(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -159789,6 +161314,7 @@ fn f670(m: &mut Wasm) {
                     s0i = l3;
                     l0 = s0i;
                     'l10: loop {
+                        m.tick();
                         'l11: {
                             s0i = l0;
                             s0i = f65(m, s0i);
@@ -160119,6 +161645,7 @@ fn f671(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g1;
         s1i = l0;
         s2i = 10i32;
@@ -160130,6 +161657,7 @@ fn f671(m: &mut Wasm, mut a0: i32) -> i32 {
         } }
         'l2: {
             'l3: loop {
+                m.tick();
                 s0i = l0;
                 s1i = l1;
                 s0i = s0i.wrapping_add(s1i);
@@ -160187,7 +161715,9 @@ fn f672(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g12;
@@ -160255,6 +161785,7 @@ fn f673(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l4 = s0i;
         s0i = 0i32;
@@ -160281,6 +161812,7 @@ fn f673(m: &mut Wasm) {
             } }
         } }
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -160385,6 +161917,7 @@ fn f673(m: &mut Wasm) {
                             break 'l6;
                         } }
                         'l12: loop {
+                            m.tick();
                             'l13: {
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
@@ -160427,6 +161960,7 @@ fn f673(m: &mut Wasm) {
                     s0i = ((s0i as u32) <= (s1i as u32)) as i32;
                     'l15: { if s0i != 0 {
                         'l16: loop {
+                            m.tick();
                             'l17: {
                                 s0i = 58i32;
                                 f12(m, s0i);
@@ -160661,6 +162195,7 @@ fn f674(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -160717,6 +162252,7 @@ fn f674(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -160797,6 +162333,7 @@ fn f674(m: &mut Wasm) {
                     s0i = 0i32;
                     l4 = s0i;
                     'l10: loop {
+                        m.tick();
                         'l11: {
                             s0i = m.g0;
                             s1i = 35i32;
@@ -161053,6 +162590,7 @@ fn f674(m: &mut Wasm) {
                             s0i = m.g0;
                             l0 = s0i;
                             'l25: loop {
+                                m.tick();
                                 'l26: {
                                     s0i = l0;
                                     s0i = f55(m, s0i);
@@ -161112,6 +162650,7 @@ fn f674(m: &mut Wasm) {
                 }
                 'l28: {
                     'l29: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = m.g1;
                         s2i = l1;
@@ -161124,6 +162663,7 @@ fn f674(m: &mut Wasm) {
                             s0i = m.g0;
                             l0 = s0i;
                             'l31: loop {
+                                m.tick();
                                 'l32: {
                                     s0i = l0;
                                     s1i = l3;
@@ -161310,6 +162850,7 @@ fn f675(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -161320,6 +162861,7 @@ fn f675(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -161419,6 +162961,7 @@ fn f676(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f55(m, s0i);
         l0 = s0i;
@@ -161466,7 +163009,9 @@ fn f677(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -161532,7 +163077,9 @@ fn f678(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = m.g1;
@@ -161571,6 +163118,7 @@ fn f679(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f681(m, s0i);
     }
@@ -161580,6 +163128,7 @@ fn f680(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f681(m, s0i);
     }
@@ -161610,6 +163159,7 @@ fn f681(m: &mut Wasm, mut a0: i32) {
     let mut s5l: i64 = 0i64;
     let mut s6l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -161669,6 +163219,7 @@ fn f681(m: &mut Wasm, mut a0: i32) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -162282,6 +163833,7 @@ fn f682(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f689(m, s0i);
     }
@@ -162291,6 +163843,7 @@ fn f683(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f689(m, s0i);
     }
@@ -162300,6 +163853,7 @@ fn f684(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         f689(m, s0i);
     }
@@ -162309,6 +163863,7 @@ fn f685(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         f689(m, s0i);
     }
@@ -162318,6 +163873,7 @@ fn f686(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 4i32;
         f689(m, s0i);
     }
@@ -162336,6 +163892,7 @@ fn f687(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s1i = l1;
         s0i = s0i.wrapping_sub(s1i);
@@ -162436,6 +163993,7 @@ fn f688(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 255i32;
         s0i = s0i & s1i;
@@ -162443,6 +164001,7 @@ fn f688(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = m.g0;
         l3 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l3;
@@ -162704,6 +164263,7 @@ fn f689(m: &mut Wasm, mut a0: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l18 = s0i;
         s0i = 0i32;
@@ -162787,6 +164347,7 @@ fn f689(m: &mut Wasm, mut a0: i32) {
         } }
         l8 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -163054,6 +164615,7 @@ fn f689(m: &mut Wasm, mut a0: i32) {
                                 s0i = s0i.wrapping_add(s1i);
                                 m.g0 = s0i;
                                 'l23: loop {
+                                    m.tick();
                                     'l24: {
                                         s0i = 95i32;
                                         f12(m, s0i);
@@ -163970,6 +165532,7 @@ fn f689(m: &mut Wasm, mut a0: i32) {
                                     s0i = l1;
                                     m.g0 = s0i;
                                     'l63: loop {
+                                        m.tick();
                                         s0i = m.g0;
                                         s1i = 1i32;
                                         s0i = s0i.wrapping_add(s1i);
@@ -164082,6 +165645,7 @@ fn f689(m: &mut Wasm, mut a0: i32) {
                             s0i = s0i.wrapping_add(s1i);
                             m.g0 = s0i;
                             'l67: loop {
+                                m.tick();
                                 'l68: {
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
@@ -164217,6 +165781,7 @@ fn f690(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -164289,6 +165854,7 @@ fn f690(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -164938,6 +166504,7 @@ fn f690(m: &mut Wasm) {
                     s0i = l5;
                     l0 = s0i;
                     'l36: loop {
+                        m.tick();
                         s0i = m.g0;
                         s1i = 34i32;
                         s2i = 92i32;
@@ -165026,6 +166593,7 @@ fn f690(m: &mut Wasm) {
                                 s0i = s0i & s1i;
                                 'l42: { if s0i != 0 {
                                     'l43: loop {
+                                        m.tick();
                                         s0i = m.g0;
                                         s1i = 1i32;
                                         s0i = s0i.wrapping_add(s1i);
@@ -165152,6 +166720,7 @@ fn f691(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l0 = s0i;
         s0i = m.ld8u(s0i, 0);
@@ -165243,6 +166812,7 @@ fn f692(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -165287,6 +166857,7 @@ fn f692(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -165528,6 +167099,7 @@ fn f692(m: &mut Wasm) {
                         s1i = l0;
                         l1 = s1i;
                         'l16: loop {
+                            m.tick();
                             s1i = l1;
                             s2i = 1i32;
                             s1i = s1i.wrapping_add(s2i);
@@ -165610,6 +167182,7 @@ fn f692(m: &mut Wasm) {
                     s0i = l0;
                     l1 = s0i;
                     'l21: loop {
+                        m.tick();
                         'l22: {
                             s0i = m.g0;
                             s1i = m.g1;
@@ -165921,6 +167494,7 @@ fn f693(m: &mut Wasm, mut a0: i32) {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l6 = s0i;
         s0i = 0i32;
@@ -165981,6 +167555,7 @@ fn f693(m: &mut Wasm, mut a0: i32) {
             } }
         } }
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -166064,6 +167639,7 @@ fn f693(m: &mut Wasm, mut a0: i32) {
                 s0i = m.g0;
                 l1 = s0i;
                 'l9: loop {
+                    m.tick();
                     'l10: {
                         s0i = l1;
                         s1i = 60i32;
@@ -166246,6 +167822,7 @@ fn f694(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 8i32;
         f693(m, s0i);
     }
@@ -166255,6 +167832,7 @@ fn f695(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 9i32;
         f693(m, s0i);
     }
@@ -166281,6 +167859,7 @@ fn f696(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l5 = s0i;
         s0i = 0i32;
@@ -166325,6 +167904,7 @@ fn f696(m: &mut Wasm) {
         } }
         l0 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -166491,6 +168071,7 @@ fn f696(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l14: loop {
+                            m.tick();
                             'l15: {
                                 s0i = l0;
                                 s1i = 39i32;
@@ -166552,6 +168133,7 @@ fn f696(m: &mut Wasm) {
                 s0i = (s0i == 0) as i32;
                 'l17: { if s0i != 0 {
                     'l18: loop {
+                        m.tick();
                         'l19: {
                             s0i = m.g0;
                             s1i = 1i32;
@@ -166737,6 +168319,7 @@ fn f697(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4l: i64 = 0i64;
     let mut s5l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = 4i32;
         s1i = 5i32;
         s2i = 7i32;
@@ -166785,9 +168368,11 @@ fn f698(m: &mut Wasm, mut a0: i32) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l1;
                 s1i = l0;
@@ -166850,7 +168435,9 @@ fn f699(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s0i = f55(m, s0i);
@@ -167099,6 +168686,7 @@ fn f700(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -167137,6 +168725,7 @@ fn f700(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -167201,6 +168790,7 @@ fn f700(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     l0 = s0i;
                     'l9: loop {
+                        m.tick();
                         'l10: {
                             s0i = l0;
                             s1i = 96i32;
@@ -167357,6 +168947,7 @@ fn f700(m: &mut Wasm) {
                 s0i = l1;
                 l0 = s0i;
                 'l15: loop {
+                    m.tick();
                     'l16: {
                         s0i = l0;
                         s1i = l3;
@@ -167551,9 +169142,11 @@ fn f701(m: &mut Wasm) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 45i32;
         f12(m, s0i);
         'l1: loop {
+            m.tick();
             s0i = m.g0;
             s1i = 1i32;
             s0i = s0i.wrapping_sub(s1i);
@@ -167585,6 +169178,7 @@ fn f702(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         l3 = s0i;
         s0i = m.ld8u(s0i, 0);
@@ -167597,6 +169191,7 @@ fn f702(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = l3;
         l2 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l2;
                 s1i = m.g1;
@@ -167847,6 +169442,7 @@ fn f703(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l20 = s0i;
         s0i = 0i32;
@@ -167955,6 +169551,7 @@ fn f703(m: &mut Wasm) {
         } }
         l19 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -168022,6 +169619,7 @@ fn f703(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l8: loop {
+                        m.tick();
                         'l9: {
                             s0i = m.g0;
                             s1i = l3;
@@ -168174,6 +169772,7 @@ fn f703(m: &mut Wasm) {
                     s0i = m.g0;
                     l0 = s0i;
                     'l16: loop {
+                        m.tick();
                         'l17: {
                             s0i = l0;
                             s1i = l3;
@@ -168290,6 +169889,7 @@ fn f703(m: &mut Wasm) {
                         s0i = 0i32;
                         l3 = s0i;
                         'l21: loop {
+                            m.tick();
                             'l22: {
                                 s0i = l0;
                                 s1i = 35i32;
@@ -168504,6 +170104,7 @@ fn f703(m: &mut Wasm) {
                             s0i = if s2i != 0 { s0i } else { s1i };
                             l1 = s0i;
                             'l37: loop {
+                                m.tick();
                                 f701(m);
                                 s0i = l0;
                                 s1i = 64i32;
@@ -168622,6 +170223,7 @@ fn f703(m: &mut Wasm) {
                                 s0i = 0i32;
                                 l17 = s0i;
                                 'l46: loop {
+                                    m.tick();
                                     'l47: {
                                         s0i = m.g0;
                                         s1i = 1i32;
@@ -169008,6 +170610,7 @@ fn f703(m: &mut Wasm) {
                     s0i = (s0i == s1i) as i32;
                     'l63: { if s0i != 0 {
                         'l64: loop {
+                            m.tick();
                             'l65: {
                                 s0i = m.g0;
                                 s1i = m.g1;
@@ -169271,6 +170874,7 @@ fn f703(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l78: { if s0i != 0 {
                         'l79: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             s0i = m.ld8u(s0i, 13920);
@@ -169380,6 +170984,7 @@ fn f704(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f705(m, s0i);
     }
@@ -169406,6 +171011,7 @@ fn f705(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -169447,6 +171053,7 @@ fn f705(m: &mut Wasm, mut a0: i32) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -169532,6 +171139,7 @@ fn f705(m: &mut Wasm, mut a0: i32) {
                         s0i = 0i32;
                         l2 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = m.g0;
                                 s1i = 96i32;
@@ -170195,7 +171803,9 @@ fn f706(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -170288,6 +171898,7 @@ fn f706(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     s0i = s0i | s1i;
                     'l9: { if s0i != 0 {
                         'l10: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -170481,6 +172092,7 @@ fn f707(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g0;
         s0i = m.ld8u(s0i, 0);
         l4 = s0i;
@@ -170490,6 +172102,7 @@ fn f707(m: &mut Wasm, mut a0: i32) {
         s0i = s0i.wrapping_add(s1i);
         l1 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g1;
                 s1i = l0;
@@ -170636,6 +172249,7 @@ fn f708(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s5i: i32 = 0i32;
     let mut s5l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = 18i32;
         s1i = 49i32;
         s2i = l0;
@@ -170712,6 +172326,7 @@ fn f709(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -170775,6 +172390,7 @@ fn f709(m: &mut Wasm) {
             l10 = s0i;
             if s0i != 0 { break 'l1; }
             'l6: loop {
+                m.tick();
                 s0i = m.g0;
                 s1i = m.g11;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -171065,6 +172681,7 @@ fn f709(m: &mut Wasm) {
                             s0i = f10(m, s0i, s1i, s2i, s3i, s4i);
                             l0 = s0i;
                             'l25: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = m.g0;
                                 l1 = s1i;
@@ -171220,6 +172837,7 @@ fn f709(m: &mut Wasm) {
                         s0i = s0i | s1i;
                         'l36: { if s0i != 0 {
                             'l37: loop {
+                                m.tick();
                                 'l38: {
                                     s0i = 45i32;
                                     f12(m, s0i);
@@ -171832,6 +173450,7 @@ fn f710(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 20320i32;
         s1i = l0;
         s2i = l1;
@@ -171857,6 +173476,7 @@ fn f711(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 1i32;
         s0i = s0i.wrapping_add(s1i);
@@ -171937,6 +173557,7 @@ fn f712(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 1);
         l0 = s0i;
@@ -171978,6 +173599,7 @@ fn f713(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l7 = s0i;
         s0i = 0i32;
@@ -172022,6 +173644,7 @@ fn f713(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -172138,6 +173761,7 @@ fn f713(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l12: loop {
+                        m.tick();
                         'l13: {
                             s0i = m.g0;
                             s1i = l4;
@@ -172474,6 +174098,7 @@ fn f713(m: &mut Wasm) {
                     s0i = 25i32;
                     l1 = s0i;
                     'l30: loop {
+                        m.tick();
                         s0i = m.g0;
                         s0i = f65(m, s0i);
                         l0 = s0i;
@@ -172564,6 +174189,7 @@ fn f714(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l12 = s0i;
         s0i = 0i32;
@@ -172634,6 +174260,7 @@ fn f714(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -172821,6 +174448,7 @@ fn f714(m: &mut Wasm) {
                         s2i = m.g0;
                         f81(m, s0i, s1i, s2i);
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = m.g0;
                                 l2 = s0i;
@@ -172881,6 +174509,7 @@ fn f714(m: &mut Wasm) {
                         s0i = m.g0;
                         l0 = s0i;
                         'l17: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -172905,6 +174534,7 @@ fn f714(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             m.g0 = s0i;
                             'l19: loop {
+                                m.tick();
                                 'l20: {
                                     s0i = m.g0;
                                     s1i = 39i32;
@@ -172921,6 +174551,7 @@ fn f714(m: &mut Wasm) {
                                     s0i = 0i32;
                                     l0 = s0i;
                                     'l21: loop {
+                                        m.tick();
                                         'l22: {
                                             s0i = l0;
                                             s1i = l1;
@@ -173185,6 +174816,7 @@ fn f714(m: &mut Wasm) {
                             s0i = s0i & s1i;
                             'l35: { if s0i != 0 {
                                 'l36: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s1i = 1i32;
                                     s0i = s0i.wrapping_add(s1i);
@@ -173292,6 +174924,7 @@ fn f714(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l39: { if s0i != 0 {
                             'l40: loop {
+                                m.tick();
                                 'l41: {
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
@@ -173330,6 +174963,7 @@ fn f714(m: &mut Wasm) {
                             break 'l24;
                         } }
                         'l42: loop {
+                            m.tick();
                             'l43: {
                                 s0i = 45i32;
                                 f12(m, s0i);
@@ -173479,6 +175113,7 @@ fn f714(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     l4 = s0i;
                     'l51: loop {
+                        m.tick();
                         s0i = 44i32;
                         s1i = l5;
                         s2i = m.g0;
@@ -173634,6 +175269,7 @@ fn f715(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i64) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0l = m.ld64(s0i, 0);
         s1l = 2314885530818453536i64;
@@ -173661,7 +175297,9 @@ fn f716(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -173703,7 +175341,9 @@ fn f717(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s1i = l1;
@@ -173751,6 +175391,7 @@ fn f718(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -173812,6 +175453,7 @@ fn f719(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 10i32;
         s2i = 13i32;
@@ -173855,6 +175497,7 @@ fn f720(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s2l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld16u(s0i, 8);
         s1i = 14916i32;
@@ -173929,6 +175572,7 @@ fn f721(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 7i32;
         s0i = s0i.wrapping_add(s1i);
@@ -174024,7 +175668,9 @@ fn f722(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = m.g0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -174043,6 +175689,7 @@ fn f722(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                     s0i = l4;
                     l3 = s0i;
                     'l4: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = l3;
                         s2i = 1i32;
@@ -174515,6 +176162,7 @@ fn f722(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
                     s0i = s0i.wrapping_add(s1i);
                     l6 = s0i;
                     'l26: loop {
+                        m.tick();
                         'l27: {
                             s0i = l6;
                             s1i = 1i32;
@@ -174621,6 +176269,7 @@ fn f723(m: &mut Wasm) {
     let mut s4l: i64 = 0i64;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l9 = s0i;
         s0i = 0i32;
@@ -174669,6 +176318,7 @@ fn f723(m: &mut Wasm) {
             } }
         } }
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -174712,6 +176362,7 @@ fn f723(m: &mut Wasm) {
                             s0i = l3;
                             l1 = s0i;
                             'l11: loop {
+                                m.tick();
                                 'l12: {
                                     s0i = l1;
                                     s1i = m.g1;
@@ -174844,6 +176495,7 @@ fn f723(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l18: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -174988,6 +176640,7 @@ fn f723(m: &mut Wasm) {
                             s0i = (s0i == s1i) as i32;
                             'l25: { if s0i != 0 {
                                 'l26: loop {
+                                    m.tick();
                                     'l27: {
                                         s0i = l0;
                                         s1i = 1i32;
@@ -175271,6 +176924,7 @@ fn f723(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l43: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -175367,6 +177021,7 @@ fn f723(m: &mut Wasm) {
                         s0i = f23(m, s0i);
                         'l50: { if s0i != 0 {
                             'l51: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -175487,6 +177142,7 @@ fn f723(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l56: loop {
+                            m.tick();
                             s0i = l2;
                             s1i = l0;
                             s2i = l2;
@@ -175594,6 +177250,7 @@ fn f724(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f65(m, s0i);
         l1 = s0i;
@@ -175655,7 +177312,9 @@ fn f725(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = l0;
                 s0i = f65(m, s0i);
@@ -175754,6 +177413,7 @@ fn f726(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = (s0i == s1i) as i32;
@@ -175787,6 +177447,7 @@ fn f727(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 4i32;
         s1i = 46i32;
         s2i = 44i32;
@@ -175806,6 +177467,7 @@ fn f727(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
         s0i = m.g0;
         l8 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = l7;
@@ -176072,6 +177734,7 @@ fn f728(m: &mut Wasm) {
     let mut s7i: i32 = 0i32;
     let mut s8i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l17 = s0i;
         s0i = 0i32;
@@ -176160,6 +177823,7 @@ fn f728(m: &mut Wasm) {
         } }
         l10 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -176700,6 +178364,7 @@ fn f728(m: &mut Wasm) {
                                     s0i = 0i32;
                                     l0 = s0i;
                                     'l38: loop {
+                                        m.tick();
                                         'l39: {
                                             s0i = m.g0;
                                             s1i = 163i32;
@@ -176976,6 +178641,7 @@ fn f728(m: &mut Wasm) {
                                         s0i = l2;
                                         l0 = s0i;
                                         'l50: loop {
+                                            m.tick();
                                             'l51: {
                                                 s0i = l0;
                                                 s0i = f65(m, s0i);
@@ -177172,6 +178838,7 @@ fn f728(m: &mut Wasm) {
                                         s1i = (s1i == s2i) as i32;
                                         'l56: { if s1i != 0 {
                                             'l57: loop {
+                                                m.tick();
                                                 'l58: {
                                                     s1i = m.g0;
                                                     s1i = f65(m, s1i);
@@ -177481,6 +179148,7 @@ fn f728(m: &mut Wasm) {
                                     s0i = s0i.wrapping_add(s1i);
                                     l0 = s0i;
                                     'l75: loop {
+                                        m.tick();
                                         s0i = l0;
                                         s0i = f65(m, s0i);
                                         l1 = s0i;
@@ -177587,6 +179255,7 @@ fn f728(m: &mut Wasm) {
                                 s0i = f562(m, s0i);
                                 'l84: { if s0i != 0 {
                                     'l85: loop {
+                                        m.tick();
                                         'l86: {
                                             s0i = m.g0;
                                             s0i = f65(m, s0i);
@@ -177744,7 +179413,9 @@ fn f729(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l0;
             s0i = f65(m, s0i);
             l2 = s0i;
@@ -177802,6 +179473,7 @@ fn f730(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l10 = s0i;
         s0i = 0i32;
@@ -177840,6 +179512,7 @@ fn f730(m: &mut Wasm) {
         } }
         l4 = s0i;
         'l3: loop {
+            m.tick();
             'l4: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -177905,6 +179578,7 @@ fn f730(m: &mut Wasm) {
                         s0i = f60(m, s0i, s1i, s2i);
                         l0 = s0i;
                         'l9: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_sub(s1i);
@@ -177927,6 +179601,7 @@ fn f730(m: &mut Wasm) {
                         s0i = l0;
                         l4 = s0i;
                         'l11: loop {
+                            m.tick();
                             s0i = l4;
                             s1i = 1i32;
                             s0i = s0i.wrapping_sub(s1i);
@@ -178031,6 +179706,7 @@ fn f730(m: &mut Wasm) {
                             s0i = 60i32;
                             l3 = s0i;
                             'l17: loop {
+                                m.tick();
                                 s0i = l2;
                                 s0i = f65(m, s0i);
                                 s0i = f23(m, s0i);
@@ -178213,6 +179889,7 @@ fn f730(m: &mut Wasm) {
                             l0 = s0i;
                         } }
                         'l30: loop {
+                            m.tick();
                             s0i = l0;
                             s0i = f65(m, s0i);
                             s1i = 32i32;
@@ -178284,6 +179961,7 @@ fn f730(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l34: loop {
+                        m.tick();
                         s0i = l0;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -178476,6 +180154,7 @@ fn f730(m: &mut Wasm) {
                     s0i = if s2i != 0 { s0i } else { s1i };
                     l0 = s0i;
                     'l43: loop {
+                        m.tick();
                         s0i = l0;
                         s0i = f65(m, s0i);
                         l2 = s0i;
@@ -178550,6 +180229,7 @@ fn f730(m: &mut Wasm) {
                         s0i = 0i32;
                         l2 = s0i;
                         'l47: loop {
+                            m.tick();
                             'l48: {
                                 s0i = l0;
                                 s1i = 1i32;
@@ -178593,6 +180273,7 @@ fn f730(m: &mut Wasm) {
                     l0 = s0i;
                     'l51: { if s0i != 0 {
                         'l52: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = m.g0;
                             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -178757,6 +180438,7 @@ fn f730(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l61: loop {
+                        m.tick();
                         s0i = l4;
                         s1i = l0;
                         s2i = 1i32;
@@ -178806,6 +180488,7 @@ fn f731(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         f739(m, s0i);
     }
@@ -178815,6 +180498,7 @@ fn f732(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f739(m, s0i);
     }
@@ -178824,6 +180508,7 @@ fn f733(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 2i32;
         f739(m, s0i);
     }
@@ -178833,6 +180518,7 @@ fn f734(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 3i32;
         f739(m, s0i);
     }
@@ -178842,6 +180528,7 @@ fn f735(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 4i32;
         f739(m, s0i);
     }
@@ -178858,6 +180545,7 @@ fn f736(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -178921,7 +180609,9 @@ fn f737(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l1;
             'l2: { if s0i != 0 {
                 s0i = l0;
@@ -178969,6 +180659,7 @@ fn f738(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 255i32;
         s0i = s0i & s1i;
@@ -178986,6 +180677,7 @@ fn f738(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = m.g0;
         l3 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -179217,6 +180909,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l18 = s0i;
         s0i = 0i32;
@@ -179300,6 +180993,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -179469,6 +181163,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
                 s0i = s0i & s1i;
                 'l12: { if s0i != 0 {
                     'l13: loop {
+                        m.tick();
                         s0i = l5;
                         s1i = 1i32;
                         s0i = s0i.wrapping_add(s1i);
@@ -179764,6 +181459,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
                                 s0i = 45i32;
                                 f12(m, s0i);
                                 'l32: loop {
+                                    m.tick();
                                     s0i = m.g0;
                                     s1i = 1i32;
                                     s0i = s0i.wrapping_sub(s1i);
@@ -179835,6 +181531,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
                             s0i = 0i32;
                             l1 = s0i;
                             'l38: loop {
+                                m.tick();
                                 'l39: {
                                     s0i = l5;
                                     s0i = f65(m, s0i);
@@ -180093,6 +181790,7 @@ fn f739(m: &mut Wasm, mut a0: i32) {
                         s0i = s0i & s1i;
                         'l54: { if s0i != 0 {
                             'l55: loop {
+                                m.tick();
                                 'l56: {
                                     s0i = m.g0;
                                     s0i = f65(m, s0i);
@@ -180567,6 +182265,7 @@ fn f740(m: &mut Wasm) {
     let mut s4i: i32 = 0i32;
     let mut s4l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -180641,6 +182340,7 @@ fn f740(m: &mut Wasm) {
         } }
         l11 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -180785,6 +182485,7 @@ fn f740(m: &mut Wasm) {
                     s0i = f26(m, s0i);
                     'l12: { if s0i != 0 {
                         'l13: loop {
+                            m.tick();
                             'l14: {
                                 s0i = 95i32;
                                 f12(m, s0i);
@@ -180816,6 +182517,7 @@ fn f740(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l15: { if s0i != 0 {
                         'l16: loop {
+                            m.tick();
                             s0i = m.g0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -180879,6 +182581,7 @@ fn f740(m: &mut Wasm) {
                     s0i = s0i.wrapping_add(s1i);
                     m.g0 = s0i;
                     'l19: loop {
+                        m.tick();
                         s0i = 95i32;
                         f12(m, s0i);
                         s0i = m.g0;
@@ -181150,6 +182853,7 @@ fn f740(m: &mut Wasm) {
                                     s0i = m.g0;
                                     l0 = s0i;
                                     'l36: loop {
+                                        m.tick();
                                         s0i = l0;
                                         s0i = f65(m, s0i);
                                         l4 = s0i;
@@ -181241,6 +182945,7 @@ fn f740(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l41: { if s0i != 0 {
                             'l42: loop {
+                                m.tick();
                                 s0i = m.g0;
                                 s0i = f65(m, s0i);
                                 s0i = m.ld8u(s0i, 18272);
@@ -181410,6 +183115,7 @@ fn f741(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f705(m, s0i);
     }
@@ -181442,6 +183148,7 @@ fn f742(m: &mut Wasm) {
     let mut s5l: i64 = 0i64;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l11 = s0i;
         s0i = 0i32;
@@ -181486,6 +183193,7 @@ fn f742(m: &mut Wasm) {
         } }
         l5 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -181689,6 +183397,7 @@ fn f742(m: &mut Wasm) {
                     s0i = l2;
                     l4 = s0i;
                     'l15: loop {
+                        m.tick();
                         'l16: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -181808,6 +183517,7 @@ fn f742(m: &mut Wasm) {
                                     s0i = l7;
                                     m.g0 = s0i;
                                     'l22: loop {
+                                        m.tick();
                                         'l23: {
                                             s0i = m.g0;
                                             s1i = m.g1;
@@ -182265,7 +183975,9 @@ fn f743(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 s1i = m.g1;
@@ -182315,6 +184027,7 @@ fn f743(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     s0i = m.g0;
                     l5 = s0i;
                     'l5: loop {
+                        m.tick();
                         s0i = l5;
                         s0i = f65(m, s0i);
                         l6 = s0i;
@@ -182474,6 +184187,7 @@ fn f744(m: &mut Wasm) {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -182544,6 +184258,7 @@ fn f744(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -182625,6 +184340,7 @@ fn f744(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l11: loop {
+                            m.tick();
                             'l12: {
                                 s0i = l0;
                                 s0i = f65(m, s0i);
@@ -182712,6 +184428,7 @@ fn f744(m: &mut Wasm) {
                                 s0i = 46i32;
                                 f12(m, s0i);
                                 'l19: loop {
+                                    m.tick();
                                     s0i = l4;
                                     s1i = m.g0;
                                     l3 = s1i;
@@ -183039,6 +184756,7 @@ fn f744(m: &mut Wasm) {
                     s0i = s0i & s1i;
                     'l34: { if s0i != 0 {
                         'l35: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             s0i = m.ld8u(s0i, 13920);
@@ -183132,6 +184850,7 @@ fn f745(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         s1i = l1;
         s2i = l1;
@@ -183226,11 +184945,13 @@ fn f746(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 10i32;
         s0i = f61(m, s0i, s1i);
         l1 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -183267,6 +184988,7 @@ fn f747(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         'l1: { if s0i != 0 {
             s0i = l0;
@@ -183315,6 +185037,7 @@ fn f748(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s6l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l14 = s0i;
         s0i = 0i32;
@@ -183402,6 +185125,7 @@ fn f748(m: &mut Wasm) {
             l15 = s0i;
             if s0i != 0 { break 'l1; }
             'l6: loop {
+                m.tick();
                 s0i = m.g0;
                 s1i = m.g11;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -183466,6 +185190,7 @@ fn f748(m: &mut Wasm) {
                     s1i = l4;
                     m.g1 = s1i;
                     'l10: loop {
+                        m.tick();
                         'l11: {
                             s1i = l4;
                             s2i = l0;
@@ -183522,6 +185247,7 @@ fn f748(m: &mut Wasm) {
                                     l1 = s1i;
                                 } else {
                                     'l15: loop {
+                                        m.tick();
                                         s1i = l0;
                                         s2i = 1i32;
                                         s1i = s1i.wrapping_add(s2i);
@@ -184157,6 +185883,7 @@ fn f749(m: &mut Wasm) {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l13 = s0i;
         s0i = 0i32;
@@ -184231,6 +185958,7 @@ fn f749(m: &mut Wasm) {
         } }
         l6 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -184401,6 +186129,7 @@ fn f749(m: &mut Wasm) {
                     s0i = m.g0;
                     l4 = s0i;
                     'l14: loop {
+                        m.tick();
                         'l15: {
                             s0i = l2;
                             s0i = (s0i == 0) as i32;
@@ -184533,6 +186262,7 @@ fn f749(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         m.g0 = s0i;
                         'l23: loop {
+                            m.tick();
                             s0i = m.g0;
                             s0i = f65(m, s0i);
                             l3 = s0i;
@@ -184938,6 +186668,7 @@ fn f749(m: &mut Wasm) {
                     s0i = 25i32;
                     l2 = s0i;
                     'l44: loop {
+                        m.tick();
                         'l45: {
                             s0i = m.g0;
                             s0i = f65(m, s0i);
@@ -185113,11 +186844,13 @@ fn f750(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g131 = s0i;
         s0i = 0i32;
         m.g132 = s0i;
         'l1: loop {
+            m.tick();
             'l2: {
                 s0i = m.g0;
                 l1 = s0i;
@@ -185231,6 +186964,7 @@ fn f750(m: &mut Wasm, mut a0: i32) -> i32 {
                     continue 'l1;
                 } }
                 'l7: loop {
+                    m.tick();
                     'l8: {
                         s0i = l0;
                         s1i = l1;
@@ -185299,6 +187033,7 @@ fn f751(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 3i32;
         s0i = (s0i == s1i) as i32;
@@ -185325,6 +187060,7 @@ fn f752(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2l: i64 = 0i64;
     let mut s3l: i64 = 0i64;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = 2i32;
         s0i = (s0i == s1i) as i32;
@@ -185379,6 +187115,7 @@ fn f753(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s0i = f751(m, s0i);
         s1i = l0;
@@ -185433,6 +187170,7 @@ fn f754(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s0i = f751(m, s0i);
         s1i = l0;
@@ -185494,6 +187232,7 @@ fn f755(m: &mut Wasm) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g5;
         l18 = s0i;
         s0i = 0i32;
@@ -185578,6 +187317,7 @@ fn f755(m: &mut Wasm) {
         } }
         l11 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = m.g0;
                 s1i = m.g11;
@@ -185647,6 +187387,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l10: loop {
+                            m.tick();
                             'l11: {
                                 s0i = l0;
                                 s1i = 60i32;
@@ -185752,6 +187493,7 @@ fn f755(m: &mut Wasm) {
                         s0i = 0i32;
                         l2 = s0i;
                         'l17: loop {
+                            m.tick();
                             'l18: {
                                 s0i = l5;
                                 s1i = l0;
@@ -185892,6 +187634,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l26: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -185910,6 +187653,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l3;
                         l2 = s0i;
                         'l28: loop {
+                            m.tick();
                             'l29: {
                                 s0i = l0;
                                 s1i = l2;
@@ -185983,6 +187727,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l33: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -186021,6 +187766,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l36: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -186096,6 +187842,7 @@ fn f755(m: &mut Wasm) {
                         s0i = s0i & s1i;
                         'l39: { if s0i != 0 {
                             'l40: loop {
+                                m.tick();
                                 'l41: {
                                     s0i = l0;
                                     s1i = l5;
@@ -186189,6 +187936,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l46: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -186276,6 +188024,7 @@ fn f755(m: &mut Wasm) {
                             s0i = l0;
                             l2 = s0i;
                             'l52: loop {
+                                m.tick();
                                 'l53: {
                                     s0i = l2;
                                     s1i = l3;
@@ -186332,6 +188081,7 @@ fn f755(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l55: loop {
+                            m.tick();
                             'l56: {
                                 s0i = l0;
                                 s1i = l4;
@@ -186493,6 +188243,7 @@ fn f755(m: &mut Wasm) {
                         l1 = s0i;
                         l2 = s0i;
                         'l60: loop {
+                            m.tick();
                             'l61: {
                                 s0i = l2;
                                 s1i = l3;
@@ -186644,6 +188395,7 @@ fn f755(m: &mut Wasm) {
                             l1 = s0i;
                             l2 = s0i;
                             'l67: loop {
+                                m.tick();
                                 'l68: {
                                     s0i = l2;
                                     s1i = l3;
@@ -186776,6 +188528,7 @@ fn f755(m: &mut Wasm) {
                         l4 = s0i;
                         l2 = s0i;
                         'l73: loop {
+                            m.tick();
                             'l74: {
                                 s0i = l2;
                                 s1i = l5;
@@ -186816,6 +188569,7 @@ fn f755(m: &mut Wasm) {
                         s0i = 2i32;
                         l0 = s0i;
                         'l75: loop {
+                            m.tick();
                             'l76: {
                                 s0i = l0;
                                 s1i = 5i32;
@@ -186892,6 +188646,7 @@ fn f755(m: &mut Wasm) {
                             s0i = s0i.wrapping_add(s1i);
                             m.g0 = s0i;
                             'l82: loop {
+                                m.tick();
                                 'l83: {
                                     s0i = m.g0;
                                     s1i = l2;
@@ -186964,6 +188719,7 @@ fn f755(m: &mut Wasm) {
                         s0i = s0i.wrapping_add(s1i);
                         l0 = s0i;
                         'l86: loop {
+                            m.tick();
                             'l87: {
                                 s0i = l0;
                                 s1i = l3;
@@ -187021,6 +188777,7 @@ fn f755(m: &mut Wasm) {
                         s0i = l1;
                         l0 = s0i;
                         'l89: loop {
+                            m.tick();
                             s0i = l0;
                             s1i = 1i32;
                             s0i = s0i.wrapping_add(s1i);
@@ -187053,6 +188810,7 @@ fn f755(m: &mut Wasm) {
                     s0i = l1;
                     l0 = s0i;
                     'l91: loop {
+                        m.tick();
                         'l92: {
                             s0i = l3;
                             s1i = l0;
@@ -187089,6 +188847,7 @@ fn f755(m: &mut Wasm) {
                             s0i = l0;
                             l2 = s0i;
                             'l93: loop {
+                                m.tick();
                                 'l94: {
                                     s0i = l1;
                                     s1i = l2;
@@ -187135,6 +188894,7 @@ fn f755(m: &mut Wasm) {
                             s2i = l2;
                             f81(m, s0i, s1i, s2i);
                             'l95: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_add(s1i);
@@ -187155,6 +188915,7 @@ fn f755(m: &mut Wasm) {
                                 break 'l95;
                             }
                             'l97: loop {
+                                m.tick();
                                 s0i = l0;
                                 s1i = 1i32;
                                 s0i = s0i.wrapping_sub(s1i);
@@ -187252,6 +189013,7 @@ fn f756(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         s1i = m.g0;
         s2i = m.g1;
@@ -187280,6 +189042,7 @@ fn f757(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l1;
         s1i = l0;
         s0i = s0i.wrapping_sub(s1i);
@@ -187325,6 +189088,7 @@ fn f757(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0l = if s2i != 0 { s0l } else { s1l };
         l7 = s0l;
         'l2: loop {
+            m.tick();
             s0i = l3;
             s1i = l4;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -187342,6 +189106,7 @@ fn f757(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     s0i = 8i32;
                     l2 = s0i;
                     'l5: loop {
+                        m.tick();
                         s0i = l1;
                         s1i = l2;
                         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -187411,6 +189176,7 @@ fn f758(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 83i32;
         s0i = (s0i == s1i) as i32;
@@ -187476,6 +189242,7 @@ fn f759(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: {
             s0i = m.g34;
             s1i = 3i32;
@@ -188086,6 +189853,7 @@ fn f760(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = (m.mem.len() / PAGE) as i32;
         s1i = 16i32;
         s0i = s0i.wrapping_shl(s1i as u32);
@@ -188121,6 +189889,7 @@ fn f761(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 64i32;
         s0i = ((s0i as u32) <= (s1i as u32)) as i32;
@@ -188166,6 +189935,7 @@ fn f762(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: {
             s0i = 16i32;
             s1i = l0;
@@ -188223,6 +189993,7 @@ fn f763(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 8i32;
         s0i = s0i.wrapping_add(s1i);
@@ -188255,6 +190026,7 @@ fn f763(m: &mut Wasm, mut a0: i32) -> i32 {
                 } }
             } else {
                 'l4: loop {
+                    m.tick();
                     s0i = l0;
                     'l5: { if s0i != 0 {
                         s0i = l0;
@@ -188382,6 +190154,7 @@ fn f764(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -188430,6 +190203,7 @@ fn f765(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g80;
         'l1: { if s0i != 0 {
             return;
@@ -188459,6 +190233,7 @@ fn f766(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s1v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l2;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -188466,6 +190241,7 @@ fn f766(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l0;
             s0v = m.ld128(s0i, 0);
             s1i = l1;
@@ -188527,6 +190303,7 @@ fn f767(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s3l: i64 = 0i64;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0l = -3750763034362895579i64;
         l7 = s0l;
         s0i = l1;
@@ -188538,6 +190315,7 @@ fn f767(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = l2;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -188616,6 +190394,7 @@ fn f767(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
         s0i = m.ld32(s0i, 0);
         l1 = s0i;
         'l4: loop {
+            m.tick();
             s0i = l1;
             'l5: { if s0i != 0 {
                 s0i = l1;
@@ -188801,6 +190580,7 @@ fn f767(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             s2i = s2i.wrapping_shl(s3i as u32);
             m.fill(s0i, s1i, s2i);
             'l11: loop {
+                m.tick();
                 s0i = m.g84;
                 s1i = l3;
                 s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -188813,6 +190593,7 @@ fn f767(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
                     s0i = m.ld32(s0i, 0);
                     l0 = s0i;
                     'l13: loop {
+                        m.tick();
                         s0i = l0;
                         'l14: { if s0i != 0 {
                             s0i = l0;
@@ -188866,6 +190647,7 @@ fn f768(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         s1i = l0;
@@ -188903,6 +190685,7 @@ fn f768(m: &mut Wasm, mut a0: i32) {
         s0i = s0i.wrapping_add(s1i);
         l2 = s0i;
         'l3: loop {
+            m.tick();
             s0i = l2;
             s0i = m.ld32(s0i, 0);
             s1i = l1;
@@ -188949,6 +190732,7 @@ fn f769(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 86i32;
         s0i = (s0i == s1i) as i32;
@@ -188969,6 +190753,7 @@ fn f770(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = 32768i32;
         s0i = s0i & s1i;
@@ -189007,6 +190792,7 @@ fn f771(m: &mut Wasm) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g97;
         s0i = f769(m, s0i);
         'l1: { if s0i != 0 {
@@ -189055,6 +190841,7 @@ fn f771(m: &mut Wasm) -> i32 {
             s0i = 29040i32;
             l0 = s0i;
             'l6: loop {
+                m.tick();
                 'l7: {
                     s0i = l0;
                     s1i = 29136i32;
@@ -189101,6 +190888,7 @@ fn f772(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = f771(m);
         l3 = s0i;
         l1 = s0i;
@@ -189342,6 +191130,7 @@ fn f772(m: &mut Wasm, mut a0: i32) -> i32 {
         s0i = m.g7;
         l1 = s0i;
         'l5: loop {
+            m.tick();
             'l6: {
                 s0i = l1;
                 s1i = m.g6;
@@ -189362,6 +191151,7 @@ fn f772(m: &mut Wasm, mut a0: i32) -> i32 {
             break 'l5;
         }
         'l7: loop {
+            m.tick();
             'l8: {
                 s0i = l1;
                 s1i = m.g6;
@@ -189431,6 +191221,7 @@ fn f773(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld32(s0i, 0);
         l2 = s0i;
@@ -189675,6 +191466,7 @@ fn f774(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g50;
         s1i = l0;
         s2i = m.g63;
@@ -189702,6 +191494,7 @@ fn f775(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g63;
         s1i = m.g36;
         s2i = l0;
@@ -189772,6 +191565,7 @@ fn f776(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         s1i = 8i32;
         s0i = s0i & s1i;
@@ -189826,6 +191620,7 @@ fn f777(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s5i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g97;
         s1i = 255i32;
         s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -190051,6 +191846,7 @@ fn f777(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                 s0i = s0i.wrapping_add(s1i);
                 l0 = s0i;
                 'l11: loop {
+                    m.tick();
                     'l12: {
                         s0i = l0;
                         s1i = l5;
@@ -190072,6 +191868,7 @@ fn f777(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     break 'l11;
                 }
                 'l13: loop {
+                    m.tick();
                     'l14: {
                         s0i = l0;
                         s1i = l5;
@@ -190198,6 +191995,7 @@ fn f777(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
         s0i = if s2i != 0 { s0i } else { s1i };
         l2 = s0i;
         'l21: loop {
+            m.tick();
             s0i = m.g121;
             s1i = m.g141;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -190242,6 +192040,7 @@ fn f777(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
                     s0i = m.ld32(s0i, 0);
                     l5 = s0i;
                     'l26: loop {
+                        m.tick();
                         'l27: {
                             s0i = l1;
                             s1i = l7;
@@ -190428,11 +192227,13 @@ fn f778(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
     let mut s4i: i32 = 0i32;
     let mut s4v: V128 = [0u8; 16];
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = s0i.wrapping_add(s1i);
         l1 = s0i;
         'l1: loop {
+            m.tick();
             s0i = l1;
             s1i = l0;
             s0i = s0i.wrapping_sub(s1i);
@@ -190471,6 +192272,7 @@ fn f778(m: &mut Wasm, mut a0: i32, mut a1: i32) -> i32 {
             break 'l1;
         }
         'l3: loop {
+            m.tick();
             s0i = l0;
             s1i = l1;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -190512,6 +192314,7 @@ fn f779(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         f775(m, s0i);
         s0i = m.g50;
@@ -190558,6 +192361,7 @@ fn f780(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         f765(m);
         s0i = l0;
         s0i = f763(m, s0i);
@@ -190580,6 +192384,7 @@ fn f781(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         f765(m);
         s0i = l2;
         m.g97 = s0i;
@@ -190666,6 +192471,7 @@ fn f781(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) {
         s0i = s0i.wrapping_add(s1i);
         l3 = s0i;
         'l2: loop {
+            m.tick();
             s0i = l3;
             s1i = l2;
             s2i = l3;
@@ -190798,7 +192604,9 @@ fn f782(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         'l1: loop {
+            m.tick();
             s0i = l2;
             s1i = l3;
             s0i = ((s0i as u32) <= (s1i as u32)) as i32;
@@ -190889,6 +192697,7 @@ fn f783(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = m.ld8u(s0i, 0);
         s1i = 7i32;
@@ -190925,6 +192734,7 @@ fn f784(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s2i = 12i32;
@@ -190963,6 +192773,7 @@ fn f785(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l2;
         'l1: { if s0i != 0 {
             s0i = l2;
@@ -191034,6 +192845,7 @@ fn f786(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s6i: i32 = 0i32;
     let mut s7i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         l6 = s0i;
@@ -191182,6 +192994,7 @@ fn f786(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0i = s0i.wrapping_add(s1i);
         l1 = s0i;
         'l4: loop {
+            m.tick();
             s0i = l1;
             s1i = 3i32;
             s0i = s0i.wrapping_add(s1i);
@@ -191411,6 +193224,7 @@ fn f786(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0i = 0i32;
         l1 = s0i;
         'l14: loop {
+            m.tick();
             s0i = l6;
             s1i = l1;
             s2i = l7;
@@ -191485,6 +193299,7 @@ fn f786(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0i = l0;
         l3 = s0i;
         'l18: loop {
+            m.tick();
             s0i = l2;
             s1i = l3;
             s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -191607,6 +193422,7 @@ fn f786(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
         s0i = 0i32;
         l1 = s0i;
         'l25: loop {
+            m.tick();
             s0i = l6;
             s1i = l1;
             s2i = l7;
@@ -191742,6 +193558,7 @@ fn f787(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32) -> i32
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 86016i32;
         s0i = m.ld32(s0i, 0);
         l5 = s0i;
@@ -191826,6 +193643,7 @@ fn f788(m: &mut Wasm, mut a0: i32) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = m.g75;
         s0i = ((s0i as u32) <= (s1i as u32)) as i32;
@@ -191856,6 +193674,7 @@ fn f789(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g64;
         f764(m, s0i);
         s0i = 0i32;
@@ -191880,6 +193699,7 @@ fn f790(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -191907,11 +193727,13 @@ fn f791(m: &mut Wasm) {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 102672i32;
         l0 = s0i;
         s0i = 102672i32;
         l4 = s0i;
         'l1: loop {
+            m.tick();
             s0i = m.g80;
             s1i = l0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -191953,6 +193775,7 @@ fn f791(m: &mut Wasm) {
         s0i = m.g48;
         l2 = s0i;
         'l4: loop {
+            m.tick();
             'l5: {
                 s0i = l1;
                 s1i = l2;
@@ -192014,6 +193837,7 @@ fn f791(m: &mut Wasm) {
         s0i = 1i32;
         l1 = s0i;
         'l8: loop {
+            m.tick();
             s0i = m.g107;
             s1i = l1;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -192052,6 +193876,7 @@ fn f791(m: &mut Wasm) {
         s0i = 0i32;
         l1 = s0i;
         'l11: loop {
+            m.tick();
             s0i = m.g84;
             s1i = l1;
             s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -192069,6 +193894,7 @@ fn f791(m: &mut Wasm) {
                 s1i = f790(m, s1i);
                 m.st32(s0i, 0, s1i);
                 'l13: loop {
+                    m.tick();
                     s0i = l0;
                     'l14: { if s0i != 0 {
                         s0i = l0;
@@ -192112,6 +193938,7 @@ fn f791(m: &mut Wasm) {
         s0i = 102672i32;
         l0 = s0i;
         'l16: loop {
+            m.tick();
             s0i = m.g80;
             s1i = l0;
             s0i = ((s0i as u32) > (s1i as u32)) as i32;
@@ -192176,6 +194003,7 @@ fn f792(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32, mut a3: i32, mut a4
     let mut s3i: i32 = 0i32;
     let mut s4i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s1i = l1;
         s0i = ((s0i as u32) >= (s1i as u32)) as i32;
@@ -192261,6 +194089,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s5i: i32 = 0i32;
     let mut s6i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g112;
         f764(m, s0i);
         s0i = m.g122;
@@ -192327,6 +194156,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
             s0i = 1i32;
             l1 = s0i;
             'l3: loop {
+                m.tick();
                 s0i = l1;
                 s1i = l10;
                 s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -192369,6 +194199,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
         s0i = l12;
         l1 = s0i;
         'l5: loop {
+            m.tick();
             s0i = l1;
             'l6: { if s0i != 0 {
                 s0i = l0;
@@ -192417,6 +194248,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
         s0i = 0i32;
         l1 = s0i;
         'l7: loop {
+            m.tick();
             s0i = l1;
             s1i = l12;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -192459,6 +194291,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
                 s0i = s0i.wrapping_add(s1i);
                 l3 = s0i;
                 'l9: loop {
+                    m.tick();
                     'l10: {
                         s0i = l7;
                         s1i = l10;
@@ -192569,6 +194402,7 @@ fn f793(m: &mut Wasm, mut a0: i32, mut a1: i32) {
             break 'l7;
         }
         'l14: loop {
+            m.tick();
             s0i = l7;
             s1i = l10;
             s0i = ((s0i as u32) < (s1i as u32)) as i32;
@@ -192653,6 +194487,7 @@ fn f794(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
     let mut s2i: i32 = 0i32;
     let mut s3i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g86;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -192660,6 +194495,7 @@ fn f794(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
             return s0i;
         } }
         'l2: loop {
+            m.tick();
             s0i = l1;
             s1i = 0i32;
             s0i = (s0i != s1i) as i32;
@@ -192713,6 +194549,7 @@ fn f794(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
             s0i = s0i.wrapping_add(s1i);
             m.g44 = s0i;
             'l6: loop {
+                m.tick();
                 'l7: {
                     s0i = m.g74;
                     s1i = 1i32;
@@ -192857,6 +194694,7 @@ fn f794(m: &mut Wasm, mut a0: i32, mut a1: i32, mut a2: i32) -> i32 {
 fn f795(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = m.g36;
     }
     s0i
@@ -192866,6 +194704,7 @@ fn f796(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 8);
@@ -192877,6 +194716,7 @@ fn f797(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 4);
@@ -192888,6 +194728,7 @@ fn f798(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 0);
@@ -192899,6 +194740,7 @@ fn f799(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 24);
@@ -192910,6 +194752,7 @@ fn f800(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 12);
@@ -192921,6 +194764,7 @@ fn f801(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut l0 = a0;
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = f774(m, s0i);
         s0i = m.ld32(s0i, 16);
@@ -192931,6 +194775,7 @@ fn f801(m: &mut Wasm, mut a0: i32) -> i32 {
 fn f802(m: &mut Wasm) -> i32 {
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 86016i32;
     }
     s0i
@@ -192941,6 +194786,7 @@ fn f803(m: &mut Wasm, mut a0: i32) -> i32 {
     let mut s0i: i32 = 0i32;
     let mut s1i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = l0;
         s0i = (s0i == 0) as i32;
         'l1: { if s0i != 0 {
@@ -193033,6 +194879,7 @@ fn f804(m: &mut Wasm) {
     let mut l0: V128 = [0u8; 16];
     let mut s0i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 86016i32;
         m.g12 = s0i;
         s0i = 86016i32;
@@ -193055,6 +194902,7 @@ fn f805(m: &mut Wasm) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 0i32;
         m.g66 = s0i;
         s0i = 10048i32;
@@ -193103,6 +194951,7 @@ fn f806(m: &mut Wasm, mut a0: i32, mut a1: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 1i32;
         m.g5 = s0i;
         s0i = l0;
@@ -193174,6 +195023,7 @@ fn f807(m: &mut Wasm, mut a0: i32) {
     let mut s1i: i32 = 0i32;
     let mut s2i: i32 = 0i32;
     'l0: {
+        m.tick();
         s0i = 86016i32;
         m.g12 = s0i;
         s0i = 1i32;
@@ -193216,1416 +195066,1699 @@ fn f807(m: &mut Wasm, mut a0: i32) {
 
 fn f808(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f809(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f810(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f811(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f812(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f813(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f814(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f815(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f816(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f817(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f818(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f819(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f820(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f821(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f822(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f823(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f824(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f825(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f826(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f827(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f828(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f829(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f830(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f831(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f832(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f833(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f834(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f835(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f836(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f837(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f838(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f839(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f840(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f841(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f842(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f843(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f844(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f845(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f846(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f847(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f848(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f849(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f850(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f851(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f852(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f853(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f854(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f855(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f856(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f857(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f858(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f859(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f860(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f861(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f862(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f863(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f864(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f865(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f866(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f867(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f868(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f869(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f870(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f871(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f872(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f873(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f874(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f875(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f876(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f877(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f878(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f879(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f880(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f881(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f882(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f883(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f884(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f885(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f886(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f887(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f888(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f889(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f890(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f891(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f892(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f893(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f894(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f895(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f896(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f897(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f898(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f899(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f900(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f901(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f902(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f903(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f904(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f905(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f906(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f907(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f908(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f909(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f910(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f911(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f912(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f913(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f914(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f915(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f916(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f917(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f918(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f919(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f920(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f921(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f922(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f923(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f924(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f925(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f926(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f927(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f928(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f929(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f930(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f931(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f932(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f933(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f934(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f935(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f936(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f937(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f938(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f939(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f940(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f941(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f942(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f943(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f944(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f945(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f946(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f947(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f948(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f949(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f950(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f951(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f952(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f953(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f954(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f955(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f956(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f957(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f958(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f959(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f960(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f961(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f962(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f963(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f964(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f965(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f966(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f967(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f968(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f969(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f970(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f971(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f972(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f973(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f974(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f975(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f976(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f977(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f978(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f979(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f980(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f981(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f982(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f983(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f984(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f985(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f986(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f987(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f988(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f989(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f990(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f991(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f992(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f993(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f994(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f995(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f996(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f997(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f998(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f999(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1000(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1001(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1002(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1003(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1004(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1005(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1006(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1007(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1008(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1009(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1010(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1011(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1012(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1013(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1014(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1015(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1016(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1017(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1018(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1019(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1020(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1021(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1022(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1023(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1024(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1025(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1026(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1027(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1028(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1029(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1030(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1031(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1032(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1033(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1034(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1035(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1036(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1037(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1038(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1039(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1040(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1041(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1042(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1043(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1044(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1045(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1046(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1047(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1048(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1049(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1050(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1051(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1052(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1053(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1054(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1055(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1056(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1057(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1058(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1059(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1060(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1061(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1062(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1063(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1064(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1065(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1066(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1067(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1068(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1069(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1070(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1071(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1072(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1073(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1074(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1075(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1076(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1077(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1078(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1079(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1080(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1081(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1082(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1083(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1084(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1085(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1086(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1087(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1088(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1089(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
 fn f1090(m: &mut Wasm) {
     'l0: {
+        m.tick();
     }
 }
 
