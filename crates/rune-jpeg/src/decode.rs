@@ -9,7 +9,9 @@ use crate::color::{OutputFormat, UpsampleFilter, convert_row};
 use crate::error::{DecodeLimits, JpegError, try_alloc_zeroed, try_alloc_zeroed_i16};
 use crate::huffman::{BitReader, HuffmanTable, lookup_table};
 use crate::idct::{idct_8x8, idct_dc_only};
-use crate::info::{Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader};
+use crate::info::{
+    ColorSpace, Encoding, FrameHeader, JpegInfo, MAX_COMPONENTS, ScanHeader, infer_color_space,
+};
 use crate::markers::{DecoderState, NextSection, consume_soi, parse_until_scan};
 use crate::render::{
     StripBuffers, check_strip_pool_bytes, idct_mcu_row_from_coeffs, render_coeffs_general,
@@ -166,7 +168,7 @@ fn prepare_decode(
     limits: DecodeLimits,
     format: OutputFormat,
     collect_metadata: bool,
-) -> Result<(DecoderState, JpegInfo, ScanHeader, usize, usize), JpegError> {
+) -> Result<(DecoderState, ColorSpace, ScanHeader, usize, usize), JpegError> {
     let mut pos = consume_soi(bytes)?;
     let mut state = DecoderState::new(limits, collect_metadata);
     let (first_scan, data_start) = match parse_until_scan(bytes, &mut pos, None, &mut state)? {
@@ -181,9 +183,11 @@ fn prepare_decode(
     if limits.max_scans == 0 {
         return Err(JpegError::TooManyScans { max: 0 });
     }
-    let info = state.build_info(bytes)?;
-    let out_len = limits.check_image_bytes(info.width, info.height, format.channels(info.color_space))?;
-    Ok((state, info, first_scan, data_start, out_len))
+    let frame = state.frame.ok_or(JpegError::MissingFrameHeader)?;
+    let color_space = infer_color_space(&frame, state.jfif.is_some(), state.adobe_transform);
+    let out_len =
+        limits.check_image_bytes(frame.width, frame.height, format.channels(color_space))?;
+    Ok((state, color_space, first_scan, data_start, out_len))
 }
 
 enum PixelDst<'a> {
@@ -208,12 +212,15 @@ fn decode_alloc(
     options: DecodeOptions,
     format: OutputFormat,
 ) -> Result<DecodedJpeg, JpegError> {
-    let (mut state, info, first_scan, data_start, out_len) =
+    let (mut state, color_space, first_scan, data_start, out_len) =
         prepare_decode(bytes, options.limits, format, true)?;
     let mut pixels = Vec::new();
     let target =
         PixelDst::Alloc { out_len, max_bytes: options.limits.max_bytes, slot: &mut pixels };
-    decode_body(bytes, &mut state, first_scan, data_start, &info, format, options, target)?;
+    decode_body(bytes, &mut state, first_scan, data_start, color_space, format, options, target)?;
+    let mut info = state.build_info(bytes)?;
+    // Keep the color space used to convert `pixels` if trailing APP0/APP14 appeared after SOS.
+    info.color_space = color_space;
     Ok(DecodedJpeg { info, pixels })
 }
 
@@ -223,7 +230,7 @@ fn decode_into(
     format: OutputFormat,
     dst: &mut [u8],
 ) -> Result<JpegInfo, JpegError> {
-    let (mut state, info, first_scan, data_start, out_len) =
+    let (mut state, color_space, first_scan, data_start, out_len) =
         prepare_decode(bytes, options.limits, format, false)?;
     if dst.len() != out_len {
         return Err(JpegError::InvalidBufferLength { expected: out_len, actual: dst.len() });
@@ -233,11 +240,15 @@ fn decode_into(
         &mut state,
         first_scan,
         data_start,
-        &info,
+        color_space,
         format,
         options,
         PixelDst::Borrowed(dst),
     )?;
+    // `collect_metadata` is `false` and `state.frame` is already validated, so `build_info`
+    // performs no allocations and cannot fail after `dst` is written.
+    let mut info = state.build_info(bytes)?;
+    info.color_space = color_space;
     Ok(info)
 }
 
@@ -246,7 +257,7 @@ fn decode_body(
     state: &mut DecoderState,
     first_scan: ScanHeader,
     data_start: usize,
-    info: &JpegInfo,
+    color_space: ColorSpace,
     format: OutputFormat,
     options: DecodeOptions,
     target: PixelDst<'_>,
@@ -274,7 +285,7 @@ fn decode_body(
             &state.dc_huff,
             &state.ac_huff,
             state.restart_interval,
-            info,
+            color_space,
             format,
             dst,
         )?;
@@ -294,7 +305,7 @@ fn decode_body(
         let mut seen = 0usize;
         run_rolling_strips(
             &frame,
-            info.color_space,
+            color_space,
             format,
             options.upsample,
             options.limits,
@@ -326,7 +337,7 @@ fn decode_body(
     if frame.has_uniform_divisors() {
         run_rolling_strips(
             &frame,
-            info.color_space,
+            color_space,
             format,
             options.upsample,
             options.limits,
@@ -341,7 +352,7 @@ fn decode_body(
             &frame,
             &coeffs,
             &quants,
-            info.color_space,
+            color_space,
             format,
             options.upsample,
             options.limits,
@@ -417,13 +428,13 @@ fn decode_sequential_1x1(
     dc_huff: &[Vec<HuffmanTable>; 4],
     ac_huff: &[Vec<HuffmanTable>; 4],
     restart_interval: u16,
-    info: &JpegInfo,
+    color_space: ColorSpace,
     format: OutputFormat,
     dst: &mut [u8],
 ) -> Result<(Option<u8>, usize), JpegError> {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    let bpp = format.channels(info.color_space);
+    let bpp = format.channels(color_space);
     let row_stride = w * bpp;
     let blocks_x = w.div_ceil(8);
     let blocks_y = h.div_ceil(8);
@@ -471,7 +482,7 @@ fn decode_sequential_1x1(
                 ];
                 let dst_off = (y0 + r) * row_stride + x0 * bpp;
                 convert_row(
-                    info.color_space,
+                    color_space,
                     format,
                     &planes,
                     cols,

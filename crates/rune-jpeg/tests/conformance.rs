@@ -486,7 +486,6 @@ fn extended_sequential_16bit_dqt_and_16bit_huffman_and_restarts() {
     // 16-bit DQT with Q[0] = 300, DC = 0 -> 128; Q[0] = 256, DC = -1 -> -32 + 128 = 96.
     let mut out = vec![0xFF, 0xD8, 0xFF, 0xFF]; // repeated fill bytes
     push_seg(&mut out, 0xFE, b"hello comment");
-    push_seg(&mut out, 0xDC, &[0x00, 0x08]); // DNL skipped when height > 0
     push_seg(&mut out, 0xE7, b"unknown app7");
     let mut q16 = [1u16; 64];
     q16[0] = 256;
@@ -504,6 +503,7 @@ fn extended_sequential_16bit_dqt_and_16bit_huffman_and_restarts() {
     bw.put(0, 1); // diff = -1
     bw.put_ac256(0x00); // EOB
     out.extend_from_slice(&bw.finish());
+    push_seg(&mut out, 0xDC, &[0x00, 0x08]); // matching DNL skipped when height > 0
     out.extend_from_slice(&[0xFF, 0xD9]);
     let dec = decode_raw(&out, DecodeLimits::default()).unwrap();
     assert_eq!(dec.info.encoding, Encoding::ExtendedSequential);

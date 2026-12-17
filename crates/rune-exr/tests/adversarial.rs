@@ -808,3 +808,119 @@ fn malformed_offset_tables_and_piz_headers_fail_before_buffer_allocations() {
         "PIZ tables or samples were allocated on rejected header: {dbg}"
     );
 }
+
+#[test]
+fn multipart_part_selection_ranks_compression_and_channels_with_first_tie_break() {
+    // Encode each 1-row part with a distinct width (`w`) so `info.width()` identifies the winner.
+    fn build_mp(parts: &[(Compression, &[u8], i32)]) -> Vec<u8> {
+        let mut out = EXR_MAGIC.to_vec();
+        out.extend_from_slice(&(2u32 | 0x1000).to_le_bytes());
+        for &(comp, chlist, w) in parts {
+            push_attr(&mut out, "channels", "chlist", chlist);
+            push_attr(&mut out, "compression", "compression", &[comp.to_byte()]);
+            push_attr(&mut out, "dataWindow", "box2i", &box2i_bytes(0, 0, w - 1, 0));
+            push_attr(&mut out, "displayWindow", "box2i", &box2i_bytes(0, 0, w - 1, 0));
+            push_attr(&mut out, "lineOrder", "lineOrder", &[0]);
+            push_attr(&mut out, "pixelAspectRatio", "float", &1.0f32.to_le_bytes());
+            push_attr(&mut out, "screenWindowCenter", "v2f", &[0u8; 8]);
+            push_attr(&mut out, "screenWindowWidth", "float", &1.0f32.to_le_bytes());
+            push_attr(&mut out, "type", "string", b"scanlineimage");
+            push_attr(&mut out, "chunkCount", "int", &1i32.to_le_bytes());
+            out.push(0);
+        }
+        out.push(0);
+        out
+    }
+
+    fn pick(parts: &[(Compression, &[u8], i32)]) -> (u32, Compression) {
+        let info = decode_info(&build_mp(parts), ExrLimits::default()).unwrap();
+        (info.width(), info.compression)
+    }
+
+    let lim = ExrLimits::default();
+    let rgb = chlist_bytes(&[("B", 2, 1, 1), ("G", 2, 1, 1), ("R", 2, 1, 1)]);
+    let ch_r = chlist_bytes(&[("R", 2, 1, 1)]);
+    let ch_g = chlist_bytes(&[("G", 2, 1, 1)]);
+    let ch_b = chlist_bytes(&[("B", 2, 1, 1)]);
+    let ch_y = chlist_bytes(&[("Y", 2, 1, 1)]);
+    let ch_a = chlist_bytes(&[("A", 2, 1, 1)]);
+    let ch_z = chlist_bytes(&[("Z", 2, 1, 1)]);
+
+    // Rank 0 fallback: alpha-only and depth-only parts stay on part 0.
+    assert_eq!(pick(&[(Compression::None, &ch_z, 1), (Compression::None, &ch_a, 2)]).0, 1);
+
+    // Rank 1 beats rank 0; ties keep the earlier part.
+    assert_eq!(
+        pick(&[
+            (Compression::None, &ch_a, 1),
+            (Compression::Dwaa, &ch_y, 2),
+            (Compression::Dwab, &ch_r, 3),
+        ]),
+        (2, Compression::Dwaa)
+    );
+
+    // Rank 2 (non-decodable RGB) beats rank 1; ties keep the earlier part.
+    assert_eq!(
+        pick(&[
+            (Compression::Dwaa, &ch_r, 1),
+            (Compression::Pxr24, &rgb, 2),
+            (Compression::B44, &rgb, 3),
+        ]),
+        (2, Compression::Pxr24)
+    );
+
+    // Rank 3 (decodable any R|G|B|Y) beats rank 2; ties keep the earlier part.
+    assert_eq!(
+        pick(&[
+            (Compression::Dwaa, &rgb, 1),
+            (Compression::Rle, &ch_g, 2),
+            (Compression::Zips, &ch_b, 3),
+            (Compression::Zip, &ch_y, 4),
+        ]),
+        (2, Compression::Rle)
+    );
+
+    // Rank 4 (decodable full RGB) beats rank 3; ties keep the earlier part.
+    assert_eq!(
+        pick(&[
+            (Compression::None, &ch_y, 1),
+            (Compression::Piz, &rgb, 2),
+            (Compression::None, &rgb, 3),
+        ]),
+        (2, Compression::Piz)
+    );
+
+    // Every decodable compression (None/Rle/Zips/Zip/Piz) with RGB outranks decodable luma;
+    // every non-decodable compression (Pxr24/B44/B44a/Dwaa/Dwab) with RGB loses to decodable luma.
+    for comp in [
+        Compression::None,
+        Compression::Rle,
+        Compression::Zips,
+        Compression::Zip,
+        Compression::Piz,
+    ] {
+        assert_eq!(pick(&[(Compression::None, &ch_y, 1), (comp, &rgb, 2)]).0, 2);
+    }
+    for comp in [
+        Compression::Pxr24,
+        Compression::B44,
+        Compression::B44a,
+        Compression::Dwaa,
+        Compression::Dwab,
+    ] {
+        assert_eq!(pick(&[(comp, &rgb, 1), (Compression::None, &ch_y, 2)]).0, 2);
+    }
+
+    // End-to-end decode picks decodable luma part 1 (rank 3) over DWAA RGB part 0 (rank 2).
+    let mut mp = build_mp(&[(Compression::Dwaa, &rgb, 1), (Compression::None, &ch_y, 1)]);
+    let data_start = mp.len() + 2 * 8;
+    mp.extend_from_slice(&0u64.to_le_bytes()); // part 0 dummy offset
+    mp.extend_from_slice(&(data_start as u64).to_le_bytes()); // part 1 chunk 0
+    mp.extend_from_slice(&1i32.to_le_bytes()); // part_number = 1
+    mp.extend_from_slice(&0i32.to_le_bytes()); // y = 0
+    mp.extend_from_slice(&4i32.to_le_bytes()); // packed_len = 4
+    mp.extend_from_slice(&0.75f32.to_le_bytes());
+    let dec = decode_display_f32(&mp, lim).expect("decode decodable luma part 1");
+    assert_eq!((dec.width, dec.height, dec.has_alpha), (1, 1, false));
+    assert_eq!(dec.pixels, vec![0.75, 0.75, 0.75]);
+}

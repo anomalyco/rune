@@ -400,7 +400,10 @@ fn decode_part(
 /// Parses and validates an OpenEXR v2 header under `limits` without decoding pixel chunks.
 ///
 /// Supports single-part scanline, single-part `ONE_LEVEL` tiled, and multipart flat files
-/// (returning the first part with `R`, `G`, and `B` channels, or part 0 when none has RGB).
+/// (selecting the highest-ranked part: decodable compression before non-decodable, full `R`/`G`/`B`
+/// before any partial `R`/`G`/`B` or `Y` luma channel, breaking ties by earliest part; alpha-only
+/// and other parts without `R`/`G`/`B`/`Y` rank lowest and fall back to part 0 because pixel decode
+/// requires at least one of `R`, `G`, `B`, or `Y`).
 pub fn decode_info(bytes: &[u8], limits: ExrLimits) -> Result<ExrInfo, ExrError> {
     Ok(parse_header(bytes, limits)?.info)
 }
@@ -541,9 +544,12 @@ pub fn decode_rgba_f16_with_scratch(
     Ok(DecodedExrF16 { info: parsed.info, width, height, pixels })
 }
 
-/// Decodes an OpenEXR image (single-part scanline, single-part `ONE_LEVEL` tiled, or the first RGB
-/// part of a multipart flat file) into linear `f32` samples sized to its `displayWindow` (`4`
-/// floats/pixel if `A` is present, `3` floats/pixel otherwise).
+/// Decodes an OpenEXR image (single-part scanline, single-part `ONE_LEVEL` tiled, or the
+/// highest-ranked part of a multipart flat file—preferring decodable compression, then full
+/// `R`/`G`/`B`, then any `R`/`G`/`B` or `Y` luma channel, with first-match tie-breaking and part-0
+/// fallback for parts without `R`/`G`/`B`/`Y`, including alpha-only parts) into linear `f32`
+/// samples sized to its `displayWindow` (`4` floats/pixel if `A` is present, `3` floats/pixel
+/// otherwise).
 ///
 /// Pixels outside `dataWindow` remain `0.0`, and `dataWindow` pixels outside `displayWindow` are
 /// clipped.
