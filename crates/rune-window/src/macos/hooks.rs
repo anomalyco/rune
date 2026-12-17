@@ -308,7 +308,7 @@ pub(crate) type RestorationHandlerBlock = Block<dyn Fn(*mut AnyObject)>;
 pub(crate) struct KeyEventMetadata {
     pub(crate) key_commands: Vec<String>,
     pub(crate) direct_commit: Option<String>,
-    pub(crate) direct_commit_replacement: Option<Range<usize>>,
+    pub(crate) direct_commit_replacement: Option<Option<Range<usize>>>,
 }
 
 /// FIFO queue + active dispatch slot ensuring reentrant deferred keyboard events never overwrite
@@ -351,7 +351,7 @@ impl KeyMetadataQueue {
         self.active.direct_commit.take()
     }
 
-    pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Range<usize>> {
+    pub(crate) fn take_direct_commit_replacement(&mut self) -> Option<Option<Range<usize>>> {
         self.active.direct_commit_replacement.take()
     }
 }

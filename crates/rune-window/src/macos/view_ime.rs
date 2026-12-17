@@ -124,6 +124,15 @@ impl LazyInputContext {
     }
 }
 
+/// Saved per-`keyDown:` fields restored when a (possibly nested) `keyDown:` finishes or unwinds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyDownFrame {
+    old_state: ImeState,
+    prev_phase: KeyDownPhase,
+    prev_forward: bool,
+    prev_saw_callback: bool,
+}
+
 /// Explicit macOS `NSTextInputClient` / `keyDown:` IME state machine.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct MacosIme {
@@ -178,11 +187,17 @@ impl MacosIme {
         }
     }
 
-    pub(crate) fn begin_key_down(&mut self) -> ImeState {
+    pub(crate) fn begin_key_down(&mut self) -> KeyDownFrame {
+        let frame = KeyDownFrame {
+            old_state: self.state,
+            prev_phase: self.key_down_phase,
+            prev_forward: self.forward_key_to_app,
+            prev_saw_callback: self.saw_insert_or_command,
+        };
         self.key_down_phase = KeyDownPhase::Active;
         self.forward_key_to_app = false;
         self.saw_insert_or_command = false;
-        self.state
+        frame
     }
 
     pub(crate) fn set_marked_text(&mut self, has_marked_text: bool) -> bool {
@@ -262,13 +277,11 @@ impl MacosIme {
         record
     }
 
-    pub(crate) fn finish_key_down(&mut self, old_state: ImeState, handled_by_ime: bool) -> bool {
+    pub(crate) fn finish_key_down(&mut self, frame: KeyDownFrame, handled_by_ime: bool) -> bool {
         let committed_in_key_down = self.key_down_phase == KeyDownPhase::Committed;
-        self.key_down_phase = KeyDownPhase::Idle;
         let forward = self.forward_key_to_app;
-        self.forward_key_to_app = false;
         let saw_callback = self.saw_insert_or_command;
-        self.saw_insert_or_command = false;
+        self.restore_key_down(frame);
 
         let had_ime_input = match self.state {
             ImeState::Committed => {
@@ -276,10 +289,16 @@ impl MacosIme {
                 true
             }
             ImeState::Preedit => true,
-            _ => committed_in_key_down || old_state != self.state || (handled_by_ime && !saw_callback),
+            _ => committed_in_key_down || frame.old_state != self.state || (handled_by_ime && !saw_callback),
         };
 
         !had_ime_input || forward
+    }
+
+    pub(crate) fn restore_key_down(&mut self, frame: KeyDownFrame) {
+        self.key_down_phase = frame.prev_phase;
+        self.forward_key_to_app = frame.prev_forward;
+        self.saw_insert_or_command = frame.prev_saw_callback;
     }
 
     pub(crate) fn begin_mouse_down(&mut self, has_marked_text: bool) -> bool {
@@ -376,6 +395,15 @@ pub(crate) fn compute_selected_range(
     NSRange::new(if ime_allowed { 0 } else { NSNotFound as NSUInteger }, 0)
 }
 
+/// Resolves an active direct commit's paired replacement (without falling back to `shared` when
+/// the active direct commit explicitly carried `None`), else consumes `shared`.
+pub(crate) fn select_ime_replacement(
+    active: Option<Option<Range<usize>>>,
+    shared: impl FnOnce() -> Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    active.unwrap_or_else(shared)
+}
+
 /// Extracts marked-text clause byte ranges and target-clause flags from an `NSAttributedString`.
 fn marked_clauses(string: &NSAttributedString) -> Vec<(Range<usize>, bool)> {
     let text = string.string();
@@ -443,11 +471,8 @@ impl RuneView {
     }
 
     pub(crate) fn take_ime_replacement(&self) -> Option<Range<usize>> {
-        self.ivars()
-            .key_meta
-            .borrow_mut()
-            .take_direct_commit_replacement()
-            .or_else(|| self.ivars().ime_replacement.take())
+        let active = self.ivars().key_meta.borrow_mut().take_direct_commit_replacement();
+        select_ime_replacement(active, || self.ivars().ime_replacement.take())
     }
 
     pub(crate) fn take_direct_commit(&self) -> Option<String> {
@@ -564,6 +589,7 @@ impl RuneView {
         self.clear_marked_text_state();
         *self.ivars().ime_clauses.borrow_mut() = None;
         self.ivars().ime_replacement.set(None);
+        *self.ivars().ime_document.borrow_mut() = None;
         if let Some(ctx) = self.existing_input_context() {
             ctx.discard_marked_text();
         }
@@ -685,11 +711,36 @@ impl RuneView {
             }
         }
 
-        let old_ime_state = self.with_ime(MacosIme::begin_key_down);
-        self.ivars().key_commands.borrow_mut().clear();
+        struct KeyDownGuard<'a> {
+            view: &'a RuneView,
+            pushed_direct: bool,
+            frame: Option<KeyDownFrame>,
+            prev_commands: Option<Vec<String>>,
+        }
+        impl Drop for KeyDownGuard<'_> {
+            fn drop(&mut self) {
+                if self.pushed_direct {
+                    self.view.ivars().active_key_down.borrow_mut().pop();
+                }
+                if let Some(frame) = self.frame.take() {
+                    self.view.with_ime(|ime| ime.restore_key_down(frame));
+                }
+                if let Some(prev) = self.prev_commands.take() {
+                    *self.view.ivars().key_commands.borrow_mut() = prev;
+                }
+            }
+        }
+        let key_down_frame = self.with_ime(MacosIme::begin_key_down);
+        let prev_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
+        let mut guard = KeyDownGuard {
+            view: self,
+            pushed_direct: false,
+            frame: Some(key_down_frame),
+            prev_commands: Some(prev_commands),
+        };
 
         let ns_to_smol = |s: NSString| SmolStr::new(s.to_string_utf8());
-        let pushed_direct = if event.event_type() == NSEventType::KeyDown {
+        if event.event_type() == NSEventType::KeyDown {
             let flags = event.modifier_flags();
             let alt = flags.contains(NSEventModifierFlags::Option);
             self.ivars().active_key_down.borrow_mut().push(ActiveDirectKeyDown {
@@ -702,20 +753,8 @@ impl RuneView {
                 commit: None,
                 replacement: None,
             });
-            true
-        } else {
-            false
-        };
-
-        struct DirectKeyDownGuard<'a>(&'a RuneView, bool);
-        impl Drop for DirectKeyDownGuard<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.ivars().active_key_down.borrow_mut().pop();
-                }
-            }
+            guard.pushed_direct = true;
         }
-        let _direct_guard = DirectKeyDownGuard(self, pushed_direct);
 
         let event = replace_event(event, self.option_as_alt());
         let mut handled_by_ime = false;
@@ -735,20 +774,27 @@ impl RuneView {
             }
         }
 
-        let (direct_commit, direct_commit_replacement) = if pushed_direct {
-            self.ivars()
-                .active_key_down
-                .borrow_mut()
-                .last_mut()
-                .map_or((None, None), |active| (active.commit.take(), active.replacement.take()))
+        let (direct_commit, direct_commit_replacement) = if guard.pushed_direct {
+            self.ivars().active_key_down.borrow_mut().last_mut().map_or((None, None), |active| {
+                let commit = active.commit.take();
+                let rep = active.replacement.take();
+                let paired = commit.as_ref().map(|_| rep);
+                (commit, paired)
+            })
         } else {
             (None, None)
         };
 
         self.update_modifiers(&event, false);
 
-        let key_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
-        if self.with_ime(|ime| ime.finish_key_down(old_ime_state, handled_by_ime)) {
+        let saved_commands = guard.prev_commands.take().unwrap_or_default();
+        let key_commands = std::mem::replace(&mut *self.ivars().key_commands.borrow_mut(), saved_commands);
+        if guard.pushed_direct {
+            guard.pushed_direct = false;
+            self.ivars().active_key_down.borrow_mut().pop();
+        }
+        let frame = guard.frame.take().unwrap_or(key_down_frame);
+        if self.with_ime(|ime| ime.finish_key_down(frame, handled_by_ime)) {
             let key_event = create_key_event(&event, true, event.is_a_repeat());
             self.dispatch_keyboard_event(
                 WindowEvent::KeyboardInput {

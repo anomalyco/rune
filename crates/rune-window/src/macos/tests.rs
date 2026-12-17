@@ -467,7 +467,7 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveLeft:".into()],
         direct_commit: Some("，".into()),
-        direct_commit_replacement: None,
+        direct_commit_replacement: Some(None),
     });
     q.push_deferred(KeyEventMetadata {
         key_commands: vec!["moveRight:".into()],
@@ -494,7 +494,7 @@ fn deferred_keyboard_metadata_queue_preserves_fifo_order_without_overwriting() {
     let inner = q.activate_immediate(KeyEventMetadata {
         key_commands: vec!["inner:".into()],
         direct_commit: Some("。".into()),
-        direct_commit_replacement: None,
+        direct_commit_replacement: Some(None),
     });
     assert_eq!(q.take_key_commands(), vec!["inner:".to_owned()]);
     assert_eq!(q.take_direct_commit().as_deref(), Some("。"));
@@ -778,11 +778,11 @@ fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
     q.push_deferred(KeyEventMetadata {
         key_commands: Vec::new(),
         direct_commit: Some("é".into()),
-        direct_commit_replacement: Some(3..4),
+        direct_commit_replacement: Some(Some(3..4)),
     });
     let prev = q.activate_deferred();
     assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
-    assert_eq!(q.take_direct_commit_replacement(), Some(3..4));
+    assert_eq!(q.take_direct_commit_replacement(), Some(Some(3..4)));
     assert_eq!(q.take_direct_commit_replacement(), None);
     q.restore(prev);
 
@@ -803,4 +803,59 @@ fn macos_ime_suppresses_silently_handled_key_down_and_tracks_marked_ranges() {
     );
     // Subsequent setMarkedText: with NSNotFound keeps the active marked origin (3, not 4).
     assert_eq!(compute_marked_origin(Some(origin), not_found, Some(&doc)), 3);
+}
+
+#[test]
+fn macos_ime_nested_key_down_restores_outer_state_and_isolates_direct_replacement() {
+    use super::hooks::{KeyEventMetadata, KeyMetadataQueue};
+    use super::view_ime::select_ime_replacement;
+
+    // Nested keyDown: must not erase the outer keyDown:'s phase, callbacks, or forward flag.
+    let mut ime = MacosIme::default();
+    let outer = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "a"), InsertTextAction::None);
+    assert!(ime.do_command_by_selector(false, false));
+
+    let inner = ime.begin_key_down();
+    assert!(!ime.finish_key_down(inner, true), "silently handled inner keyDown suppresses itself");
+
+    // Outer callbacks and forward flag survive the nested keyDown:.
+    assert!(ime.finish_key_down(outer, true));
+
+    // Unwind path: restore_key_down puts back the outer frame's saw_insert_or_command.
+    let outer2 = ime.begin_key_down();
+    assert_eq!(ime.insert_text(false, "b"), InsertTextAction::None);
+    let inner2 = ime.begin_key_down();
+    ime.restore_key_down(inner2);
+    assert!(ime.finish_key_down(outer2, true));
+
+    // A deferred direct commit with `None` replacement must NOT steal a queued shared `ime_replacement`.
+    let mut shared = Some(7..9);
+    let mut q = KeyMetadataQueue::default();
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("，".into()),
+        direct_commit_replacement: Some(None),
+    });
+    q.push_deferred(KeyEventMetadata {
+        key_commands: Vec::new(),
+        direct_commit: Some("é".into()),
+        direct_commit_replacement: Some(Some(3..4)),
+    });
+
+    let prev1 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("，"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), None);
+    assert_eq!(shared, Some(7..9), "shared ime_replacement must remain untouched");
+    q.restore(prev1);
+
+    let prev2 = q.activate_deferred();
+    assert_eq!(q.take_direct_commit().as_deref(), Some("é"));
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(3..4));
+    assert_eq!(shared, Some(7..9));
+    q.restore(prev2);
+
+    // Without an active direct commit, non-direct Ime events still consume the shared replacement.
+    assert_eq!(select_ime_replacement(q.take_direct_commit_replacement(), || shared.take()), Some(7..9));
+    assert_eq!(shared, None);
 }
