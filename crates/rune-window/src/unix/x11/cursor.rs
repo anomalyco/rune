@@ -4,11 +4,18 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use rune_core::linux_x11::{XcbConn, render, xproto};
+use rune_core::linux_x11::{ConnectionError, VoidCookie, XcbConn, render, xproto};
 
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 
 use super::connection::XConnection;
+
+/// Fixed X11 `PutImage` request header size in bytes (opcode 72).
+const PUT_IMAGE_HEADER_BYTES: usize = 24;
+/// Maximum X11 core request size in bytes before `BIG-REQUESTS` adds a 4-byte length word.
+const STANDARD_MAX_REQUEST_BYTES: usize = (u16::MAX as usize) * 4;
+/// Extended length word inserted by X11 `BIG-REQUESTS` above [`STANDARD_MAX_REQUEST_BYTES`].
+const BIG_REQUEST_EXTRA_BYTES: usize = 4;
 
 /// Per-connection X11 cursor cache.
 pub(crate) struct X11CursorCache {
@@ -85,8 +92,15 @@ impl X11CursorCache {
         let pixmap = xcb.generate_id().ok()?;
         let cursor = xcb.generate_id().ok()?;
         xcb.create_pixmap(1, pixmap, root, 1, 1).ok()?.ignore_error();
-        xcb.create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0).ok()?.ignore_error();
-        xcb.free_pixmap(pixmap).ok()?.ignore_error();
+        let cursor_created =
+            discard_void(xcb.create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0));
+        let pixmap_freed = discard_void(xcb.free_pixmap(pixmap));
+        if !cursor_created || !pixmap_freed {
+            if cursor_created {
+                free_cursor(xcb, cursor);
+            }
+            return None;
+        }
         *guard = Some(cursor);
         Some(cursor)
     }
@@ -139,6 +153,42 @@ fn create_rgba_cursor(xconn: &XConnection, src: &CustomCursorSource) -> Option<x
     create_argb_cursor(xconn, src.width(), src.height(), src.hotspot_x(), src.hotspot_y(), &argb)
 }
 
+/// Plans how many 32-bpp ARGB rows fit into a single X11 `PutImage` request within
+/// `max_req_bytes` (accounting for the 24-byte header and, above [`STANDARD_MAX_REQUEST_BYTES`],
+/// the 4-byte `BIG-REQUESTS` extended length word).
+///
+/// Returns `None` for zero dimensions or when even a single row cannot fit.
+pub(crate) fn plan_put_image_row_band(
+    width: u16,
+    height: u16,
+    max_req_bytes: usize,
+) -> Option<u16> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let row_bytes = usize::from(width).checked_mul(4)?;
+    let header_bytes = if max_req_bytes > STANDARD_MAX_REQUEST_BYTES {
+        PUT_IMAGE_HEADER_BYTES + BIG_REQUEST_EXTRA_BYTES
+    } else {
+        PUT_IMAGE_HEADER_BYTES
+    };
+    let payload_bytes = max_req_bytes.checked_sub(header_bytes)?;
+    let max_rows = payload_bytes / row_bytes;
+    if max_rows == 0 {
+        return None;
+    }
+    u16::try_from(max_rows.min(usize::from(height))).ok()
+}
+
+fn discard_void(res: Result<VoidCookie<'_>, ConnectionError>) -> bool {
+    if let Ok(c) = res {
+        c.ignore_error();
+        true
+    } else {
+        false
+    }
+}
+
 fn create_argb_cursor(
     xconn: &XConnection,
     w: u16,
@@ -148,6 +198,13 @@ fn create_argb_cursor(
     argb: &[u8],
 ) -> Option<xproto::Cursor> {
     let xcb = xconn.xcb();
+    let row_bytes = usize::from(w).checked_mul(4)?;
+    let expected_bytes = row_bytes.checked_mul(usize::from(h))?;
+    if argb.len() < expected_bytes {
+        return None;
+    }
+    let band_rows = plan_put_image_row_band(w, h, xcb.maximum_request_bytes())?;
+
     let formats = xcb.render_query_pict_formats().ok()?.reply().ok()?;
     let argb32 = formats.formats.iter().find(|f| {
         f.type_ == render::PictType::DIRECT
@@ -164,19 +221,66 @@ fn create_argb_cursor(
     let picture = xcb.generate_id().ok()?;
     let cursor = xcb.generate_id().ok()?;
 
-    xcb.create_pixmap(32, pixmap, root, w, h).ok()?.ignore_error();
-    xcb.create_gc(gc, pixmap, &xproto::CreateGCAux::new()).ok()?.ignore_error();
-    xcb.put_image(xproto::ImageFormat::Z_PIXMAP, pixmap, gc, w, h, 0, 0, 0, 32, argb)
-        .ok()?
-        .ignore_error();
-    xcb.render_create_picture(picture, pixmap, argb32.id, &render::CreatePictureAux::new())
-        .ok()?
-        .ignore_error();
-    xcb.render_create_cursor(cursor, picture, xhot, yhot).ok()?.ignore_error();
-    xcb.render_free_picture(picture).ok()?.ignore_error();
-    xcb.free_gc(gc).ok()?.ignore_error();
-    xcb.free_pixmap(pixmap).ok()?.ignore_error();
-    xcb.flush().ok();
+    let mut pixmap_created = false;
+    let mut gc_created = false;
+    let mut picture_created = false;
+    let mut cursor_created = false;
+
+    let created = (|| -> Option<()> {
+        xcb.create_pixmap(32, pixmap, root, w, h).ok()?.ignore_error();
+        pixmap_created = true;
+        xcb.create_gc(gc, pixmap, &xproto::CreateGCAux::new()).ok()?.ignore_error();
+        gc_created = true;
+
+        let mut y = 0u16;
+        while y < h {
+            let rows = band_rows.min(h - y);
+            let dst_y = i16::try_from(y).ok()?;
+            let start = usize::from(y).checked_mul(row_bytes)?;
+            let len = usize::from(rows).checked_mul(row_bytes)?;
+            let end = start.checked_add(len)?;
+            xcb.put_image(
+                xproto::ImageFormat::Z_PIXMAP,
+                pixmap,
+                gc,
+                w,
+                rows,
+                0,
+                dst_y,
+                0,
+                32,
+                argb.get(start..end)?,
+            )
+            .ok()?
+            .ignore_error();
+            y = y.checked_add(rows)?;
+        }
+
+        xcb.render_create_picture(picture, pixmap, argb32.id, &render::CreatePictureAux::new())
+            .ok()?
+            .ignore_error();
+        picture_created = true;
+        xcb.render_create_cursor(cursor, picture, xhot, yhot).ok()?.ignore_error();
+        cursor_created = true;
+        Some(())
+    })();
+
+    let mut cleanup_ok = true;
+    if picture_created && !discard_void(xcb.render_free_picture(picture)) {
+        cleanup_ok = false;
+    }
+    if gc_created && !discard_void(xcb.free_gc(gc)) {
+        cleanup_ok = false;
+    }
+    if pixmap_created && !discard_void(xcb.free_pixmap(pixmap)) {
+        cleanup_ok = false;
+    }
+    if created.is_none() || !cleanup_ok || xcb.flush().is_err() {
+        if cursor_created {
+            free_cursor(xcb, cursor);
+        }
+        return None;
+    }
     Some(cursor)
 }
 

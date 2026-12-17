@@ -1,13 +1,22 @@
+use std::collections::HashSet;
+
 use rune_core::linux_x11::{CURRENT_TIME, xinput::Fp3232};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
+use crate::event::{Modifiers, WindowEvent};
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
 use crate::unix::x11::input::{DeviceValuators, ScrollAxis, ValuatorInfo};
+use crate::unix::x11::make_window_id;
 use crate::unix::x11::monitor::{
     MAX_X11_SCALE_FACTOR, calc_dpi_factor, is_valid_x11_scale_factor,
 };
+use crate::unix::{EventSink, QueuedEvent};
+use crate::window::WindowId;
 
-use super::input::{decode_xi_raw_valuators, decode_xi_scroll_valuators, xi_valuator_index};
+use super::input::{
+    FocusHandoff, apply_focus_in, apply_focus_out, clear_destroyed_window_focus,
+    decode_xi_raw_valuators, decode_xi_scroll_valuators, xi_valuator_index,
+};
 use super::{PendingDndRequest, matches_pending_dnd_request};
 
 fn fp(integral: i32) -> Fp3232 {
@@ -185,4 +194,101 @@ fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
     assert!(matches_pending_dnd_request(Some(current), Some(10), 2, 42, 250));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 2, 99, CURRENT_TIME));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 1, 42, CURRENT_TIME));
+}
+
+fn drain_window_events(sink: &mut EventSink) -> Vec<(WindowId, WindowEvent)> {
+    sink.drain()
+        .map(|ev| match ev {
+            QueuedEvent::Window { window_id, event } => (window_id, event),
+            other => panic!("expected window event, got {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn focus_handoff_defocuses_previous_window_and_clears_destroyed_active_window() {
+    const WIN_A: u32 = 10;
+    const WIN_B: u32 = 20;
+    let wid_a = make_window_id(WIN_A);
+    let wid_b = make_window_id(WIN_B);
+
+    let mut active = None;
+    let mut pressed = HashSet::new();
+    let mut composing = HashSet::new();
+    let mut sink = EventSink::new();
+
+    // FocusIn(A) activates A; duplicate FocusIn(A) is a no-op.
+    assert_eq!(
+        apply_focus_in(&mut active, &mut pressed, &mut composing, &mut sink, WIN_A),
+        FocusHandoff { prev_win: None, activate_new: true },
+    );
+    assert_eq!(active, Some(WIN_A));
+    assert_eq!(drain_window_events(&mut sink), vec![(wid_a, WindowEvent::Focused(true))]);
+
+    pressed.insert(38);
+    composing.insert(WIN_A);
+    assert_eq!(
+        apply_focus_in(&mut active, &mut pressed, &mut composing, &mut sink, WIN_A),
+        FocusHandoff { prev_win: None, activate_new: false },
+    );
+    assert!(drain_window_events(&mut sink).is_empty());
+    assert!(pressed.contains(&38));
+    assert!(composing.contains(&WIN_A));
+
+    // FocusIn(B) before FocusOut(A) defocuses A first (clearing keys/composition) then focuses B.
+    assert_eq!(
+        apply_focus_in(&mut active, &mut pressed, &mut composing, &mut sink, WIN_B),
+        FocusHandoff { prev_win: Some(WIN_A), activate_new: true },
+    );
+    assert_eq!(active, Some(WIN_B));
+    assert!(pressed.is_empty());
+    assert!(composing.is_empty());
+    assert_eq!(
+        drain_window_events(&mut sink),
+        vec![
+            (wid_a, WindowEvent::ModifiersChanged(Modifiers::default())),
+            (wid_a, WindowEvent::Focused(false)),
+            (wid_b, WindowEvent::Focused(true)),
+        ],
+    );
+
+    // Late FocusOut(A) must not clear B's focus or pressed keys or emit duplicate blur events.
+    pressed.insert(39);
+    composing.insert(WIN_B);
+    assert!(!apply_focus_out(&mut active, &mut pressed, &mut sink, WIN_A));
+    assert_eq!(active, Some(WIN_B));
+    assert_eq!(pressed.len(), 1);
+    assert!(pressed.contains(&39));
+    assert!(drain_window_events(&mut sink).is_empty());
+
+    // Destroying inactive A only drops A's composition entry; B stays active.
+    composing.insert(WIN_A);
+    assert!(!clear_destroyed_window_focus(&mut active, &mut pressed, &mut composing, WIN_A));
+    assert_eq!(active, Some(WIN_B));
+    assert!(pressed.contains(&39));
+    assert!(!composing.contains(&WIN_A));
+    assert!(composing.contains(&WIN_B));
+
+    // Destroying active B clears active_window, pressed_keys, and B's composition entry.
+    assert!(clear_destroyed_window_focus(&mut active, &mut pressed, &mut composing, WIN_B));
+    assert_eq!(active, None);
+    assert!(pressed.is_empty());
+    assert!(composing.is_empty());
+    assert!(!apply_focus_out(&mut active, &mut pressed, &mut sink, WIN_B));
+    assert!(drain_window_events(&mut sink).is_empty());
+
+    // Normal FocusIn -> FocusOut defocuses active window and emits default modifiers then blur.
+    apply_focus_in(&mut active, &mut pressed, &mut composing, &mut sink, WIN_A);
+    drop(drain_window_events(&mut sink));
+    pressed.insert(40);
+    assert!(apply_focus_out(&mut active, &mut pressed, &mut sink, WIN_A));
+    assert_eq!(active, None);
+    assert!(pressed.is_empty());
+    assert_eq!(
+        drain_window_events(&mut sink),
+        vec![
+            (wid_a, WindowEvent::ModifiersChanged(Modifiers::default())),
+            (wid_a, WindowEvent::Focused(false)),
+        ],
+    );
 }

@@ -15,6 +15,27 @@ use crate::monitor::MonitorHandle;
 use super::atoms::Atoms;
 use super::xsettings;
 
+/// Maximum `_XSETTINGS_SETTINGS` property length in 32-bit units (`256 KiB`), matching `ops.rs`.
+const XSETTINGS_MAX_LONGS: u32 = 1 << 16;
+
+/// Computes the X11 `GetProperty` `long_length` (in 32-bit units) needed to read up to
+/// `max_bytes` plus one extra 32-bit word so payloads larger than `max_bytes` are detected.
+pub(crate) fn bounded_property_long_length(max_bytes: usize) -> Option<u32> {
+    Some(u32::try_from(max_bytes.div_ceil(4)).ok()?.saturating_add(1))
+}
+
+/// Returns `Some(reply.value)` only when `reply` is complete (`bytes_after == 0`) and within
+/// `max_bytes`.
+pub(crate) fn take_bounded_property_bytes(
+    reply: xproto::GetPropertyReply,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if reply.bytes_after != 0 || reply.value.len() > max_bytes {
+        return None;
+    }
+    Some(reply.value)
+}
+
 /// Shared X11 connection state built directly over `rune_core::linux_x11::XcbConn`.
 pub(crate) struct XConnection {
     xcb: XcbConn,
@@ -230,11 +251,14 @@ impl XConnection {
                 self.atoms._XSETTINGS_SETTINGS,
                 self.atoms._XSETTINGS_SETTINGS,
                 0,
-                u32::MAX,
+                XSETTINGS_MAX_LONGS,
             )
             .ok()?
             .reply()
             .ok()?;
+        if reply.bytes_after != 0 {
+            return None;
+        }
         xsettings::parse_xft_dpi(&reply.value).ok().flatten()
     }
 
@@ -274,15 +298,26 @@ impl XConnection {
         Some(reply.value32()?.collect())
     }
 
-    pub(crate) fn get_property_bytes(
+    pub(crate) fn get_property_bytes_bounded(
         &self,
         window: xproto::Window,
         property: xproto::Atom,
         ty: xproto::Atom,
+        delete: bool,
+        max_bytes: usize,
     ) -> Option<Vec<u8>> {
+        let long_len = bounded_property_long_length(max_bytes)?;
         let reply =
-            self.xcb.get_property(false, window, property, ty, 0, u32::MAX).ok()?.reply().ok()?;
-        Some(reply.value)
+            self.xcb.get_property(delete, window, property, ty, 0, long_len).ok()?.reply().ok()?;
+        let bytes_after = reply.bytes_after;
+        let value = take_bounded_property_bytes(reply, max_bytes);
+        if value.is_none() && delete && bytes_after != 0 {
+            // X11 `GetProperty(delete = true)` only deletes when `bytes_after == 0`.
+            if let Ok(c) = self.xcb.delete_property(window, property) {
+                c.ignore_error();
+            }
+        }
+        value
     }
 
     pub(crate) fn send_client_msg(
