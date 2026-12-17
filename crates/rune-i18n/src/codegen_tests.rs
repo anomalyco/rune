@@ -447,6 +447,24 @@ fn codegen_icu_and_pseudo_preserve_quoted_plural_hash_and_u64_selectors() {
     assert!(xa.contains("'#}'"), "en-XA must keep quoted '#}}': {xa}");
     assert!(crate::validate_icu(&xa).is_ok(), "en-XA output must remain valid ICU: {xa}");
 
+    let fake_plural = "{g, select, other {n, plural, '#}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_plural),
+        "{g, select, other {\u{202E}n, plural, '#\u{202C}}}"
+    );
+    assert!(crate::validate_icu(&super::pseudo::transform_en_xa(fake_plural)).is_ok());
+    let fake_plural_braces = "{g, select, other {n, plural, '{}}'}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_plural_braces),
+        "{g, select, other {\u{202E}n, plural, \u{202C}'{}}'}}"
+    );
+    let fake_select = "{n, plural, other {x, select, a {'#}}}";
+    assert_eq!(
+        super::pseudo::transform_ar_xb(fake_select),
+        "{n, plural, other {\u{202E}x, select, a \u{202C}{'#}}}"
+    );
+    assert!(crate::validate_icu(&super::pseudo::transform_en_xa(fake_select)).is_ok());
+
     for invalid in [
         r#"{ "overflow": "{n, plural, =18446744073709551616 {x} other {#}}" }"#,
         r#"{ "unclosed": "{g, select, other {{n, plural, one {'#}}}}" }"#,

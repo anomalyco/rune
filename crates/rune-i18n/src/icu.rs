@@ -205,8 +205,7 @@ fn validate_brace_block(
         if bytes.get(pos) != Some(&b'{') {
             return Err(format!("expected '{{' after selector '{selector}' at byte {pos}"));
         }
-        let branch = BraceKind::BranchBody { in_plural: child_in_plural };
-        let Some(close) = find_matching_brace_from(src, pos, pos + 1, branch) else {
+        let Some(close) = find_matching_branch_brace(src, pos, child_in_plural) else {
             return Err(format!("unclosed branch for selector '{selector}' at byte {pos}"));
         };
         validate_inner(&src[pos + 1..close], child_in_plural, depth + 1)?;
@@ -376,8 +375,7 @@ fn eval_brace_block(
         if bytes.get(pos) != Some(&b'{') {
             return None;
         }
-        let branch = BraceKind::BranchBody { in_plural: child_in_plural };
-        let close = find_matching_brace_from(src, pos, pos + 1, branch)?;
+        let close = find_matching_branch_brace(src, pos, child_in_plural)?;
         branches.push((selector, &src[pos + 1..close]));
         pos = close + 1;
     };
@@ -718,17 +716,20 @@ fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)
     (bytes.get(pos) == Some(&b',')).then_some((kind, pos + 1))
 }
 
-/// Finds the `}` matching the `{` at `open_brace`, respecting nested `{...}` blocks, Rune
-/// `{{name}}` placeholders, and ICU `DOUBLE_OPTIONAL` apostrophe quoting (including `#` inside
-/// `plural` and `selectordinal` branch bodies).
+/// Finds the `}` matching an ICU block `{` at `open_brace`.
+#[cfg(any(feature = "codegen", test))]
 pub(crate) fn find_matching_brace(src: &str, open_brace: usize, in_plural: bool) -> Option<usize> {
-    if let Some((kind, body_start)) = parse_block_header(src, open_brace) {
-        let initial = BraceKind::Arg { child_in_plural: Some(kind.is_plural_like() || in_plural) };
-        find_matching_brace_from(src, open_brace, body_start, initial)
-    } else {
-        let next = open_brace.checked_add(1)?;
-        find_matching_brace_from(src, open_brace, next, BraceKind::BranchBody { in_plural })
-    }
+    let (start, child_in_plural) = match parse_block_header(src, open_brace) {
+        Some((kind, body_start)) => (body_start, Some(kind.is_plural_like() || in_plural)),
+        None => (open_brace.checked_add(1)?, None),
+    };
+    find_matching_brace_from(src, open_brace, start, BraceKind::Arg { child_in_plural })
+}
+
+/// Finds the `}` matching a branch-body `{` at `open`.
+pub(crate) fn find_matching_branch_brace(src: &str, open: usize, in_plural: bool) -> Option<usize> {
+    let start = open.checked_add(1)?;
+    find_matching_brace_from(src, open, start, BraceKind::BranchBody { in_plural })
 }
 
 fn find_matching_brace_from(

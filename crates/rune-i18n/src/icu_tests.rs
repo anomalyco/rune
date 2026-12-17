@@ -342,7 +342,10 @@ fn nested_plural_and_selectordinal_quote_hash_with_braces() {
     assert!(super::parse_block_header("{n, plural}", 0).is_none());
     assert!(super::parse_block_header("plain", 0).is_none());
     assert!(super::parse_block_header("{", 1).is_none());
+    assert_eq!(super::find_matching_branch_brace(" other {x, select, a {'#}}", 7, true), Some(25));
+    assert_eq!(super::find_matching_brace("{'#}", 0, true), Some(3));
     assert!(super::find_matching_brace("{", usize::MAX, false).is_none());
+    assert!(super::find_matching_branch_brace("{", usize::MAX, false).is_none());
 }
 
 #[test]
