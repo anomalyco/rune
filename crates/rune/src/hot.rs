@@ -236,7 +236,7 @@ pub(crate) fn enable_for_tests() {
 /// `WindowSpec::from_app` or `App::window`: the same typed `Runtime<S>` a native window
 /// builds, so its view and callbacks patch the way they do on screen.
 pub(crate) fn snap_window<S: 'static>(app: crate::App<S>, args: Args) -> Result<(), String> {
-    crate::credentials::note_headless_runtime();
+    rune_host::app::headless_run::note_headless_runtime();
     let (spec, state, _, runtime) = app.try_into_parts(args.scene.as_deref())?;
     headless(&spec, state, args, runtime);
     Ok(())

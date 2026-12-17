@@ -8,7 +8,6 @@ use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;
 use crate::el::Shell;
 use crate::runtime::Env;
-use crate::shortcuts::ShortcutsHubExt as _;
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
 use crate::WindowHandle;
@@ -63,9 +62,9 @@ pub(crate) struct HostedWindow {
     pub(super) app: Box<dyn HeadlessApp>,
     pub(super) handle: Option<WindowHandle>,
     pub(super) shared_core: Arc<SharedCore>,
-    pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    pub(super) shortcuts: crate::shortcuts::Guard,
-    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) shortcuts_core: Arc<rune_host::app::shell_hooks::ShortcutsCore>,
+    pub(super) shortcuts: rune_host::app::shell_hooks::ShortcutsGuard,
+    pub(super) menus: rune_host::app::shell_hooks::MenuGuard,
     pub(super) transparent: bool,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) resize_anchor: crate::ResizeAnchor,
@@ -145,7 +144,7 @@ impl HostedWindow {
         let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let (spec, mut rt, shared, shortcuts, menus) = {
             let _startup = observability.scope_stages(None);
             let (spec, state, shared, mut runtime) = app
@@ -154,8 +153,8 @@ impl HostedWindow {
             runtime.respect_user_font_smoothing = false;
             if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
             shared.core.connect(wake.waker());
-            let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
-            let mut menus = crate::native_menu::MenuGuard::attach(&shared, true);
+            let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, wake.waker(), true, false);
+            let mut menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
             let mut rt = runtime_for_configured(&spec, state, size, Env::new(dark, scale), wake.waker(), Some(runtime));
             menus.sync_app_menu_title(rt.core_mut());
             (spec, rt, shared, shortcuts, menus)
@@ -171,7 +170,7 @@ impl HostedWindow {
             rt.set_viewport(size, scale);
         }
         let shared_core = shared.core.clone();
-        let shortcuts_core = shared.shortcuts.hub().core.clone();
+        let shortcuts_core = shared.shortcuts.core_arc();
         let min_size = spec.min_size;
         let rt = match shared_state {
             Some(ss) => crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
@@ -530,7 +529,7 @@ pub(super) struct WindowPool {
     pub(super) scale: f32,
     pub(super) dark: bool,
     pub(super) wake: HeadlessWake,
-    pub(super) clipboard: crate::clipboard::MemoryClipboard,
+    pub(super) clipboard: rune_transfer::clipboard::MemoryClipboard,
     pub(super) script_prefs: crate::tooling::LivePrefs,
     quit: quit::PoolQuit,
     consent: quit::PoolConsent,

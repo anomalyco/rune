@@ -73,7 +73,7 @@ impl PacedBatch {
 
     pub(super) fn cancel_on_shutdown(mut self) {
         if let Some(drag) = self.active_drag_out.take() {
-            drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
+            drag.finish_without_drop(None, rune_transfer::drag_out::DragOutcome::Cancelled);
         }
         cancel_batch_app_drag(self.prior_app_drag);
         if let Some(reply) = self.reply.take() {
@@ -271,7 +271,7 @@ impl InspectBridge {
         host.inspect_state_mut().background_lock = false;
         #[cfg(target_os = "macos")]
         if released_background_lock {
-            crate::native_menu::register_native_menu();
+            rune_host::app::shell_hooks::menu_register();
             crate::platform::macos::set_dock_icon(true);
         }
         host.inspect_show_and_focus(event_loop);
@@ -628,9 +628,9 @@ fn finish_paced_drag(
         match rt_host {
             Some(h_idx) => drag.finish_without_drop(
                 Some(host_mut_at(hosts, h_idx).inspect_rt_mut()),
-                crate::DragOutcome::Cancelled,
+                rune_transfer::drag_out::DragOutcome::Cancelled,
             ),
-            None => drag.finish_without_drop(None, crate::DragOutcome::Cancelled),
+            None => drag.finish_without_drop(None, rune_transfer::drag_out::DragOutcome::Cancelled),
         }
     }
 }

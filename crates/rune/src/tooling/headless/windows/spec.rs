@@ -85,7 +85,7 @@ mod active {
                     .unwrap_or(spec_size)
             };
             let key = source.key().to_owned();
-            crate::credentials::note_headless_runtime();
+            rune_host::app::headless_run::note_headless_runtime();
             let mut built = source.build(
                 HostedBuildRequest {
                     scene: own.scene.as_deref(),
@@ -307,7 +307,7 @@ mod active {
             ));
         }
         let key = source.key().to_owned();
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let mut built = source.build(
             HostedBuildRequest {
                 scene: args.scene.as_deref(),
@@ -621,7 +621,7 @@ mod active {
                 crate::hot::enabled(),
                 "--snap-on-patch requires --hot or RUNE_HOT=1 (use scripts/rune-dev)"
             );
-            crate::credentials::note_headless_runtime();
+            rune_host::app::headless_run::note_headless_runtime();
             let size = args.size.unwrap_or_else(|| source.spec_size());
             let scale = args.scale.unwrap_or(2.0);
             let dark = args.theme.as_deref() != Some("light");

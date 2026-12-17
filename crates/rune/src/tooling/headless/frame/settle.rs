@@ -137,8 +137,8 @@ pub(in crate::tooling::headless) fn wait_for_settle_wake(
 
 fn pump_settle_runtime(
     app: &mut dyn HeadlessApp,
-    shortcuts: &crate::shortcuts::Guard,
-    menus: &mut crate::native_menu::MenuGuard,
+    shortcuts: &rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: &mut rune_host::app::shell_hooks::MenuGuard,
     animating: &mut bool,
 ) -> bool {
     shortcuts.drain();
@@ -156,8 +156,8 @@ fn pump_settle_runtime(
 /// passes, returning whether `App::settle_ready` holds for the upcoming pass.
 pub(in crate::tooling::headless) fn pump_compositor_runtime(
     app: &mut dyn HeadlessApp,
-    shortcuts: &crate::shortcuts::Guard,
-    menus: &mut crate::native_menu::MenuGuard,
+    shortcuts: &rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: &mut rune_host::app::shell_hooks::MenuGuard,
     animating: &mut bool,
 ) -> bool {
     let ready_before = pump_settle_runtime(app, shortcuts, menus, animating);
@@ -217,8 +217,8 @@ pub(in crate::tooling::headless) fn finish_compositor_settle_stop(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::tooling::headless) fn wait_settle_ready_app(
     app: &mut dyn HeadlessApp,
-    shortcuts: &crate::shortcuts::Guard,
-    menus: &mut crate::native_menu::MenuGuard,
+    shortcuts: &rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: &mut rune_host::app::shell_hooks::MenuGuard,
     wake: &HeadlessWake,
     k: usize,
     real_t: f64,
@@ -430,8 +430,8 @@ pub(in crate::tooling::headless) fn settle_compositor_frame(
     state: &mut HeadlessLoop<'_>,
     app: &mut dyn HeadlessApp,
     shared_core: &SharedCore,
-    shortcuts: &crate::shortcuts::Guard,
-    menus: &mut crate::native_menu::MenuGuard,
+    shortcuts: &rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: &mut rune_host::app::shell_hooks::MenuGuard,
     requested_place: &mut Option<crate::windows::PlaceRequest>,
     params: CompositorSettleParams,
     runtime_animating: &mut bool,

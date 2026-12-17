@@ -72,7 +72,7 @@ pub(crate) struct InspectBridge {
     snap_fallbacks: Vec<(String, Instant)>,
     pending_snaps: Arc<AtomicUsize>,
     offscreen: OffscreenFallbackCache,
-    inspect_clipboard: Option<crate::clipboard::MemoryClipboard>,
+    inspect_clipboard: Option<rune_transfer::clipboard::MemoryClipboard>,
     server: InspectServer,
     default_window: Option<String>,
     background_locked: bool,

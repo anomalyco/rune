@@ -10,9 +10,9 @@ use crate::tooling::PreferPrefs;
 pub(super) fn parse_clipboard_payload(
     spec: &Value,
     allow_file_io: bool,
-) -> Result<crate::ClipboardContent, String> {
+) -> Result<rune_transfer::clipboard::ClipboardContent, String> {
     if let Some(text) = spec.as_str() {
-        return Ok(crate::ClipboardContent::new(text));
+        return Ok(rune_transfer::clipboard::ClipboardContent::new(text));
     }
     if spec.is_object() {
         return paste_content(spec, allow_file_io);
@@ -26,8 +26,8 @@ pub(super) fn parse_clipboard_payload(
 pub(super) fn paste_content(
     e: &Value,
     allow_file_io: bool,
-) -> Result<crate::ClipboardContent, String> {
-    let mut content = crate::ClipboardContent::new(e["text"].as_str().unwrap_or(""));
+) -> Result<rune_transfer::clipboard::ClipboardContent, String> {
+    let mut content = rune_transfer::clipboard::ClipboardContent::new(e["text"].as_str().unwrap_or(""));
     if let Some(html) = e["html"].as_str() {
         content = content.with_html(html);
     }
@@ -47,7 +47,7 @@ pub(super) fn paste_content(
             return Err("paste \"png\" must be a file path string".into());
         };
         let bytes = read_bounded_paste_png(path)?;
-        let image = crate::ClipboardImage::from_png(bytes).ok_or_else(|| {
+        let image = rune_transfer::clipboard::ClipboardImage::from_png(bytes).ok_or_else(|| {
             format!("paste png {path}: not a PNG, or over clipboard::MAX_IMAGE_BYTES")
         })?;
         content = content.with_image(image);
@@ -62,7 +62,7 @@ pub(super) fn paste_content(
             );
         };
         for (mime, value) in map {
-            if !crate::clipboard::is_valid_mime(mime) {
+            if !rune_transfer::clipboard::is_valid_mime(mime) {
                 return Err(format!("paste format MIME {mime:?} is invalid"));
             }
             let bytes = parse_format_bytes(mime, value)?;
@@ -73,7 +73,7 @@ pub(super) fn paste_content(
 }
 
 fn parse_format_bytes(mime: &str, value: &Value) -> Result<Vec<u8>, String> {
-    let max = crate::clipboard::MAX_FORMAT_BYTES;
+    let max = rune_transfer::clipboard::MAX_FORMAT_BYTES;
     match value {
         Value::String(text) => {
             if text.len() > max {
@@ -140,7 +140,7 @@ fn parse_byte_array(mime: &str, arr: &[Value], max: usize) -> Result<Vec<u8>, St
 
 fn read_bounded_paste_png(path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let max = crate::clipboard::MAX_IMAGE_BYTES;
+    let max = rune_transfer::clipboard::MAX_IMAGE_BYTES;
     let file = std::fs::File::open(path).map_err(|err| format!("paste png {path}: {err}"))?;
     let mut buf = Vec::new();
     file.take((max as u64).saturating_add(1))
@@ -212,12 +212,12 @@ pub(super) fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput
     Ok((message, input))
 }
 
-pub(super) fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> {
+pub(super) fn parse_share(spec: &Value) -> Result<rune_host::app::shell_hooks::SharedContent, String> {
     if let Some(text) = spec.as_str() {
         if text.is_empty() {
             return Err("share text string must be non-empty".to_owned());
         }
-        return Ok(crate::SharedContent::new().with_text(text));
+        return Ok(rune_host::app::shell_hooks::SharedContent::new().with_text(text));
     }
     let obj = spec
         .as_object()
@@ -245,7 +245,7 @@ pub(super) fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> 
                     if path.is_empty() {
                         return Err("share.files path entries must be non-empty strings".to_owned());
                     }
-                    files.push(crate::FileHandle::from_path(path));
+                    files.push(rune_el::file_dialog::FileHandle::from_path(path));
                 } else if let Some(file_obj) = entry.as_object() {
                     for (fkey, _) in file_obj {
                         if !matches!(fkey.as_str(), "name" | "bytes" | "text" | "mime") {
@@ -286,7 +286,7 @@ pub(super) fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> 
                         }
                         (None, None) => Vec::new(),
                     };
-                    let mut handle = crate::FileHandle::from_bytes(name, bytes);
+                    let mut handle = rune_el::file_dialog::FileHandle::from_bytes(name, bytes);
                     match entry.get("mime") {
                         None | Some(Value::Null) => {}
                         Some(Value::String(mime)) => {
@@ -307,7 +307,7 @@ pub(super) fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> 
         }
         Some(_) => return Err("share.files must be an array".to_owned()),
     }
-    let mut content = crate::SharedContent::new();
+    let mut content = rune_host::app::shell_hooks::SharedContent::new();
     if let Some(text) = opt_str("text")? {
         content = content.with_text(text);
     }

@@ -17,7 +17,7 @@ pub(super) trait HeadlessApp {
     fn rt_mut(&mut self) -> &mut RuntimeCore;
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
     fn run_reopen(&mut self);
-    fn run_power(&mut self, event: crate::PowerEvent);
+    fn run_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent);
     fn run_clipboard_change(&mut self);
     fn ask_close_request(&mut self) -> crate::CloseResponse { crate::CloseResponse::Close }
     #[cfg_attr(not(test), allow(dead_code))]
@@ -33,8 +33,8 @@ pub(super) trait HeadlessApp {
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn run_service(&mut self, message: &str, input: &crate::ServiceInput);
-    fn run_share(&mut self, content: &crate::SharedContent);
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
+    fn run_share(&mut self, content: &rune_host::app::shell_hooks::SharedContent);
+    fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard);
     fn has_updates(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
@@ -108,7 +108,7 @@ impl dyn HeadlessApp + '_ {
         self.driver(|rt, app| rt.settle_layout_passes(app, max_passes))
     }
     pub(super) fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
-    pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
+    pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }
     #[cfg(test)]
@@ -166,11 +166,11 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
     pub(super) keep_visible_during_quit_cleanup: bool,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
-    pub(super) on_power: Option<crate::power::OnPower<S>>,
-    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
-    pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
-    pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
-    pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(super) on_power: Option<rune_host::app::shell_hooks::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<rune_host::app::shell_hooks::OnClipboardChange<S>>,
+    pub(super) on_open_url: Option<rune_host::app::shell_hooks::OnOpenUrl<S>>,
+    pub(super) on_open_files: Option<rune_host::app::shell_hooks::OnOpenFiles<S>>,
+    pub(super) on_share: Option<rune_host::app::shell_hooks::OnShare<S>>,
     pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     #[allow(clippy::type_complexity)]
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
@@ -185,7 +185,7 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn run_reopen(&mut self) {
         if let Some(f) = self.on_reopen { self.rt.update(|s, tx| { f(s, true, tx); }); }
     }
-    fn run_power(&mut self, event: crate::PowerEvent) {
+    fn run_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent) {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn run_clipboard_change(&mut self) {
@@ -270,13 +270,13 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         let on_services = &mut self.on_services;
         self.rt.update(|s, tx| on_services.dispatch(message, s, input, tx));
     }
-    fn run_share(&mut self, content: &crate::SharedContent) {
+    fn run_share(&mut self, content: &rune_host::app::shell_hooks::SharedContent) {
         if let Some(f) = self.on_share.as_ref() {
             let content = content.clone();
             self.rt.update(|s, tx| f(s, content, tx));
         }
     }
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
+    fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard) {
         for f in self.shared.take_updates() {
             self.rt.update_if(f);
             menus.drain();
@@ -393,7 +393,7 @@ impl HeadlessApp for ErasedHostedApp {
         self.0.with_driver(f);
     }
     fn run_reopen(&mut self) { self.0.run_reopen(true); }
-    fn run_power(&mut self, event: crate::PowerEvent) { self.0.run_power(event); }
+    fn run_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent) { self.0.run_power(event); }
     fn run_clipboard_change(&mut self) { self.0.run_clipboard_change(); }
     fn ask_close_request(&mut self) -> crate::CloseResponse {
         self.0.run_on_close_request().unwrap_or(crate::CloseResponse::Close)
@@ -439,8 +439,8 @@ impl HeadlessApp for ErasedHostedApp {
     fn run_service(&mut self, message: &str, input: &crate::ServiceInput) {
         self.0.run_service(message, input);
     }
-    fn run_share(&mut self, content: &crate::SharedContent) { self.0.run_share(content); }
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
+    fn run_share(&mut self, content: &rune_host::app::shell_hooks::SharedContent) { self.0.run_share(content); }
+    fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard) {
         self.0.drain_headless_updates(&mut || menus.drain());
         menus.sync_app_menu_title(self.0.rt_mut());
     }

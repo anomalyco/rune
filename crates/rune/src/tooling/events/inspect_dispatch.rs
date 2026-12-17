@@ -15,8 +15,8 @@ pub(crate) enum InspectDismiss { FileDialog, PopupMenu }
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct SyntheticDragOut {
     source_path: String,
-    item: crate::DragItem,
-    end_sink: crate::drag_out::DragEnds,
+    item: rune_transfer::drag_out::DragItem,
+    end_sink: rune_transfer::drag_out::DragEnds,
     hovered_window: Option<String>,
     hovered_at: Option<(f32, f32)>,
 }
@@ -56,7 +56,7 @@ impl SyntheticDragOut {
     pub(crate) fn drop_at(mut self, rt: &mut crate::runtime::RuntimeCore, window_key: &str, at: (f32, f32)) {
         if point_outside_viewport(rt, at) {
             self.leave_if_hovered(rt, window_key);
-            return self.finish_without_drop(None, crate::DragOutcome::NotAccepted);
+            return self.finish_without_drop(None, rune_transfer::drag_out::DragOutcome::NotAccepted);
         }
         let (allowed, mods, paths, text) = (self.item.operations(), crate::Mods::default(), self.item.paths(), self.item.plain_text());
         let delivered = match (!paths.is_empty(), text) {
@@ -66,15 +66,15 @@ impl SyntheticDragOut {
             (false, None) => false,
         };
         let outcome = match delivered.then(|| allowed.resolve(mods)).flatten() {
-            Some(crate::DragOperation::Move) => crate::DragOutcome::Moved,
-            Some(crate::DragOperation::Link) => crate::DragOutcome::Linked,
-            Some(_) => crate::DragOutcome::Copied,
-            None => crate::DragOutcome::NotAccepted,
+            Some(rune_transfer::drag_out::DragOperation::Move) => rune_transfer::drag_out::DragOutcome::Moved,
+            Some(rune_transfer::drag_out::DragOperation::Link) => rune_transfer::drag_out::DragOutcome::Linked,
+            Some(_) => rune_transfer::drag_out::DragOutcome::Copied,
+            None => rune_transfer::drag_out::DragOutcome::NotAccepted,
         };
         self.finish_without_drop(None, outcome);
     }
 
-    pub(crate) fn finish_without_drop(mut self, leave_rt: Option<&mut crate::runtime::RuntimeCore>, outcome: crate::DragOutcome) {
+    pub(crate) fn finish_without_drop(mut self, leave_rt: Option<&mut crate::runtime::RuntimeCore>, outcome: rune_transfer::drag_out::DragOutcome) {
         if let Some(rt) = leave_rt { rt.drag_files_leave(); }
         self.hovered_window = None;
         self.hovered_at = None;
@@ -145,7 +145,7 @@ pub(crate) fn dispatch_inspect_runtime_event(
             Kind::Key(k, _) if k.key == Key::Escape => {
                 if let Some(d) = active_drag_out.take() {
                     let leave = (d.hovered_window() == Some(window_key)).then_some(rt);
-                    d.finish_without_drop(leave, crate::DragOutcome::Escaped);
+                    d.finish_without_drop(leave, rune_transfer::drag_out::DragOutcome::Escaped);
                 }
                 return Ok(());
             }
@@ -176,7 +176,7 @@ pub(crate) fn dispatch_inspect_one_event(
     last_down: &mut (f32, f32),
     drag_target: &mut Option<(f32, f32)>,
     active_drag_out: &mut Option<SyntheticDragOut>,
-    mut fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+    mut fire_menu: impl FnMut(&str) -> Result<(), rune_host::app::shell_hooks::MenuError>,
     mut on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<(), String> {
     match &ev.kind {
@@ -271,10 +271,10 @@ pub(crate) fn dispatch_inspect_window_batch<W: InspectWindowSet>(
     }
     if let Some(drag) = active_drag_out.take() {
         if let Some(h_idx) = drag.hovered_window().and_then(|k| windows.find_window(k)) {
-            windows.with_window_rt(h_idx, |rt| drag.finish_without_drop(Some(rt), crate::DragOutcome::Cancelled));
+            windows.with_window_rt(h_idx, |rt| drag.finish_without_drop(Some(rt), rune_transfer::drag_out::DragOutcome::Cancelled));
             mark(&mut touched, h_idx);
         } else {
-            drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
+            drag.finish_without_drop(None, rune_transfer::drag_out::DragOutcome::Cancelled);
         }
     }
     if err.is_some() {
@@ -297,7 +297,7 @@ struct SingleInspectWindow<'a, 'b, F, D> {
     on_dismiss: D,
 }
 
-impl<F: FnMut(&str) -> Result<(), crate::MenuError>, D: FnMut(InspectDismiss)> InspectWindowSet for SingleInspectWindow<'_, '_, F, D> {
+impl<F: FnMut(&str) -> Result<(), rune_host::app::shell_hooks::MenuError>, D: FnMut(InspectDismiss)> InspectWindowSet for SingleInspectWindow<'_, '_, F, D> {
     fn find_window(&self, key: &str) -> Option<usize> { (key == self.window_key).then_some(0) }
     fn window_key(&self, _: usize) -> &str { self.window_key }
     fn available_keys(&self) -> Vec<String> { vec![self.window_key.to_owned()] }
@@ -317,7 +317,7 @@ pub(crate) fn dispatch_inspect_events(
     window_key: &str,
     last_down: &mut (f32, f32),
     drag_target: &mut Option<(f32, f32)>,
-    fire_menu: impl FnMut(&str) -> Result<(), crate::MenuError>,
+    fire_menu: impl FnMut(&str) -> Result<(), rune_host::app::shell_hooks::MenuError>,
     on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<usize, String> {
     let mut single = SingleInspectWindow { rt, driver, window_key, last_down, drag_target, fire_menu, on_dismiss };

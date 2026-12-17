@@ -42,7 +42,7 @@ struct Desk {
     /// Output origin in global points, and points to pixels.
     origin: (f32, f32),
     scale: f32,
-    clipboard: crate::clipboard::MemoryClipboard,
+    clipboard: rune_transfer::clipboard::MemoryClipboard,
     script_prefs: crate::tooling::LivePrefs,
 }
 

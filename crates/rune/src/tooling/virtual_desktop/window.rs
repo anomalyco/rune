@@ -14,7 +14,6 @@ use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
 use crate::runtime::{AppDriver, Env, RuntimeCore};
 #[cfg(test)]
 use crate::runtime::Runtime;
-use crate::shortcuts::ShortcutsHubExt as _;
 use crate::time::Instant;
 use crate::tooling::{Args, Kind, Trace};
 use crate::window::Life;
@@ -86,19 +85,19 @@ pub(crate) trait Member {
     fn leave(&mut self);
     fn find(&self, key: &str) -> Option<(f32, f32)>;
     fn pointer(&self) -> Option<(f32, f32)>;
-    fn shortcut(&self, shortcut: &crate::Shortcut) -> Result<(), crate::ShortcutError>;
+    fn shortcut(&self, shortcut: &rune_el::shortcuts::Shortcut) -> Result<(), rune_el::shortcuts::ShortcutError>;
     /// How reopening the app sees it.
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate;
     /// Runs `App::on_reopen`; true when it handled the reopen.
     fn reopen_hook(&mut self, has_visible_windows: bool) -> bool;
     /// Runs `App::on_power` if live.
-    fn power_hook(&mut self, _event: crate::PowerEvent) {}
+    fn power_hook(&mut self, _event: rune_host::app::shell_hooks::PowerEvent) {}
     /// Runs `App::on_clipboard_change` if live.
     fn clipboard_change_hook(&mut self) {}
     /// Applies mid-run host accessibility preference overrides if live.
     fn apply_prefs(&mut self, _prefs: crate::tooling::LivePrefs) {}
     /// Attaches a shared headless in-memory clipboard unless the runtime already installed one.
-    fn use_clipboard(&mut self, _clipboard: &crate::clipboard::MemoryClipboard) {}
+    fn use_clipboard(&mut self, _clipboard: &rune_transfer::clipboard::MemoryClipboard) {}
     /// Shows it in front with the keyboard, as the default reopen.
     fn reopen(&mut self) -> Changes;
     /// Runs `App::on_close_request` and closes the window unless it defers.
@@ -106,13 +105,13 @@ pub(crate) trait Member {
     /// Runs `App::on_quit_request` / `App::on_quit_request_with_reason` if live; returns
     /// `Some(QuitResponse)` when registered.
     fn quit_requested(&mut self, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
-    fn menu(&self, item: &str) -> Result<(), crate::MenuError>;
+    fn menu(&self, item: &str) -> Result<(), rune_host::app::shell_hooks::MenuError>;
     fn popup_open(&self) -> bool;
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError>;
     fn file_dialog_open(&self) -> bool;
-    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError>;
-    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError>;
-    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError>;
+    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), rune_el::file_dialog::FileDialogError>;
+    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), rune_el::file_dialog::FileDialogError>;
+    fn resolve_file_dialog_choice(&mut self, choice: Option<rune_el::file_dialog::FileDialogChoice>) -> Result<(), rune_el::file_dialog::FileDialogError>;
     fn user_presence_open(&self) -> bool;
     fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError>;
     /// Draws its frame into `slot`, `px` device pixels.
@@ -134,9 +133,9 @@ pub(super) trait DesktopApp {
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
     fn run_on_close(&mut self);
     fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool;
-    fn run_on_power(&mut self, event: crate::PowerEvent);
+    fn run_on_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent);
     fn run_on_clipboard_change(&mut self);
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests;
+    fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard) -> WindowRequests;
     fn has_updates(&self) -> bool;
     fn is_shared_stale(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
@@ -167,7 +166,7 @@ impl dyn DesktopApp + '_ {
     fn cancel_shares(&mut self) { self.driver(|rt, app| rt.cancel_shares(app)); }
     fn cancel_user_presence(&mut self) { self.driver(|rt, app| rt.cancel_user_presence(app)); }
     fn open_popup_headless(&mut self) { self.driver(|rt, app| rt.open_popup_headless(app)); }
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
         self.driver(|rt, app| rt.resolve_popup(app, picked))
     }
     fn frame(&mut self, dt: f64) -> bool { self.driver(|rt, app| rt.frame(app, dt)) }
@@ -187,8 +186,8 @@ pub(super) struct TypedDesktopApp<S: 'static> {
     pub(super) on_quit_request: Option<crate::app::QuitRequestHook<S>>,
     pub(super) on_close: Option<fn(&mut S, &mut crate::Tx)>,
     pub(super) on_reopen: Option<fn(&mut S, bool, &mut crate::Tx) -> bool>,
-    pub(super) on_power: Option<crate::power::OnPower<S>>,
-    pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
+    pub(super) on_power: Option<rune_host::app::shell_hooks::OnPower<S>>,
+    pub(super) on_clipboard_change: Option<rune_host::app::shell_hooks::OnClipboardChange<S>>,
 }
 
 impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
@@ -218,13 +217,13 @@ impl<S: 'static> DesktopApp for TypedDesktopApp<S> {
         self.rt.update(|s, tx| handled = f(s, has_visible_windows, tx));
         handled
     }
-    fn run_on_power(&mut self, event: crate::PowerEvent) {
+    fn run_on_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent) {
         if let Some(f) = self.on_power { self.rt.update(|s, tx| f(s, event, tx)); }
     }
     fn run_on_clipboard_change(&mut self) {
         if let Some(f) = self.on_clipboard_change { self.rt.update(f); }
     }
-    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
+    fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard) -> WindowRequests {
         let reqs = self.shared.drain(|f| {
             self.rt.update_if(f);
             menus.drain();
@@ -274,9 +273,9 @@ pub(super) struct WindowInit {
     pub(super) key: String,
     pub(super) shared_core: Arc<SharedCore>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(super) overlay_defaults: Option<crate::overlay::OverlayDefaults>,
-    pub(super) shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    pub(super) shortcuts: crate::shortcuts::Guard,
-    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) shortcuts_core: Arc<rune_host::app::shell_hooks::ShortcutsCore>,
+    pub(super) shortcuts: rune_host::app::shell_hooks::ShortcutsGuard,
+    pub(super) menus: rune_host::app::shell_hooks::MenuGuard,
     pub(super) handle: Option<WindowHandle>,
     pub(super) options: crate::WindowOptions,
     pub(super) native: crate::MacWindowOptions,
@@ -309,9 +308,9 @@ pub(crate) struct Window {
     app: Box<dyn DesktopApp>,
     shared_core: Arc<SharedCore>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: Option<crate::overlay::OverlayDefaults>,
-    shortcuts_core: Arc<crate::shortcuts::HubCore>,
-    shortcuts: crate::shortcuts::Guard,
-    menus: crate::native_menu::MenuGuard,
+    shortcuts_core: Arc<rune_host::app::shell_hooks::ShortcutsCore>,
+    shortcuts: rune_host::app::shell_hooks::ShortcutsGuard,
+    menus: rune_host::app::shell_hooks::MenuGuard,
     handle: Option<WindowHandle>,
     initial_gpu: Option<Arc<Gpu>>, frame_sink: Option<Box<dyn crate::tooling::FrameSink>>, on_ready: Option<crate::app::OnWindow>,
     renderer: Option<Renderer>,
@@ -380,14 +379,14 @@ impl Window {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] let overlay_defaults = Some(crate::overlay::headless::overlay_defaults_from_app(&app));
         let shared_state = app.shared_state.take();
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let (spec, state, shared, mut runtime) = app
             .try_into_parts(own.scene.as_deref())
             .map_err(crate::tooling::StartError::Headless)?;
         runtime.respect_user_font_smoothing = false;
         if let Some(mode) = own.font_smoothing.or(args.font_smoothing) { runtime.font_smoothing = mode; }
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, Arc::new(|| {}), true, false);
-        let mut menus = crate::native_menu::MenuGuard::attach(&shared, true);
+        let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, Arc::new(|| {}), true, false);
+        let mut menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
         let mut size = own.size.unwrap_or(spec.size);
         let min_size = spec.min_size;
         let dark = own.theme.as_deref() != Some("light");
@@ -403,7 +402,7 @@ impl Window {
             size = window;
             rt.set_viewport(size, scale);
         }
-        let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.hub().core.clone());
+        let (shared_core, shortcuts_core) = (shared.core.clone(), shared.shortcuts.core_arc());
         let rt = match shared_state {
             Some(ss) => HostRuntime::from_owned_with_shared(rt, ss, Arc::new(|| {}), shared_defaults.clone()),
             None => HostRuntime::Owned(rt),

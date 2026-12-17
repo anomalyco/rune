@@ -601,7 +601,7 @@ impl<H: MobileInspectHost> InspectWindowSet for MobileWindowSet<'_, H> {
                 last_down,
                 drag_target,
                 active_drag_out,
-                |_selector| Err(crate::MenuError::Unsupported),
+                |_selector| Err(rune_host::app::shell_hooks::MenuError::Unsupported),
                 |_dismiss| {},
             );
         });

@@ -64,7 +64,7 @@ thread_local! { static TREE_HOOK: std::cell::RefCell<Option<TreeHook>> = const {
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 pub(crate) struct HeadlessScopeGuard {
-    _runtime: crate::credentials::HeadlessRuntimeGuard,
+    _runtime: rune_host::app::headless_run::HeadlessRuntimeGuard,
     run: headless_run::ScopedRunGuard,
     _gate: interaction::gate::HeadlessGateGuard,
     _displays: crate::window::displays::DisplaysGuard,
@@ -75,7 +75,7 @@ pub(crate) struct HeadlessScopeGuard {
 impl HeadlessScopeGuard {
     pub(crate) fn enter() -> Self {
         Self {
-            _runtime: crate::credentials::HeadlessRuntimeGuard::enter(),
+            _runtime: rune_host::app::headless_run::HeadlessRuntimeGuard::enter(),
             run: headless_run::ScopedRunGuard::enter(),
             _gate: interaction::gate::HeadlessGateGuard::enter(),
             _displays: crate::window::displays::DisplaysGuard::enter(),

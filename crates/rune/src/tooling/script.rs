@@ -107,15 +107,15 @@ pub(crate) fn try_parse_script_bounded(
         }
         if let Some(power) = e["power"].as_str() {
             let event = match power {
-                "sleep" | "will-sleep" | "will_sleep" => crate::PowerEvent::WillSleep,
-                "wake" | "did-wake" | "did_wake" => crate::PowerEvent::DidWake {
+                "sleep" | "will-sleep" | "will_sleep" => rune_host::app::shell_hooks::PowerEvent::WillSleep,
+                "wake" | "did-wake" | "did_wake" => rune_host::app::shell_hooks::PowerEvent::DidWake {
                     user: e["user"].as_bool().unwrap_or(true),
                 },
-                "dark-wake" | "dark_wake" => crate::PowerEvent::DidWake { user: false },
-                "lock" | "screen-locked" | "screen_locked" => crate::PowerEvent::ScreenLocked,
-                "unlock" | "screen-unlocked" | "screen_unlocked" => crate::PowerEvent::ScreenUnlocked,
-                "session-active" | "session_active" => crate::PowerEvent::SessionActive,
-                "session-inactive" | "session_inactive" => crate::PowerEvent::SessionInactive,
+                "dark-wake" | "dark_wake" => rune_host::app::shell_hooks::PowerEvent::DidWake { user: false },
+                "lock" | "screen-locked" | "screen_locked" => rune_host::app::shell_hooks::PowerEvent::ScreenLocked,
+                "unlock" | "screen-unlocked" | "screen_unlocked" => rune_host::app::shell_hooks::PowerEvent::ScreenUnlocked,
+                "session-active" | "session_active" => rune_host::app::shell_hooks::PowerEvent::SessionActive,
+                "session-inactive" | "session_inactive" => rune_host::app::shell_hooks::PowerEvent::SessionInactive,
                 other => return Err(format!("unknown power event {other:?}; expected sleep, wake, dark-wake, lock, unlock, session-active, or session-inactive")),
             };
             out.push(Ev { t, kind: Kind::Power(event), pos: Pos::Rel(0.0, 0.0) });
@@ -183,7 +183,7 @@ pub(crate) fn try_parse_script_bounded(
             continue;
         }
         if let Some(chord) = e["physical"].as_str() {
-            let chord: crate::Shortcut = chord.parse().map_err(|e: crate::ShortcutError| e.to_string())?;
+            let chord: rune_el::shortcuts::Shortcut = chord.parse().map_err(|e: rune_el::shortcuts::ShortcutError| e.to_string())?;
             let repeat = e["repeat"].as_bool().unwrap_or(false);
             for pressed in [true, false] {
                 out.push(Ev { t, kind: Kind::Physical(crate::PhysicalInput::Key {
@@ -199,7 +199,7 @@ pub(crate) fn try_parse_script_bounded(
         // `{"modifier": "ShiftRight", "down": true, "mods": "ctrl+shift"}`: one modifier key going
         // down or up on its own, with the flags after it (Ctrl+Right Shift's direction chord).
         if let Some(name) = e["modifier"].as_str() {
-            use crate::PhysicalKeyCode as Code;
+            use rune_el::shortcuts::PhysicalKeyCode as Code;
             let key = match name {
                 "ShiftLeft" => Code::ShiftLeft,
                 "ShiftRight" => Code::ShiftRight,
@@ -241,7 +241,7 @@ pub(crate) fn try_parse_script_bounded(
             continue;
         }
         if let Some(shortcut) = e["shortcut"].as_str() {
-            let shortcut = shortcut.parse().map_err(|e: crate::ShortcutError| e.to_string())?;
+            let shortcut = shortcut.parse().map_err(|e: rune_el::shortcuts::ShortcutError| e.to_string())?;
             out.push(Ev { t, kind: Kind::Shortcut(shortcut), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
@@ -260,7 +260,7 @@ pub(crate) fn try_parse_script_bounded(
         if e["type"] == "shortcut" {
             let chord = e["chord"].as_str()
                 .ok_or_else(|| "a \"shortcut\" event needs a \"chord\", like \"cmd+space\"".to_owned())?;
-            let chord = chord.parse().map_err(|e: crate::ShortcutError| e.to_string())?;
+            let chord = chord.parse().map_err(|e: rune_el::shortcuts::ShortcutError| e.to_string())?;
             out.push(Ev { t, kind: Kind::Shortcut(chord), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
@@ -383,7 +383,7 @@ pub(crate) fn try_parse_script_bounded(
                 if let Some(code) = e["code"].as_str() {
                     let code = match crate::input::key_table::physical_key_from_dom(code) {
                         Some(k) => k,
-                        None => code.parse::<crate::Shortcut>().map_err(|e| e.to_string())?.physical_key(),
+                        None => code.parse::<rune_el::shortcuts::Shortcut>().map_err(|e| e.to_string())?.physical_key(),
                     };
                     let base = script_key_base(&e, name, mods);
                     let press = |pressed| crate::PhysicalInput::Key { key: code, mods, pressed, repeat: repeat && pressed, text: None, consumed_mods: Default::default() };
@@ -499,7 +499,7 @@ pub(crate) fn try_parse_script_bounded(
                 let kind = match (e.get("path"), e.get("paths"), checked) {
                     (Some(_), Some(_), _) => return Err("file-dialog takes either \"path\" or \"paths\", not both".into()),
                     (Some(p), None, None) => Kind::FileDialog(Some(p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into())),
-                    (Some(p), None, Some(checked)) => Kind::FileDialogChoice(crate::FileDialogChoice::new(
+                    (Some(p), None, Some(checked)) => Kind::FileDialogChoice(rune_el::file_dialog::FileDialogChoice::new(
                         vec![p.as_str().ok_or_else(|| "file-dialog \"path\" must be a string".to_owned())?.into()], None, checked,
                     )),
                     (None, Some(ps), checked) => {
@@ -510,7 +510,7 @@ pub(crate) fn try_parse_script_bounded(
                             .collect::<Result<_, _>>()?;
                         match checked {
                             None => Kind::FileDialogFiles(paths),
-                            Some(checked) => Kind::FileDialogChoice(crate::FileDialogChoice::new(paths, None, checked)),
+                            Some(checked) => Kind::FileDialogChoice(rune_el::file_dialog::FileDialogChoice::new(paths, None, checked)),
                         }
                     }
                     (None, None, _) => return Err("file-dialog needs a \"path\" or \"paths\" (file-dialog-cancel cancels)".into()),

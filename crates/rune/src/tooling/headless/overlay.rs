@@ -7,7 +7,6 @@ use crate::desktop::displays::VirtualDesktop;
 use crate::overlay::OverlayHost;
 use crate::overlay::headless::{HeadlessOverlay, HeadlessOverlayChanges};
 use crate::runtime::{AppDriver, RuntimeCore};
-use crate::shortcuts::ShortcutsHubExt as _;
 use crate::tooling::{Args, StartError};
 use crate::window::{Life, Sight};
 
@@ -27,7 +26,7 @@ impl HeadlessApp for OverlayHeadlessApp {
         self.overlay.with_driver(f);
     }
     fn run_reopen(&mut self) {}
-    fn run_power(&mut self, _event: crate::PowerEvent) {}
+    fn run_power(&mut self, _event: rune_host::app::shell_hooks::PowerEvent) {}
     fn run_clipboard_change(&mut self) {}
     fn run_close_request(&mut self) -> crate::CloseResponse { crate::CloseResponse::Defer }
     fn run_on_close(&mut self) {}
@@ -41,8 +40,8 @@ impl HeadlessApp for OverlayHeadlessApp {
     fn run_open_url(&mut self, _url: &str) {}
     fn run_open_files(&mut self, _paths: &[std::path::PathBuf]) {}
     fn run_service(&mut self, _message: &str, _input: &crate::ServiceInput) {}
-    fn run_share(&mut self, _content: &crate::SharedContent) {}
-    fn drain_updates(&mut self, _menus: &mut crate::native_menu::MenuGuard) {}
+    fn run_share(&mut self, _content: &rune_host::app::shell_hooks::SharedContent) {}
+    fn drain_updates(&mut self, _menus: &mut rune_host::app::shell_hooks::MenuGuard) {}
     fn has_updates(&self) -> bool { self.overlay.pending() }
     fn has_pending_shared_windows(&self) -> bool { false }
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { Vec::new() }
@@ -87,7 +86,7 @@ impl HostedWindow {
         dark: bool,
         wake: HeadlessWake,
     ) -> Result<Self, StartError> {
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let virtual_area = if selected { args.size } else { None };
         let overlay = HeadlessOverlay::prepare(
             host,
@@ -107,10 +106,10 @@ impl HostedWindow {
         let click_through = overlay.click_through();
         let shared: Arc<Shared<()>> = Arc::default();
         shared.core.connect(wake.waker());
-        let shortcuts = crate::shortcuts::Guard::attach(&shared, wake.waker(), true, false);
-        let menus = crate::native_menu::MenuGuard::attach(&shared, true);
+        let shortcuts = rune_host::app::shell_hooks::ShortcutsGuard::attach(&shared, wake.waker(), true, false);
+        let menus = rune_host::app::shell_hooks::MenuGuard::attach(&shared, true);
         let shared_core = shared.core.clone();
-        let shortcuts_core = shared.shortcuts.hub().core.clone();
+        let shortcuts_core = shared.shortcuts.core_arc();
         let mut app_options = crate::WindowOptions::default();
         app_options.transparent = true;
         app_options.borderless = true;

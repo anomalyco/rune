@@ -51,13 +51,13 @@ mod active {
         fn run_on_reopen(&mut self, has_visible_windows: bool) -> bool {
             self.0.run_reopen(has_visible_windows)
         }
-        fn run_on_power(&mut self, event: crate::PowerEvent) {
+        fn run_on_power(&mut self, event: rune_host::app::shell_hooks::PowerEvent) {
             self.0.run_power(event);
         }
         fn run_on_clipboard_change(&mut self) {
             self.0.run_clipboard_change();
         }
-        fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) -> WindowRequests {
+        fn drain_updates(&mut self, menus: &mut rune_host::app::shell_hooks::MenuGuard) -> WindowRequests {
             let reqs = self.0.drain_desktop_updates(&mut || menus.drain());
             menus.sync_app_menu_title(self.0.rt_mut());
             reqs
@@ -106,7 +106,7 @@ mod active {
         let mut size = own.size.unwrap_or_else(|| source.spec_size());
         let dark = own.theme.as_deref() != Some("light");
         let key = source.key().to_owned();
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let mut built = source.build(
             HostedBuildRequest {
                 scene: own.scene.as_deref(),
