@@ -136,7 +136,7 @@ pub(super) enum CopyStamp {
 pub(super) struct Bridge {
     pub(super) handle: JsValue,
     _panic_cleanup: super::panic_hook::CleanupGuard,
-    _callback: Closure<dyn FnMut(String)>,
+    _callback: Closure<dyn FnMut(String) -> bool>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
     pub(super) mods: ModifiersState, pub(super) is_mac: bool,
@@ -246,13 +246,13 @@ impl Bridge {
                 fast_window.request_redraw();
             }
         });
-        let callback = Closure::new(move |event: String| {
-            if super::panic_hook::is_panicked() { return; }
-            let Some(running) = running.upgrade() else { return };
+        let callback = Closure::<dyn FnMut(String) -> bool>::new(move |event: String| {
+            if super::panic_hook::is_panicked() { return true; }
+            let Some(running) = running.upgrade() else { return true };
             let event = rune_core::zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return };
+                let Ok(mut running) = running.try_borrow_mut() else { return false };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.apply_fast_viewport(vp, &window)
@@ -260,13 +260,15 @@ impl Bridge {
                 {
                     window.request_redraw();
                 }
-                return;
+                return true;
             }
             if let Ok(mut event) = rune_json::parse_owned(&event) {
-                // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
-                // same-tab router tearing the route down) is dropped rather than re-entering.
+                // A DOM event fired synchronously by page JavaScript Rune called mid-frame (for
+                // example `activate()` -> `field.focus()` into an iframe firing `window` `focus`,
+                // or a same-tab router tearing the route down) is not re-entered; returning
+                // `false` lets callers like `platform.js` retry state-sync events in a microtask.
                 let _web_turn = rune_window::platform::web::enter_web_external_turn();
-                let Ok(mut running) = running.try_borrow_mut() else { return };
+                let Ok(mut running) = running.try_borrow_mut() else { return false };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
                         r.input_event(&mut event, &window)
@@ -275,6 +277,7 @@ impl Bridge {
                     window.request_redraw();
                 }
             }
+            true
         });
         // A page's canvas is sized by its style and reports no safe area: the page lays out
         // around the notch itself.

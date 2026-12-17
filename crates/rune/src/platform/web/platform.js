@@ -1215,7 +1215,21 @@ export function viewport(canvas, callback, embedded) {
         lastTextScale = next;
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
-    const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    let focusRetry = false;
+    const focus = () => {
+        if (disposed) return;
+        if (callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() })) !== false) {
+            focusRetry = false;
+            return;
+        }
+        if (disposed || focusRetry) return;
+        focusRetry = true;
+        queueMicrotask(() => {
+            if (!focusRetry || disposed) return;
+            focusRetry = false;
+            callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+        });
+    };
     let lastHourCycle = null;
     const languageChange = () => {
         if (disposed) return;
@@ -1384,6 +1398,7 @@ export function viewport(canvas, callback, embedded) {
     const dispose = () => {
         if (disposed) return;
         disposed = true;
+        focusRetry = false;
         cancelVisualRaf();
         activeViewportDisposers.delete(dispose);
         dprMedia?.removeEventListener('change', onDpr);
