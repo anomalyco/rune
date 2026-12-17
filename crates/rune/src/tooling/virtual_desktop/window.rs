@@ -20,6 +20,9 @@ use crate::window::Life;
 use crate::{WindowHandle, WindowSpec};
 
 mod member;
+mod spec;
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
+pub(super) use spec::ErasedDesktopApp;
 
 /// Corner radius of a titled window, in points.
 const RADIUS: f32 = 10.0;
@@ -346,6 +349,7 @@ impl Window {
         Self::try_new(spec, handle, args, selected, main, scale).unwrap()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_new<S: 'static>(spec: WindowSpec<S>, handle: Option<WindowHandle>, args: &Args, selected: bool, main: bool, scale: f32) -> Result<Self, crate::tooling::StartError> {
         let WindowSpec { key, mut app, mut options, .. } = spec;
         if let Some(after) = options.apply_pending_extra(

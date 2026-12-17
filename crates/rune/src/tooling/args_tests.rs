@@ -704,21 +704,23 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
     assert!(
-        erased.matches("headless_overlay_standalone").count() == 1
-            && erased.contains("DesktopOverlay::try_new"),
-        "ErasedOverlay headless/desktop methods must remain present under tooling"
-    );
-    assert!(
-        erased.contains(
-            "fn without_tooling_error() -> crate::tooling::StartError {\n    crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into())\n}"
-        ),
-        "window/spec/erased.rs must keep without_tooling_error() returning StartError::Window(WITHOUT_TOOLING)"
+        !erased.contains("crate::tooling") && !erased.contains("crate::desktop"),
+        "window/spec/erased.rs must not reference crate::tooling or crate::desktop directly"
     );
     let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
-        erased_overlay.matches("Err(without_tooling_error())").count() >= 3,
-        "ErasedOverlay::headless, into_headless, and desktop must return Err(without_tooling_error()) without tooling"
+        erased_overlay.contains(
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test))]\n    fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {\n        crate::window::tooling_hooks::ErasedHeadlessSpec::Overlay(self.0)\n    }"
+        ),
+        "ErasedOverlay::into_headless_spec must remain gated under tooling/devtools-debug builds"
+    );
+    let headless_spec = include_str!("headless/windows/spec.rs").replace("\r\n", "\n");
+    assert!(
+        headless_spec.contains(
+            "fn without_tooling_error() -> crate::app::StartError {\n    crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())\n}"
+        ) && headless_spec.matches("Err(without_tooling_error())").count() >= 2,
+        "headless/windows/spec.rs must return StartError::Window(WITHOUT_TOOLING) when tooling is gated out"
     );
 
     let host = include_str!("../window/host.rs").replace("\r\n", "\n");

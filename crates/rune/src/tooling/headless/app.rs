@@ -368,6 +368,126 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     }
 }
 
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
+))]
+#[cfg_attr(
+    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
+    allow(dead_code)
+)]
+pub(super) struct ErasedHostedApp(pub(super) Box<dyn crate::window::tooling_hooks::HostedWindowBackend>);
+
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
+))]
+impl HeadlessApp for ErasedHostedApp {
+    fn rt(&self) -> &RuntimeCore { self.0.rt() }
+    fn rt_mut(&mut self) -> &mut RuntimeCore { self.0.rt_mut() }
+    fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        self.0.with_driver(f);
+    }
+    fn run_reopen(&mut self) { self.0.run_reopen(true); }
+    fn run_power(&mut self, event: crate::PowerEvent) { self.0.run_power(event); }
+    fn run_clipboard_change(&mut self) { self.0.run_clipboard_change(); }
+    fn ask_close_request(&mut self) -> crate::CloseResponse {
+        self.0.run_on_close_request().unwrap_or(crate::CloseResponse::Close)
+    }
+    fn run_close_request(&mut self) -> crate::CloseResponse {
+        let decision = self.ask_close_request();
+        if decision == crate::CloseResponse::Close {
+            self.0.run_on_close();
+        }
+        decision
+    }
+    fn run_on_close(&mut self) { self.0.run_on_close(); }
+    fn run_on_quit(&mut self) { self.0.run_on_quit(); }
+    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.0.quit_cleanup_timeout() }
+    fn keep_visible_during_quit_cleanup(&self) -> bool {
+        self.0.keep_visible_during_quit_cleanup()
+    }
+    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) {
+        self.0.run_on_quit_cleanup(cleanup);
+    }
+    fn has_quit_request(&self) -> bool { self.0.has_quit_request() }
+    fn ask_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
+        if !self.0.has_quit_request() {
+            return None;
+        }
+        crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            self.0.run_on_quit_request(reason)
+        })
+    }
+    fn run_quit_request(&mut self, reason: crate::QuitReason) -> crate::QuitResponse {
+        let decision = crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Request(reason), || {
+            self.0.run_on_quit_request(reason).unwrap_or(crate::QuitResponse::Quit)
+        });
+        if decision == crate::QuitResponse::Quit {
+            crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), || {
+                self.0.run_on_quit();
+            });
+        }
+        decision
+    }
+    fn run_open_url(&mut self, url: &str) { self.0.run_open_url(url); }
+    fn run_open_files(&mut self, paths: &[std::path::PathBuf]) { self.0.run_open_files(paths); }
+    fn run_service(&mut self, message: &str, input: &crate::ServiceInput) {
+        self.0.run_service(message, input);
+    }
+    fn run_share(&mut self, content: &crate::SharedContent) { self.0.run_share(content); }
+    fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
+        self.0.drain_headless_updates(&mut || menus.drain());
+        menus.sync_app_menu_title(self.0.rt_mut());
+    }
+    fn has_updates(&self) -> bool { self.0.has_updates() }
+    fn has_pending_shared_windows(&self) -> bool { self.0.has_pending_shared_windows() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
+        self.0.take_pending_shared_windows()
+    }
+    fn settle_ready_timeout(&self) -> Option<std::time::Duration> { self.0.settle_ready_timeout() }
+    fn is_settle_ready(&mut self) -> bool { self.0.is_settle_ready() }
+    fn has_compositor(&self) -> bool { self.0.has_compositor() }
+    fn compositor_supports_cpu(&self) -> bool { self.0.compositor_supports_cpu() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn compositor_animating(&self) -> bool { self.0.compositor_animating() }
+    fn compositor_features(&self) -> rune_gpu::Features { self.0.compositor_features() }
+    fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
+        self.0.render_compositor(args)
+    }
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        self.0.render_cpu_compositor(args)
+    }
+    fn release_compositor_gpu(&mut self) { self.0.release_compositor_gpu(); }
+    fn drop_compositor(&mut self) { self.0.drop_compositor(); }
+    fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
+        self.0.compositor_summary(device)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_owed(&self) -> bool { self.0.text_idle_owed() }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn text_idle_turn(&mut self) -> bool { self.0.text_idle_turn() }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
+        crate::motion_gate::Sampler::new_core(self.0.rt_mut(), hz)
+    }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
+        gate.before_core(self.0.rt_mut());
+    }
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
+        gate.frame_core(self.0.rt_mut(), awake);
+    }
+}
+
 #[cfg(test)]
 #[path = "app_tests.rs"]
 mod tests;
