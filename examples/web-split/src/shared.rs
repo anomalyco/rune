@@ -8,6 +8,47 @@
 
 use rune::{Color, El, TextStyle, col, el, oklch, row, text};
 
+/// Exercises `wasm-bindgen` / `js-sys` host-import rewriting (`externref`, `Array::new_typed`
+/// generic import shims, `JsValue::clone`, `Reflect::{set,get}`, and `Closure::once_into_js`)
+/// solely from lazy split chunks (`settings` and `dashboard`), never from `lib.rs`.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub fn probe_host_interop(tag: &str) -> usize {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen::closure::Closure;
+
+    let arr: js_sys::Array<JsValue> = js_sys::Array::new_typed();
+    let val = JsValue::from_str(tag);
+    arr.push(&val.clone());
+    let len = usize::try_from(arr.length()).unwrap_or(0);
+    let ok_get = usize::from(arr.get(0).as_string().as_deref() == Some(tag));
+
+    let obj = js_sys::Object::new();
+    let key = JsValue::from_str("tag");
+    let ok_set = usize::from(js_sys::Reflect::set(&obj, &key, &val).unwrap_or(false));
+    let ok_ref = usize::from(
+        js_sys::Reflect::get(&obj, &key)
+            .ok()
+            .and_then(|v| v.as_string())
+            .as_deref()
+            == Some(tag),
+    );
+
+    let fired = Rc::new(Cell::new(false));
+    let fired_cb = Rc::clone(&fired);
+    let cb = Closure::once_into_js(move || fired_cb.set(true));
+    let ok_cb = usize::from(
+        cb.is_function()
+            && js_sys::Function::from(cb).call0(&JsValue::NULL).is_ok()
+            && fired.get(),
+    );
+
+    len + ok_get + ok_set + ok_ref + ok_cb
+}
+
 /// Static metadata entry shared across the lazy `settings` and `dashboard` chunks.
 #[derive(Clone, Copy, Debug)]
 pub struct SharedDescriptor {

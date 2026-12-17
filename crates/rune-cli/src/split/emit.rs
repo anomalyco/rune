@@ -88,7 +88,9 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         next_func_idx += 1;
     }
 
-    let mut def_func_types = Vec::with_capacity(plan.defined_funcs.len() + plan.trampolines.len());
+    let mut def_func_types = Vec::with_capacity(
+        plan.defined_funcs.len() + plan.trampolines.len() + plan.export_wrappers.len(),
+    );
     for &f in &plan.defined_funcs {
         let in_ty = module.func_type_index(f)?;
         let out_ty = maps.intern_type(module, in_ty)?;
@@ -103,6 +105,16 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         maps.func_map.insert(split_f, next_func_idx);
         def_func_types.push(out_ty);
         trampoline_types.push(out_ty);
+        next_func_idx += 1;
+    }
+    let mut wrapper_func_indices = Vec::with_capacity(plan.export_wrappers.len());
+    let mut wrapper_types = Vec::with_capacity(plan.export_wrappers.len());
+    for wrapper in &plan.export_wrappers {
+        let in_ty = module.func_type_index(wrapper.target_input_func)?;
+        let out_ty = maps.intern_type(module, in_ty)?;
+        def_func_types.push(out_ty);
+        wrapper_types.push(out_ty);
+        wrapper_func_indices.push(next_func_idx);
         next_func_idx += 1;
     }
 
@@ -249,6 +261,10 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
                     sec.push(0x00);
                     write_uleb128_u32(mapped, &mut sec);
                 }
+                PlannedExportTarget::Wrapper(w_idx) => {
+                    sec.push(0x00);
+                    write_uleb128_u32(wrapper_func_indices[w_idx], &mut sec);
+                }
                 PlannedExportTarget::Table(t) => {
                     sec.push(0x01);
                     write_uleb128_u32(t, &mut sec);
@@ -350,6 +366,12 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
             func_code_offsets.insert(split_f, sec.len() as u32);
             sec.extend_from_slice(&body_buf);
         }
+        for (wrapper, &out_ty) in plan.export_wrappers.iter().zip(&wrapper_types) {
+            let target = lookup_index(&maps.func_map, wrapper.target_input_func, "wrapper target", &plan.name)?;
+            let body_buf = emit_forwarding_wrapper_body(maps.types[out_ty as usize].params().len() as u32, target);
+            write_uleb128_u32(body_buf.len() as u32, &mut sec);
+            sec.extend_from_slice(&body_buf);
+        }
         apply_deferred_func_offsets(&mut sec, &deferred_code_patches, &func_code_offsets, &plan.name)?;
         write_section(10, &sec, &mut out);
     }
@@ -364,14 +386,18 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
             patch_data_relocs(module, &seg.relocs, &patch_maps, &func_code_offsets, &mut data_buf)?;
             match &seg.kind {
                 ParsedDataKind::Passive => sec.push(0x01),
-                ParsedDataKind::Active { memory_index: 0, offset_expr, .. } => {
-                    sec.push(0x00);
-                    sec.extend_from_slice(offset_expr);
-                }
-                ParsedDataKind::Active { memory_index, offset_expr, .. } => {
-                    sec.push(0x02);
-                    write_uleb128_u32(*memory_index, &mut sec);
-                    sec.extend_from_slice(offset_expr);
+                ParsedDataKind::Active { memory_index, offset_expr, offset_const } => {
+                    if *memory_index == 0 { sec.push(0x00); } else {
+                        sec.push(0x02);
+                        write_uleb128_u32(*memory_index, &mut sec);
+                    }
+                    if let Some(off) = offset_const {
+                        sec.push(0x41);
+                        write_sleb128_i64(i64::from(*off), &mut sec);
+                        sec.push(0x0B);
+                    } else {
+                        sec.extend_from_slice(offset_expr);
+                    }
                 }
             }
             write_uleb128_u32(data_buf.len() as u32, &mut sec);
@@ -386,7 +412,9 @@ pub fn emit_module_with_names(module: &ParsedModule, plan: &ModulePlan, include_
         }
     }
     if include_names {
-        crate::split::names::emit_name_section(module, plan, &maps.func_map, &mut out);
+        crate::split::names::emit_name_section(
+            module, plan, &maps.func_map, &wrapper_func_indices, &maps.global_map, &mut out,
+        );
     }
 
     validate_wasm(&out, &plan.name)?;
@@ -459,6 +487,18 @@ pub fn read_build_id(bytes: &[u8]) -> Result<Option<String>, CliError> {
         }
     }
     Ok(None)
+}
+
+fn emit_forwarding_wrapper_body(param_count: u32, target_func_idx: u32) -> Vec<u8> {
+    let mut buf = vec![0x00];
+    for p in 0..param_count {
+        buf.push(0x20);
+        write_uleb128_u32(p, &mut buf);
+    }
+    buf.push(0x10);
+    write_uleb128_u32(target_func_idx, &mut buf);
+    buf.push(0x0B);
+    buf
 }
 
 fn emit_trampoline_body(param_count: u32, table_slot: u32, type_idx: u32) -> Vec<u8> {

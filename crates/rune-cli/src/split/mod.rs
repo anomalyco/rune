@@ -23,6 +23,8 @@ mod reachability_tests;
 mod tests;
 #[cfg(test)]
 mod variant_tests;
+#[cfg(test)]
+mod wbindgen_tests;
 
 use std::collections::BTreeMap;
 use std::fs;

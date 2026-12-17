@@ -138,7 +138,10 @@ fn render_dashboard(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
 
-    let kv_rows = if s.filter_errors_only {
+    #[cfg(target_arch = "wasm32")]
+    let interop_label = format!("{}/5 ok", crate::shared::probe_host_interop("dashboard"));
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+    let mut kv_rows = if s.filter_errors_only {
         vec![
             ("Stale build mismatch", "0 retries (fail-fast)"),
             ("HTTP 503 transient", "2x exponential backoff"),
@@ -152,6 +155,10 @@ fn render_dashboard(s: &State, cx: &mut Cx<State>) -> El {
             ("Primary chunk owner", "dashboard.<hash12>.wasm"),
         ]
     };
+
+    #[cfg(target_arch = "wasm32")]
+    kv_rows.push(("Host interop probe", interop_label.as_str()));
+
 
     let body = col()
         .w_full()

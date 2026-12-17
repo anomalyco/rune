@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use wasmparser::{
-    BlockType, ConstExpr, DataKind, DefinedDataSymbol, ElementItems, ElementKind, Encoding,
-    Export, ExternalKind, FuncType, FunctionBody, GlobalType, InitFunc, KnownCustom, Linking,
-    MemoryType, Operator, Parser, Payload, RelocationEntry, SymbolFlags, SymbolInfo, TableInit,
-    TableType, TypeRef,
+    BinaryReader, BlockType, ConstExpr, DataKind, DefinedDataSymbol, ElementItems, ElementKind,
+    Encoding, Export, ExternalKind, FuncType, FunctionBody, GlobalType, InitFunc, KnownCustom,
+    Linking, MemoryType, Operator, OperatorsReader, Parser, Payload, RelocationEntry, SymbolFlags,
+    SymbolInfo, TableInit, TableType, TypeRef, ValType,
 };
 
 use crate::CliError;
@@ -299,22 +299,14 @@ impl ParsedModule {
 
 /// Parses an input WebAssembly binary including LLVM `--emit-relocs` sections.
 pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
-    let mut types = Vec::new();
-    let mut imports = Vec::new();
-    let (mut num_imported_funcs, mut num_imported_globals) = (0u32, 0u32);
-    let mut defined_func_types = Vec::new();
-    let mut defined_tables = Vec::new();
-    let mut defined_memories = Vec::new();
-    let mut defined_globals = Vec::new();
-    let mut exports = Vec::new();
-    let mut start_func = None;
-    let mut elements = Vec::new();
-    let mut bodies = Vec::new();
-    let mut data_segments = Vec::new();
-    let mut split_point_sections: Vec<Vec<u8>> = Vec::new();
+    let (mut types, mut imports, mut exports) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut num_imported_funcs, mut num_imported_globals, mut start_func) = (0u32, 0u32, None);
+    let (mut defined_func_types, mut defined_tables, mut defined_memories, mut defined_globals) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut elements, mut bodies, mut data_segments) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut split_point_sections, mut preserved_customs): (Vec<Vec<u8>>, Vec<_>) = (Vec::new(), Vec::new());
     let mut linking = LinkingMetadata::default();
-    let mut preserved_customs = Vec::new();
-    let mut name_sec_funcs = BTreeMap::new();
+    let (mut name_sec_funcs, mut name_sec_globals) = (BTreeMap::new(), BTreeMap::new());
 
     let mut section_ordinal = 0u32;
     let (mut code_ord, mut data_ord) = (None, None);
@@ -410,7 +402,10 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                         ElementKind::Active { table_index, offset_expr } => {
                             ParsedElementKind::Active {
                                 table_index: table_index.unwrap_or(0),
-                                offset_const: eval_const_i32(&offset_expr)?,
+                                offset_const: eval_const_i32(
+                                    bytes, offset_expr.get_binary_reader().range(),
+                                    num_imported_globals, &defined_globals,
+                                )?,
                             }
                         }
                     };
@@ -446,11 +441,16 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                     let seg = seg.map_err(|e| error_fmt(format_args!("invalid data: {e}")))?;
                     let kind = match seg.kind {
                         DataKind::Passive => ParsedDataKind::Passive,
-                        DataKind::Active { memory_index, offset_expr } => ParsedDataKind::Active {
-                            memory_index,
-                            offset_expr: bytes[offset_expr.get_binary_reader().range()].to_vec(),
-                            offset_const: eval_const_i32(&offset_expr)?,
-                        },
+                        DataKind::Active { memory_index, offset_expr } => {
+                            let range = offset_expr.get_binary_reader().range();
+                            ParsedDataKind::Active {
+                                memory_index,
+                                offset_expr: bytes[range.clone()].to_vec(),
+                                offset_const: eval_const_i32(
+                                    bytes, range, num_imported_globals, &defined_globals,
+                                )?,
+                            }
+                        }
                     };
                     let data_start_in_file = seg.range.end.saturating_sub(seg.data.len());
                     data_segments.push(ParsedData {
@@ -470,9 +470,9 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                 } else if name != BUILD_ID_SECTION {
                     match custom.as_known() {
                         KnownCustom::Linking(reader) => parse_linking(reader, &mut linking)?,
-                        KnownCustom::Name(reader) => {
-                            crate::split::names::parse_func_names(reader, &mut name_sec_funcs)?;
-                        }
+                        KnownCustom::Name(reader) => crate::split::names::parse_names(
+                            reader, &mut name_sec_funcs, &mut name_sec_globals,
+                        )?,
                         KnownCustom::Reloc(reader) => {
                             let target = reader.section_index();
                             let mut entries = Vec::new();
@@ -519,32 +519,15 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
         &mut bodies,
         &mut data_segments,
     )?;
-    let (mut func_names, global_names) = collect_symbol_names(&linking, &exports);
-    for (idx, name) in name_sec_funcs {
-        func_names.entry(idx).or_insert(name);
-    }
+    let (mut func_names, mut global_names) = collect_symbol_names(&linking, &exports);
+    name_sec_funcs.into_iter().for_each(|(i, n)| { func_names.entry(i).or_insert(n); });
+    name_sec_globals.into_iter().for_each(|(i, n)| { global_names.entry(i).or_insert(n); });
 
     Ok(ParsedModule {
-        raw: bytes.to_vec(),
-        types,
-        imports,
-        num_imported_funcs,
-        num_imported_globals,
-        defined_func_types,
-        defined_tables,
-        defined_memories,
-        defined_globals,
-        exports,
-        start_func,
-        elements,
-        bodies,
-        data_segments,
-        split_points,
-        has_split_points_section,
-        linking,
-        preserved_customs,
-        func_names,
-        global_names,
+        raw: bytes.to_vec(), types, imports, num_imported_funcs, num_imported_globals,
+        defined_func_types, defined_tables, defined_memories, defined_globals, exports, start_func,
+        elements, bodies, data_segments, split_points, has_split_points_section, linking,
+        preserved_customs, func_names, global_names,
     })
 }
 
@@ -588,6 +571,39 @@ fn parse_linking(
     Ok(())
 }
 
+fn attach_reloc_entries<T>(
+    sec: &str,
+    target: &str,
+    entries: &[RelocationEntry],
+    start: Option<usize>,
+    items: &mut [T],
+    bounds: impl Fn(&T) -> Range<usize>,
+    push: impl Fn(&mut T, RelocationEntry, usize),
+) -> Result<(), CliError> {
+    let Some(base) = start else {
+        return entries.first().map_or(Ok(()), |e| Err(unmapped_reloc(sec, e, target)));
+    };
+    for &entry in entries {
+        let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
+            error_fmt(format_args!("`{sec}` {:?} offset {} overflows section start {base}", entry.ty, entry.offset))
+        })?;
+        let item = items.iter_mut().find(|it| bounds(it).contains(&file_off))
+            .ok_or_else(|| unmapped_reloc(sec, &entry, target))?;
+        let range = bounds(item);
+        let rel_off = file_off - range.start;
+        let extent = entry.ty.extent();
+        if rel_off.checked_add(extent).is_none_or(|e| e > range.len()) {
+            return Err(error_fmt(format_args!(
+                "`{sec}` {:?} at offset {} (width {extent}) exceeds {target} length {}",
+                entry.ty, entry.offset, range.len()
+            )));
+        }
+        push(item, entry, rel_off);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attach_relocs(
     pending: &[(String, u32, Vec<RelocationEntry>)],
     code_ord: Option<u32>,
@@ -601,60 +617,13 @@ fn attach_relocs(
     for (name, target_sec, entries) in pending {
         if name == "reloc.CODE" || code_ord == Some(*target_sec) {
             linking.has_code_reloc_section = true;
-            if let Some(base) = code_start {
-                for entry in entries {
-                    let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
-                        error_fmt(format_args!(
-                            "`reloc.CODE` {:?} offset {} overflows section start {base}",
-                            entry.ty, entry.offset
-                        ))
-                    })?;
-                    let body = bodies
-                        .iter_mut()
-                        .find(|b| b.body_range.start <= file_off && file_off < b.body_range.end)
-                        .ok_or_else(|| unmapped_reloc("reloc.CODE", entry, "function body"))?;
-                    let body_offset = file_off - body.body_range.start;
-                    let extent = entry.ty.extent();
-                    if body_offset.checked_add(extent).is_none_or(|e| e > body.body_range.len()) {
-                        return Err(error_fmt(format_args!(
-                            "`reloc.CODE` {:?} at offset {} (width {extent}) exceeds function body length {}",
-                            entry.ty, entry.offset, body.body_range.len()
-                        )));
-                    }
-                    body.relocs.push(BodyReloc { entry: *entry, body_offset });
-                }
-            } else if let Some(entry) = entries.first() {
-                return Err(unmapped_reloc("reloc.CODE", entry, "function body"));
-            }
+            attach_reloc_entries("reloc.CODE", "function body", entries, code_start, bodies,
+                |b| b.body_range.clone(), |b, entry, body_offset| b.relocs.push(BodyReloc { entry, body_offset }))?;
         } else if name == "reloc.DATA" || data_ord == Some(*target_sec) {
             linking.has_data_reloc_section = true;
-            if let Some(base) = data_start {
-                for entry in entries {
-                    let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
-                        error_fmt(format_args!(
-                            "`reloc.DATA` {:?} offset {} overflows section start {base}",
-                            entry.ty, entry.offset
-                        ))
-                    })?;
-                    let seg = data_segments
-                        .iter_mut()
-                        .find(|s| s.data_start_in_file <= file_off && file_off < s.range.end)
-                        .ok_or_else(|| {
-                            unmapped_reloc("reloc.DATA", entry, "data segment payload")
-                        })?;
-                    let data_offset = file_off - seg.data_start_in_file;
-                    let extent = entry.ty.extent();
-                    if data_offset.checked_add(extent).is_none_or(|e| e > seg.data.len()) {
-                        return Err(error_fmt(format_args!(
-                            "`reloc.DATA` {:?} at offset {} (width {extent}) exceeds data segment length {}",
-                            entry.ty, entry.offset, seg.data.len()
-                        )));
-                    }
-                    seg.relocs.push(DataReloc { entry: *entry, data_offset });
-                }
-            } else if let Some(entry) = entries.first() {
-                return Err(unmapped_reloc("reloc.DATA", entry, "data segment payload"));
-            }
+            attach_reloc_entries("reloc.DATA", "data segment payload", entries, data_start, data_segments,
+                |s| s.data_start_in_file..s.data_start_in_file + s.data.len(),
+                |s, entry, data_offset| s.relocs.push(DataReloc { entry, data_offset }))?;
         }
     }
     Ok(())
@@ -703,16 +672,41 @@ fn scan_const_expr_funcs(expr: &ConstExpr<'_>) -> Result<Vec<u32>, CliError> {
     Ok(funcs)
 }
 
-fn eval_const_i32(expr: &ConstExpr<'_>) -> Result<Option<u32>, CliError> {
-    let mut val = None;
-    for op in expr.get_operators_reader() {
+fn eval_const_i32(
+    bytes: &[u8], range: Range<usize>, num_imported_globals: u32, defined_globals: &[ParsedGlobal],
+) -> Result<Option<u32>, CliError> {
+    Ok(eval_const_i32_depth(bytes, range, num_imported_globals, defined_globals, 0)?
+        .and_then(|v| u32::try_from(v).ok()))
+}
+
+fn eval_const_i32_depth(
+    bytes: &[u8], range: Range<usize>, num_imported_globals: u32, defined_globals: &[ParsedGlobal], depth: u8,
+) -> Result<Option<i32>, CliError> {
+    if depth > 4 { return Ok(None); }
+    let mut stack = Vec::with_capacity(4);
+    for op in OperatorsReader::new(BinaryReader::new(&bytes[range.clone()], range.start)) {
         match op.map_err(|e| error_fmt(format_args!("invalid offset expr: {e}")))? {
-            Operator::I32Const { value } if value >= 0 => val = Some(value as u32),
+            Operator::I32Const { value } => stack.push(value),
+            Operator::GlobalGet { global_index } => {
+                let Some(g) = global_index.checked_sub(num_imported_globals).and_then(|i| defined_globals.get(i as usize)) else { return Ok(None); };
+                if g.ty.mutable || g.ty.content_type != ValType::I32 { return Ok(None); }
+                let Some(v) = eval_const_i32_depth(bytes, g.init_expr_range.clone(), num_imported_globals, defined_globals, depth + 1)? else { return Ok(None); };
+                stack.push(v);
+            }
+            op @ (Operator::I32Add | Operator::I32Sub | Operator::I32Mul) => {
+                let (Some(rhs), Some(lhs)) = (stack.pop(), stack.pop()) else { return Ok(None); };
+                stack.push(match op {
+                    Operator::I32Add => lhs.wrapping_add(rhs),
+                    Operator::I32Sub => lhs.wrapping_sub(rhs),
+                    Operator::I32Mul => lhs.wrapping_mul(rhs),
+                    _ => unreachable!(),
+                });
+            }
             Operator::End => break,
             _ => return Ok(None),
         }
     }
-    Ok(val)
+    Ok((stack.len() == 1).then(|| stack[0]))
 }
 
 fn parse_func_body(body: &FunctionBody<'_>) -> Result<ParsedFuncBody, CliError> {
