@@ -2,7 +2,7 @@
 
 use super::*;
 
-mod rebreak_reuse;
+pub(super) mod rebreak_reuse;
 
 /// Minimum paragraph-record count at which a settled (`!waiting()`) single-owner interactive edit
 /// evicts the prior `ParagraphLayout` from `self.paragraphs` to splice its `Vec<Paragraph>` in
@@ -491,7 +491,7 @@ impl TextSystem {
             let mut w_cursor = 0usize;
             let mut line_offset = 0u32;
             let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = None;
-            let mut rebreak_reuse = rebreak_reuse::RebreakReuseCache::default();
+            let (mut rebreak_reuse, mut fresh_reuse) = (rebreak_reuse::RebreakReuseCache::default(), rebreak_reuse::FreshRowReuse::new(source.prev().is_none() && other.is_none() && !pretty_active && can_share_blank, epoch_start));
             let mut again: Vec<Found> = Vec::new();
             let mut last_placed_flow = start_flow;
             let prev_wrap_cache = can_rebreak_fw_cached.then(|| source.prev().and_then(|p| p.lazy.as_deref()).and_then(|l| l.wrap_cache.clone())).flatten();
@@ -531,7 +531,7 @@ impl TextSystem {
                     line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                     paragraphs.push(para);
                     y = lazy::advance_waiting_y(y, lines, line_h);
-                    return;
+                    fresh_reuse.clear(); return;
                 }
                 let para_indent = if k == 0 { spec.text_indent } else { 0.0 };
                 let new_ll = crate::layout::indent::line_layout_at(trimmed_ll, k);
@@ -568,6 +568,7 @@ impl TextSystem {
                     false
                 };
                 let rebreak_shareable = a < b && !pretty_active && again_shared && check_plain_shareable();
+                let fresh_eligible = fresh_reuse.begin_row(a < b && ts.shaped_epoch == epoch_start, &check_plain_shareable);
                 let words = &content[a..b];
                 let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
                     if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }
@@ -624,6 +625,8 @@ impl TextSystem {
                     (o.layout.clone(), o.height, o.widths)
                 } else if blank_eligible && let Some((blank_l, blank_h, blank_w)) = &shared_blank {
                     (blank_l.clone(), *blank_h, *blank_w)
+                } else if let Some(hit) = fresh_eligible.then(|| fresh_reuse.lookup(&paragraphs, content, words, key, flow, epoch_start, y)).flatten() {
+                    cached_base_clean = Some(hit.3); (hit.0, hit.1, hit.2)
                 } else {
                     let text = para_text(&isolates);
                     let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
@@ -637,6 +640,7 @@ impl TextSystem {
                     let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                     if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
+                    fresh_reuse.record(fresh_eligible, k, a, b, key, flow, ts.shaped_epoch, &l, y);
                     (l, h, w)
                 };
                 let resolved_widgets = rebreak_reuse::resolve_para_widgets(&layout, para_widgets, &isolates, a, b, scale);

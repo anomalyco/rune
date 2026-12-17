@@ -1,0 +1,390 @@
+//! Tests for 1-slot pass-local reuse of adjacent identical plain nonempty paragraphs during fresh
+//! layout passes (`anomalyco/rune#9202`).
+
+use std::rc::Rc;
+
+use crate::Affinity;
+
+use super::layout::rebreak_reuse::FreshRowReuse;
+use super::*;
+
+const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+fn local_text_system() -> TextSystem {
+    TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"))
+}
+
+fn editor_style() -> TextStyle {
+    TextStyle::new(14.0, 400.0).lh(20.0)
+}
+
+fn make_spec<'a>(
+    content: &'a str,
+    spans: &'a [Span],
+    style: TextStyle,
+    by_line: bool,
+    dir: TextDir,
+    pretty: bool,
+) -> TextInput<'a> {
+    TextInput {
+        by_paragraph: true,
+        by_line,
+        dir,
+        pretty,
+        ..TextInput::plain(content, spans, style)
+    }
+}
+
+fn expect_paragraphs(tl: TextLayout) -> Rc<ParagraphLayout> {
+    let TextLayout::Paragraphs(pl) = tl else {
+        panic!("expected ParagraphLayout");
+    };
+    pl
+}
+
+fn join_lines(lines: &[String], sep: &str) -> (String, Vec<(usize, usize)>) {
+    let mut doc = String::new();
+    let mut ranges = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            doc.push_str(sep);
+        }
+        let s = doc.len();
+        doc.push_str(line);
+        ranges.push((s, doc.len()));
+    }
+    (doc, ranges)
+}
+
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in l.lines() {
+        for item in line.items() {
+            if let crate::PositionedItem::GlyphRun(run) = item {
+                out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
+            }
+        }
+    }
+    out
+}
+
+fn sample_offsets(ranges: &[(usize, usize)]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(ranges.len() * 2);
+    for &(s, e) in ranges {
+        out.push(s);
+        if e > s {
+            out.push(s + 1);
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn assert_full_parity(
+    actual: &ParagraphLayout,
+    expected: &ParagraphLayout,
+    samples: &[usize],
+    label: &str,
+) {
+    assert_eq!(actual.paragraphs.len(), expected.paragraphs.len(), "{label}: paragraph count");
+    assert_eq!(actual.height.to_bits(), expected.height.to_bits(), "{label}: height");
+    assert_eq!(actual.width.to_bits(), expected.width.to_bits(), "{label}: width");
+    assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits(), "{label}: full_width");
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
+        assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
+        assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
+        assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
+        assert_eq!(a.height.to_bits(), b.height.to_bits(), "{label}: para {i} height");
+        assert_eq!(a.widths[0].to_bits(), b.widths[0].to_bits(), "{label}: para {i} width");
+        assert_eq!(a.widths[1].to_bits(), b.widths[1].to_bits(), "{label}: para {i} full_width");
+        assert_eq!(a.line_offset, b.line_offset, "{label}: para {i} line_offset");
+        assert_eq!(a.flow(), b.flow(), "{label}: para {i} flow");
+        assert_eq!(a.key, b.key, "{label}: para {i} key");
+        assert_eq!(a.raw.is_base_clean(), b.raw.is_base_clean(), "{label}: para {i} base_clean");
+        assert_eq!(glyph_bits(&a.layout), glyph_bits(&b.layout), "{label}: para {i} glyphs");
+    }
+    let (fa, fe) = (TextFlow::Paragraphs(actual), TextFlow::Paragraphs(expected));
+    for &at in samples {
+        for side in [Affinity::Downstream, Affinity::Upstream] {
+            let ca = fa.caret(at, side, 1.5);
+            let ce = fe.caret(at, side, 1.5);
+            assert_eq!(
+                (ca.x0.to_bits(), ca.y0.to_bits(), ca.x1.to_bits(), ca.y1.to_bits()),
+                (ce.x0.to_bits(), ce.y0.to_bits(), ce.x1.to_bits(), ce.y1.to_bits()),
+                "{label}: caret at {at} ({side:?})",
+            );
+            let (ba, be) = (fa.line_bounds(at, side), fe.line_bounds(at, side));
+            assert_eq!(
+                (ba.0.to_bits(), ba.1.to_bits()),
+                (be.0.to_bits(), be.1.to_bits()),
+                "{label}: line_bounds at {at} ({side:?})",
+            );
+            assert_eq!(fa.visual_line(at, side), fe.visual_line(at, side), "{label}: visual_line at {at}");
+            let ha = fa.hit(ca.x0 + 1.0, (ca.y0 + ca.y1) * 0.5);
+            let he = fe.hit(ce.x0 + 1.0, (ce.y0 + ce.y1) * 0.5);
+            assert_eq!((ha.index, ha.side, ha.before), (he.index, he.side, he.before), "{label}: hit at {at}");
+        }
+    }
+}
+
+/// Layouts `doc` with a non-matching multiline dummy `prev` (`TextLayout::Paragraphs`) so
+/// `FreshRowReuse` is disabled (`source.prev()` is `Some`), giving an exact un-reused oracle on
+/// an isolated `TextSystem`.
+fn layout_oracle(
+    doc: &str,
+    spans: &[Span],
+    style: TextStyle,
+    by_line: bool,
+    dir: TextDir,
+    pretty: bool,
+    input: bool,
+    scale: f32,
+    max_w: Option<f32>,
+    align: Alignment,
+) -> Rc<ParagraphLayout> {
+    let mut ts = local_text_system();
+    let dummy = ts.layout_text(
+        &make_spec("__oracle_a__\n__oracle_b__", &[], style, by_line, dir, pretty),
+        input,
+        scale,
+        max_w,
+        align,
+        None,
+    );
+    assert!(matches!(dummy, TextLayout::Paragraphs(_)), "oracle dummy must be ParagraphLayout");
+    let oracle = expect_paragraphs(ts.layout_text(
+        &make_spec(doc, spans, style, by_line, dir, pretty),
+        input,
+        scale,
+        max_w,
+        align,
+        Some(&dummy),
+    ));
+    for w in oracle.paragraphs.windows(2) {
+        if w[0].is_shaped() && w[1].is_shaped() && !w[0].is_blank() && !w[1].is_blank() {
+            assert!(
+                !Rc::ptr_eq(&w[0].layout, &w[1].layout),
+                "oracle must not share adjacent nonempty layouts",
+            );
+        }
+    }
+    oracle
+}
+
+#[test]
+fn fresh_adjacent_reuse_shares_rc_and_cuts_shapes_on_repeated_nonempty_rows() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let scale = 1.25;
+    let max_w = Some(400.0);
+    let body = "words here. ".repeat(5);
+
+    for (label, suffix, expect_all_shaped) in [
+        ("hebrew", "\u{05E9}\u{05DC}\u{05D5}\u{05DD} end.", true),
+        ("arabic", "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} end.", true),
+        ("accented", "caf\u{00E9} end.", true),
+        ("hyphen-ascii", "item-tag end.", false),
+    ] {
+        let grouped_lines: Vec<String> = (0..24).map(|i| format!("A_{:04} {body}{suffix}", i / 4)).collect();
+        let cycling_lines: Vec<String> = (0..24).map(|i| format!("A_{:04} {body}{suffix}", i % 4)).collect();
+        let unique_lines: Vec<String> = (0..24).map(|i| format!("A_{i:04} {body}{suffix}")).collect();
+
+        let (g_doc, g_ranges) = join_lines(&grouped_lines, "\n");
+        let (c_doc, _) = join_lines(&cycling_lines, "\n");
+        let (u_doc, _) = join_lines(&unique_lines, "\n");
+
+        let mut ts_g = local_text_system();
+        let pl_g = expect_paragraphs(ts_g.layout_text(&make_spec(&g_doc, &[], style, false, dir, false), true, scale, max_w, Alignment::Start, None));
+        let shaped_g = ts_g.shaped;
+
+        let mut ts_c = local_text_system();
+        let pl_c = expect_paragraphs(ts_c.layout_text(&make_spec(&c_doc, &[], style, false, dir, false), true, scale, max_w, Alignment::Start, None));
+        let shaped_c = ts_c.shaped;
+
+        let mut ts_u = local_text_system();
+        let pl_u = expect_paragraphs(ts_u.layout_text(&make_spec(&u_doc, &[], style, false, dir, false), true, scale, max_w, Alignment::Start, None));
+        let shaped_u = ts_u.shaped;
+
+        assert_eq!(shaped_c, shaped_u, "{label}: non-adjacent cycling must not reuse");
+        assert!(
+            pl_c.paragraphs.windows(2).all(|w| !Rc::ptr_eq(&w[0].layout, &w[1].layout)),
+            "{label}: cycling rows must not alias",
+        );
+        for p in pl_u.paragraphs.iter().filter(|p| p.is_shaped()) {
+            assert_eq!(Rc::strong_count(&p.layout), 1, "{label}: unique rows keep strong_count == 1");
+        }
+
+        let resolved: Vec<_> = pl_g.resolved_paragraphs().collect();
+        let mut shared_pairs = 0usize;
+        for w in resolved.windows(2) {
+            if w[0].raw.is_shaped()
+                && w[1].raw.is_shaped()
+                && g_doc[w[0].start as usize..w[0].end as usize] == g_doc[w[1].start as usize..w[1].end as usize]
+            {
+                assert!(Rc::ptr_eq(&w[0].layout, &w[1].layout), "{label}: adjacent identical rows must share Rc");
+                shared_pairs += 1;
+            }
+        }
+        assert!(shared_pairs > 0, "{label}: expected shared adjacent pairs");
+        assert_eq!(shaped_g + shared_pairs as u32, shaped_u, "{label}: exact shape reduction");
+        if expect_all_shaped {
+            assert_eq!(shared_pairs, 18, "{label}: 6 groups of 4 -> 18 adjacent duplicates");
+        }
+
+        let oracle = layout_oracle(&g_doc, &[], style, false, dir, false, true, scale, max_w, Alignment::Start);
+        assert_full_parity(&pl_g, &oracle, &sample_offsets(&g_ranges), label);
+    }
+}
+
+#[test]
+fn fresh_adjacent_reuse_parity_across_alignments_crlf_and_edit_resize() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let scale = 1.25;
+    let body = "words here. ".repeat(5);
+    let lines: Vec<String> = (0..12).map(|i| format!("A_{:04} {body}caf\u{00E9} end.", i / 4)).collect();
+
+    for align in [Alignment::Start, Alignment::Center, Alignment::End] {
+        for sep in ["\n", "\r\n"] {
+            let (doc, ranges) = join_lines(&lines, sep);
+            let mut ts = local_text_system();
+            let pl = expect_paragraphs(ts.layout_text(&make_spec(&doc, &[], style, false, dir, false), true, scale, Some(400.0), align, None));
+            assert!(Rc::ptr_eq(&pl.paragraphs[0].layout, &pl.paragraphs[1].layout), "{align:?} {sep:?}: shared");
+            let oracle = layout_oracle(&doc, &[], style, false, dir, false, true, scale, Some(400.0), align);
+            assert_full_parity(&pl, &oracle, &sample_offsets(&ranges), &format!("{align:?} sep={}", sep.len()));
+        }
+    }
+
+    // Edit one copy inside a shared group and widen/narrow while holding the original snapshot.
+    let (doc, _) = join_lines(&lines, "\n");
+    let mut ts = local_text_system();
+    let snap = expect_paragraphs(ts.layout_text(&make_spec(&doc, &[], style, false, dir, false), true, scale, Some(400.0), Alignment::Start, None));
+    let snap_h = snap.height.to_bits();
+    let snap_glyphs: Vec<Vec<u32>> = snap.paragraphs.iter().map(|p| glyph_bits(&p.layout)).collect();
+    assert!(Rc::ptr_eq(&snap.paragraphs[1].layout, &snap.paragraphs[2].layout));
+
+    let mut edited_lines = lines.clone();
+    edited_lines[1] = format!("A_0000 EDITED {body}caf\u{00E9} end.");
+    let (edited_doc, edited_ranges) = join_lines(&edited_lines, "\n");
+    let edited = expect_paragraphs(ts.layout_text(
+        &make_spec(&edited_doc, &[], style, false, dir, false),
+        true,
+        scale,
+        Some(400.0),
+        Alignment::Start,
+        Some(&TextLayout::Paragraphs(Rc::clone(&snap))),
+    ));
+    assert!(!Rc::ptr_eq(&edited.paragraphs[1].layout, &snap.paragraphs[1].layout));
+    assert!(!Rc::ptr_eq(&edited.paragraphs[1].layout, &edited.paragraphs[2].layout));
+    let edited_oracle = layout_oracle(&edited_doc, &[], style, false, dir, false, true, scale, Some(400.0), Alignment::Start);
+    assert_full_parity(&edited, &edited_oracle, &sample_offsets(&edited_ranges), "edit-one");
+
+    for width in [600.0, 220.0] {
+        let resized = expect_paragraphs(ts.layout_text(
+            &make_spec(&edited_doc, &[], style, false, dir, false),
+            true,
+            scale,
+            Some(width),
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(Rc::clone(&edited))),
+        ));
+        let oracle = layout_oracle(&edited_doc, &[], style, false, dir, false, true, scale, Some(width), Alignment::Start);
+        assert_full_parity(&resized, &oracle, &sample_offsets(&edited_ranges), &format!("resize-{width}"));
+    }
+
+    // Held snapshot stayed completely immutable.
+    assert_eq!(snap.height.to_bits(), snap_h);
+    assert!(Rc::ptr_eq(&snap.paragraphs[1].layout, &snap.paragraphs[2].layout));
+    for (i, p) in snap.paragraphs.iter().enumerate() {
+        assert_eq!(glyph_bits(&p.layout), snap_glyphs[i], "snapshot para {i} mutated");
+    }
+}
+
+#[test]
+fn fresh_adjacent_reuse_respects_fractional_y_exclusions_and_epoch() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let body = "words here. ".repeat(5);
+    let line = format!("A_0000 {body}caf\u{00E9} end.");
+    let lines = vec![line.clone(); 6];
+    let (doc, ranges) = join_lines(&lines, "\n");
+
+    // Fractional scale (1.333x) wrapped rows: never share across non-zero y_frac, parity holds.
+    let mut ts_frac = local_text_system();
+    let pl_frac = expect_paragraphs(ts_frac.layout_text(&make_spec(&doc, &[], style, false, dir, false), true, 1.333, Some(220.0), Alignment::Start, None));
+    assert!(pl_frac.paragraphs[0].layout.len() > 1, "expected wrapped row");
+    for i in 1..pl_frac.paragraphs.len() {
+        if pl_frac.paragraphs[i].layout.len() > 1 && pl_frac.paragraphs[i].y_frac != 0.0 {
+            assert!(!Rc::ptr_eq(&pl_frac.paragraphs[i - 1].layout, &pl_frac.paragraphs[i].layout));
+        }
+    }
+    let oracle_frac = layout_oracle(&doc, &[], style, false, dir, false, true, 1.333, Some(220.0), Alignment::Start);
+    assert_full_parity(&pl_frac, &oracle_frac, &sample_offsets(&ranges), "frac-1.333");
+
+    // Direct fractional-y unit check on wrapped paragraph layout.
+    let mut frac_reuse = FreshRowReuse::new(true, 1);
+    let p0 = &pl_frac.paragraphs[0];
+    frac_reuse.record(true, 0, ranges[0].0, ranges[0].1, p0.key, p0.flow(), 1, &p0.layout, 26.5);
+    assert!(frac_reuse.lookup(&pl_frac.paragraphs, &doc, &line, p0.key, p0.flow(), 1, 26.5).is_none());
+    frac_reuse.record(true, 0, ranges[0].0, ranges[0].1, p0.key, p0.flow(), 1, &p0.layout, 0.0);
+    assert!(frac_reuse.lookup(&pl_frac.paragraphs, &doc, &line, p0.key, p0.flow(), 1, 26.5).is_none());
+
+    // Styled span on row 1 prevents sharing with row 0 and breaks adjacency to row 2;
+    // reuse resumes on plain rows 2..3 when row 1 preserves integral y (same line height).
+    let bold_spans = [Span::new(ranges[1].0, ranges[1].1).bold()];
+    let mut ts_span = local_text_system();
+    let pl_span = expect_paragraphs(ts_span.layout_text(&make_spec(&doc, &bold_spans, style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(!Rc::ptr_eq(&pl_span.paragraphs[0].layout, &pl_span.paragraphs[1].layout));
+    assert!(!Rc::ptr_eq(&pl_span.paragraphs[1].layout, &pl_span.paragraphs[2].layout));
+    assert_eq!(pl_span.paragraphs[2].y_frac, 0.0);
+    assert!(Rc::ptr_eq(&pl_span.paragraphs[2].layout, &pl_span.paragraphs[3].layout));
+
+    // A taller span (22 pt > 20 pt line height) shifts subsequent wrapped rows to fractional y,
+    // so FreshRowReuse declines sharing across rows 2..3 as well while matching the oracle.
+    let tall_spans = [Span::new(ranges[1].0, ranges[1].1).size(22.0)];
+    let mut ts_tall = local_text_system();
+    let pl_tall = expect_paragraphs(ts_tall.layout_text(&make_spec(&doc, &tall_spans, style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(!Rc::ptr_eq(&pl_tall.paragraphs[0].layout, &pl_tall.paragraphs[1].layout));
+    assert!(!Rc::ptr_eq(&pl_tall.paragraphs[1].layout, &pl_tall.paragraphs[2].layout));
+    if pl_tall.paragraphs[2].layout.len() > 1 && pl_tall.paragraphs[2].y_frac != 0.0 {
+        assert!(!Rc::ptr_eq(&pl_tall.paragraphs[2].layout, &pl_tall.paragraphs[3].layout));
+    }
+    let oracle_tall = layout_oracle(&doc, &tall_spans, style, false, dir, false, true, 1.25, Some(400.0), Alignment::Start);
+    assert_full_parity(&pl_tall, &oracle_tall, &sample_offsets(&ranges), "tall-span");
+
+    // TextDir::ByteOrder disables fresh adjacent reuse.
+    let mut ts_bo = local_text_system();
+    let pl_bo = expect_paragraphs(ts_bo.layout_text(&make_spec(&doc, &[], style, false, TextDir::ByteOrder, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(pl_bo.paragraphs.windows(2).all(|w| !Rc::ptr_eq(&w[0].layout, &w[1].layout)));
+
+    // pretty wrapping disables fresh adjacent reuse (by_line + !input + non-mono).
+    let mut ts_pretty = local_text_system();
+    let pl_pretty = expect_paragraphs(ts_pretty.layout_text(&make_spec(&doc, &[], style, true, dir, true), false, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(pl_pretty.paragraphs.windows(2).all(|w| !Rc::ptr_eq(&w[0].layout, &w[1].layout)));
+
+    // Blank line between identical nonempty rows breaks adjacency.
+    let gapped = format!("{line}\n\n{line}");
+    let mut ts_gap = local_text_system();
+    let pl_gap = expect_paragraphs(ts_gap.layout_text(&make_spec(&gapped, &[], style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(!Rc::ptr_eq(&pl_gap.paragraphs[0].layout, &pl_gap.paragraphs[2].layout));
+
+    // shaped_epoch bump, byte mismatch, flow mismatch, and begin_row failure clear/reject reuse.
+    let single = "A_0000 caf\u{00E9} end.";
+    let single_doc = format!("{single}\n{single}");
+    let mut ts_ep = local_text_system();
+    let pl_ep = expect_paragraphs(ts_ep.layout_text(&make_spec(&single_doc, &[], style, false, dir, false), true, 1.25, Some(600.0), Alignment::Start, None));
+    let ep0 = &pl_ep.paragraphs[0];
+    let mut reuse = FreshRowReuse::new(true, 10);
+    reuse.record(true, 0, 0, single.len(), ep0.key, ep0.flow(), 10, &ep0.layout, 0.0);
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 10, 25.0).is_some());
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 11, 25.0).is_none());
+    let same_len_diff = "A_0000 diffe end.";
+    assert_eq!(same_len_diff.len(), single.len());
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, same_len_diff, ep0.key, ep0.flow(), 10, 25.0).is_none());
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, Flow::Rtl, 10, 25.0).is_none());
+    assert!(!reuse.begin_row(false, || true));
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 10, 25.0).is_none());
+    reuse.record(true, 0, 0, single.len(), ep0.key, ep0.flow(), 11, &ep0.layout, 0.0);
+    assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 10, 25.0).is_none());
+}
