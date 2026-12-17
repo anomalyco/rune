@@ -761,10 +761,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             window_script,
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-            inspect: crate::tooling::inspect_socket::HostInspectState {
-                background_lock: inspect_background_lock,
-                ..Default::default()
-            },
+            inspect: super::inspect_state::HostInspectState::new(inspect_background_lock),
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
             shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),

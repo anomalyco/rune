@@ -203,7 +203,7 @@ fn parse_process_extra_args() {
     any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
 ))]
 fn is_process_headless() -> bool {
-    Args::parse_process().headless()
+    args::parse_process().headless()
 }
 
 #[cfg(debug_assertions)]
@@ -270,9 +270,9 @@ pub(crate) fn ensure_registered() {
         is_process_headless,
         #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
         help_text: || args::HELP.as_str(),
-        parse_from: Args::parse_from,
-        try_parse_from: Args::try_parse_from,
-        try_parse_process_split: Args::try_parse_process_split,
+        parse_from: args::parse_from,
+        try_parse_from: args::try_parse_from,
+        try_parse_process_split: args::try_parse_process_split,
         #[cfg(all(
             not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
             any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),

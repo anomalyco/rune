@@ -99,25 +99,6 @@ impl<S: 'static> Drop for StepperInner<S> {
     }
 }
 
-impl<S: 'static> App<S> {
-    /// Builds a pull-based deterministic [`HeadlessStepper`] for this app, creating a headless
-    /// GPU device (or adopting [`App::with_gpu`] when provided).
-    #[inline]
-    pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
-        HeadlessStepper::new(self, config)
-    }
-
-    /// Builds a pull-based deterministic [`HeadlessStepper`] sharing an existing [`Arc<Gpu>`].
-    #[inline]
-    pub fn headless_stepper_with_gpu(
-        self,
-        gpu: Arc<Gpu>,
-        config: HeadlessStepperConfig,
-    ) -> Result<HeadlessStepper<S>, String> {
-        HeadlessStepper::with_gpu(self, gpu, config)
-    }
-}
-
 #[cfg(all(
     target_pointer_width = "64",
     any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test),

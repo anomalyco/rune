@@ -110,8 +110,8 @@ impl<S: 'static> App<S> {
         rt.set_window_key(Some(&primary_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
         #[cfg(any(feature = "devtools", test))]
-        if let Some(playground) = playground.filter(crate::Playground::is_enabled) {
-            rt.attach_playground(crate::playground::Live::new(playground, &spec, false));
+        if let Some(playground) = playground.filter(super::tooling_hooks::Playground::is_enabled) {
+            playground.attach_headless(&mut rt, &spec);
         }
         rt.headless_chrome(chrome, titlebar, borderless);
         rt.attach_headless_lifecycle(Box::new(lifecycle));
@@ -125,5 +125,49 @@ impl<S: 'static> App<S> {
         );
         rt.attach_headless_shared_windows(Box::new(shared_windows));
         *rt
+    }
+}
+
+use std::sync::Arc;
+
+use crate::render::Gpu;
+use crate::tooling::{HeadlessStepper, HeadlessStepperConfig};
+
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+impl<S: 'static> App<S> {
+    /// Builds a pull-based deterministic [`HeadlessStepper`] for this app, creating a headless
+    /// GPU device (or adopting [`App::with_gpu`] when provided).
+    #[inline]
+    pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::new(self, config)
+    }
+
+    /// Builds a pull-based deterministic [`HeadlessStepper`] sharing an existing [`Arc<Gpu>`].
+    #[inline]
+    pub fn headless_stepper_with_gpu(
+        self,
+        gpu: Arc<Gpu>,
+        config: HeadlessStepperConfig,
+    ) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::with_gpu(self, gpu, config)
+    }
+}
+
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+impl<S: 'static> App<S> {
+    #[doc(hidden)]
+    #[inline]
+    pub fn headless_stepper(self, config: HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::new(self, config)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn headless_stepper_with_gpu(
+        self,
+        gpu: Arc<Gpu>,
+        config: HeadlessStepperConfig,
+    ) -> Result<HeadlessStepper<S>, String> {
+        HeadlessStepper::with_gpu(self, gpu, config)
     }
 }

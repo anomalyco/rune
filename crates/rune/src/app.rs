@@ -310,10 +310,10 @@ pub struct App<S: 'static> {
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
     pub(crate) open_as: crate::windows::OpenAs,
     pub(crate) runtime: RuntimeConfig<S>,
-    pub(crate) playground: Option<crate::Playground<S>>,
+    pub(crate) playground: Option<tooling_hooks::Playground<S>>,
     /// `playground::attach`, set by `App::playground`: a window calls it through this, so an app
     /// without a playground doesn't link it.
-    pub(crate) attach_playground: Option<crate::playground::Attach<S>>,
+    pub(crate) attach_playground: Option<tooling_hooks::AttachPlayground<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) settle_ready: Option<settle::SettleReady<S>>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios", not(any(feature = "tooling", all(debug_assertions, feature = "json")))), allow(dead_code))]

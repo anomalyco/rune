@@ -30,6 +30,8 @@ pub(in crate::window) mod gpu_loss;
 mod init;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
 pub(in crate::window) mod inspect;
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
+pub(crate) mod inspect_state;
 pub(in crate::window) mod lifecycle;
 pub(in crate::window) mod minimized_gpu;
 mod opacity;
@@ -230,7 +232,7 @@ pub(crate) struct Host {
     pub(in crate::window) window_script: Option<window_script::WindowScript>,
     /// `--inspect-socket`: per-window synthetic pointer anchor and optional virtual clock.
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,
+    pub(in crate::window) inspect: inspect_state::HostInspectState,
     pub(in crate::window) meter: SurfaceMeter,
     /// Before `win`: drops and releases the platform hold (including Wayland `zwp_idle_inhibitor_v1`) before `Win` drops.
     pub(in crate::window) idle_inhibit: crate::platform::idle_inhibit::IdleInhibit,

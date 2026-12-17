@@ -119,15 +119,16 @@ use tree::Row;
 /// `on_key` too, so a story's shortcuts work wherever the keyboard is. From the list, Esc goes
 /// to it first, and [`Playground::typing`] gives it every key first. A focused text field
 /// keeps all its keys.
-pub struct Playground<S: 'static> {
+pub use crate::app::tooling_hooks::Playground;
+
+/// Concrete configuration fields stored inside [`Playground`]'s type-erased carrier.
+struct PlaygroundSpec<S: 'static> {
     pages: Vec<Page<S>>,
     triggers: Vec<(&'static str, Trigger<S>)>,
     sides: Vec<(&'static str, Side<S>)>,
     stages: Vec<(&'static str, Stage)>,
     sizes: Vec<(&'static str, (f32, f32))>,
-    shortcut: Option<Shortcut>,
     bar: bool,
-    enabled: bool,
     scenes: Option<fn(&str) -> bool>,
     fresh: Option<fn(&S) -> S>,
     keep: Option<fn(&S, &mut S)>,
@@ -149,38 +150,46 @@ impl<S: 'static> Playground<S> {
     /// No pages, a bar, ⌘⇧D (Ctrl+Shift+D off macOS), and enabled in debug builds only.
     pub fn new() -> Self {
         let shortcut = if cfg!(target_os = "macos") { "Shift+Cmd+D" } else { "Ctrl+Shift+D" };
-        Playground {
-            pages: Vec::new(),
-            triggers: Vec::new(),
-            sides: Vec::new(),
-            stages: Vec::new(),
-            sizes: Vec::new(),
-            shortcut: shortcut.parse().ok(),
-            bar: true,
-            enabled: cfg!(debug_assertions),
-            scenes: None,
-            fresh: None,
-            keep: None,
-            variants: Vec::new(),
-            typing: None,
-            dark: None,
-            folds: Folds::default(),
-            widths: Widths::default(),
-            group_order: Vec::new(),
-        }
+        Playground::from_spec(
+            PlaygroundSpec::<S> {
+                pages: Vec::new(),
+                triggers: Vec::new(),
+                sides: Vec::new(),
+                stages: Vec::new(),
+                sizes: Vec::new(),
+                bar: true,
+                scenes: None,
+                fresh: None,
+                keep: None,
+                variants: Vec::new(),
+                typing: None,
+                dark: None,
+                folds: Folds::default(),
+                widths: Widths::default(),
+                group_order: Vec::new(),
+            },
+            cfg!(debug_assertions),
+            shortcut.parse().ok(),
+            attach::<S>,
+            attach_headless::<S>,
+        )
+    }
+
+    fn inner_mut(&mut self) -> &mut PlaygroundSpec<S> {
+        self.raw_spec_mut()
     }
 
     /// A page drawn by `view` from the app's live state. Its handlers change the real state,
     /// and it has no triggers or replay.
     pub fn page(mut self, name: &'static str, view: impl Fn(&S, &mut Cx<S>) -> El + 'static) -> Self {
-        self.pages.push(Page { name, kind: Kind::Live(stage::view(view)) });
+        self.inner_mut().pages.push(Page { name, kind: Kind::Live(stage::view(view)) });
         self
     }
 
     /// A story with its own state: see [`Story`].
     pub fn story<P: 'static>(mut self, story: Story<P>) -> Self {
         assert!(story.real().is_none_or(|t| t == std::any::TypeId::of::<S>()), "Story::from_real({:?}) derives from another app state than this playground's", story.name);
-        self.pages.push(Page { name: story.name, kind: Kind::Own(Box::new(story)) });
+        self.inner_mut().pages.push(Page { name: story.name, kind: Kind::Own(Box::new(story)) });
         self
     }
 
@@ -189,13 +198,13 @@ impl<S: 'static> Playground<S> {
     /// each replay, so its motion plays at once. See
     /// [`Story::trigger`].
     pub fn trigger(mut self, scene: &'static str, key: char, label: &'static str, run: impl Fn(&mut S, &mut Play<'_, S>) + 'static) -> Self {
-        self.triggers.push((scene, trigger(key, label, run)));
+        self.inner_mut().triggers.push((scene, trigger(key, label, run)));
         self
     }
 
     /// [`Playground::trigger`] with a step that takes just the [`Tx`]. See [`Story::trigger_tx`].
     pub fn trigger_tx(mut self, scene: &'static str, key: char, label: &'static str, run: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.triggers.push((scene, trigger_tx(key, label, run)));
+        self.inner_mut().triggers.push((scene, trigger_tx(key, label, run)));
         self
     }
 
@@ -203,14 +212,14 @@ impl<S: 'static> Playground<S> {
     /// top of the side column, drawn from and acting on the scene's stage state: knobs, say.
     /// See [`Story::side`].
     pub fn side(mut self, scene: &'static str, view: impl Fn(&S, &mut Cx<S>) -> El + 'static) -> Self {
-        self.sides.push((scene, Side::Stage(stage::view(view))));
+        self.inner_mut().sides.push((scene, Side::Stage(stage::view(view))));
         self
     }
 
     /// A variant of the scene named `scene` (its path, or just its name): `apply` runs on its
     /// state after the scene fn. See [`Story::variant`].
     pub fn variant(mut self, scene: &'static str, name: &'static str, apply: impl Fn(&mut S) + 'static) -> Self {
-        self.variants.push((scene, name, Box::new(apply)));
+        self.inner_mut().variants.push((scene, name, Box::new(apply)));
         self
     }
 
@@ -218,28 +227,28 @@ impl<S: 'static> Playground<S> {
     /// own choice beside the one the stage previews, say, with a control that calls
     /// [`Tx::keep_playground`] to write the preview back through [`Playground::keep`].
     pub fn side_real(mut self, scene: &'static str, view: impl Fn(&S, &S, &mut Cx<S>) -> El + 'static) -> Self {
-        self.sides.push((scene, Side::Real(Box::new(view))));
+        self.inner_mut().sides.push((scene, Side::Real(Box::new(view))));
         self
     }
 
     /// [`Playground::side`] for controls that take keys, for the scene named `scene`. See
     /// [`Story::side_keys`].
     pub fn side_keys(mut self, scene: &'static str, view: impl Fn(&S, bool, &mut Cx<S>) -> El + 'static, key: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static) -> Self {
-        self.sides.push((scene, Side::Keys(Box::new(view), Box::new(key))));
+        self.inner_mut().sides.push((scene, Side::Keys(Box::new(view), Box::new(key))));
         self
     }
 
     /// How the stage lays out the scene named `scene` (its path, or just its name). See
     /// [`Story::stage`].
     pub fn stage(mut self, scene: &'static str, stage: Stage) -> Self {
-        self.stages.push((scene, stage));
+        self.inner_mut().stages.push((scene, stage));
         self
     }
 
     /// Which of `AppSpec::scenes` the list shows, by name: `|name| name.contains('/')` keeps
     /// ungrouped scenes to `--scene`. By default, all of them.
     pub fn scenes(mut self, show: fn(&str) -> bool) -> Self {
-        self.scenes = Some(show);
+        self.inner_mut().scenes = Some(show);
         self
     }
 
@@ -247,7 +256,7 @@ impl<S: 'static> Playground<S> {
     /// `|real| real.clone()` previews them on a copy of the app as it is, its waker and handles
     /// included: a wake from another thread polls the stage.
     pub fn fresh(mut self, fresh: fn(&S) -> S) -> Self {
-        self.fresh = Some(fresh);
+        self.inner_mut().fresh = Some(fresh);
         self
     }
 
@@ -255,7 +264,7 @@ impl<S: 'static> Playground<S> {
     /// real state: what it copies over stays in the app, and the next [`Playground::fresh`]
     /// starts from it, so tuning in the side column sticks.
     pub fn keep(mut self, keep: fn(&S, &mut S)) -> Self {
-        self.keep = Some(keep);
+        self.inner_mut().keep = Some(keep);
         self
     }
 
@@ -264,7 +273,7 @@ impl<S: 'static> Playground<S> {
     /// and arrows included, and what it refuses goes on as usual: for a view that takes text
     /// itself. A focused Rune field needs none of this; it keeps its keys anyway.
     pub fn typing(mut self, typing: fn(&S) -> bool) -> Self {
-        self.typing = Some(typing);
+        self.inner_mut().typing = Some(typing);
         self
     }
 
@@ -272,20 +281,20 @@ impl<S: 'static> Playground<S> {
     /// and the stage's appearance until the switch beside it changes it: for an app with its own
     /// light and dark setting. By default, the system's.
     pub fn dark(mut self, dark: fn(&S) -> bool) -> Self {
-        self.dark = Some(dark);
+        self.inner_mut().dark = Some(dark);
         self
     }
 
     /// Stage sizes offered beside "Window" (the stage fills what the playground leaves).
     pub fn sizes(mut self, sizes: &[(&'static str, (f32, f32))]) -> Self {
-        self.sizes = sizes.to_vec();
+        self.inner_mut().sizes = sizes.to_vec();
         self
     }
 
     /// The shortcut that opens and closes the playground, or `None` for none: by default ⌘⇧D,
     /// Ctrl+Shift+D off macOS. On macOS it's the View menu's Playground item's.
     pub fn shortcut(mut self, shortcut: Option<Shortcut>) -> Self {
-        self.shortcut = shortcut;
+        self.set_shortcut(shortcut);
         self
     }
 
@@ -294,22 +303,14 @@ impl<S: 'static> Playground<S> {
     /// untouched and the playground opens from its shortcut, the View menu's Playground item,
     /// or [`Tx::open_playground`].
     pub fn bar(mut self, on: bool) -> Self {
-        self.bar = on;
+        self.inner_mut().bar = on;
         self
     }
 
     /// Whether the window offers the playground at all; by default only in debug builds.
     pub fn enabled(mut self, on: bool) -> Self {
-        self.enabled = on;
+        self.set_enabled(on);
         self
-    }
-
-    pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub(crate) fn shortcut_key(&self) -> Option<&Shortcut> {
-        self.shortcut.as_ref()
     }
 }
 
@@ -367,7 +368,13 @@ impl Default for Controls {
 }
 
 /// `attach`'s signature, for `App::attach_playground`.
-pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &crate::AppSpec<S>, Option<Option<String>>, Option<String>, bool) -> Result<(), String>;
+#[allow(unused_imports)]
+pub(crate) use crate::app::tooling_hooks::AttachPlayground as Attach;
+
+/// Attaches an enabled `playground` to a headless `Runtime` (closed, without macOS menu wiring).
+fn attach_headless<S: 'static>(rt: &mut crate::Runtime<S>, playground: Playground<S>, spec: &crate::AppSpec<S>) {
+    rt.attach_playground(Live::new(playground, spec, false));
+}
 
 /// Shows `playground` in `rt`'s window when this run offers it: an enabled playground, in a
 /// window unless `RUNE_PLAYGROUND=0`, or wherever `--playground` asks for it, headless included,
@@ -375,7 +382,7 @@ pub(crate) type Attach<S> = fn(&mut crate::Runtime<S>, Option<Playground<S>>, &c
 pub(crate) fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<Playground<S>>, spec: &crate::AppSpec<S>, open: Option<Option<String>>, variant: Option<String>, windowed: bool) -> Result<(), String> {
     let Some(mut playground) = playground.filter(Playground::is_enabled) else { return Ok(()) };
     if open.is_none() && (!windowed || hidden_by_env()) { return Ok(()); }
-    playground.widths.attach_prefs(windowed, spec.title);
+    playground.inner_mut().widths.attach_prefs(windowed, spec.title);
     let mut live = Live::new(playground, spec, windowed && cfg!(target_os = "macos"));
     live.core.queue_launch(open, variant)?;
     rt.attach_playground(live);

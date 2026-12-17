@@ -11,7 +11,7 @@ impl<S: 'static> Playground<S> {
     /// "Prototypes" stories above the scenes. Inside a group, stories keep the order they're
     /// declared in. A name that isn't a group is passed over (and logged in debug builds).
     pub fn group_order(mut self, groups: &[&'static str]) -> Self {
-        self.group_order = groups.to_vec();
+        self.inner_mut().group_order = groups.to_vec();
         self
     }
 }

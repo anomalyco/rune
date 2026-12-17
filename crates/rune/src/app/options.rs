@@ -520,7 +520,7 @@ impl<S: 'static> App<S> {
     /// builds unless `RUNE_PLAYGROUND=0`; `--playground [NAME]` opens it at launch, headless
     /// too, where it otherwise never appears, so snapshots and goldens don't change.
     #[cfg(any(feature = "devtools", test))]
-    pub fn playground(mut self, playground: crate::Playground<S>) -> Self {
+    pub fn playground(mut self, playground: Playground<S>) -> Self {
         if playground.is_enabled() && super::tooling_hooks::playground_offered_by_env() {
             let item = crate::MenuItem::new("Playground", |_: &mut S, tx: &mut Tx| tx.toggle_playground())
                 .id("rune.playground")
@@ -528,17 +528,20 @@ impl<S: 'static> App<S> {
             let item = match playground.shortcut_key() { Some(shortcut) => item.key_equivalent(shortcut.clone()), None => item };
             self = self.menu_item(item);
         }
+        self.attach_playground = Some(playground.attach_fn());
         self.playground = Some(playground);
-        self.attach_playground = Some(crate::playground::attach::<S>);
         self
     }
 
     #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
     #[doc(hidden)]
-    pub fn playground(self, playground: crate::Playground<S>) -> Self {
+    pub fn playground(self, playground: Playground<S>) -> Self {
         playground.into_never()
     }
 }
+
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+use super::tooling_hooks::Playground;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[inline(never)]

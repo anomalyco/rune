@@ -20,7 +20,7 @@ impl<S: 'static> Playground<S> {
     /// starts open and a folded one stays folded until it's unfolded. Worth it for a long,
     /// deep list.
     pub fn start_folded(mut self, on: bool) -> Self {
-        self.folds.start = on;
+        self.inner_mut().folds.start = on;
         self
     }
 
@@ -43,7 +43,8 @@ impl<S: 'static> Playground<S> {
     /// # ;
     /// ```
     pub fn folds(mut self, load: impl Fn() -> Vec<String> + 'static, save: impl Fn(&[String]) + 'static) -> Self {
-        self.folds = Folds { load: Some(Box::new(load)), save: Some(Box::new(save)), start: self.folds.start };
+        let start = self.inner_mut().folds.start;
+        self.inner_mut().folds = Folds { load: Some(Box::new(load)), save: Some(Box::new(save)), start };
         self
     }
 }

@@ -66,7 +66,7 @@ impl<S: 'static> Playground<S> {
     /// that don't set this store them in `rune::prefs::Prefs` automatically when the `json`
     /// feature is enabled (a no-op when `json` is disabled).
     pub fn widths(mut self, load: impl FnOnce() -> (f32, f32) + 'static, save: impl Fn(f32, f32) + 'static) -> Self {
-        self.widths = Widths { load: Some(Box::new(load)), save: Some(Rc::new(save)) };
+        self.inner_mut().widths = Widths { load: Some(Box::new(load)), save: Some(Rc::new(save)) };
         self
     }
 }
