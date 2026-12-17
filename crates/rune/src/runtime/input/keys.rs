@@ -773,7 +773,7 @@ impl RuntimeCore {
         {
             log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
-            let run = |tx: &mut Tx| tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
+            let mut run = |tx: &mut Tx| tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
             if ran_cb { tx.chain_step(run); } else { run(tx); }
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
