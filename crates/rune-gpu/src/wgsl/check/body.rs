@@ -191,15 +191,25 @@ impl<'a> BodyChecker<'a> {
         self.globals.get(name.as_str()).is_some_and(|(_, b)| b.is_ms_tex)
     }
 
-    fn local_const_env(&self) -> (BTreeMap<String, ConstValue>, HashSet<String>) {
+    fn local_const_env(&self) -> (BTreeMap<String, ConstValue>, HashSet<String>, HashSet<String>) {
         let mut consts = self.ctx.consts.clone();
         let mut composites = self.ctx.composite_consts.clone();
+        let mut f16_names: HashSet<String> = self
+            .const_types
+            .iter()
+            .filter_map(|(&k, t)| {
+                (*t == Type::Scalar(Scalar::F16) && self.ctx.consts.contains_key(k))
+                    .then(|| k.to_owned())
+            })
+            .collect();
         for scope in &self.scopes {
             for (k, b) in scope {
+                f16_names.remove(k);
                 match b.const_val {
                     Some(Some(v)) => {
                         composites.remove(k);
                         consts.insert(k.clone(), v);
+                        if b.ty == Type::Scalar(Scalar::F16) { f16_names.insert(k.clone()); }
                     }
                     Some(None) => {
                         consts.remove(k);
@@ -212,7 +222,7 @@ impl<'a> BodyChecker<'a> {
                 }
             }
         }
-        (consts, composites)
+        (consts, composites, f16_names)
     }
 
     fn lookup(&mut self, name: &str) -> Option<Binding> {
@@ -300,11 +310,11 @@ impl<'a> BodyChecker<'a> {
                     None => None,
                 };
                 let hint = declared.as_ref().and_then(eval::scalar_type_hint);
-                let (consts, composites) = self.local_const_env();
-                let const_val = eval::validate_const_expr(
+                let (consts, composites, f16_names) = self.local_const_env();
+                let const_val = eval::validate_const_expr_f16(
                     &consts, &composites, &self.ctx.structs, &self.ctx.aliases,
-                    init, hint.as_ref().or(ty.as_ref()), *span, self.depth,
-                )?;
+                    &f16_names, init, hint.as_ref().or(ty.as_ref()), *span, self.depth,
+                )?.map(|(v, _)| v);
                 let final_ty = if let Some(d) = declared {
                     let lookup = |n: &str| consts.get(n).copied();
                     if !ops::types_compatible_with_expr_in(&d, &init_ty, init, &lookup) {
@@ -517,7 +527,7 @@ impl<'a> BodyChecker<'a> {
                 return Err(WgslError::at(span, format!("switch selector must be i32 or u32, got {other:?}")));
             }
         };
-        let (consts, _) = self.local_const_env();
+        let (consts, _, f16_names) = self.local_const_env();
         let (mut default_count, mut inferred) = (0u32, (!sel_is_ai).then_some(sel_scalar));
         let (mut seen_i32, mut seen_u32, mut seen_ai) = (HashSet::new(), HashSet::new(), Vec::new());
         self.switch_depth += 1;
@@ -531,7 +541,7 @@ impl<'a> BodyChecker<'a> {
                 }
             }
             for sel in &c.selectors {
-                let val = match eval::eval_const_in(&consts, sel, None, span, self.depth) {
+                let val = match eval::eval_const_in_f16(&consts, &f16_names, sel, None, span, self.depth) {
                     Ok(v) => v,
                     Err(e) => { res = Err(e); break 'cases; }
                 };
@@ -558,7 +568,7 @@ impl<'a> BodyChecker<'a> {
         }
         if sel_is_ai
             && let Some(target_s) = inferred
-            && let Ok(ConstValue::AbstractInt(v)) = eval::eval_const_in(&consts, selector, None, span, self.depth)
+            && let Ok(ConstValue::AbstractInt(v)) = eval::eval_const_in_f16(&consts, &f16_names, selector, None, span, self.depth)
         {
             let ok = match target_s {
                 Scalar::U32 => u32::try_from(v).is_ok(),

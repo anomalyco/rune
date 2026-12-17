@@ -106,6 +106,8 @@ impl ConstValue {
     pub fn as_f32(self) -> Option<f32> {
         match self {
             Self::F32(v) => Some(v),
+            Self::U32(v) => Some(v as f32),
+            Self::I32(v) => Some(v as f32),
             Self::AbstractFloat(v) => Some(v as f32),
             Self::AbstractInt(v) => Some(v as f32),
             _ => None,
@@ -315,22 +317,28 @@ pub fn validate_module(
     // in topological dependency order (rewriting `ast` so downstream emitters see dependencies first).
     order::resolve_module_declarations(&mut ast, &mut ctx)?;
 
-    // 3. Evaluate overrides against module consts and previously resolved overrides only.
+    // 3. Track f16 module consts (already topologically ordered) and evaluate overrides.
+    let mut f16_names = eval::collect_f16_consts(&ast.consts, &ctx)?;
     let mut override_consts = ctx.consts.clone();
     let mut override_names = ctx.composite_consts.clone();
     for o in &ast.overrides {
-        let ty = match &o.ty {
-            Some(t) => ctx.resolve_type(t, o.span)?,
-            None => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
-        };
-        let hint = eval::scalar_type_hint(&ty);
-        let default = match &o.init {
-            Some(expr) => eval::validate_const_expr(
+        let declared_ty = o.ty.as_ref().map(|t| ctx.resolve_type(t, o.span)).transpose()?;
+        let hint = declared_ty.as_ref().and_then(eval::scalar_type_hint);
+        let eval_res = match &o.init {
+            Some(expr) => eval::validate_const_expr_f16(
                 &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
+                &f16_names, expr, hint.as_ref().or(o.ty.as_ref()), o.span, 0,
             )?,
             None => None,
         };
+        let default = eval_res
+            .map(|(v, _)| if declared_ty.is_none() { eval::materialize_abstract(v, o.span) } else { Ok(v) })
+            .transpose()?;
+        let ty = declared_ty.unwrap_or_else(|| match (default, eval_res) {
+            (Some(v), Some((_, f))) => eval::const_value_type(v, f),
+            _ => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
+        });
+        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.clone()); }
         if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
         else { override_names.insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));
@@ -353,9 +361,9 @@ pub fn validate_module(
             if g.space != AddressSpace::Private {
                 return Err(WgslError::at(g.span, format!("global '{}' cannot have an initializer in {:?} address space", g.name, g.space)));
             }
-            let _ = eval::validate_const_expr(
+            let _ = eval::validate_const_expr_f16(
                 &override_consts, &override_names, &ctx.structs, &ctx.aliases,
-                init, g.ty.as_ref(), g.span, 0,
+                &f16_names, init, g.ty.as_ref(), g.span, 0,
             )?;
         }
         let ty = match &g.ty {
@@ -673,12 +681,12 @@ impl CheckCtx {
             TypeExpr::Template { name, args } => match name.as_str() {
                 "vec2" | "vec3" | "vec4" => {
                     let n = name.as_bytes()[3] - b'0';
-                    let s = self.resolve_scalar_arg(args.first(), span, depth)?;
+                    let s = self.resolve_scalar_arg(name, args, span, depth)?;
                     Ok((Type::Vec(n, s), 0))
                 }
                 _ if parse_mat_dims(name).is_some() => {
                     let (c, r) = parse_mat_dims(name).unwrap();
-                    let s = self.resolve_scalar_arg(args.first(), span, depth)?;
+                    let s = self.resolve_scalar_arg(name, args, span, depth)?;
                     if !matches!(s, Scalar::F32 | Scalar::F16) {
                         return Err(WgslError::at(
                             span,
@@ -687,8 +695,14 @@ impl CheckCtx {
                     }
                     Ok((Type::Mat(c, r, s), 0))
                 }
-                "atomic" => Ok((Type::Atomic(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
+                "atomic" => match self.resolve_scalar_arg(name, args, span, depth)? {
+                    s @ (Scalar::I32 | Scalar::U32) => Ok((Type::Atomic(s), 0)),
+                    s => Err(WgslError::at(span, format!("atomic<> requires i32 or u32, got {s:?}"))),
+                },
                 "array" => {
+                    if args.len() > 2 {
+                        return Err(WgslError::at(span, format!("array<> expects 1 or 2 template arguments, got {}", args.len())));
+                    }
                     let Some(TemplateArg::Type(elem_expr)) = args.first() else {
                         return Err(WgslError::at(span, "array<> requires element type"));
                     };
@@ -701,6 +715,7 @@ impl CheckCtx {
                     let raw_stride = checked_round_up(esize, ealign)?;
                     let stride = if in_uniform { checked_round_up(raw_stride, 16)? } else { raw_stride };
                     let len = match args.get(1) {
+                        None => None,
                         Some(TemplateArg::Expr(e)) => Some(
                             self.eval_const(e, None)?.as_u32().filter(|&n| n > 0).ok_or_else(|| {
                                 WgslError::at(span, "array length must be a positive integer")
@@ -715,29 +730,19 @@ impl CheckCtx {
                                     WgslError::at(span, format!("array length const '{c}' must be a positive integer"))
                                 })?,
                         ),
-                        _ => None,
+                        Some(_) => return Err(WgslError::at(span, "array length must be a positive integer")),
                     };
+                    if let Some(n) = len && stride.checked_mul(n).is_none() {
+                        return Err(WgslError::at(span, "array byte size overflowed u32"));
+                    }
                     Ok((Type::Array { elem: Box::new(elem), len, stride }, elem_depth + 1))
                 }
-                "texture_2d" | "texture_multisampled_2d" => Ok((Type::Texture2d(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
-                "texture_3d" => Ok((Type::Texture3d(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
-                "texture_2d_array" => Ok((Type::Texture2dArray(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
-                "texture_cube" | "texture_cube_array" => Ok((Type::TextureCube(self.resolve_scalar_arg(args.first(), span, depth)?), 0)),
+                "texture_2d" | "texture_multisampled_2d" => Ok((Type::Texture2d(self.resolve_sampled_scalar(name, args, span, depth)?), 0)),
+                "texture_3d" => Ok((Type::Texture3d(self.resolve_sampled_scalar(name, args, span, depth)?), 0)),
+                "texture_2d_array" => Ok((Type::Texture2dArray(self.resolve_sampled_scalar(name, args, span, depth)?), 0)),
+                "texture_cube" | "texture_cube_array" => Ok((Type::TextureCube(self.resolve_sampled_scalar(name, args, span, depth)?), 0)),
                 "texture_storage_2d" | "texture_storage_2d_array" | "texture_storage_3d" => {
-                    let format = match args.first() {
-                        Some(TemplateArg::Type(TypeExpr::Named(f))) => f.clone(),
-                        _ => "rgba8unorm".to_owned(),
-                    };
-                    let access = match args.get(1) {
-                        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read" => {
-                            AccessMode::Read
-                        }
-                        Some(TemplateArg::Type(TypeExpr::Named(a))) if a == "read_write" => {
-                            AccessMode::ReadWrite
-                        }
-                        _ => AccessMode::Write,
-                    };
-                    Ok((Type::TextureStorage2d { format, access }, 0))
+                    io::resolve_storage_texture(name, args, span)
                 }
                 "ptr" => matrix::resolve_ptr_type(self, args, span, depth),
                 _ => Err(WgslError::at(span, format!("unknown template type '{name}'"))),
@@ -745,18 +750,23 @@ impl CheckCtx {
         }
     }
 
-    fn resolve_scalar_arg(
-        &self,
-        arg: Option<&TemplateArg>,
-        span: Span,
-        depth: usize,
-    ) -> Result<Scalar, WgslError> {
-        let Some(TemplateArg::Type(te)) = arg else {
+    fn resolve_scalar_arg(&self, name: &str, args: &[TemplateArg], span: Span, depth: usize) -> Result<Scalar, WgslError> {
+        if args.len() != 1 {
+            return Err(WgslError::at(span, format!("{name}<> expects 1 template argument, got {}", args.len())));
+        }
+        let TemplateArg::Type(te) = &args[0] else {
             return Err(WgslError::at(span, "expected scalar type argument"));
         };
         match self.resolve_type_at_depth(te, span, false, depth + 1)?.0 {
             Type::Scalar(s) => Ok(s),
             other => Err(WgslError::at(span, format!("expected scalar type, found {other:?}"))),
+        }
+    }
+
+    fn resolve_sampled_scalar(&self, name: &str, args: &[TemplateArg], span: Span, depth: usize) -> Result<Scalar, WgslError> {
+        match self.resolve_scalar_arg(name, args, span, depth)? {
+            s @ (Scalar::F32 | Scalar::I32 | Scalar::U32) => Ok(s),
+            s => Err(WgslError::at(span, format!("{name}<> requires f32, i32, or u32, got {s:?}"))),
         }
     }
 }
