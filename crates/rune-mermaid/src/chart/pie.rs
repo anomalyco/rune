@@ -86,7 +86,13 @@ pub(crate) fn draw(p: &Pie, paint: &DiagramStyle) -> Option<Scene> {
     }
     let names: Vec<Measured> = p.slices.iter().map(|s| measure(&s.0, base_font)).collect();
     let values: Vec<Option<Measured>> = p.slices.iter().map(|s| p.show_data.then(|| measure(&number(s.1), base_font))).collect();
-    let row_h = base_font.line_height.max(SWATCH) + 6.0;
+    let label_h = names
+        .iter()
+        .zip(&values)
+        .map(|(n, v)| n.size[1].max(v.as_ref().map_or(0.0, |v| v.size[1])))
+        .fold(0.0_f32, f32::max);
+    let line_h = if base_font.line_height > 0.0 { base_font.line_height } else { base_font.size * 1.25 };
+    let row_h = label_h.max(line_h).max(SWATCH) + 6.0;
     let legend_w = names
         .iter()
         .zip(&values)

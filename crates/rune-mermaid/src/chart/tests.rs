@@ -143,3 +143,34 @@ fn degenerate_font_metrics_stay_finite_positive_and_round_trip() {
         }
     }
 }
+
+#[test]
+fn pie_legend_rows_scale_with_large_auto_line_height_and_sanitized_style_encodes() {
+    let base = DiagramStyle::neutral(false);
+    let mut paint = base;
+    paint.font = TextStyle::new(f32::MAX, 400.0); // line_height == 0.0 (auto)
+    let s = crate::scene("pie showData\n  \"A\" : 60\n  \"B\" : 40", &paint, None).expect("pie scene");
+    assert_finite_scene(&s, "pie large auto lh");
+    let find = |t: &str| s.labels.iter().find(|l| l.text == t).unwrap_or_else(|| panic!("missing {t}"));
+    let (a, b) = (find("A"), find("B"));
+    assert!(b.at[1] >= a.at[1] + a.size[1], "legend rows overlap: a={a:?} b={b:?}");
+    assert!(b.at[1] - a.at[1] >= 1024.0, "legend pitch did not scale: dy={}", b.at[1] - a.at[1]);
+
+    // Sanitized fonts and non-negative/infinite widths satisfy strict wire style encoding.
+    let mut buf = Vec::new();
+    for size in [0.0_f32, -4.0, f32::NAN, f32::MAX] {
+        for max_width in [0.0_f32, 680.0, f32::INFINITY, f32::MAX] {
+            let style = DiagramStyle {
+                font: sanitize_font(TextStyle { size, weight: f32::NAN, line_height: f32::NAN, ..base.font }),
+                max_width,
+                min_scale: 0.75,
+                ..base
+            };
+            buf.clear();
+            crate::wire::encode_style_request(&style, None, None, &mut buf).expect("sanitized style encodes");
+            let dec = crate::wire::decode_style_request(&buf).expect("sanitized style decodes");
+            assert_eq!(dec.style.font.size, style.font.size);
+            assert_eq!(dec.style.max_width, max_width);
+        }
+    }
+}
