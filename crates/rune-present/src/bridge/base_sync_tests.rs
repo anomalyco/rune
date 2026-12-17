@@ -153,21 +153,39 @@ fn splice_same_len_updates_marks_for_none_and_short_buffers_and_resets_pose() {
     bridge.has_base_stream = true;
     bridge.base_instances = vec![tagged_inst(1.0), tagged_inst(2.0), tagged_inst(3.0), tagged_inst(4.0)];
     bridge.base_marks = Some(vec![10, 20, 30, 40]);
+    bridge.contents = vec![
+        make_content(1, 0, Some(0)),
+        make_content(2, 0, Some(1)),
+        make_content(3, 0, Some(3)),
+    ];
     arm_bridge(&mut bridge);
 
     bridge.splice_base_instances(1, 3, &[tagged_inst(20.0), tagged_inst(30.0)], None);
     assert_eq!(tags(&bridge.base_instances), vec![1.0, 20.0, 30.0, 4.0]);
     assert_eq!(bridge.base_marks, Some(vec![10, 0, 0, 40]));
+    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, Some(0));
+    assert_eq!(bridge.contents[1].scroll_chrome.unwrap().base_thumb_slot, None);
+    assert_eq!(bridge.contents[2].scroll_chrome.unwrap().base_thumb_slot, Some(3));
     assert_eq!(bridge.pose_state(), &PoseFastPathState::Full);
     assert_eq!(bridge.last_applied_chrome, None);
     assert!(bridge.saved_base_fingerprint.is_none());
 
     bridge.base_marks = Some(vec![7]);
     arm_bridge(&mut bridge);
-    bridge.splice_base_instances(2, 4, &[tagged_inst(98.0), tagged_inst(99.0)], Some(55));
-    assert_eq!(tags(&bridge.base_instances), vec![1.0, 20.0, 98.0, 99.0]);
-    assert_eq!(bridge.base_marks, Some(vec![7, 0, 55, 55]));
+    bridge.splice_base_instances(1, 2, &[tagged_inst(98.0)], Some(55));
+    assert_eq!(tags(&bridge.base_instances), vec![1.0, 98.0, 30.0, 4.0]);
+    assert_eq!(bridge.base_marks, Some(vec![7, 55, 0, 0]));
+    assert_eq!(
+        bridge.base_marks.as_ref().unwrap().len(),
+        bridge.base_instances.len()
+    );
     assert_eq!(bridge.pose_state(), &PoseFastPathState::Full);
+
+    bridge.base_marks = Some(vec![1, 2, 3, 4, 99]);
+    arm_bridge(&mut bridge);
+    bridge.splice_base_instances(0, 1, &[tagged_inst(8.0)], Some(12));
+    assert_eq!(bridge.base_marks, Some(vec![12, 2, 3, 4]));
+    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, None);
 
     bridge.base_marks = None;
     arm_bridge(&mut bridge);
@@ -222,9 +240,13 @@ fn splice_grow_and_shrink_sync_marks_shifts_and_saturate_offsets() {
         None,
     );
     assert_eq!(tags(&bridge.base_instances), vec![0.0, 10.0, 11.0, 12.0, 13.0, 3.0]);
-    assert_eq!(bridge.base_marks, Some(vec![1, 0, 0, 0, 0]));
+    assert_eq!(bridge.base_marks, Some(vec![1, 0, 0, 0, 0, 0]));
+    assert_eq!(
+        bridge.base_marks.as_ref().unwrap().len(),
+        bridge.base_instances.len()
+    );
     assert_eq!(bridge.contents[0].z_slot, 1);
-    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, Some(2));
+    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, None);
     assert_eq!(bridge.contents[1].z_slot, 5);
     assert_eq!(bridge.contents[1].scroll_chrome.unwrap().base_thumb_slot, Some(5));
     assert_eq!(bridge.contents[2].z_slot, 5);
@@ -243,12 +265,13 @@ fn splice_grow_and_shrink_sync_marks_shifts_and_saturate_offsets() {
 
     bridge.base_marks = Some(vec![10, 20, 30, 40, 50, 60]);
     bridge.base_surface_offsets = vec![1, 5, u32::MAX];
+    bridge.contents[0].scroll_chrome.as_mut().unwrap().base_thumb_slot = Some(2);
     arm_bridge(&mut bridge);
     bridge.splice_base_instances(2, 5, &[tagged_inst(77.0)], Some(88));
     assert_eq!(tags(&bridge.base_instances), vec![0.0, 10.0, 77.0, 3.0]);
     assert_eq!(bridge.base_marks, Some(vec![10, 20, 88, 60]));
     assert_eq!(bridge.contents[0].z_slot, 1);
-    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, Some(2));
+    assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, None);
     assert_eq!(bridge.contents[1].z_slot, 3);
     assert_eq!(bridge.contents[1].scroll_chrome.unwrap().base_thumb_slot, Some(3));
     assert_eq!(bridge.contents[2].z_slot, 3);
@@ -318,7 +341,11 @@ fn insert_at_capture_syncs_marks_shifts_chrome_thumb_slots_and_resets_pose() {
 
     bridge.insert_base_instances_at_capture(2, 2, &[tagged_inst(50.0), tagged_inst(51.0)], None);
     assert_eq!(tags(&bridge.base_instances), vec![0.0, 1.0, 50.0, 51.0, 2.0, 3.0]);
-    assert_eq!(bridge.base_marks, Some(vec![9, 0, 0, 0]));
+    assert_eq!(bridge.base_marks, Some(vec![9, 0, 0, 0, 0, 0]));
+    assert_eq!(
+        bridge.base_marks.as_ref().unwrap().len(),
+        bridge.base_instances.len()
+    );
     assert_eq!(bridge.contents[0].z_slot, 1);
     assert_eq!(bridge.contents[0].scroll_chrome.unwrap().base_thumb_slot, Some(1));
     assert_eq!(bridge.contents[1].z_slot, 2);
@@ -338,10 +365,14 @@ fn insert_at_capture_syncs_marks_shifts_chrome_thumb_slots_and_resets_pose() {
     assert_eq!(bridge.last_applied_chrome, None);
     assert!(bridge.saved_base_fingerprint.is_none());
 
-    bridge.base_marks = Some(vec![1, 2, 3, 4, 5, 6]);
+    bridge.base_marks = Some(vec![1, 2, 3, 4, 5, 6, 99, 100]);
     arm_bridge(&mut bridge);
     bridge.insert_base_instances_at_capture(1, 0, &[tagged_inst(60.0)], Some(77));
     assert_eq!(bridge.base_marks, Some(vec![1, 77, 2, 3, 4, 5, 6]));
+    assert_eq!(
+        bridge.base_marks.as_ref().unwrap().len(),
+        bridge.base_instances.len()
+    );
     assert_eq!(bridge.pose_state(), &PoseFastPathState::Full);
 
     bridge.base_marks = None;

@@ -121,7 +121,8 @@ impl PresentBridge {
         new_slice: &[Instance],
         mark: Option<u32>,
     ) {
-        if !self.has_base_stream || base_start > base_end || base_end > self.base_instances.len() {
+        let orig_len = self.base_instances.len();
+        if !self.has_base_stream || base_start > base_end || base_end > orig_len {
             return;
         }
         let old_len = base_end - base_start;
@@ -130,11 +131,19 @@ impl PresentBridge {
         if old_len == new_len {
             self.base_instances[base_start..base_end].copy_from_slice(new_slice);
             if let Some(base_marks) = self.base_marks.as_mut() {
-                let m = mark.unwrap_or(0);
-                if base_marks.len() < base_end {
-                    base_marks.resize(base_end, 0);
+                if base_marks.len() != orig_len {
+                    base_marks.resize(orig_len, 0);
                 }
-                base_marks[base_start..base_end].fill(m);
+                base_marks[base_start..base_end].fill(mark.unwrap_or(0));
+            }
+            for c in &mut self.contents {
+                if let Some(sc) = c.scroll_chrome.as_mut()
+                    && let Some(slot) = sc.base_thumb_slot
+                    && (slot as usize) >= base_start
+                    && (slot as usize) < base_end
+                {
+                    sc.base_thumb_slot = None;
+                }
             }
             self.reset_pose_to_full_quiet();
             self.update_gauge();
@@ -143,11 +152,13 @@ impl PresentBridge {
         self.base_instances
             .splice(base_start..base_end, new_slice.iter().copied());
         if let Some(base_marks) = self.base_marks.as_mut() {
-            let m = mark.unwrap_or(0);
-            if base_marks.len() < base_end {
-                base_marks.resize(base_end, 0);
+            if base_marks.len() != orig_len {
+                base_marks.resize(orig_len, 0);
             }
-            base_marks.splice(base_start..base_end, core::iter::repeat_n(m, new_len));
+            base_marks.splice(
+                base_start..base_end,
+                core::iter::repeat_n(mark.unwrap_or(0), new_len),
+            );
         }
         let shift_usize = |v: &mut usize| {
             if *v >= base_end {
@@ -163,9 +174,14 @@ impl PresentBridge {
         for c in &mut self.contents {
             shift_usize(&mut c.z_slot);
             if let Some(sc) = c.scroll_chrome.as_mut()
-                && let Some(slot) = sc.base_thumb_slot.as_mut()
+                && let Some(mut slot) = sc.base_thumb_slot
             {
-                shift_u32(slot);
+                if (slot as usize) >= base_start && (slot as usize) < base_end {
+                    sc.base_thumb_slot = None;
+                } else {
+                    shift_u32(&mut slot);
+                    sc.base_thumb_slot = Some(slot);
+                }
             }
         }
         for (z_slot, _, _, _) in &mut self.spliced_captures {
@@ -214,17 +230,20 @@ impl PresentBridge {
         mark: Option<u32>,
     ) {
         let count = new_slice.len();
-        if !self.has_base_stream || count == 0 || base_at > self.base_instances.len() {
+        let orig_len = self.base_instances.len();
+        if !self.has_base_stream || count == 0 || base_at > orig_len {
             return;
         }
         self.base_instances
             .splice(base_at..base_at, new_slice.iter().copied());
         if let Some(base_marks) = self.base_marks.as_mut() {
-            let m = mark.unwrap_or(0);
-            if base_marks.len() < base_at {
-                base_marks.resize(base_at, 0);
+            if base_marks.len() != orig_len {
+                base_marks.resize(orig_len, 0);
             }
-            base_marks.splice(base_at..base_at, core::iter::repeat_n(m, count));
+            base_marks.splice(
+                base_at..base_at,
+                core::iter::repeat_n(mark.unwrap_or(0), count),
+            );
         }
         let add = u32::try_from(count).unwrap_or(u32::MAX);
         for (idx, c) in self.contents.iter_mut().enumerate() {

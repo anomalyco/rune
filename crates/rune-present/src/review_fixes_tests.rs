@@ -710,10 +710,19 @@ fn prefetch_hint_sanitizes_non_finite_inverted_and_overflowing_inputs() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_gated_cap1_presenter() -> (
-    super::threaded::ThreadedPresenter,
-    std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>,
-) {
+struct GateRelease(std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        let mut st = rune_core::sync::lock_unpoisoned(&self.0.0);
+        st.1 = true;
+        self.0.1.notify_all();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_gated_cap1_presenter() -> (super::threaded::ThreadedPresenter, GateRelease) {
     use std::sync::{Arc, Condvar, Mutex};
 
     use super::threaded::{ThreadedPacing, ThreadedPresenter};
@@ -742,6 +751,8 @@ fn spawn_gated_cap1_presenter() -> (
         })),
     )
     .unwrap();
+    // Bound after `presenter` so reverse drop order unblocks the worker before `join()` on panic.
+    let release = GateRelease(gate);
     let snap = SceneSnapshot::new(
         SceneGeneration(1),
         SurfaceGeneration(1),
@@ -752,12 +763,13 @@ fn spawn_gated_cap1_presenter() -> (
         vec![simple_card_desc(1, 10, 0.0, vp)],
     );
     presenter.submit_snapshot(snap, 0.0).unwrap();
-    let mut st = rune_core::sync::lock_unpoisoned(&gate.0);
-    while !st.0 {
-        st = gate.1.wait(st).unwrap_or_else(|e| e.into_inner());
+    {
+        let mut st = rune_core::sync::lock_unpoisoned(&release.0.0);
+        while !st.0 {
+            st = release.0.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(st);
-    (presenter, gate)
+    (presenter, release)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -776,16 +788,12 @@ fn threaded_submit_patch_coalesce_preserves_monotonic_finite_timestamp() {
     use super::types::FrameId;
 
     let run_case = |times: &[f64]| -> (FrameId, SceneGeneration, f64) {
-        let (mut presenter, gate) = spawn_gated_cap1_presenter();
+        let (mut presenter, gate_release) = spawn_gated_cap1_presenter();
         for (i, &t) in times.iter().enumerate() {
             let seq = (i + 1) as u64;
             presenter.submit_patch(translate_patch(seq, seq as f32), t).unwrap();
         }
-        {
-            let mut st = rune_core::sync::lock_unpoisoned(&gate.0);
-            st.1 = true;
-            gate.1.notify_all();
-        }
+        drop(gate_release);
         assert!(presenter.sync());
         let frame = presenter.latest_frame().unwrap();
         let out = (frame.frame_id, frame.scene_gen, frame.timing.sample_time_s);
@@ -810,18 +818,14 @@ fn threaded_advance_to_ignores_non_finite_without_waking_and_reports_disconnecte
     use super::threaded::SubmitError;
     use super::types::FrameId;
 
-    let (mut presenter, gate) = spawn_gated_cap1_presenter();
+    let (mut presenter, gate_release) = spawn_gated_cap1_presenter();
     // Fill cap=1; non-finite advance_to must not enqueue a tail barrier blocking coalescing.
     assert_eq!(presenter.submit_patch(translate_patch(1, 10.0), 0.125), Ok(()));
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(presenter.advance_to(bad), Ok(()));
     }
     assert_eq!(presenter.submit_patch(translate_patch(2, 20.0), 0.25), Ok(()));
-    {
-        let mut st = rune_core::sync::lock_unpoisoned(&gate.0);
-        st.1 = true;
-        gate.1.notify_all();
-    }
+    drop(gate_release);
     assert!(presenter.sync());
     let frame = presenter.latest_frame().unwrap();
     assert_eq!((frame.frame_id, frame.scene_gen, frame.timing.sample_time_s), (FrameId(2), SceneGeneration(3), 0.25));
