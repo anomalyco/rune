@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use crate::Affinity;
 
-use super::layout::rebreak_reuse::FreshRowReuse;
+use super::layout::rebreak_reuse::{FreshRowReuse, without_fresh_row_reuse};
 use super::*;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
@@ -128,9 +128,8 @@ fn assert_full_parity(
     }
 }
 
-/// Layouts `doc` with a non-matching multiline dummy `prev` (`TextLayout::Paragraphs`) so
-/// `FreshRowReuse` is disabled (`source.prev()` is `Some`), giving an exact un-reused oracle on
-/// an isolated `TextSystem`.
+/// Layouts `doc` with [`without_fresh_row_reuse`] active, giving an exact un-reused oracle on an
+/// isolated `TextSystem`.
 fn layout_oracle(
     doc: &str,
     spans: &[Span],
@@ -144,23 +143,16 @@ fn layout_oracle(
     align: Alignment,
 ) -> Rc<ParagraphLayout> {
     let mut ts = local_text_system();
-    let dummy = ts.layout_text(
-        &make_spec("__oracle_a__\n__oracle_b__", &[], style, by_line, dir, pretty),
-        input,
-        scale,
-        max_w,
-        align,
-        None,
-    );
-    assert!(matches!(dummy, TextLayout::Paragraphs(_)), "oracle dummy must be ParagraphLayout");
-    let oracle = expect_paragraphs(ts.layout_text(
-        &make_spec(doc, spans, style, by_line, dir, pretty),
-        input,
-        scale,
-        max_w,
-        align,
-        Some(&dummy),
-    ));
+    let oracle = without_fresh_row_reuse(|| {
+        expect_paragraphs(ts.layout_text(
+            &make_spec(doc, spans, style, by_line, dir, pretty),
+            input,
+            scale,
+            max_w,
+            align,
+            None,
+        ))
+    });
     for w in oracle.paragraphs.windows(2) {
         if w[0].is_shaped() && w[1].is_shaped() && !w[0].is_blank() && !w[1].is_blank() {
             assert!(
@@ -387,4 +379,186 @@ fn fresh_adjacent_reuse_respects_fractional_y_exclusions_and_epoch() {
     assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 10, 25.0).is_none());
     reuse.record(true, 0, 0, single.len(), ep0.key, ep0.flow(), 11, &ep0.layout, 0.0);
     assert!(reuse.lookup(&pl_ep.paragraphs, &single_doc, single, ep0.key, ep0.flow(), 10, 25.0).is_none());
+}
+
+#[test]
+fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let base_lines: Vec<String> = ["keep before", "tail to keep", "and after"].into_iter().map(str::to_owned).collect();
+
+    // 80 rows = 79 newlines (> CLASSIFIED_SPLICE_MAX_NEWLINES = 64), so `try_splice_paragraphs`
+    // returns `Fallback` and every assertion below exercises the general `lay_out_paragraphs` path.
+    for (label, suffix) in [
+        ("accented", "caf\u{00E9}, r\u{00E9}sum\u{00E9} and na\u{00EF}ve fa\u{00E7}ade for the daily log."),
+        ("mixed-bidi", "caf\u{00E9}, Hebrew \u{05E9}\u{05DC}\u{05D5}\u{05DD} end."),
+    ] {
+        let inserted: Vec<String> = (0..80).map(|i| format!("001 row {:04} {suffix}", i / 4)).collect();
+        let mut pasted_lines = vec![base_lines[0].clone()];
+        pasted_lines.extend(inserted.iter().cloned());
+        pasted_lines.push(base_lines[1].clone());
+        pasted_lines.push(base_lines[2].clone());
+
+        for sep in ["\n", "\r\n"] {
+            let (base_doc, _) = join_lines(&base_lines, sep);
+            let (pasted_doc, pasted_ranges) = join_lines(&pasted_lines, sep);
+            for align in [Alignment::Start, Alignment::Center, Alignment::Right] {
+                for scale in [1.0_f32, 1.25, 2.0] {
+                    let mut ts = local_text_system();
+                    let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, scale, Some(220.0), align, None);
+                    let prev_pl = match &prev_tl { TextLayout::Paragraphs(p) => Rc::clone(p), _ => panic!("expected Paragraphs") };
+                    let _ = ts.ascii_line_with(style, scale, false, &[]);
+                    let shaped_before = ts.shaped;
+                    let pasted = expect_paragraphs(ts.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, scale, Some(220.0), align, Some(&prev_tl)));
+                    assert!(Rc::ptr_eq(&pasted.paragraphs[0].layout, &prev_pl.paragraphs[0].layout), "{label}: head row must be kept");
+                    assert_eq!(ts.shaped - shaped_before, 20, "{label} sep={sep:?} align={align:?} scale={scale}: expected 20 shapes for 20x4 repeated rows");
+                    for g in 0..20 {
+                        let first = 1 + g * 4;
+                        for j in 1..4 {
+                            assert!(
+                                Rc::ptr_eq(&pasted.paragraphs[first].layout, &pasted.paragraphs[first + j].layout),
+                                "{label} sep={sep:?} align={align:?} scale={scale}: group {g} row {j} must share Rc",
+                            );
+                        }
+                    }
+                    let oracle = layout_oracle(&pasted_doc, &[], style, false, dir, false, true, scale, Some(220.0), align);
+                    assert_full_parity(&pasted, &oracle, &sample_offsets(&pasted_ranges), &format!("paste-{label}-{scale}"));
+                }
+            }
+        }
+
+        // Fractional scale (1.333x) wrapped rows: decline sharing across non-zero y_frac while matching oracle.
+        let (base_doc, _) = join_lines(&base_lines, "\n");
+        let (pasted_doc, pasted_ranges) = join_lines(&pasted_lines, "\n");
+        let mut ts_f = local_text_system();
+        let prev_f = ts_f.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.333, Some(220.0), Alignment::Start, None);
+        let pasted_f = expect_paragraphs(ts_f.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, 1.333, Some(220.0), Alignment::Start, Some(&prev_f)));
+        for i in 2..=80 {
+            if pasted_f.paragraphs[i].layout.len() > 1 && pasted_f.paragraphs[i].y_frac != 0.0 {
+                assert!(!Rc::ptr_eq(&pasted_f.paragraphs[i - 1].layout, &pasted_f.paragraphs[i].layout));
+            }
+        }
+        let oracle_f = layout_oracle(&pasted_doc, &[], style, false, dir, false, true, 1.333, Some(220.0), Alignment::Start);
+        assert_full_parity(&pasted_f, &oracle_f, &sample_offsets(&pasted_ranges), &format!("paste-frac-{label}"));
+    }
+
+    // Subsequent middle edit, widen, narrow, and undo remain exact and pasted Rcs drop on rest_held_only.
+    let (base_doc, base_ranges) = join_lines(&base_lines, "\n");
+    let mut pasted_lines = vec![base_lines[0].clone()];
+    pasted_lines.extend((0..80).map(|i| format!("001 row {:04} caf\u{00E9} log.", i / 4)));
+    pasted_lines.push(base_lines[1].clone());
+    pasted_lines.push(base_lines[2].clone());
+    let (pasted_doc, _) = join_lines(&pasted_lines, "\n");
+    let mut ts = local_text_system();
+    let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, None);
+    let pasted = expect_paragraphs(ts.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, Some(&prev_tl)));
+    assert!(Rc::ptr_eq(&pasted.paragraphs[1].layout, &pasted.paragraphs[2].layout));
+    let weak_pasted = Rc::downgrade(&pasted.paragraphs[1].layout);
+    let mut edited_lines = pasted_lines.clone();
+    edited_lines[2] = "001 row EDITED caf\u{00E9} log.".into();
+    let (edited_doc, edited_ranges) = join_lines(&edited_lines, "\n");
+    let edited = expect_paragraphs(ts.layout_text(&make_spec(&edited_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pasted)))));
+    let edited_oracle = layout_oracle(&edited_doc, &[], style, false, dir, false, true, 2.0, Some(220.0), Alignment::Start);
+    assert_full_parity(&edited, &edited_oracle, &sample_offsets(&edited_ranges), "paste-edit-mid");
+    for w in [600.0, 220.0] {
+        let resized = expect_paragraphs(ts.layout_text(&make_spec(&edited_doc, &[], style, false, dir, false), true, 2.0, Some(w), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&edited)))));
+        let o = layout_oracle(&edited_doc, &[], style, false, dir, false, true, 2.0, Some(w), Alignment::Start);
+        assert_full_parity(&resized, &o, &sample_offsets(&edited_ranges), &format!("paste-resize-{w}"));
+    }
+    let undone = expect_paragraphs(ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&edited)))));
+    let undone_oracle = layout_oracle(&base_doc, &[], style, false, dir, false, true, 2.0, Some(220.0), Alignment::Start);
+    assert_full_parity(&undone, &undone_oracle, &sample_offsets(&base_ranges), "paste-undo");
+    drop(edited);
+    drop(pasted);
+    ts.end_commit();
+    ts.rest_held_only();
+    assert!(weak_pasted.upgrade().is_none(), "pasted shared row Rc must drop after undo, end_commit, and rest_held_only");
+}
+
+#[test]
+fn incremental_paste_reuse_breaks_on_kept_row_and_respects_exclusions() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let keep = "caf\u{00E9} keep";
+    let dup = "caf\u{00E9} dup";
+    let tail = "caf\u{00E9} tail";
+    let base_doc = format!("{keep}\n{tail}");
+
+    // 1. Kept row breaks adjacency (> 64 pasted newlines bypasses `try_splice_paragraphs`):
+    //    row 0 (kept) != row 1 (new), while row 1 == row 2 (both new).
+    let mut kept_lines = vec![keep.to_owned()];
+    kept_lines.extend((0..4).map(|_| keep.to_owned()));
+    kept_lines.extend((0..68).map(|_| dup.to_owned()));
+    kept_lines.push(tail.to_owned());
+    let (next_doc, _) = join_lines(&kept_lines, "\n");
+    let mut ts = local_text_system();
+    let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, None);
+    let prev_pl = match &prev_tl { TextLayout::Paragraphs(p) => Rc::clone(p), _ => panic!("expected Paragraphs") };
+    let next_pl = expect_paragraphs(ts.layout_text(&make_spec(&next_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, Some(&prev_tl)));
+    assert!(Rc::ptr_eq(&next_pl.paragraphs[0].layout, &prev_pl.paragraphs[0].layout));
+    assert!(!Rc::ptr_eq(&next_pl.paragraphs[0].layout, &next_pl.paragraphs[1].layout), "kept row must break adjacency");
+    assert!(Rc::ptr_eq(&next_pl.paragraphs[1].layout, &next_pl.paragraphs[2].layout), "adjacent inserted rows share Rc");
+    assert!(Rc::ptr_eq(&next_pl.paragraphs[73].layout, &prev_pl.paragraphs[1].layout));
+
+    // 2. Single-row edit (replaced_len == 1) on the general path (trailing `Block::Code` sets
+    //    `no_pills_or_blocks = false`, bypassing `try_splice_paragraphs`).
+    let one_doc = format!("{keep}\n{keep}\n{tail}");
+    let prev_blocks = [Block::Paragraph, Block::Code];
+    let one_blocks = [Block::Paragraph, Block::Paragraph, Block::Code];
+    let mut ts1 = local_text_system();
+    let mut prev1_spec = make_spec(&base_doc, &[], style, false, dir, false);
+    prev1_spec.blocks = &prev_blocks;
+    let prev1 = ts1.layout_text(&prev1_spec, true, 1.0, Some(400.0), Alignment::Start, None);
+    let mut one_spec = make_spec(&one_doc, &[], style, false, dir, false);
+    one_spec.blocks = &one_blocks;
+    let one_pl = expect_paragraphs(ts1.layout_text(&one_spec, true, 1.0, Some(400.0), Alignment::Start, Some(&prev1)));
+    assert!(!Rc::ptr_eq(&one_pl.paragraphs[0].layout, &one_pl.paragraphs[1].layout));
+
+    // 3. Non-input incremental pass, width rebreak, text_indent rebreak_first, and pretty_active
+    //    all stay unshared (using 72 inserted rows so `try_splice_paragraphs` is bypassed).
+    let mut ts_ni = local_text_system();
+    let prev_ni = ts_ni.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), false, 1.0, Some(400.0), Alignment::Start, None);
+    let pl_ni = expect_paragraphs(ts_ni.layout_text(&make_spec(&next_doc, &[], style, false, dir, false), false, 1.0, Some(400.0), Alignment::Start, Some(&prev_ni)));
+    assert!(!Rc::ptr_eq(&pl_ni.paragraphs[1].layout, &pl_ni.paragraphs[2].layout), "input == false must skip incremental fresh reuse");
+
+    let mut ts_rb = local_text_system();
+    let prev_rb = ts_rb.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, None);
+    let pl_rb = expect_paragraphs(ts_rb.layout_text(&make_spec(&next_doc, &[], style, false, dir, false), true, 1.0, Some(300.0), Alignment::Start, Some(&prev_rb)));
+    assert!(!Rc::ptr_eq(&pl_rb.paragraphs[1].layout, &pl_rb.paragraphs[2].layout), "rebreak must disable incremental fresh reuse");
+
+    let mut ts_ind = local_text_system();
+    let prev_ind = ts_ind.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, None);
+    let mut ind_spec = make_spec(&next_doc, &[], style, false, dir, false);
+    ind_spec.text_indent = 16.0;
+    let pl_ind = expect_paragraphs(ts_ind.layout_text(&ind_spec, true, 1.0, Some(400.0), Alignment::Start, Some(&prev_ind)));
+    assert!(!Rc::ptr_eq(&pl_ind.paragraphs[1].layout, &pl_ind.paragraphs[2].layout), "rebreak_first (text_indent) must disable incremental fresh reuse");
+
+    let mut ts_pr = local_text_system();
+    let prev_pr = ts_pr.layout_text(&make_spec(&base_doc, &[], style, true, dir, true), false, 1.0, Some(400.0), Alignment::Start, None);
+    let pl_pr = expect_paragraphs(ts_pr.layout_text(&make_spec(&next_doc, &[], style, true, dir, true), false, 1.0, Some(400.0), Alignment::Start, Some(&prev_pr)));
+    assert!(!Rc::ptr_eq(&pl_pr.paragraphs[1].layout, &pl_pr.paragraphs[2].layout), "pretty_active must disable incremental fresh reuse");
+
+    // 4. Direct `FreshRowReuse::for_pass` guard matrix, nested restoration, and panic-safe guard.
+    assert!(FreshRowReuse::for_pass(true, false, false, 0, 1).begin_row(true, || true));
+    assert!(!FreshRowReuse::for_pass(false, false, true, 10, 1).begin_row(true, || true));
+    assert!(!FreshRowReuse::for_pass(true, true, false, 10, 1).begin_row(true, || true));
+    assert!(!FreshRowReuse::for_pass(true, true, true, 1, 1).begin_row(true, || true));
+    assert!(FreshRowReuse::for_pass(true, true, true, 2, 1).begin_row(true, || true));
+    without_fresh_row_reuse(|| {
+        assert!(!FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
+        without_fresh_row_reuse(|| {
+            assert!(!FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
+        });
+        assert!(!FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true), "outer guard must stay disabled after inner returns");
+    });
+    assert!(FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
+    let err = std::panic::catch_unwind(|| {
+        without_fresh_row_reuse(|| {
+            assert!(!FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
+            panic!("sentinel");
+        });
+    })
+    .expect_err("expected intentional sentinel panic");
+    assert_eq!(err.downcast_ref::<&str>().copied(), Some("sentinel"));
+    assert!(FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
 }
