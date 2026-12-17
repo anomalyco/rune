@@ -47,7 +47,82 @@ struct Tree<'a> {
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> serde_json::Value {
     // Transitional B15 seam for parallel `PR-A8` (`trace/tree.rs`); unwrap in `DEP-18 PR-final`.
-    serde_json::from_str(&json_inner(update, runs, Some(secure)).to_string()).unwrap_or_default()
+    rune_to_serde(&json_inner(update, runs, Some(secure)))
+}
+
+#[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
+fn rune_to_serde(root: &Value) -> serde_json::Value {
+    enum Frame<'a> {
+        Array {
+            iter: std::slice::Iter<'a, Value>,
+            items: Vec<serde_json::Value>,
+        },
+        Object {
+            iter: std::slice::Iter<'a, (String, Value)>,
+            map: serde_json::Map<String, serde_json::Value>,
+            key: &'a str,
+        },
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut current = root;
+    loop {
+        let mut produced = match current {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Int(n) => serde_json::Value::Number(serde_json::Number::from(*n)),
+            Value::Uint(n) => serde_json::Value::Number(serde_json::Number::from(*n)),
+            Value::Float(f) => serde_json::Number::from_f64(*f)
+                .map_or(serde_json::Value::Null, serde_json::Value::Number),
+            Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Array(items) => {
+                let mut iter = items.iter();
+                if let Some(first) = iter.next() {
+                    stack.push(Frame::Array { iter, items: Vec::with_capacity(items.len()) });
+                    current = first;
+                    continue;
+                }
+                serde_json::Value::Array(Vec::new())
+            }
+            Value::Object(entries) => {
+                let mut iter = entries.iter();
+                if let Some((key, first)) = iter.next() {
+                    stack.push(Frame::Object {
+                        iter,
+                        map: serde_json::Map::with_capacity(entries.len()),
+                        key: key.as_str(),
+                    });
+                    current = first;
+                    continue;
+                }
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        };
+
+        loop {
+            match stack.pop() {
+                None => return produced,
+                Some(Frame::Array { mut iter, mut items }) => {
+                    items.push(produced);
+                    if let Some(next) = iter.next() {
+                        stack.push(Frame::Array { iter, items });
+                        current = next;
+                        break;
+                    }
+                    produced = serde_json::Value::Array(items);
+                }
+                Some(Frame::Object { mut iter, mut map, key }) => {
+                    map.insert(key.to_owned(), produced);
+                    if let Some((next_key, next)) = iter.next() {
+                        stack.push(Frame::Object { iter, map, key: next_key.as_str() });
+                        current = next;
+                        break;
+                    }
+                    produced = serde_json::Value::Object(map);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
