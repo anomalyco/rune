@@ -121,16 +121,38 @@ impl<T> HookSlot<T> {
 
 static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 
+fn clear_stroke_cache_dispatch() {
+    (self::paint::vector_paint().clear_stroke_cache)();
+}
+
+fn trim_stroke_cache_dispatch() {
+    (self::paint::vector_paint().trim_stroke_cache)();
+}
+
+fn try_splice_active_shapes_dispatch(rt: &mut RuntimeCore) -> bool {
+    (self::paint::vector_paint().try_splice_active_shapes)(rt)
+}
+
+fn try_splice_dirty_versioned_shapes_dispatch(rt: &mut RuntimeCore) -> bool {
+    (self::paint::vector_paint().try_splice_dirty_versioned_shapes)(rt)
+}
+
+fn try_splice_passive_frame_dispatch(rt: &mut RuntimeCore) -> bool {
+    (self::paint::vector_paint().try_splice_passive_frame)(rt)
+}
+
 #[cold]
 #[inline(never)]
 fn register_vector_cold() {
-    let vp = self::paint::vector_paint();
+    // Warm the companion table before publishing `VECTOR_HOOK` when its bootstrap is already
+    // installed; dispatch through wrappers so late registration replaces fallback pointers.
+    let _ = self::paint::vector_paint();
     VECTOR_HOOK.register(VectorHooks {
-        clear_stroke_cache: vp.clear_stroke_cache,
-        trim_stroke_cache: vp.trim_stroke_cache,
-        try_splice_active_shapes: vp.try_splice_active_shapes,
-        try_splice_dirty_versioned_shapes: vp.try_splice_dirty_versioned_shapes,
-        try_splice_passive_frame: vp.try_splice_passive_frame,
+        clear_stroke_cache: clear_stroke_cache_dispatch,
+        trim_stroke_cache: trim_stroke_cache_dispatch,
+        try_splice_active_shapes: try_splice_active_shapes_dispatch,
+        try_splice_dirty_versioned_shapes: try_splice_dirty_versioned_shapes_dispatch,
+        try_splice_passive_frame: try_splice_passive_frame_dispatch,
         mount_shape_link: crate::el::ShapeBuilder::mount_link,
     });
 }
@@ -239,14 +261,28 @@ static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
 }
 
 #[cfg(feature = "media")]
+fn has_pull_video_dispatch(surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
+    (self::paint::video_paint().has_pull_video)(surfaces)
+}
+
+#[cfg(feature = "media")]
+fn inspect_videos_dispatch(
+    nodes: &[types::Node],
+) -> HashMap<String, crate::native_surface::Snapshot> {
+    (self::paint::video_paint().inspect_videos)(nodes)
+}
+
+#[cfg(feature = "media")]
 #[cold]
 #[inline(never)]
 fn register_video_cold() {
-    let vp = self::paint::video_paint();
+    // Warm the companion table before publishing `VIDEO_HOOK` when its bootstrap is already
+    // installed; dispatch through wrappers so late registration replaces fallback pointers.
+    let _ = self::paint::video_paint();
     crate::el::used::mark_video();
     VIDEO_HOOK.register(VideoHooks {
-        has_pull_video: vp.has_pull_video,
-        inspect_videos: vp.inspect_videos,
+        has_pull_video: has_pull_video_dispatch,
+        inspect_videos: inspect_videos_dispatch,
     });
 }
 

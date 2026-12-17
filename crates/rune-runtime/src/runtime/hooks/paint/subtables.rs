@@ -164,8 +164,7 @@ pub fn register_vector_paint(hooks: VectorPaintHooks) -> &'static VectorPaintHoo
     VECTOR_PAINT_HOOK.get_or_init(|| hooks)
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[doc(hidden)]
 pub fn vector_paint() -> &'static VectorPaintHooks {
     load_slot(
@@ -209,8 +208,7 @@ pub fn register_video_paint(hooks: VideoPaintHooks) -> &'static VideoPaintHooks 
 }
 
 #[cfg(feature = "media")]
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[doc(hidden)]
 pub fn video_paint() -> &'static VideoPaintHooks {
     load_slot(
@@ -254,8 +252,7 @@ pub fn register_icon_paint(hooks: IconPaintHooks) -> &'static IconPaintHooks {
     ICON_PAINT_HOOK.get_or_init(|| hooks)
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[doc(hidden)]
 pub fn icon_paint() -> &'static IconPaintHooks {
     load_slot(
@@ -297,8 +294,7 @@ pub fn register_selection_paint(hooks: SelectionPaintHooks) -> &'static Selectio
 }
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[doc(hidden)]
 pub fn selection_paint() -> &'static SelectionPaintHooks {
     load_slot(
