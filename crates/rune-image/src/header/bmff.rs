@@ -8,12 +8,8 @@
 
 use std::borrow::Cow;
 
-use super::{be_u32, be_u64, bytes_at, read_bmff_box};
-use crate::{ImageError, ImageLimits};
-
-#[rustfmt::skip]
-#[path = "../avif/limits/av1.rs"]
-mod av1;
+use super::{av1, be_u32, be_u64, bytes_at, read_bmff_box};
+use crate::{HeifError, ImageError, ImageLimits};
 
 /// MPEG-B URN identifying an AVIF auxiliary alpha item in an `auxC` property.
 pub(crate) const ALPHA_AUX_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
@@ -25,10 +21,10 @@ const HEIF_BRANDS: &[[u8; 4]] = &[
     *b"heic", *b"heix", *b"hevc", *b"hevx", *b"heim", *b"heis", *b"hevm", *b"hevs", *b"mif1",
     *b"msf1",
 ];
-const MAX_BOX_DEPTH: usize = 8;
-const MAX_BOXES: usize = 4_096;
-const MAX_PROPERTIES: usize = 4_096;
-const MAX_ASSOCIATIONS: usize = 4_096;
+pub(crate) const MAX_BOX_DEPTH: usize = 8;
+pub(crate) const MAX_BOXES: usize = 4_096;
+pub(crate) const MAX_PROPERTIES: usize = 4_096;
+pub(crate) const MAX_ASSOCIATIONS: usize = 4_096;
 const TRUNC: &str = "truncated ISO-BMFF box";
 
 type Res<T> = Result<T, BmffErr>;
@@ -68,13 +64,11 @@ impl BmffErr {
 
     #[cold]
     #[inline(never)]
-    fn into_heif(self) -> ImageError {
+    fn into_heif(self) -> HeifError {
         match self {
-            Msg(m) => ImageError(format!("HEIF/HEIC: {m}")),
-            Over(w, h) if w > 0 || h > 0 => {
-                ImageError(format!("HEIF/HEIC image {w}×{h} exceeds pixel budget"))
-            }
-            Over(_, _) | Big => ImageError("HEIF/HEIC image exceeds pixel budget".into()),
+            Msg(m) => HeifError::InvalidInput(m.into()),
+            Over(width, height) => HeifError::OverBudget { width, height },
+            Big => HeifError::OverBudget { width: 0, height: 0 },
         }
     }
 }
@@ -93,11 +87,16 @@ pub(crate) fn avif_too_large() -> ImageError {
 
 #[cold]
 #[inline(never)]
-fn invalid(msg: &str) -> ImageError {
+pub(super) fn invalid(msg: &str) -> ImageError {
     ImageError(format!("AVIF: {msg}"))
 }
 
-fn check_dimensions(w: u32, h: u32, bpp: u64, limits: ImageLimits) -> Result<(), ImageError> {
+pub(super) fn check_dimensions(
+    w: u32,
+    h: u32,
+    bpp: u64,
+    limits: ImageLimits,
+) -> Result<(), ImageError> {
     if limits.fits(w, h, bpp) {
         Ok(())
     } else {
@@ -105,7 +104,7 @@ fn check_dimensions(w: u32, h: u32, bpp: u64, limits: ImageLimits) -> Result<(),
     }
 }
 
-fn read_u8(data: &mut &[u8]) -> Result<u8, ImageError> {
+pub(super) fn read_u8(data: &mut &[u8]) -> Result<u8, ImageError> {
     r_u8(data).map_err(|_| invalid("unexpected EOF"))
 }
 
@@ -150,7 +149,6 @@ fn avif_ftyp_brand(bytes: &[u8]) -> Option<AvifBrand> {
 
 /// Whether `bytes` begin with an ISO-BMFF `ftyp` box of an AVIF brand (major or first 32
 /// compatible brands).
-#[allow(dead_code)] // Consumed once Wave 2 (PR 5b) gates the `avif` decode module.
 pub(crate) fn is_avif(bytes: &[u8]) -> bool {
     avif_ftyp_brand(bytes).is_some()
 }
@@ -284,16 +282,24 @@ fn parse_avif_still(bytes: &[u8], limits: ImageLimits) -> Res<AvifPayload<'_>> {
     })
 }
 
-/// Validates a HEIF/HEIC container header against `limits` and returns its primary `(width, height)`.
-pub(crate) fn heif_dimensions_with_limits(
-    bytes: &[u8],
-    limits: ImageLimits,
-) -> Result<(u32, u32), ImageError> {
+/// Validates a HEIF/HEIC container header against `limits`, returning its primary `(width, height)`
+/// or a structured [`HeifError`].
+pub(crate) fn heif_parse_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), HeifError> {
     parse_heif_dims(bytes, limits).map_err(BmffErr::into_heif)
 }
 
+#[cfg(test)]
+pub(crate) fn heif_parse_at_depth_for_test(bytes: &[u8], depth: usize) -> Result<(), HeifError> {
+    scan_summary(bytes, Mode::Heif, depth).map(|_| ()).map_err(BmffErr::into_heif)
+}
+
+/// Validates a HEIF/HEIC container header against `limits` and returns its primary `(width, height)`.
+pub(crate) fn heif_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+    heif_parse_with_limits(bytes, limits).map_err(Into::into)
+}
+
 fn parse_heif_dims(bytes: &[u8], limits: ImageLimits) -> Res<(u32, u32)> {
-    let s = scan_summary(bytes, Mode::Heif)?;
+    let s = scan_summary(bytes, Mode::Heif, 0)?;
     let (pw, ph) = s
         .primary_ispe
         .ok_or(Msg("missing primary item ispe property"))?;
@@ -310,7 +316,7 @@ fn parse_heif_dims(bytes: &[u8], limits: ImageLimits) -> Res<(u32, u32)> {
 /// Returns upright display `[width, height]` for a validated HEIF/HEIC container from its primary
 /// item's `irot`/`imir` properties, or `None` when `clap` is attached or metadata is malformed.
 pub(crate) fn heif_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
-    let s = scan_summary(bytes, Mode::Heif).ok()?;
+    let s = scan_summary(bytes, Mode::Heif, 0).ok()?;
     s.primary_ispe?;
     (!s.has_clap).then_some(if s.swaps { [h, w] } else { [w, h] })
 }
@@ -321,7 +327,7 @@ pub(crate) fn heif_upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]
 pub(crate) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
     match avif_ftyp_brand(bytes) {
         Some(AvifBrand::Still) => {
-            let s = scan_summary(bytes, Mode::AvifOrient).ok()?;
+            let s = scan_summary(bytes, Mode::AvifOrient, 0).ok()?;
             Some(if s.swaps { [h, w] } else { [w, h] })
         }
         Some(AvifBrand::Sequence) => None,
@@ -355,14 +361,15 @@ struct Summary {
     has_clap: bool,
 }
 
-fn scan_summary(bytes: &[u8], mode: Mode) -> Res<Summary> {
+fn scan_summary(bytes: &[u8], mode: Mode, depth: usize) -> Res<Summary> {
     let is_heif_mode = mode == Mode::Heif;
     ensure(!is_heif_mode || is_heif(bytes), "not a HEIF/HEIC container")?;
     let (mut scan, mut pos, mut meta) = (Scan::new(mode), 0usize, None);
+    scan.check_depth(depth)?;
     while let Some((kind, data, _)) = scan.next(bytes, &mut pos)? {
         if &kind == b"meta" {
             ensure(meta.is_none(), "duplicate meta box")?;
-            meta = Some(scan.parse_meta(data, 1)?);
+            meta = Some(scan.parse_meta(data, depth + 1)?);
         }
     }
     let meta = meta.ok_or(Msg("missing meta box"))?;

@@ -634,3 +634,17 @@ fn lottie_disabled_stub_reports_feature_name() {
     let err = handle.wait().expect_err("Lottie load must fail when `lottie` is disabled");
     assert!(err.to_string().contains("`lottie`"), "expected `lottie` in error: {err}");
 }
+
+#[cfg(all(feature = "runtime", not(feature = "avif")))]
+#[test]
+fn disabled_avif_codec_reports_feature_name() {
+    let avif = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
+    let err = crate::decode(avif).err().expect("AVIF should fail without `avif`");
+    assert!(err.0.contains("`avif`"), "expected `avif` in error: {err}");
+    let cover_err = crate::raster_rgba_cover(avif, 16, crate::ImageLimits::new())
+        .expect_err("cover AVIF should fail without `avif`");
+    assert!(cover_err.0.contains("`avif`"), "expected `avif` in cover error: {cover_err}");
+    let contain_err = crate::raster_rgba_contain(avif, 16, 16, crate::ImageLimits::new())
+        .expect_err("contain AVIF should fail without `avif`");
+    assert!(contain_err.0.contains("`avif`"), "expected `avif` in contain error: {contain_err}");
+}

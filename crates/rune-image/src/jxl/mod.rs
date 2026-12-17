@@ -5,10 +5,9 @@
 //! and builds with `jxl` disabled) so both the web header check and the native decoder share one
 //! parser for bare codestreams (`FF 0A`) and ISO-BMFF containers (`00 00 00 0C 4A 58 4C 20 ...`).
 #[cfg(test)]
-pub(crate) use crate::header::jxl_probe::JXL_CONTAINER_SIG;
+pub(crate) use crate::header::jxl_probe::{JXL_CONTAINER_SIG, is_jxl};
 #[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) use crate::header::jxl_probe::dimensions_with_limits;
-pub(crate) use crate::header::jxl_probe::is_jxl;
 use crate::{ImageError, ImageLimits};
 
 #[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]

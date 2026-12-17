@@ -13,13 +13,12 @@
 #[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 use crate::ImageError;
 #[cfg(all(test, feature = "png"))]
-pub(crate) use crate::header::exr_probe::EXR_MAGIC;
+pub(crate) use crate::header::exr_probe::{EXR_MAGIC, is_exr};
 #[cfg(any(
     all(test, feature = "png"),
     all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))
 ))]
 pub(crate) use crate::header::exr_probe::dimensions_with_limits;
-pub(crate) use crate::header::exr_probe::is_exr;
 #[cfg(any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
 use crate::header::exr_probe::{invalid, over_budget};
 

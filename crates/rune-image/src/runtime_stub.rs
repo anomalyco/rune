@@ -405,58 +405,6 @@ pub(crate) mod from_url {
     }
 }
 
-pub(crate) mod heif {
-    use std::fmt;
-
-    use crate::ImageError;
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub enum HeifError {
-        FeatureDisabled,
-        CodecUnavailable(String),
-        OverBudget { width: u32, height: u32 },
-        InvalidInput(String),
-        DecodeFailed(String),
-    }
-
-    impl fmt::Display for HeifError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::FeatureDisabled => f.write_str("HEIF/HEIC images need rune's `heif` feature"),
-                Self::CodecUnavailable(msg) => write!(f, "HEIF/HEIC codec unavailable: {msg}"),
-                Self::OverBudget {
-                    width: 0,
-                    height: 0,
-                } => f.write_str("HEIF/HEIC image exceeds pixel budget"),
-                Self::OverBudget { width, height } => {
-                    write!(f, "HEIF/HEIC image {width}x{height} exceeds pixel budget")
-                }
-                Self::InvalidInput(msg) => write!(f, "HEIF/HEIC: {msg}"),
-                Self::DecodeFailed(msg) => write!(f, "HEIF/HEIC decode failed: {msg}"),
-            }
-        }
-    }
-
-    impl std::error::Error for HeifError {}
-
-    impl From<HeifError> for ImageError {
-        fn from(err: HeifError) -> Self {
-            ImageError(err.to_string())
-        }
-    }
-
-    #[inline]
-    pub fn heif_available() -> bool {
-        false
-    }
-
-    #[inline]
-    pub fn heif_release() -> bool {
-        false
-    }
-}
-
 pub(crate) mod mips {
     use super::runtime_disabled_error;
     use crate::ImageError;
@@ -605,7 +553,7 @@ const _: fn() = || {
     assert_send_sync::<gpu_upload::GpuResidentSlot>();
     assert_send_sync::<gpu_upload::GpuUploadPayload>();
     assert_send_sync::<gpu_upload::PublishedTail>();
-    assert_send_sync::<heif::HeifError>();
+    assert_send_sync::<crate::heif::HeifError>();
     assert_send_sync::<image::Image>();
     assert_send_sync::<lottie::Lottie>();
     assert_send_sync::<lottie::LottieCache>();

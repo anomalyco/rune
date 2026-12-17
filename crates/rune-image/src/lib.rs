@@ -16,8 +16,10 @@ pub(crate) mod animated;
 mod app_icon;
 #[cfg(feature = "runtime")]
 mod atlas;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))))]
 mod avif;
+#[cfg(all(feature = "runtime", not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))))))]
+pub(crate) use codec_stubs::avif;
 #[cfg(feature = "runtime")]
 mod blocks;
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "bmp", feature = "ico")))]
@@ -27,7 +29,9 @@ mod cache;
 #[cfg(any(
     not(feature = "runtime"),
     not(feature = "icc"),
-    not(any(test, all(target_os = "macos", feature = "pdf-preview")))
+    not(any(test, all(target_os = "macos", feature = "pdf-preview"))),
+    not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))),
+    not(any(test, all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown")))))
 ))]
 mod codec_stubs;
 #[doc(hidden)]
@@ -44,7 +48,7 @@ mod decoded;
 mod decode_tests;
 #[cfg(all(test, feature = "runtime"))]
 mod downsample_tests;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))))]
 mod exr;
 #[cfg(feature = "runtime")]
 mod freedesktop;
@@ -65,7 +69,10 @@ mod gzip;
 #[cfg(feature = "runtime")]
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "svg")), allow(dead_code))]
 mod header;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, all(feature = "heif", any(unix, windows)))))]
+mod heif;
+#[cfg(not(all(feature = "runtime", any(test, all(feature = "heif", any(unix, windows))))))]
+#[path = "heif/stub.rs"]
 mod heif;
 #[cfg(all(feature = "runtime", feature = "icc"))]
 mod icc;
@@ -102,8 +109,10 @@ mod jpeg_encode {
         Err(ImageError("JPEG encoding needs rune's `jpeg-encode` feature".into()))
     }
 }
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", any(test, all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))))]
 mod jxl;
+#[cfg(all(feature = "runtime", not(any(test, all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown")))))))]
+pub(crate) use codec_stubs::jxl;
 #[cfg(feature = "runtime")]
 pub(crate) mod ktx2;
 #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
@@ -157,8 +166,8 @@ mod residency_tests;
 mod runtime_stub;
 #[cfg(not(feature = "runtime"))]
 use runtime_stub::{
-    animated, app_icon, blocks, cache, contain, cover, decode, freedesktop, gpu_upload, heif,
-    image, lottie, mips, probe, readback, residency, shelf,
+    animated, app_icon, blocks, cache, contain, cover, decode, freedesktop, gpu_upload, image,
+    lottie, mips, probe, readback, residency, shelf,
 };
 #[cfg(all(not(feature = "runtime"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 use runtime_stub::from_url;
@@ -360,9 +369,7 @@ pub use gpu_upload::set_allowed_gpu_uploaders_for_test;
 pub use gpu_upload::test_scope::{
     ScopeGuard as GpuBudgetTestScopeGuard, enter as enter_gpu_budget_test_scope,
 };
-pub use heif::HeifError;
-pub use heif::heif_available;
-pub use heif::heif_release;
+pub use heif::{HeifError, heif_available, heif_release};
 pub use image::Image;
 pub use jpeg_encode::encode_jpeg_rgb8;
 pub use limits::ImageLimits;

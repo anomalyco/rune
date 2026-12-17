@@ -620,7 +620,7 @@ fn avis_header_bounds_tracks_frames_duration_and_scan_limit() {
     let mixed_avif_avis = build_avis(b"avif", b"avismsf1", Some((32, 32)), (1000, 1000), std::slice::from_ref(&ok_track));
     assert_eq!(check(&mixed_avif_avis), Ok(()), "avif major with compat avis must route through check_avis");
     assert_eq!(
-        crate::avif::dimensions_with_limits(&mixed_avif_avis, crate::ImageLimits::new())
+        crate::header::bmff::avif_dimensions_with_limits(&mixed_avif_avis, crate::ImageLimits::new())
             .err()
             .map(|e| e.0.contains("animated")),
         Some(true),
