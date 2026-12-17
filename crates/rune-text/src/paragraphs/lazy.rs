@@ -18,7 +18,7 @@ mod wrap_cache_tests;
 pub use ascii::AsciiLine;
 pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
-pub(super) use ascii::{AsciiPairCache, advance_waiting_y, printable, printable_or_tab, tab_advance};
+pub(super) use ascii::{AsciiPairCache, advance_paragraph_y, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
@@ -777,13 +777,8 @@ impl TextSystem {
                 };
                 p.set_placement(py, y_frac, line_offset);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-                if shaped {
-                    exact_int &= p.height.fract() == 0.0;
-                    y += f64::from(p.height);
-                } else {
-                    exact_int &= lazy.ascii.height.fract() == 0.0 && p.height.fract() == 0.0;
-                    y = advance_waiting_y(y, p.lines, lazy.ascii.height);
-                }
+                y = advance_paragraph_y(y, p, Some(lazy.ascii.height));
+                exact_int &= p.height.fract() == 0.0 && y.fract() == 0.0 && (shaped || lazy.ascii.height.fract() == 0.0);
                 wt.push(p.widths[0]);
                 fwt.push(p.widths[1]);
             }

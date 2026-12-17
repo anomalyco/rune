@@ -496,3 +496,156 @@ fn work_counters_and_bypass_controls() {
         assert_eq!(take_pair_table_builds(), 0, "{label} must bypass");
     }
 }
+fn sample_tail_row(pl: &ParagraphLayout, at: usize, scale: f32) -> (u32, u32, u32, u32, u32) {
+    let q = pl.resolved_paragraphs().find(|q| q.start_byte() == at).expect("tail paragraph");
+    assert!(q.is_shaped(), "tail paragraph at byte {at} must stay eagerly shaped");
+    let bits = glyph_bits(&q.layout);
+    let caret = TextFlow::Paragraphs(pl).caret(at + 3, crate::Affinity::Downstream, scale);
+    (
+        q.y.to_bits(),
+        q.y_frac.to_bits(),
+        bits[0],
+        (f32::from_bits(bits[2]) + q.y).to_bits(),
+        caret.y0.to_bits(),
+    )
+}
+
+#[test]
+fn fractional_fill_keeps_prepared_tail_still_across_full_partial_and_evict() {
+    let scale = 1.667_f32;
+    let style = TextStyle::new(14.0, 400.0).lh(22.0);
+    let max_w = Some(175.75 * scale);
+    let (doc, ranges) = build_doc(149, "\n", |i| {
+        format!("A_{i:06} {}end.", "words here. ".repeat(9))
+    });
+    let spec = editor_input(&doc, style);
+    let at = ranges[125].0;
+
+    // 1. Full drain: tail paragraph, first glyph y, caret y0, and total height stay identical.
+    let mut ts = local_text_system();
+    let mut pl = unwrap_pl(ts.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+    assert!(pl.waiting());
+    let before = sample_tail_row(&pl, at, scale);
+    let h_before = pl.height.to_bits();
+    let moved = ts
+        .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill");
+    assert!(!moved);
+    assert!(!pl.waiting());
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "full drain shifted shaped tail");
+    assert_eq!(pl.height.to_bits(), h_before, "full drain shifted total height");
+
+    // 2. Evict offscreen rows above the pinned tail, then refill to completion.
+    let tail_y = f32::from_bits(before.0);
+    let evicted = ts.evict_offscreen_paragraphs_in_place(
+        &mut pl,
+        &doc,
+        ((tail_y - 40.0).max(0.0), tail_y + 400.0),
+        &[ranges[125]],
+        Duration::MAX,
+    );
+    assert!(evicted && pl.waiting(), "offscreen rows above tail should evict back to waiting");
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "evict shifted shaped tail");
+    let moved_refill = ts
+        .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("refill");
+    assert!(!moved_refill);
+    assert!(!pl.waiting());
+    assert_eq!(sample_tail_row(&pl, at, scale), before, "refill shifted shaped tail");
+    assert_eq!(pl.height.to_bits(), h_before, "refill shifted total height");
+
+    // 3. Deterministic 8-step partial fill bands followed by full drain.
+    let mut ts_part = local_text_system();
+    let mut pl_part =
+        unwrap_pl(ts_part.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+    assert!(pl_part.waiting());
+    let band = (pl_part.height / 8.0).max(1.0);
+    for step in 0..8 {
+        let top = step as f32 * band;
+        if let Some(m) =
+            ts_part.fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (top, top + band * 0.5), 0.0)
+        {
+            assert!(!m, "partial step {step} reported movement");
+        }
+        assert_eq!(sample_tail_row(&pl_part, at, scale), before, "partial step {step} shifted tail");
+    }
+    if pl_part.waiting() {
+        let m = ts_part
+            .fill_paragraphs_in_place(&mut pl_part, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+            .expect("final drain");
+        assert!(!m);
+    }
+    assert!(!pl_part.waiting());
+    assert_eq!(sample_tail_row(&pl_part, at, scale), before, "final drain shifted tail");
+    assert_eq!(pl_part.height.to_bits(), h_before, "final drain shifted total height");
+}
+
+#[test]
+fn fractional_fill_mixed_wrap_counts_and_1333_scale_keep_tail_still() {
+    let cases = [
+        ("mixed-1.667", 1.667_f32, 22.0_f32),
+        ("mixed-1.333", 1.333_f32, 20.0_f32),
+    ];
+    let deferred = 180usize;
+    let count = EAGER_START + deferred + EAGER_END;
+    for (label, scale, lh_pt) in cases {
+        let style = TextStyle::new(14.0, 400.0).lh(lh_pt);
+        let max_w = Some(175.75 * scale);
+        // Adjacent 2-line and 6-line paragraphs pack into the same fixed-wrap waiting run,
+        // interleaved with 1-line paragraphs to exercise mixed wrap counts.
+        let (doc, ranges) = build_doc(count, "\n", |i| match i % 4 {
+            0 => format!("M_{i:04} ok."),
+            1 | 3 => format!("M_{i:04} two line wrap sample text here."),
+            _ => format!("M_{i:04} {}end.", "words here. ".repeat(9)),
+        });
+        let spec = editor_input(&doc, style);
+        let at = ranges[EAGER_START + deferred].0;
+
+        let mut ts = local_text_system();
+        let mut pl =
+            unwrap_pl(ts.layout_text_owned(&spec, true, scale, max_w, Alignment::Start, None));
+        assert!(
+            pl.paragraphs.iter().any(|r| !r.is_shaped() && r.is_run() && r.is_fixed_wrap()),
+            "{label}: expected packed fixed-wrap waiting run"
+        );
+        let before = sample_tail_row(&pl, at, scale);
+        let h_before = pl.height.to_bits();
+
+        let band = (pl.height / 6.0).max(1.0);
+        for step in 0..6 {
+            let top = step as f32 * band;
+            if let Some(m) =
+                ts.fill_paragraphs_in_place(&mut pl, Duration::MAX, (top, top + band * 0.5), 0.0)
+            {
+                assert!(!m, "{label}: partial step {step} reported movement");
+            }
+            assert_eq!(sample_tail_row(&pl, at, scale), before, "{label}: step {step} shifted tail");
+        }
+        if pl.waiting() {
+            let m = ts
+                .fill_paragraphs_in_place(&mut pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+                .expect("drain");
+            assert!(!m, "{label}: drain reported movement");
+        }
+        assert_eq!(sample_tail_row(&pl, at, scale), before, "{label}: drain shifted tail");
+        assert_eq!(pl.height.to_bits(), h_before, "{label}: drain shifted total height");
+    }
+}
+
+#[test]
+fn advance_paragraph_y_keeps_f64_height_when_f32_rounds_to_integer() {
+    // 6 * 36.666668_f32 rounds to 220.0_f32 while the exact f64 sum is 220.00000762939453.
+    let lh = 36.666668_f32;
+    let exact = super::advance_waiting_y(0.0, 6, lh);
+    assert_eq!(exact as f32, 220.0_f32);
+    assert_ne!(exact, 220.0_f64);
+
+    let mut bp = BrokenParagraph::empty();
+    bp.height_f64 = exact;
+    bp.height = exact as f32;
+    let para = Paragraph::shaped_record(
+        0, 1, 0.0, 0.0, bp.height, [10.0, 10.0], 1, None, Rc::new(bp), 0, Flow::Ltr, true,
+    );
+    assert_eq!(super::advance_paragraph_y(0.0, &para, Some(lh)).to_bits(), exact.to_bits());
+    assert_eq!(super::advance_paragraph_y(0.0, &para, None).to_bits(), exact.to_bits());
+}

@@ -222,7 +222,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     large_line_item_lens: &mut Vec<(u32, u32)>,
     out_width: &mut f32,
     out_full_width: &mut f32,
-    out_height: &mut f32,
+    out_height: &mut f64,
     mut constraint_for: Option<F>,
 ) {
     let fit_plan = params.total_fit.as_ref().map(|(text, cfg)| {
@@ -248,6 +248,7 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
         line_extras,
         large_line_item_lens,
         line_y: params.y_frac,
+        height_f64: 0.0,
         gap_cursor: 0,
         line_gaps: params.line_gaps,
         isolate_cursor: align::IsolateCursor::default(),
@@ -574,13 +575,14 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
     );
     *out_width = width;
     *out_full_width = full_width;
-    *out_height = if sink.lines.is_empty() { 0.0 } else { (sink.line_y - params.y_frac) as f32 };
+    *out_height = if sink.lines.is_empty() { 0.0 } else { sink.height_f64 };
 }
 
 /// Output of [`break_range_until_converged`].
 pub(super) struct IncrementalRangeResult {
     pub(super) converged_old_tail: Option<usize>,
     pub(super) end_y: f64,
+    pub(super) end_height_f64: f64,
 }
 
 /// Breaks greedy single-paragraph lines starting at `(start_item, start_cluster)` and stops as
@@ -682,7 +684,7 @@ pub(super) fn break_range_until_converged(
                 sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, 0.0, max_w, line_indent, None, scratch);
                 line_in_para += 1;
                 if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
-                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y, end_height_f64: sink.height_f64 });
                 }
                 line_indent = indent_for(line_in_para); avail = max_w - line_indent;
                 broke = true; break;
@@ -691,7 +693,7 @@ pub(super) fn break_range_until_converged(
                 sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, 0.0, max_w, line_indent, None, scratch);
                 line_in_para += 1;
                 if let Some(old_tail) = check_converged(start_item, start_cluster, line_in_para) {
-                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y });
+                    return Some(IncrementalRangeResult { converged_old_tail: Some(old_tail), end_y: sink.line_y, end_height_f64: sink.height_f64 });
                 }
                 line_indent = indent_for(line_in_para); avail = max_w - line_indent;
                 broke = true; break;
@@ -709,5 +711,5 @@ pub(super) fn break_range_until_converged(
     if cur.has_content() || sink.lines.is_empty() {
         sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, 0.0, max_w, line_indent, None, scratch);
     }
-    Some(IncrementalRangeResult { converged_old_tail: None, end_y: sink.line_y })
+    Some(IncrementalRangeResult { converged_old_tail: None, end_y: sink.line_y, end_height_f64: sink.height_f64 })
 }

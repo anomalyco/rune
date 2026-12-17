@@ -529,8 +529,8 @@ impl TextSystem {
                     full_width_top2.push(widths[1]);
                     let para = Paragraph::waiting_record(a, b, y, height, widths[0], key, Paragraph::pack_extra(isolates, pad), layout, lines, line_offset, flow, run).with_waiting_meta(widths[1], fixed_wrap);
                     line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
+                    y = lazy::advance_paragraph_y(y, &para, Some(line_h));
                     paragraphs.push(para);
-                    y = lazy::advance_waiting_y(y, lines, line_h);
                     fresh_reuse.clear(); return;
                 }
                 let para_indent = if k == 0 { spec.text_indent } else { 0.0 };
@@ -658,7 +658,6 @@ impl TextSystem {
                 resolved_widgets.place_interior(&layout, py, scale, &mut placed_widgets);
                 width_top2.push(widths[0]);
                 full_width_top2.push(widths[1]);
-                exact_int_y &= height.fract() == 0.0;
                 shaped_bytes += b - a;
                 shaped_count += 1;
                 has_shaped_blank |= a == b || Rc::strong_count(&layout) > 1;
@@ -674,8 +673,9 @@ impl TextSystem {
                 if !base_clean { unclean_shaped = unclean_shaped.saturating_add(1); }
                 let para = Paragraph::shaped_record(a, b, py, want_frac, height, widths, key, Paragraph::pack_extra(isolates, pad), layout, line_offset, flow, base_clean);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
+                y = lazy::advance_paragraph_y(y, &para, ascii.as_ref().and_then(|a| a.as_deref()).map(|m| m.height));
+                exact_int_y &= height.fract() == 0.0 && y.fract() == 0.0;
                 paragraphs.push(para);
-                y += f64::from(height);
                 if is_last_code && code_vgap > 0.0 { y += code_vgap; }
                 resolved_widgets.place_trailing(scale, &mut y, &mut placed_widgets);
             };

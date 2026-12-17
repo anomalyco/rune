@@ -332,29 +332,13 @@ impl TextSystem {
             };
             #[cfg(debug_assertions)]
             if head_len <= 1024 {
-                let sum = ps[..head_len].iter().fold(0.0f64, |acc, p| {
-                    if p.is_shaped() {
-                        acc + f64::from(p.height)
-                    } else if let Some(lh) = waiting_line_h {
-                        lazy::advance_waiting_y(acc, p.lines, lh)
-                    } else {
-                        acc + f64::from(p.height)
-                    }
-                });
+                let sum = ps[..head_len].iter().fold(0.0f64, |acc, p| lazy::advance_paragraph_y(acc, p, waiting_line_h));
                 debug_assert_eq!(head_y, sum);
             }
             head_y
         } else {
             let mut sum = 0.0f64;
-            for p in &ps[..head_len] {
-                if p.is_shaped() {
-                    sum += f64::from(p.height);
-                } else if let Some(lh) = waiting_line_h {
-                    sum = lazy::advance_waiting_y(sum, p.lines, lh);
-                } else {
-                    sum += f64::from(p.height);
-                }
-            }
+            for p in &ps[..head_len] { sum = lazy::advance_paragraph_y(sum, p, waiting_line_h); }
             sum
         };
         let mut line_offset = if head_len == 0 {
@@ -380,15 +364,9 @@ impl TextSystem {
         let outside_blank_addr = shared_blank.as_ref().map(|(l, _, _)| Rc::as_ptr(l).addr());
         let mut old_mid_unclean = 0u32;
         for old_p in old_mid {
-            if old_p.is_shaped() {
-                prev_tail_y += f64::from(old_p.height);
-                if !old_p.is_base_clean() {
-                    old_mid_unclean = old_mid_unclean.saturating_add(1);
-                }
-            } else {
-                prev_tail_y = waiting_line_h.map_or(prev_tail_y + f64::from(old_p.height), |lh| {
-                    lazy::advance_waiting_y(prev_tail_y, old_p.lines, lh)
-                });
+            prev_tail_y = lazy::advance_paragraph_y(prev_tail_y, old_p, waiting_line_h);
+            if old_p.is_shaped() && !old_p.is_base_clean() {
+                old_mid_unclean = old_mid_unclean.saturating_add(1);
             }
             prev_tail_line_offset = prev_tail_line_offset.saturating_add(flow::para_visual_lines(old_p).min(u32::MAX as usize) as u32);
             if old_p.widths[0] == prev_w_top2.max {
@@ -421,8 +399,8 @@ impl TextSystem {
                 exact_int_y &= line_h.fract() == 0.0 && r.height.fract() == 0.0;
                 let para = Paragraph::waiting_record(a, b, y, r.height, r.widths[0], key, None, ascii.empty.clone(), r.lines, line_offset, flow, true).with_waiting_meta(r.widths[1], r.fixed_wrap);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
+                y = lazy::advance_paragraph_y(y, &para, Some(line_h));
                 new_mid.push(para);
-                y = lazy::advance_waiting_y(y, r.lines, line_h);
                 continue;
             }
             let k = head_len + idx;
@@ -504,8 +482,9 @@ impl TextSystem {
             }
             let para = Paragraph::shaped_record(a, b, py, want_frac, height, widths, key, None, layout, line_offset, flow, base_clean);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
+            y = lazy::advance_paragraph_y(y, &para, waiting_line_h);
+            exact_int_y &= y.fract() == 0.0;
             new_mid.push(para);
-            y += f64::from(height);
         }
         drop(shared_blank);
         let (old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes, new_mid_shaped_count, mid_has_blank) =
@@ -691,13 +670,8 @@ impl TextSystem {
                         note_tail_layout_read();
                     }
                     line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-                    if shaped {
-                        y += f64::from(p.height);
-                    } else if let Some(lh) = waiting_line_h {
-                        y = lazy::advance_waiting_y(y, p.lines, lh);
-                    } else {
-                        y += f64::from(p.height);
-                    }
+                    y = lazy::advance_paragraph_y(y, p, waiting_line_h);
+                    exact_int_y &= y.fract() == 0.0;
                 }
                 (types::ShiftTable::Empty, y as f32)
             }

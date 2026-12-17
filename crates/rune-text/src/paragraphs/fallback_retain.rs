@@ -578,7 +578,7 @@ impl TextSystem {
 
     fn reflow_after_dirty<'a>(&mut self, pl: &mut ParagraphLayout, first: usize, primary: PrimaryFace, hanging_indent: HangingIndent, style: TextStyle, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, align: Alignment, slice: impl Fn(usize, usize) -> Cow<'a, str>) {
         let (line, waiting_line_h) = (style.line_px() * scale, pl.lazy.as_deref().map(|l| l.ascii.height));
-        let advance_y = |acc: f64, p: &Paragraph| if p.is_shaped() { acc + f64::from(p.height) } else if let Some(lh) = waiting_line_h { lazy::advance_waiting_y(acc, p.lines, lh) } else { acc + f64::from(p.height) };
+        let advance_y = |acc: f64, p: &Paragraph| lazy::advance_paragraph_y(acc, p, waiting_line_h);
         let mut y = if first == 0 { 0.0f64 } else if pl.keyed.as_ref().is_some_and(|k| k.exact_int_y) { f64::from(pl.paragraph(first).expect("first < len").y) } else { pl.paragraphs[..first].iter().fold(0.0f64, advance_y) };
         let mut line_offset = if first == 0 { 0u32 } else { let prev_p = pl.paragraph(first - 1).expect("first > 0"); prev_p.line_offset.saturating_add(flow::para_visual_lines(prev_p.raw).min(u32::MAX as usize) as u32) };
         for p in &mut Rc::make_mut(&mut pl.paragraphs)[first..] {
@@ -600,7 +600,7 @@ impl TextSystem {
             y = advance_y(y, p);
         }
         let ((width_top2, full_width_top2), total_h) = (types::Top2Width::scan_paragraphs(&pl.paragraphs), y as f32);
-        let exact_int_y = total_h < 16_777_216.0 && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0) && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0);
+        let exact_int_y = total_h < 16_777_216.0 && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0) && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0 && (!p.is_shaped() || p.height.to_bits() != p.layout.height.to_bits() || p.layout.exact_height().fract() == 0.0));
         let next_unclean = pl.paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count().min(u32::MAX as usize) as u32;
         let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
         (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);

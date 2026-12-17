@@ -35,7 +35,9 @@ impl TextSystem {
             let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
             if text.is_empty() {
                 let mut bp = BrokenParagraph::empty();
-                bp.height = (style.line_px() * scale).max(0.0);
+                let h = (style.line_px() * scale).max(0.0);
+                bp.height = h;
+                bp.height_f64 = f64::from(h);
                 bp.alignment = align;
                 bp.max_width = max_width;
                 return Rc::new(bp);
@@ -54,6 +56,7 @@ impl TextSystem {
             let mut line_extras = Vec::new();
             let mut sys_lines = Vec::with_capacity(shaped_lines.len());
             let mut y = 0.0f32;
+            let mut y_f64 = 0.0f64;
             let mut max_w = 0.0f32;
             let mut prev_end = 0u32;
             let text_len = text.len().min(u32::MAX as usize) as u32;
@@ -75,6 +78,7 @@ impl TextSystem {
                 let baseline = y + leading * 0.5 + ascent;
                 let bottom = y + lh;
                 y = bottom;
+                y_f64 += f64::from(lh);
                 max_w = max_w.max(sl.width);
 
                 let offset = match (align, align_w) {
@@ -121,6 +125,7 @@ impl TextSystem {
             }
 
             self.shaped = self.shaped.wrapping_add(1);
+            let height_f64 = y_f64.max(f64::from(fallback_lh));
             Rc::new(BrokenParagraph {
                 shaped: ShapedParagraph::with_text_len(text.len()),
                 lines,
@@ -128,7 +133,8 @@ impl TextSystem {
                 line_extras,
                 width: max_w,
                 full_width: max_w,
-                height: y.max(fallback_lh),
+                height: height_f64 as f32,
+                height_f64,
                 alignment: align,
                 max_width,
                 sys_lines,
