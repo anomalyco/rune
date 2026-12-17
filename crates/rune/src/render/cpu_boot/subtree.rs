@@ -27,17 +27,18 @@ fn subtree_err(args: std::fmt::Arguments<'_>) -> String {
 }
 
 /// Paints a prepared isolated [`SubtreeCapture`](crate::render::SubtreeCapture) (labelled `key`
-/// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](crate::Pixels) buffer.
+/// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](rune_image::Pixels) buffer.
 ///
 /// When `pool` is `Some`, uses its workers without disturbing the caller's retained tile cache;
 /// otherwise paints synchronously on the calling thread.
 pub(crate) fn paint_prepared_subtree_pixels(
+    // Kept on `crate::render::SubtreeCapture` until `rune-render` re-exports `rune_paint::SubtreeCapture`.
     capture: &crate::render::SubtreeCapture,
     key: &str,
-    atlas: &mut crate::text::Atlas,
-    images: &crate::pixels::ImageAtlas,
+    atlas: &mut rune_text::Atlas,
+    images: &rune_image::pixels::ImageAtlas,
     pool: Option<&Pool>,
-) -> Result<crate::Pixels, String> {
+) -> Result<rune_image::Pixels, String> {
     let (w, h) = capture.size;
     if w == 0 || h == 0 {
         return Err(subtree_err(format_args!("element {key:?} has zero size")));
@@ -92,8 +93,8 @@ pub(crate) fn paint_prepared_subtree_pixels(
         }
     }
 
-    crate::render::surface_alpha::premul_to_straight_rgba(&mut buf, true, false);
-    let pixels = crate::Pixels::new();
+    rune_paint::premul_to_straight_rgba(&mut buf, true, false);
+    let pixels = rune_image::Pixels::new();
     pixels.set(w, h, buf);
     Ok(pixels)
 }

@@ -14,10 +14,8 @@ pub(super) use composite::composite;
 pub(super) use composite::{BlurredRow, ClipGuard, interior};
 
 use super::raster::{Exec, f16_bits_to_f32x4, f32x4_to_f16_bits};
-use crate::render::Instance;
-use crate::render::backdrop_blur::level_scissor;
-pub(super) use crate::render::backdrop_blur::{Plan as Record, plan_region as plan};
-use crate::render::instance::shader_consts;
+pub(super) use rune_paint::{Plan as Record, plan_region as plan};
+use rune_paint::{Instance, level_scissor, shader_consts};
 
 /// Exact 0-ULP lookup table mapping an 8-bit channel (`0..=255`) to `b as f32 / 255.0`.
 pub(super) const BYTE_TO_UNORM: [f32; 256] = {
@@ -741,7 +739,7 @@ fn down13_row(
             ],
         };
         prev = Some((*ax, taps));
-        row[sx0 as usize + i] = f32x4_to_f16_bits(crate::render::backdrop_blur::jimenez_down13(taps));
+        row[sx0 as usize + i] = f32x4_to_f16_bits(rune_paint::jimenez_down13(taps));
     }
 }
 

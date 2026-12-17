@@ -6,7 +6,7 @@
 //! allocating or clearing a scratch `Rgba16Float` tile (`Show::InlineCutout`).
 
 use super::{Layer, Show};
-use crate::render::{Instance, Kind, NO_CLIP};
+use rune_paint::{Instance, Kind, NO_CLIP};
 
 /// Maximum nested circular cutouts folded into one inline leaf draw (matches GPU fast path).
 const MAX_INLINE_CUTOUT_HOLES: usize = 4;

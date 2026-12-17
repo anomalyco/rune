@@ -2,7 +2,7 @@
 //! localized-patch fast path (`painter/patch.rs`).
 
 use super::{Bins, covers_any_full_tile, opaque_box};
-use crate::render::{Instance, Kind};
+use rune_paint::{Instance, Kind};
 
 /// Exclusive upper bound on tile indices encodable in the 31-bit tile field of [`pack_edit`].
 pub(in super::super) const MAX_PATCH_TILES: u32 = 1u32 << 31;

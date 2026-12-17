@@ -5,8 +5,8 @@ use super::super::bin::{EMPTY, Solid, intersect};
 use super::super::blend;
 use super::super::raster::{f16_bits_to_f32x4, f16x4, safe_solid_radii, ulp_pad};
 use super::super::shade::{Clip, sd_rounded};
-use crate::color_matrix::ColorMatrix;
-use crate::render::Instance;
+use rune_core::color_matrix::ColorMatrix;
+use rune_paint::Instance;
 
 /// Conservative full-coverage interior of a `KIND_BACKDROP_BLUR` rounded rect where
 /// `(0.5 - sd_rounded(...)).clamp(0.0, 1.0) == 1.0` holds at every pixel centre.

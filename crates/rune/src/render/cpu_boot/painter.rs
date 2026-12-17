@@ -172,11 +172,12 @@ impl CpuPainter {
     /// Public runtime entry point: `CpuPainter::capture_subtree`.
     pub(crate) fn capture_prepared_subtree(
         &mut self,
+        // Kept on `crate::render::SubtreeCapture` until `rune-render` re-exports `rune_paint::SubtreeCapture`.
         capture: &crate::render::SubtreeCapture,
         key: &str,
-        atlas: &mut crate::text::Atlas,
-        images: &crate::pixels::ImageAtlas,
-    ) -> Result<crate::Pixels, String> {
+        atlas: &mut rune_text::Atlas,
+        images: &rune_image::pixels::ImageAtlas,
+    ) -> Result<rune_image::Pixels, String> {
         super::subtree::paint_prepared_subtree_pixels(capture, key, atlas, images, Some(&self.pool))
     }
 
@@ -308,7 +309,7 @@ impl CpuPainter {
     pub(super) fn effect_scratch_gauge_bytes(&self) -> usize { self.effect_scratch.gauge_bytes() }
 
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
-    pub fn fill_masks(&self, atlas: &mut crate::text::Atlas) -> super::FillReport {
+    pub fn fill_masks(&self, atlas: &mut rune_text::Atlas) -> super::FillReport {
         if !atlas.has_pending_fills() { return super::FillReport { threads: 1, ..super::FillReport::default() }; }
         let mut scratch = self.fill_scratch.lock().unwrap_or_else(|e| e.into_inner());
         fill::fill_with_scratch(atlas, &|threads| Threads { pool: &self.pool, extra: (threads - 1).min(self.pool.threads() - 1) }, &mut scratch)
@@ -381,7 +382,7 @@ impl CpuPainter {
         mut effect_hook: Option<&mut CpuEffectHook<'_>>,
     ) -> Result<Painted, NeedsGpu> {
         super::check_target(scene, target)?;
-        let start = crate::time::now();
+        let start = rune_core::time::now();
         // Try the bounded localized-patch fast path (unchanged, recolour, or local leaf update).
         let scene_flags = scene.flags();
         if self.flags == Some(scene_flags)
@@ -394,7 +395,7 @@ impl CpuPainter {
         self.flags = Some(scene_flags);
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
-        let binned = crate::time::now();
+        let binned = rune_core::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
         self.peak_flats = self.peak_flats.max(self.flats.len());
         // Pixels stay reusable only with the same stride and raster-affecting scene flags.
@@ -432,7 +433,7 @@ impl CpuPainter {
         // leaves fewer tiles to paint than the hashes alone do.
         let clear_changed = self.clear != scene.clear.map(f32::to_bits);
         let atlas_reset = self.resets != scene.atlas_resets;
-        let planning = crate::time::now();
+        let planning = rune_core::time::now();
         let mut shift = if all || resized || clear_changed || atlas_reset || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
@@ -469,12 +470,12 @@ impl CpuPainter {
                 }
             }
         }
-        let moving = crate::time::now();
+        let moving = rune_core::time::now();
         if let Some(s) = &shift {
             let movers = (s.clean.iter().filter(|&&c| c).count() / TILES_PER_THREAD).min(self.pool.threads() - 1);
             move_tiles(&Threads { pool: &self.pool, extra: movers }, target, scene.size, bins.cols, s.clean, s.dx, s.dy);
         }
-        let moved_at = crate::time::now();
+        let moved_at = rune_core::time::now();
         let dirty_mask = if shift.is_some() { &shift_dirty } else { &redo };
         self.dirty.extend((0..self.next.len() as u32).filter(|&t| dirty_mask[t as usize]));
         self.redo = redo;
@@ -488,11 +489,11 @@ impl CpuPainter {
         self.clear = scene.clear.map(f32::to_bits);
         self.effect_backdrops_hash = effect_backdrops_hash(scene);
         self.image_stamps.observe_scene(scene);
-        let hashed = crate::time::now();
+        let hashed = rune_core::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let ctx = raster::RunScratch { cached: Some(&self.layer_cache), blur: Some(&mut self.blur_scratch), effect_scratch: Some(&mut self.effect_scratch), effect_hook };
         let mut report = raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, ctx);
-        let done = crate::time::now();
+        let done = rune_core::time::now();
         report.bin_ns = super::ns(binned - start);
         report.raster_ns = super::ns(done - hashed);
         report.total_ns = super::ns(done - start);

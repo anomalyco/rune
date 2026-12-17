@@ -4,8 +4,7 @@
 use rune_paint::dither::dither_alpha;
 
 use super::{clamp01, scale4, sd_rounded};
-use crate::render::Instance;
-use crate::render::instance::shader_consts;
+use rune_paint::{Instance, shader_consts};
 
 /// shader.wgsl's `SHADOW_INSIDE`.
 pub(in crate::render::cpu_boot) use shader_consts::SHADOW_INSIDE;

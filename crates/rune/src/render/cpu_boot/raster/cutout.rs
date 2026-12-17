@@ -4,7 +4,7 @@ use super::super::bin::Show;
 use super::super::shade::{self, Clip, PreparedImage};
 use super::segments::row_segments;
 use super::{Painter, hole_alpha};
-use crate::render::{Kind, NO_CLIP};
+use rune_paint::{Kind, NO_CLIP};
 
 #[inline]
 fn holes_alpha(p: [f32; 2], holes: &[[f32; 4]]) -> f32 {
