@@ -450,18 +450,28 @@ fn positioned_text_lookup_trims_uncopied_and_secure_ancestors_suppress_highlight
         let gone_idx = node_idx(core, "gone_text");
         let gone_live_idx = node_idx(core, "gone_live");
 
-        // Descendant inherits security from `sec_wrap` without setting `is_secure()` itself.
-        assert!(!core.tree.nodes[sec_idx].is_secure());
-        let sec_target = core.tree.nodes[sec_idx].target;
-        let prefix = &core.tree.nodes[..=sec_idx];
-        assert!(!std::ptr::eq(prefix, core.tree.nodes.as_slice()));
+        // `sec_child` is not marked `.secure()` itself; `prepare_text` sets `redacted` and
+        // `secure_revealed` on inherited `.secure()` descendants for `Keep::Secret` cache
+        // isolation, so `is_secure()` is true on the live node while `a11y.secure` stays false.
+        let sec_node = &core.tree.nodes[sec_idx];
+        assert!(sec_node.cold.get().is_none_or(|c| !c.a11y.secure));
+        assert!(sec_node.in_secure());
+        assert!(sec_node.text().is_some_and(|t| t.redacted && t.cold.secure_revealed));
+        let sec_target = sec_node.target;
+        // Clear `sec_child`'s own `IN_SECURE` and `redacted` bits on a cloned prefix so the
+        // `*_in` slice helpers also exercise ancestor-only `node_is_secure_in` walking.
+        let mut prefix = core.tree.nodes[..=sec_idx].to_vec();
+        prefix[sec_idx].flags.set(crate::runtime::types::NodeFlags::IN_SECURE, false);
+        prefix[sec_idx].text_mut().expect("sec_child text").redacted = false;
+        assert!(!prefix[sec_idx].in_secure() && !prefix[sec_idx].is_secure());
+        assert!(!std::ptr::eq(prefix.as_slice(), core.tree.nodes.as_slice()));
 
         assert!(core.highlight_boxes(sec_idx, sec_target).is_empty());
-        assert!(core.highlight_boxes_in(prefix, sec_idx, sec_target, 1.0).is_empty());
+        assert!(core.highlight_boxes_in(&prefix, sec_idx, sec_target, 1.0).is_empty());
         assert_eq!(core.highlight_inline_target_in(&core.tree.nodes, None, "sec-mark"), None);
-        assert_eq!(core.highlight_inline_target_in(prefix, None, "sec-mark"), None);
+        assert_eq!(core.highlight_inline_target_in(&prefix, None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in(&core.tree.nodes, None, "sec-mark"), None);
-        assert_eq!(core.highlight_target_in(prefix, None, "sec-mark"), None);
+        assert_eq!(core.highlight_target_in(&prefix, None, "sec-mark"), None);
         assert_eq!(core.highlight_target_in_subtree(sec_wrap_idx, "sec-mark"), None);
         assert_eq!(core.find_highlight_box("sec-mark"), None);
 
