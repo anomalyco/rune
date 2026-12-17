@@ -88,7 +88,7 @@ webgl = []
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
 headless = ["rune-el/headless"]
-devtools = ["dep:rune-preview", "dep:rustc-demangle", "headless", "json", "rune-el/devtools"]
+devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools"]
 tooling = ["devtools", "headless", "rune-el/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
@@ -232,10 +232,11 @@ svg-raster = ["svg", "rune-image/svg-raster"]
 # `svg_rgba_with_options`) via `rune-image/svg-text`, isolated from host system fonts. Off by
 # default so vector-only builds avoid linking the SVG text shaping stack.
 svg-text = ["svg", "rune-image/svg-text"]
-# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively by rav1d, a pure-Rust port of
-# dav1d; animated AVIF (`avis`) is rejected natively. Off, AVIF bytes resolve to `Image::error`.
-# On 32-bit `arm` targets (such as `armv7-linux-androideabi`), `rav1d` is omitted and AVIF decodes
-# resolve gracefully to `Image::error`. No effect on web, where the browser decodes AVIF.
+# AVIF stills (`ImageCache::load` on AVIF bytes), decoded natively via `rune-image/avif`
+# (OS-native `ImageIO` on Apple, runtime-loaded `libdav1d.so.7` or `libheif` on non-Apple Unix,
+# and `dav1d.dll` / `heif.dll` / WIC on Windows); animated AVIF (`avis`) is rejected natively.
+# Off, on 32-bit `arm`, or when no runtime codec is available, AVIF bytes resolve gracefully to
+# `Image::error`. No effect on web, where the browser decodes AVIF.
 avif = ["rune-image/avif"]
 # JPEG XL images (`ImageCache::load` on JPEG XL bytes), decoded natively by `jxl-oxide` (pure
 # Rust) with orientation, ICC/colour-space conversion to sRGB, and per-load pixel budgets handled
@@ -390,7 +391,6 @@ raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-zeroize = { workspace = true }
 rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -402,9 +402,7 @@ libc = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
-wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
-console_error_panic_hook = "0.1"
 serde_json = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
@@ -415,8 +413,6 @@ rune-objc = { workspace = true, features = ["core-graphics", "foundation", "meta
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-window = { workspace = true, features = ["macos"] }
 rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video"] }
-# Names for the interaction watchdog's stack samples (`tooling::interaction::stack`), gated behind `devtools`.
-rustc-demangle = { version = "0.1", optional = true }
 
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }

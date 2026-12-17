@@ -15,7 +15,6 @@ json = ["dep:serde_json"]
 rune-core = { workspace = true }
 rune-text = { workspace = true, features = ["text-full"] }
 serde_json = { workspace = true, optional = true }
-zeroize = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }

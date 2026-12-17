@@ -56,7 +56,6 @@ rune-text = { workspace = true, default-features = false, features = ["lite-api"
 rune-transfer = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-zeroize = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 serde_json = { workspace = true }

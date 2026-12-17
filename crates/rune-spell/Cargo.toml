@@ -15,7 +15,6 @@ hunspell = [
     "dep:rune-unicode",
     "dep:js-sys",
     "dep:wasm-bindgen",
-    "dep:wasm-bindgen-futures",
     "dep:web-sys",
 ]
 
@@ -38,7 +37,6 @@ rune-unicode = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "console", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]

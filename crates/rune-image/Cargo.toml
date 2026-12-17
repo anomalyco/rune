@@ -23,7 +23,7 @@ runtime = []
 animated = ["runtime"]
 # Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default and implied by `lottie`
 # so `LottieCache` decodes Lottie animations out of the box; disable both with
-# `default-features = false` to omit `serde` and `serde_json` completely. Enabling `json` alone
+# `default-features = false` to omit `rune-json` completely. Enabling `json` alone
 # leaves `LottieCache` and `Lottie` as API-identical stubs unless `lottie` is also enabled.
 json = ["runtime", "rune-core/json"]
 # Cached, off-UI-thread Lottie (`.json`) and dotLottie (`.lottie`) loading (`LottieCache` and
@@ -34,11 +34,11 @@ json = ["runtime", "rune-core/json"]
 lottie = ["runtime", "json"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`from_url.js`, `fetch`,
 # `createImageBitmap`, WebCodecs `ImageDecoder`, and Canvas 2D SVG rasterization) and async
-# `wasm_bindgen_futures::spawn_local` scheduling. Off (for example with `default-features = false`),
+# `rune_core::web_promise::spawn_local` scheduling. Off (for example with `default-features = false`),
 # `rune-image` emits no `wasm-bindgen` JS snippets, runs in-memory decodes synchronously on
 # `wasm32-unknown-unknown`, and reports that `web-browser` is required for URL fetches. No effect
 # on native or WASI targets.
-web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
+web-browser = ["runtime", "dep:js-sys", "dep:wasm-bindgen"]
 # macOS: bounded off-UI-thread PDF page rasterization (`PdfPreview`) backed by system CoreGraphics
 # (`CGPDFDocument` / `CGBitmapContext`), linking no extra Rust crates and requiring no main thread.
 # Off (for example with `default-features = false`) or on non-macOS targets, `PdfPreview` stays
@@ -106,7 +106,7 @@ native-svg-text = ["svg-text"]
 # 32-bit `arm` targets resolve gracefully to `Image::error` while container probing stays active.
 # Off, AVIF bytes resolve to `Image::error`. No effect on web, where the browser decodes AVIF
 # stills and the first frame of AVIF sequences.
-avif = ["runtime", "dep:libc", "dep:rav1d", "dep:rune-avif-parse", "dep:yuv"]
+avif = ["runtime", "dep:libc", "dep:rune-avif-parse"]
 # JPEG XL images (`ImageCache::load` on bare codestream or ISO-BMFF container JXL bytes), decoded
 # natively by `jxl-oxide` (pure Rust) with orientation, ICC/colour-space conversion to sRGB, and
 # per-load pixel budgets handled inside Rune; animated JPEG XL renders its first frame. Off, JPEG XL
@@ -143,9 +143,7 @@ jxl-oxide = { version = "0.12", default-features = false, optional = true }
 libc = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
-rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 rune-avif-parse = { workspace = true, optional = true }
-yuv = { version = "0.8", optional = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true }
@@ -159,7 +157,6 @@ rune-win32 = { workspace = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-wasm-bindgen-futures = { workspace = true, optional = true }
 
 [lints]
 workspace = true
