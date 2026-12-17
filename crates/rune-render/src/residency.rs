@@ -280,7 +280,7 @@ fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerRe
 }
 
 #[cfg(feature = "media")]
-fn add_import(dst: &mut OwnerResidency, r: rune_media::native_surface::ImportResidency) {
+fn add_import(dst: &mut OwnerResidency, r: rune_image::place::ImportResidency) {
     dst.add_classified(
         r.allocated_bytes,
         r.used_bytes,

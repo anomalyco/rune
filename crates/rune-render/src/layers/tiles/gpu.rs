@@ -51,7 +51,7 @@ fn pick_oldest_retained(mono: &[Target], tiled: &[RetainedTile]) -> Option<Retai
 }
 
 #[cfg(feature = "media")]
-pub type TileSurfaceRef<'a> = &'a rune_media::native_surface::SurfaceRenderer;
+pub type TileSurfaceRef<'a> = &'a dyn crate::surface_hooks::SurfaceRendererBackend;
 #[cfg(not(feature = "media"))]
 pub type TileSurfaceRef<'a> = &'a ();
 
@@ -339,7 +339,7 @@ impl Renderer {
                     &self.effects,
                     {
                         #[cfg(feature = "media")]
-                        { self.surfaces.as_ref() }
+                        { self.surfaces.as_deref() }
                         #[cfg(not(feature = "media"))]
                         { None }
                     },

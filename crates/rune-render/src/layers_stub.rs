@@ -554,7 +554,7 @@ pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
 
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[inline]
-pub fn isolated_surfaces(draws: &[rune_media::native_surface::SurfaceDraw], _: &[Instance]) -> Vec<bool> {
+pub fn isolated_surfaces<S>(draws: &[rune_image::place::SurfaceDraw<S>], _: &[Instance]) -> Vec<bool> {
     vec![false; draws.len()]
 }
 

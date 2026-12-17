@@ -565,7 +565,7 @@ fn frameless_surface_draws_do_not_build_surface_renderer_until_first_frame_arriv
     assert!(renderer.has_any_surfaces());
 
     // Clearing draws and trimming idle surfaces leaves zero active draws cleanly.
-    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.prepare_surfaces(&device, &queue, &[] as &[SurfaceDraw], size);
     renderer.trim_unused_surfaces();
     assert!(!renderer.has_any_surfaces());
     assert!(!renderer.has_active_surfaces());
@@ -618,7 +618,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
         while renderer
             .surfaces
             .as_ref()
-            .is_some_and(rune_media::native_surface::SurfaceRenderer::completion_spawned)
+            .is_some_and(|s| s.completion_spawned())
             && rune_core::time::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -676,7 +676,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
     );
 
     // Clearing draws + give_back retires completion and drops unshown surface residency to zero.
-    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.prepare_surfaces(&device, &queue, &[] as &[SurfaceDraw], size);
     renderer.give_back(false, &mut resident, &images);
     wait_completion_retired(&renderer);
     assert_eq!(renderer.surfaces.as_ref().unwrap().residency().allocated_bytes, 0);
@@ -689,7 +689,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
     assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(4));
     assert!(renderer.surfaces.as_ref().unwrap().completion_spawned());
 
-    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.prepare_surfaces(&device, &queue, &[] as &[SurfaceDraw], size);
     renderer.trim_unused(&mut resident, &images);
     wait_completion_retired(&renderer);
     assert_eq!(renderer.surfaces.as_ref().unwrap().residency().allocated_bytes, 0);

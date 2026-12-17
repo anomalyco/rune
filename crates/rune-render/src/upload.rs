@@ -691,7 +691,7 @@ impl Renderer {
             #[cfg(feature = "media")]
             self.uploads
                 .occlusion
-                .ensure(instances, self.surfaces.as_ref());
+                .ensure(instances, self.surfaces.as_deref());
             #[cfg(not(feature = "media"))]
             self.uploads.occlusion.ensure(instances);
             if self.uploads.occlusion.heap_bytes() != occ_before {

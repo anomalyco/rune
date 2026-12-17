@@ -27,7 +27,7 @@ pub struct WarmRenderer {
     pub(crate) compact_glyph_draining: crate::draw::compact_glyph::WorkerDrain,
     pub(crate) first_frame_submitted: std::sync::atomic::AtomicBool,
     #[cfg(feature = "media")]
-    pub(crate) surfaces_building: Option<rune_media::native_surface::Building>,
+    pub(crate) surfaces_building: Option<Box<dyn crate::surface_hooks::SurfaceBuildingBackend>>,
     pub(crate) pipeline: rune_gpu::RenderPipeline,
     pub(crate) format: rune_gpu::TextureFormat,
     pub(crate) shader: Option<dxbc::Shaders>,

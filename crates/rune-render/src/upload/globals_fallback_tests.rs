@@ -386,7 +386,7 @@ mod gpu {
         let mut atlas = Atlas::new();
         let mut images = ImageAtlas::default();
         let target = Offscreen::new(&device, size.0, size.1);
-        let scaled = ScaledPaint::from_parts(ScaledPaintParts {
+        let scaled: ScaledPaint = ScaledPaint::from_parts(ScaledPaintParts {
             instances: vec![solid_rect([0.0, 0.0, size.0 as f32, size.1 as f32], RED_FILL)],
             marks: Vec::new(),
             surfaces: Vec::new(),
