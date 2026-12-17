@@ -759,7 +759,10 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
 
     // Mutate only the header and advance the clock so `PaintKeep` copies `spin-row` and runs
     // `keep_copy_dot_cycles` -> `DotCycleSlot::apply` without panicking on leaked indices.
-    rt.update(|s, _| s.header = "updated".into());
+    rt.update(|s, tx| {
+        tx.instant();
+        s.header = "updated".into();
+    });
     rt.frame(0.25);
     {
         let k = rt.core().paint.keep.or_init();
@@ -783,17 +786,25 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
     let dot_y_t25 = kept_dot_y(&rt);
     assert_eq!(dot_y_t25.len(), 2);
 
-    // Shift `spin-row` vertically by 20 pt (25 px at 1.25x) so `copy_layout_shifted` runs
-    // `keep_copy_dot_cycles` with `shift_px != [0.0, 0.0]` on both kept dot cycles.
-    rt.update(|s, _| s.spacer_h = 28.0);
+    // Shift `spin-row` vertically by 20 pt (25 px at 1.25x) via `tx.instant()` (default
+    // `Runtime::new` commits animate with `Commit::Animate`, which would keep nodes animating
+    // and reject `plan_layout_shift`) so `copy_layout_shifted` runs `keep_copy_dot_cycles` with
+    // `shift_px != [0.0, 0.0]` on both kept dot cycles.
+    let shifted_before = rt.core().paint.keep.or_init().stats.shifted_hits;
+    rt.update(|s, tx| {
+        tx.instant();
+        s.spacer_h = 28.0;
+    });
     rt.frame(0.25);
     {
         let k = rt.core().paint.keep.or_init();
-        let shifted_kept = k.last_kept.saturating_sub(k.unshifted_kept);
+        let shifted_hits = k.stats.shifted_hits - shifted_before;
         assert_eq!(
-            shifted_kept,
-            PAD_COUNT + 3,
-            "shifted frame must copy all {PAD_COUNT} padding nodes plus spin-row and both spinners"
+            shifted_hits,
+            (PAD_COUNT + 3) as u64,
+            "shifted frame must copy all {PAD_COUNT} padding nodes plus spin-row and both spinners (last_kept={}, unshifted_kept={})",
+            k.last_kept,
+            k.unshifted_kept,
         );
         assert_eq!(k.dot_cycles.len(), 2);
     }
@@ -812,14 +823,20 @@ fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
     // Compare dot instances directly against a fresh runtime (avoiding raw glyph atlas UV
     // offsets that legitimately differ after `rt`'s 1.0x `paint_at_scale` rasterization).
     let mut fresh = make_rt(false);
-    fresh.update(|s, _| s.header = "updated".into());
+    fresh.update(|s, tx| {
+        tx.instant();
+        s.header = "updated".into();
+    });
     fresh.frame(0.25);
     assert_eq!(
         instance_bytes(&dots_t25),
         instance_bytes(&dot_instances(&fresh)),
         "unshifted kept dot instances must match a fresh repaint bit-for-bit"
     );
-    fresh.update(|s, _| s.spacer_h = 28.0);
+    fresh.update(|s, tx| {
+        tx.instant();
+        s.spacer_h = 28.0;
+    });
     fresh.frame(0.25);
     assert_eq!(
         instance_bytes(&dots_t50),
