@@ -527,7 +527,9 @@ pub fn on_combobox_option_hover(
     choices: &[usize],
     visible_index: usize,
 ) {
-    if let Some(opt) = choices.get(visible_index).and_then(|&orig| options.get(orig)) {
+    if let Some(opt) = choices.get(visible_index).and_then(|&orig| options.get(orig))
+        && !opt.disabled
+    {
         state.step(ComboboxEvent::Highlight { id: opt.id.clone(), reveal: false });
     }
 }

@@ -554,4 +554,6 @@ fn combobox_active_index_and_hover_ignore_out_of_bounds_indices() {
     assert_eq!(state.active(), Some("missing"));
     on_combobox_option_hover(&mut state, &opts, &[1, 99], 0);
     assert_eq!(state.active(), Some("ok"));
+    on_combobox_option_hover(&mut state, &opts, &[0, 1], 0);
+    assert_eq!(state.active(), Some("ok"));
 }
