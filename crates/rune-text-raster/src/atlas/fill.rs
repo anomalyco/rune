@@ -17,6 +17,7 @@ pub mod readback;
 
 #[doc(hidden)] pub use cpu_flush::trim_scratch as trim_cpu_flush_scratch;
 
+use super::MAX_OVERFLOW_PAGES;
 use crate::*;
 use rune_core::machine::Effects;
 
