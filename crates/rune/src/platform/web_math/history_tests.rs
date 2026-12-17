@@ -503,3 +503,55 @@ fn deferred_url_sync_redraws_uncommitted_hosts_stays_monotonic_and_prunes_unmoun
     hub.borrow_mut().clear();
     assert!(!UrlSyncHub::flush_cell(&hub));
 }
+
+#[test]
+fn parse_origin_and_resolve_same_origin_reject_malformed_ipv6_ports_and_scheme_targets() {
+    for bad in [
+        "https://[]/a",
+        "https://[]:443/a",
+        "https://[::1]evil/a",
+        "https://[::1].app.example/a",
+        "https://app.example:+443/a",
+        "https://[::1]:+8443/a",
+        "https://app.example:-1/a",
+        "https://app.example:443:80/a",
+    ] {
+        assert!(parse_origin(bad).is_none(), "expected None for {bad}");
+    }
+    assert!(origins_match("https://[::1]/a", "https://[::1]:443/b"));
+    assert!(origins_match("https://app.example:/a", "https://app.example/b"));
+    assert!(origins_match("https://[::1]:/a", "https://[::1]/b"));
+
+    let base = Some("https://app.example/docs/start");
+    for rejected in [
+        "//other.example/path",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "mailto:user@example.com",
+        "ftp://other.example/file",
+        "http:///missing-host",
+        "https://[]/path",
+        "https://[::1]evil/path",
+        "https://app.example:+443/path",
+        "https://user:pass@:443/path",
+    ] {
+        assert_eq!(resolve_same_origin(base, rejected), Err(HistoryError::CrossOrigin), "{rejected}");
+        assert_eq!(resolve_same_origin(None, rejected), Err(HistoryError::CrossOrigin), "{rejected}");
+    }
+
+    assert_eq!(resolve_same_origin(base, "/section:1").unwrap(), "https://app.example/section:1");
+    assert_eq!(resolve_same_origin(base, "./item:2").unwrap(), "https://app.example/docs/item:2");
+    assert_eq!(
+        resolve_same_origin(base, "/auth?next=https://app.example/home").unwrap(),
+        "https://app.example/auth?next=https://app.example/home"
+    );
+    assert_eq!(
+        resolve_same_origin(base, "?ref=https://other.example").unwrap(),
+        "https://app.example/docs/start?ref=https://other.example"
+    );
+    assert_eq!(resolve_same_origin(base, "#sec:1").unwrap(), "https://app.example/docs/start#sec:1");
+    assert_eq!(
+        resolve_same_origin(Some("https://[::1]/a"), "https://[::1]:443/b").unwrap(),
+        "https://[::1]:443/b"
+    );
+}

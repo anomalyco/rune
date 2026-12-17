@@ -718,19 +718,8 @@ impl InCanvasManager {
                     if let Some(cb) = w.mark_presented(canvas, scale) {
                         ready.push(cb);
                     }
-                    if let Some(rt) = w.rt_mut() {
-                        for id in rt.take_after_presented() {
-                            rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                        }
-                    }
                 }
-                Slot::Overlay(o) => {
-                    o.mark_presented();
-                    let rt = o.rt_mut();
-                    for id in rt.take_after_presented() {
-                        rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
-                    }
-                }
+                Slot::Overlay(o) => o.mark_presented(),
             }
         }
         self.had_visible_last_draw = any_visible;

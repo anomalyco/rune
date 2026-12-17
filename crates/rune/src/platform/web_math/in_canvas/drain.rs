@@ -11,7 +11,7 @@ use crate::TitlebarAction;
 
 use super::host::InCanvasManager;
 use super::slot::Slot;
-use super::{anchored_outer_rect, center_origin, clamp_content_size};
+use super::{anchored_outer_rect, center_origin, clamp_content_size, sanitize_coord};
 
 /// Upper bound on cascaded drain rounds per host turn to prevent re-entrant open/close loops.
 const MAX_DRAIN_ROUNDS: usize = 8;
@@ -81,7 +81,7 @@ impl InCanvasManager {
         let local = local_rect_with_pointer(PlaceRequest::at((content[2], content[3])), Some(req.placement), canvas, ptr);
         let size = clamp_content_size((local[2], local[3]), win.min_content(), win.max_content(), win.aspect_ratio());
         let outer_size = metrics.outer_from_content(size);
-        win.set_outer_rect([local[0], local[1], outer_size.0, outer_size.1], canvas, scale);
+        win.set_outer_rect([sanitize_coord(local[0]), sanitize_coord(local[1]), outer_size.0, outer_size.1], canvas, scale);
         self.dirty_composite = true;
     }
 
@@ -161,8 +161,8 @@ impl InCanvasManager {
             WakeEvent::LogicalPosition(idx, (lx, ly)) => {
                 let s = self.scale;
                 let canvas = self.canvas_size;
-                if lx.is_finite()
-                    && ly.is_finite()
+                if (lx as f32).is_finite()
+                    && (ly as f32).is_finite()
                     && let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut)
                 {
                     let cur = win.outer();
@@ -174,7 +174,10 @@ impl InCanvasManager {
             WakeEvent::OuterFrame(idx, (lx, ly), size) => {
                 let s = self.scale;
                 let canvas = self.canvas_size;
-                if let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) {
+                if (lx as f32).is_finite()
+                    && (ly as f32).is_finite()
+                    && let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut)
+                {
                     let metrics = win.metrics();
                     let raw_content = (size.0, (size.1 - metrics.titlebar_height()).max(1.0));
                     let content = clamp_content_size(
