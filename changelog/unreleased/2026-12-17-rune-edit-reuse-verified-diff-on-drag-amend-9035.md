@@ -1,0 +1,1 @@
+- Reuse the verified single-range diff and paired live FxHash in `TextEdit::amend_text` during active non-secure pointer drags (`rune-edit`), publishing `LastEdit` for downstream incremental paragraph layout while keeping exact-fit `view_snapshot` capacity on amendments until the next direct splice (#9035).

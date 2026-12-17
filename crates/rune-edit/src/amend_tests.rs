@@ -718,3 +718,262 @@ fn drag_anchor_step_validates_once_and_preserves_semantics() {
     assert_eq!((sec.anchor, sec.focus), (2, 5));
     assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_none());
 }
+
+fn amend_checks(e: &mut TextEdit, next: &str) -> usize {
+    count_matches_live(|| e.amend_text(next)).1
+}
+
+fn want_last(prev_rev: u64, prev_hash: u64, new_hash: u64, at: u32, removed: u32, inserted: u32) -> Option<LastEdit> {
+    Some(LastEdit { prev_rev, new_rev: prev_rev + 1, prev_hash, new_hash, at, removed, inserted })
+}
+
+#[test]
+fn drag_amend_records_verified_last_edit_and_preserves_undo_redo() {
+    let mut e = TextEdit::new("a\nb\nc");
+    e.set_drag_anchor(7, (2, 3), None);
+    let (rev0, h0) = (e.content_revision(), e.text_fingerprint().1);
+    assert_eq!(amend_checks(&mut e, "xa\nb\nc"), 0);
+    let (rev1, h1) = (e.content_revision(), e.text_fingerprint().1);
+    assert_eq!(e.last_edit(), want_last(rev0, h0, h1, 0, 0, 1));
+    assert_eq!((e.cached_text_hash(), e.certified_text_hash()), (Some(h1), None));
+    assert_eq!(e.drag_anchor.0.as_ref().unwrap().text_hash, Some(h1));
+    assert!(e.has_drag_anchor(7));
+
+    let mut single = e.clone();
+    single.undo();
+    assert_eq!((single.text.as_str(), single.drag_anchor.0.is_none()), ("a\nb\nc", true));
+    assert_eq!(single.last_edit(), want_last(rev1, h1, h0, 0, 1, 0));
+    single.redo();
+    assert_eq!(single.text, "xa\nb\nc");
+    assert_eq!(single.last_edit(), want_last(rev1 + 1, h0, h1, 0, 0, 1));
+
+    // Chained drag amend reuses the updated anchor hash without calling matches_live.
+    assert_eq!(amend_checks(&mut e, "xa\nb!\nc"), 0);
+    assert_eq!(e.last_edit(), want_last(rev1, h1, e.text_fingerprint().1, 4, 0, 1));
+    assert!(e.has_drag_anchor(7));
+    e.undo();
+    assert_eq!((e.text.as_str(), e.drag_anchor.0.is_none()), ("a\nb\nc", true));
+    e.redo();
+    assert_eq!(e.text, "xa\nb!\nc");
+
+    // Drag amend folding into a typed edit still publishes the delta and keeps undo/redo intact.
+    let mut folded = TextEdit::new("");
+    typed(&mut folded, "a");
+    folded.set_drag_anchor(2, (0, 0), None);
+    let (fr0, fh0) = (folded.content_revision(), folded.text_fingerprint().1);
+    assert_eq!(amend_checks(&mut folded, "A"), 0);
+    assert_eq!(folded.last_edit(), want_last(fr0, fh0, folded.text_fingerprint().1, 0, 1, 1));
+    assert_eq!(folded.history_len(), (1, 0));
+    folded.undo();
+    assert_eq!(folded.text, "");
+    folded.redo();
+    assert_eq!(folded.text, "A");
+
+    // Empty <-> non-empty transitions under a live drag anchor.
+    let mut emp = TextEdit::new("");
+    emp.set_drag_anchor(3, (0, 0), None);
+    let (er0, eh0) = (emp.content_revision(), emp.text_fingerprint().1);
+    assert_eq!(amend_checks(&mut emp, "hi"), 0);
+    let (er1, eh1) = (emp.content_revision(), emp.text_fingerprint().1);
+    assert_eq!(emp.last_edit(), want_last(er0, eh0, eh1, 0, 0, 2));
+    assert_eq!(amend_checks(&mut emp, ""), 0);
+    assert_eq!(emp.last_edit(), want_last(er1, eh1, eh0, 0, 2, 0));
+    assert!(emp.has_drag_anchor(3));
+}
+
+#[test]
+fn drag_amend_edge_cases_security_overwrite_stale_utf8_and_repeats() {
+    // Ordinary amend without a live drag anchor skips hashing and clears last_edit.
+    let mut plain = TextEdit::new("abc");
+    plain.insert("!");
+    let r0 = plain.content_revision();
+    assert_eq!(amend_checks(&mut plain, "!abX"), 0);
+    assert_eq!((plain.content_revision(), plain.last_edit(), plain.cached_text_hash()), (r0 + 1, None, None));
+
+    // Unchanged/no-op amend validates the live anchor and preserves rev and last_edit.
+    let mut noop = TextEdit::new("abc");
+    noop.set_drag_anchor(1, (1, 1), None);
+    noop.amend_text("axc");
+    let (want_rev, want_edit) = (noop.content_revision(), noop.last_edit());
+    assert!(want_edit.is_some());
+    assert_eq!(amend_checks(&mut noop, "axc"), 1);
+    assert_eq!((noop.content_revision(), noop.last_edit(), noop.has_drag_anchor(1)), (want_rev, want_edit, true));
+
+    // Direct same-length overwrite invalidates both no-op and changing amends.
+    let mut raw_noop = TextEdit::new("abc");
+    raw_noop.set_drag_anchor(1, (1, 1), None);
+    let r0 = raw_noop.content_revision();
+    raw_noop.text = "xyz".into();
+    assert_eq!(amend_checks(&mut raw_noop, "xyz"), 1);
+    assert_eq!((raw_noop.content_revision(), raw_noop.last_edit(), raw_noop.drag_anchor.0.is_none()), (r0, None, true));
+
+    let mut raw_chg = TextEdit::new("abc");
+    raw_chg.set_drag_anchor(1, (1, 1), None);
+    let r0 = raw_chg.content_revision();
+    raw_chg.text = "xyz".into();
+    assert_eq!(amend_checks(&mut raw_chg, "xyzw"), 0);
+    assert_eq!((raw_chg.content_revision(), raw_chg.last_edit(), raw_chg.cached_text_hash()), (r0 + 1, None, None));
+    assert!(raw_chg.drag_anchor.0.is_none());
+
+    // Stale anchor after insert (rev mismatch) and unhashed non-secure anchor clear without last_edit.
+    let mut stale = TextEdit::new("abc");
+    stale.set_caret(1);
+    stale.set_drag_anchor(1, (1, 1), None);
+    stale.insert("!");
+    assert!(stale.drag_anchor.0.is_some() && stale.last_edit().is_some());
+    let r0 = stale.content_revision();
+    assert_eq!(amend_checks(&mut stale, "a!bc?"), 0);
+    assert_eq!((stale.content_revision(), stale.last_edit(), stale.drag_anchor.0.is_none()), (r0 + 1, None, true));
+
+    let mut unhashed = TextEdit::new("abc");
+    unhashed.set_drag_anchor(1, (1, 1), None);
+    unhashed.drag_anchor.0.as_mut().unwrap().text_hash = None;
+    let r0 = unhashed.content_revision();
+    assert_eq!(amend_checks(&mut unhashed, "axc"), 0);
+    assert_eq!((unhashed.content_revision(), unhashed.last_edit(), unhashed.drag_anchor.0.is_none()), (r0 + 1, None, true));
+
+    // Secure fields never retain plaintext hashes or publish last_edit.
+    let mut sec = TextEdit::new("ab_cd").secure();
+    sec.set_drag_anchor(5, (3, 3), None);
+    let r0 = sec.content_revision();
+    assert_eq!(amend_checks(&mut sec, "aXXb_cd"), 1);
+    assert_eq!((sec.content_revision(), sec.last_edit(), sec.cached_text_hash()), (r0 + 1, None, None));
+    assert!(sec.drag_anchor.0.as_ref().unwrap().text_hash.is_none());
+    assert_eq!(amend_checks(&mut sec, "aXXb_cd"), 1);
+    assert_eq!((sec.content_revision(), sec.last_edit(), sec.has_drag_anchor(5)), (r0 + 1, None, true));
+
+    // Multi-byte UTF-8 and repeated-char runs keep char-boundary spans and exact hashes.
+    for (before, after, at, removed, inserted) in [
+        ("aéb", "aèb", 1u32, 2u32, 2u32),
+        ("aèb", "aéb", 1, 2, 2),
+        ("aib", "aİb", 1, 1, 2),
+        ("a😀b", "a🚀b", 1, 4, 4),
+        ("aaaaaa", "aaaaaaa", 6, 0, 1),
+        ("aaaaaaa", "aaaaa", 5, 2, 0),
+        ("abababab", "abXbabab", 2, 1, 1),
+    ] {
+        let mut u = TextEdit::new(before);
+        u.set_drag_anchor(9, (0, before.len()), None);
+        let (r0, h0) = (u.content_revision(), u.text_fingerprint().1);
+        assert_eq!(amend_checks(&mut u, after), 0, "{before:?} -> {after:?}");
+        assert_eq!(u.last_edit(), want_last(r0, h0, u.text_fingerprint().1, at, removed, inserted), "{before:?} -> {after:?}");
+        assert!(u.text.is_char_boundary(at as usize) && u.text.is_char_boundary((at + inserted) as usize));
+        assert!(u.has_drag_anchor(9), "{before:?} -> {after:?}");
+    }
+}
+
+#[test]
+fn drag_amend_keeps_exact_snapshot_capacity_until_real_splice() {
+    let base = "a".repeat(128 * 1024);
+    let mut fresh = TextEdit::new(base.clone());
+    fresh.set_drag_anchor(4, (16, 16), None);
+    let mut fresh_next = base.clone();
+    fresh_next.insert_str(0, "prefix");
+    fresh.amend_text(fresh_next);
+    assert!(fresh.last_edit().is_some());
+    assert_eq!(fresh.view_snapshot().text.capacity(), fresh.text.len());
+
+    let mut e = TextEdit::new(base);
+    e.set_caret(0);
+    e.insert("z");
+    assert_eq!(e.view_snapshot().text.capacity(), non_secure_snapshot_capacity(e.text.len()));
+    e.set_drag_anchor(7, (10, 10), None);
+    let mut amended = e.text.clone();
+    amended.insert_str(0, "prefix");
+    e.amend_text(amended);
+    let after_amend = e.last_edit().expect("drag amend records last_edit");
+    assert_eq!(after_amend.new_hash, e.text_fingerprint().1);
+    assert_eq!(e.view_snapshot().text.capacity(), e.text.len());
+    let rev = e.content_revision();
+    assert!(e.step_drag_anchor(7, rev, false, |_| Some(((64, 64), Affinity::Downstream))));
+    assert_eq!(e.view_snapshot().text.capacity(), e.text.len());
+    e.extend_drag_anchor(7, (128, 128), Affinity::Downstream, false);
+    assert_eq!(e.view_snapshot().text.capacity(), e.text.len());
+
+    e.set_caret(e.text.len());
+    e.insert("!");
+    let after_insert = e.last_edit().expect("insert records last_edit");
+    assert_eq!((after_insert.prev_rev, after_insert.prev_hash), (after_amend.new_rev, after_amend.new_hash));
+    assert_eq!(e.view_snapshot().text.capacity(), non_secure_snapshot_capacity(e.text.len()));
+}
+
+#[test]
+fn drag_amend_last_edit_hint_is_consumed_by_paragraph_layout() {
+    use std::rc::Rc;
+    use rune_text::{Alignment, Flow, ParagraphLayout, TextDir, TextInput, TextLayout, TextSystem};
+
+    fn para_input(content: &str) -> TextInput<'_> {
+        TextInput {
+            by_paragraph: true,
+            dir: TextDir::Plaintext(Some(Flow::Ltr)),
+            ..TextInput::plain(content, &[], rune_core::tok::TextStyle::new(14.0, 400.0))
+        }
+    }
+    fn note(snap: &mut TextEdit) -> u64 {
+        let hash = snap.certify_text_hash();
+        let last = snap.last_edit().map(|l| (l.prev_rev, l.new_rev, l.prev_hash, l.new_hash, l.at, l.removed, l.inserted));
+        ParagraphLayout::note_edit_hint(snap.text.as_ptr().addr(), snap.text.len(), snap.model_id(), snap.content_revision(), hash, last);
+        hash
+    }
+
+    let doc0 = "para zero\npara one\npara two\npara three\npara four\npara five";
+    let edit_at = doc0.find("two").unwrap() + 1;
+    let mut doc1 = doc0.to_owned();
+    doc1.insert(edit_at, 'X');
+
+    let mut edit = TextEdit::new(doc0);
+    let mut ts = TextSystem::default();
+    let mut snap0 = edit.view_snapshot();
+    let h0 = note(&mut snap0);
+    let tl0 = ts.layout_text(&para_input(&snap0.text), true, 2.0, Some(600.0), Alignment::Start, None);
+    let TextLayout::Paragraphs(pl0) = &tl0 else { panic!("expected ParagraphLayout") };
+
+    edit.set_drag_anchor(7, (12, 12), None);
+    edit.amend_text(doc1);
+    assert!(edit.has_drag_anchor(7));
+    let le = edit.last_edit().expect("drag amend should publish last_edit");
+    let mut snap1 = edit.view_snapshot();
+    let h1 = note(&mut snap1);
+    assert_eq!(Some(le), want_last(0, h0, h1, edit_at as u32, 0, 1));
+    let hint = rune_text_types::edit::hints::lookup_edit_hint(&snap1.text).expect("edit hint registered");
+    let sp = hint.last_edit.expect("drag amend splice present in hint");
+    assert_eq!(
+        (hint.text_hash, sp.prev_rev, sp.new_rev, sp.prev_hash, sp.new_hash, sp.at, sp.removed, sp.inserted),
+        (h1, 0, 1, h0, h1, edit_at as u32, 0, 1),
+    );
+
+    let shaped = ts.shaped;
+    let tl1 = ts.layout_text(&para_input(&snap1.text), true, 2.0, Some(600.0), Alignment::Start, Some(&tl0));
+    let TextLayout::Paragraphs(pl1) = &tl1 else { panic!("expected ParagraphLayout") };
+    assert_eq!(ts.shaped - shaped, 1);
+    assert!(!Rc::ptr_eq(&pl0.paragraphs[2].layout, &pl1.paragraphs[2].layout));
+    for i in [0usize, 1, 3, 4, 5] {
+        assert!(Rc::ptr_eq(&pl0.paragraphs[i].layout, &pl1.paragraphs[i].layout), "para {i} reused");
+    }
+
+    edit.set_caret(0);
+    edit.insert("!");
+    let mut snap2 = edit.view_snapshot();
+    note(&mut snap2);
+    let shaped = ts.shaped;
+    let tl2 = ts.layout_text(&para_input(&snap2.text), true, 2.0, Some(600.0), Alignment::Start, Some(&tl1));
+    let TextLayout::Paragraphs(pl2) = &tl2 else { panic!("expected ParagraphLayout") };
+    assert_eq!(ts.shaped - shaped, 1);
+    assert!(!Rc::ptr_eq(&pl1.paragraphs[0].layout, &pl2.paragraphs[0].layout));
+    for i in 1..6 {
+        assert!(Rc::ptr_eq(&pl1.paragraphs[i].layout, &pl2.paragraphs[i].layout), "para {i} reused");
+    }
+
+    ParagraphLayout::evict_model_edit_hints(edit.model_id());
+    let mut cold_ts = TextSystem::default();
+    let TextLayout::Paragraphs(cold1) = cold_ts.layout_text(&para_input(&snap1.text), true, 2.0, Some(600.0), Alignment::Start, None) else {
+        panic!("expected ParagraphLayout");
+    };
+    assert_eq!(pl1.paragraphs.len(), cold1.paragraphs.len());
+    for (a, b) in pl1.resolved_paragraphs().zip(cold1.resolved_paragraphs()) {
+        assert_eq!(
+            (a.start, a.end, a.y.to_bits(), a.height.to_bits(), a.line_offset, a.flow()),
+            (b.start, b.end, b.y.to_bits(), b.height.to_bits(), b.line_offset, b.flow()),
+        );
+    }
+}

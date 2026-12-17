@@ -155,6 +155,9 @@ pub(super) struct EditRevision {
     /// True only when `cached_hash` was freshly certified on a detached snapshot that external
     /// callers cannot mutate via `pub TextEdit.text`.
     certified: bool,
+    /// True when this revision came from a direct splice edit (rather than `amend_text`), so
+    /// large `view_snapshot` allocations reserve bounded typing headroom.
+    reserve_slack: bool,
 }
 
 impl EditRevision {
@@ -166,6 +169,11 @@ impl EditRevision {
     #[inline]
     pub(super) fn last_edit(self) -> Option<LastEdit> {
         self.last_edit
+    }
+
+    #[inline]
+    pub(super) fn reserve_slack(self) -> bool {
+        self.reserve_slack
     }
 
     #[inline]
@@ -196,10 +204,11 @@ impl EditRevision {
         self.last_edit = None;
         self.cached_hash = None;
         self.certified = false;
+        self.reserve_slack = false;
     }
 
     #[inline]
-    pub(super) fn bump_splice(
+    fn bump_splice_inner(
         &mut self,
         prev_hash: u64,
         new_hash: u64,
@@ -207,6 +216,7 @@ impl EditRevision {
         removed: usize,
         inserted: usize,
         new_len: usize,
+        reserve_slack: bool,
     ) {
         let prev_rev = self.rev;
         let new_rev = prev_rev.saturating_add(1);
@@ -219,6 +229,33 @@ impl EditRevision {
             }
             _ => None,
         };
+        self.reserve_slack = reserve_slack && self.last_edit.is_some();
+    }
+
+    #[inline]
+    pub(super) fn bump_splice(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, true);
+    }
+
+    #[inline]
+    pub(super) fn bump_amend(
+        &mut self,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, false);
     }
 
     #[inline]
@@ -227,6 +264,7 @@ impl EditRevision {
         self.last_edit = None;
         self.cached_hash = None;
         self.certified = false;
+        self.reserve_slack = false;
     }
 }
 
