@@ -86,7 +86,7 @@ impl Gauge {
         if ON {
             self.register();
             let delta = clamp_i64(bytes);
-            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_add(delta))).ok();
+            self.bytes.try_update(Relaxed, Relaxed, |cur| Some(cur.saturating_add(delta))).ok();
         }
     }
 
@@ -94,7 +94,7 @@ impl Gauge {
     pub fn sub(&'static self, bytes: usize) {
         if ON {
             let delta = clamp_i64(bytes);
-            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(delta))).ok();
+            self.bytes.try_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(delta))).ok();
         }
     }
 

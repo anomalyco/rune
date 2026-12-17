@@ -31,7 +31,6 @@ pub const MAX_POINTS_NUMBERS: usize = rune_image::SvgLimits::MAX_POINTS_NUMBERS;
 pub const MAX_KEYFRAMES: usize = rune_image::SvgLimits::MAX_KEYFRAMES;
 pub const MAX_TRANSFORM_OPS: usize = rune_image::SvgLimits::MAX_TRANSFORM_OPS;
 pub const MIN_VIEW_DIM: f32 = rune_image::SvgLimits::MIN_VIEW_DIM;
-pub const MAX_VIEW_DIM: f32 = rune_image::SvgLimits::MAX_VIEW_DIM;
 pub const MIN_DUR_SECS: f32 = rune_image::SvgLimits::MIN_DUR_SECS;
 pub const MAX_CLOCK_SECS: f32 = rune_image::SvgLimits::MAX_CLOCK_SECS;
 pub const MAX_REPEAT_COUNT: f32 = rune_image::SvgLimits::MAX_REPEAT_COUNT;
