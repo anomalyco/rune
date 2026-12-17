@@ -1,6 +1,8 @@
 //! Isolated element-subtree paint pass: extracts only a keyed element and its descendants into
 //! a translated, standalone `Instance` stream at `(0, 0)` without disturbing the live frame.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::scaled::{IsolatedScaleMode, WalkScope};
 use super::*;
 use crate::render::SubtreeCapture;
@@ -306,8 +308,8 @@ impl IsolatedWalkOutput {
     }
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn resolve_isolated_subtree(
+impl PaintBuildSubtreeCoreExt for RuntimeCore {
+    fn resolve_isolated_subtree(
         &self,
         key: &str,
     ) -> Result<(usize, Vec<usize>, Inh, inh::InhMod, InhCold), String> {
@@ -322,7 +324,7 @@ impl RuntimeCore {
         Ok((root_idx, order, root_pinh, root_pmod, root_pcold))
     }
 
-    #[doc(hidden)] pub fn run_isolated_paint_walk(
+    fn run_isolated_paint_walk(
         &mut self,
         order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
@@ -362,7 +364,7 @@ impl RuntimeCore {
     /// Extracts an isolated, origin-translated `SubtreeCapture` for the live mounted element
     /// matching `key` without disturbing the live frame's instances, hit regions, caches, or
     /// paint-reuse state.
-    #[doc(hidden)] pub fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String> {
+    fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String> {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before capturing".into());
         }
@@ -395,4 +397,11 @@ impl RuntimeCore {
             effect_backdrops: out.effect_backdrops,
         })
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSubtreeCoreExt {
+    fn resolve_isolated_subtree(&self, key: &str) -> Result<(usize, Vec<usize>, Inh, inh::InhMod, InhCold), String>;
+    fn run_isolated_paint_walk(&mut self, order: WalkOrder<'_>, mode: IsolatedScaleMode, scope: WalkScope<'_>, write_drawn: bool) -> Result<IsolatedWalkOutput, String>;
+    fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String>;
 }

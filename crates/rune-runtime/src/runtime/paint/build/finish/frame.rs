@@ -1,10 +1,12 @@
 //! Setup and teardown shared by each frame's paint walk.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-impl RuntimeCore {
+impl PaintBuildFinishFrameCoreExt for RuntimeCore {
     #[inline(never)]
-    #[doc(hidden)] pub fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
+    fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
         let masked_pass = self.paint.is_masked_snapshot_pass();
         if !masked_pass {
             if retry {
@@ -168,7 +170,7 @@ impl RuntimeCore {
     }
 
     #[inline(never)]
-    #[doc(hidden)] pub fn finish_paint_frame(
+    fn finish_paint_frame(
         &mut self,
         mut layers: Vec<(usize, usize, usize)>,
         mut active_cache: Option<ActiveCache>,
@@ -257,6 +259,12 @@ impl RuntimeCore {
         self.paint.fast.last_build_interaction = build_changed;
         build_changed
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildFinishFrameCoreExt {
+    fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit;
+    fn finish_paint_frame(&mut self, layers: Vec<(usize, usize, usize)>, active_cache: Option<ActiveCache>, glyph_count: usize, video_signature: u64, ambient: Option<f64>) -> bool;
 }
 
 #[inline(always)]

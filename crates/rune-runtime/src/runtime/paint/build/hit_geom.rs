@@ -1,9 +1,11 @@
 //! Per-paint hit and hover geometry change detection (`hit_geom_gen` and `drag_hit_gen`).
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::hash::{Hash, Hasher};
 
 use super::*;
 
-impl RuntimeCore {
+impl PaintBuildHitGeomCoreExt for RuntimeCore {
     #[inline]
     fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool {
         let (cur, was) = (&self.paint.inh_scratch[i], &prev.inh[i]);
@@ -169,7 +171,7 @@ impl RuntimeCore {
     /// changed geometry, hit lists, clips, turns, scale, order metadata, lazy text-row ranges /
     /// fills, or `0.001` hit visibility relative to the previous frame swapped into `PaintKeep`.
     /// Returns whether `hit_geom_gen` advanced.
-    #[doc(hidden)] pub fn update_hit_geom_gens(&mut self, was_built: bool) -> bool {
+    fn update_hit_geom_gens(&mut self, was_built: bool) -> bool {
         const META_FLYING: u8 = 1 << 0;
         const META_MODAL_SCOPE: u8 = 1 << 2;
         const META_WINDOW_MODAL: u8 = 1 << 3;
@@ -244,7 +246,9 @@ impl RuntimeCore {
                 self.hit.carry_unchanged_present_hits(prev_ptr);
             }
         }
-        if !self.a11y_active() {
+        // Matches `semantic::forward::a11y_active` (`a11y::tree::active`)
+        // without coupling `paint` to `semantic/`.
+        if self.host.a11y.is_none() {
             self.paint.bump_drawn_gen();
         } else {
             let drawn_changed = {
@@ -272,6 +276,15 @@ impl RuntimeCore {
         }
         hit_changed
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildHitGeomCoreExt {
+    fn node_hit_geom_same(&self, prev: &paint_keep::PrevHitGeom<'_>, i: usize, any_turned: bool) -> bool;
+    fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool;
+    #[cfg(any(target_os = "windows", any(test, feature = "test-helpers")))]
+    fn drag_hits_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, hits_same: bool, any_turned: bool, hit_has_turn: bool) -> bool;
+    fn update_hit_geom_gens(&mut self, was_built: bool) -> bool;
 }
 
 #[inline]

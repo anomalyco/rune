@@ -1,5 +1,7 @@
 //! Single-line curved text glyph placement and emission for [`El::text_path`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline]
@@ -13,8 +15,8 @@ fn grayscale_twin(mode: crate::text::FontSmoothing) -> Option<crate::text::FontS
     }
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_text_path_glyphs(&mut self, leaf: &TextLeaf, glyph_count: &mut usize) {
+impl PaintContentTextPathCoreExt for RuntimeCore {
+    fn paint_text_path_glyphs(&mut self, leaf: &TextLeaf, glyph_count: &mut usize) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, x0, x1, y0, y1, off, glide, clip, fade, ..
         } = leaf;
@@ -224,4 +226,9 @@ impl RuntimeCore {
             self.text.atlas.lcd_wanted = prev_lcd_wanted;
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentTextPathCoreExt {
+    fn paint_text_path_glyphs(&mut self, leaf: &TextLeaf, glyph_count: &mut usize);
 }

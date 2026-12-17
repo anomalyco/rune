@@ -1,6 +1,8 @@
 //! Bounded scroll-capture windows, per-leaf text/glyph/inline-image coverage proofs, virtual
 //! mounted-extent intersection, and fixed-viewport-box child activation for [`crate::El::retained_layer`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod text;
 
 use rune_motion::Vec2;
@@ -87,7 +89,7 @@ impl PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintRetainedCoverageCoreExt for RuntimeCore {
     /// Computes the bounded content-local capture interval, device-pixel cull window, and active
     /// scroll-axis bitmask for a retained layer capture.
     ///
@@ -99,7 +101,7 @@ impl RuntimeCore {
     /// Returns `Some((overscan_vp, mounted_min_y, mounted_max_y))` when `node_index` owns a
     /// vertical `virtual_rows` list so capture overscan stays bounded to the mounted virtual
     /// window (`0.5..=1.0` vp) instead of `POSE_MAX_CAPTURE_OVERSCAN_VP` (`8.0` vp).
-    #[doc(hidden)] pub fn virtual_capture_window_y(
+    fn virtual_capture_window_y(
         &self,
         node_index: usize,
     ) -> Option<(f32, Option<f32>, Option<f32>)> {
@@ -116,7 +118,7 @@ impl RuntimeCore {
         Some((overscan_vp, mounted_lo, mounted_hi))
     }
 
-    #[doc(hidden)] pub fn compute_bounded_capture_window(
+    fn compute_bounded_capture_window(
         spec: &crate::present::RetainedLayerSpec,
         base_bounds: PresentRect,
         baked_offset: Vec2,
@@ -228,7 +230,7 @@ impl RuntimeCore {
     /// stationary box (background, border, shadows) and registering its own stationary root
     /// wheel/hit targets into the non-posed prefix.
     #[inline]
-    #[doc(hidden)] pub fn activate_retained_viewport_children(
+    fn activate_retained_viewport_children(
         &mut self,
         node_index: usize,
         layers_len: usize,
@@ -339,7 +341,7 @@ impl RuntimeCore {
     /// Computes exact [`PaintedCoverage`] for a freshly captured retained slice `drained`,
     /// combining per-leaf glyph/image coverage proofs, virtual mounted-extent bounds (excluding
     /// unmounted virtual spacer padding), and culled descendant node bounds (`!seen[j]`).
-    #[doc(hidden)] pub fn compute_painted_coverage(
+    fn compute_painted_coverage(
         &self,
         cap: &OpenRetainedCapture,
         base_scroll_offset: Vec2,
@@ -572,4 +574,13 @@ impl RuntimeCore {
             threshold_bounds,
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedCoverageCoreExt {
+    fn virtual_capture_window_y(&self, node_index: usize) -> Option<(f32, Option<f32>, Option<f32>)>;
+    fn compute_bounded_capture_window(spec: &crate::present::RetainedLayerSpec, base_bounds: PresentRect, baked_offset: Vec2, scroll_axes: Option<crate::el::ScrollAxes>, virtual_window_y: Option<(f32, Option<f32>, Option<f32>)>, scale: f32) -> (PopulatedRange, [f32; 4], u8);
+    fn activate_retained_viewport_children(&mut self, node_index: usize, layers_len: usize);
+    fn activate_retained_viewport_children_cold(&mut self, node_index: usize, layers_len: usize);
+    fn compute_painted_coverage(&self, cap: &OpenRetainedCapture, base_scroll_offset: Vec2, drained: &[Instance]) -> PaintedCoverage;
 }

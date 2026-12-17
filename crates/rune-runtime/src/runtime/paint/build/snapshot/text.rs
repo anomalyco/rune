@@ -6,6 +6,8 @@
 //! shaped `crate::text::BrokenParagraph` runs and visual clusters, or from provider-measured
 //! [`crate::text::CustomTextLayout`] lines and clusters.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod atoms;
 #[doc(hidden)] pub mod carets;
 #[doc(hidden)] pub mod custom;
@@ -382,10 +384,10 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_leaf_text(
+    fn snapshot_leaf_text(
         &mut self,
         args: SnapshotTextArgs,
         link_fx: &selection::links::LinkFx,
@@ -789,4 +791,9 @@ impl RuntimeCore {
             rec.pop_one();
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotTextCoreExt {
+    fn snapshot_leaf_text(&mut self, args: SnapshotTextArgs, link_fx: &selection::links::LinkFx, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)]);
 }

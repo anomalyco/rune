@@ -1,6 +1,8 @@
 //! Rigid 2D `(ddx, ddy)` and single-axis layout-translation `PaintKeep` reuse (`RUNE-2`),
 //! scan-flag propagation, twin-buffer headroom helpers, and offscreen dirty-subtree fast-skip.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::frame::stage::PaintKeepMissReason;
 use crate::runtime::paint::build::pose;
 use crate::runtime::paint::retained::keep::prev_paint_slices;
@@ -602,11 +604,11 @@ fn recompute_non_pow2_hits(rt: &mut RuntimeCore, root_i: usize, outer_clip: [f32
     }
 }
 
-impl RuntimeCore {
+impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
     /// Attempts rigid 2D layout-translation reuse: `Some(Some(len))` copied,
     /// `Some(None)` queued for debug verify, `None` rejected.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn try_keep_layout_shifted(
+    fn try_keep_layout_shifted(
         &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
@@ -782,4 +784,10 @@ impl RuntimeCore {
         }
         self.finish_kept_copy(i, o, len, r.inst_start, bases[0], (sp.mode == shift::ShiftMode::Visible).then_some([sp.shift_x, sp.shift_y]));
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepLayoutShiftCoreExt {
+    fn try_keep_layout_shifted(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
+    fn copy_layout_shifted(&mut self, i: usize, o: usize, end: usize, plan: LayoutShiftPlan, glyph_count: &mut usize);
 }

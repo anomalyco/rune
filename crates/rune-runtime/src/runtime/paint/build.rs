@@ -1,4 +1,6 @@
 //! Frame paint pass: `Scene` presented poses, clips, layers and text → GPU `Instance`s.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod cold;
@@ -31,8 +33,8 @@ use super::*;
 }
 #[doc(hidden)] pub mod subtree;
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn build(&mut self) -> bool {
+impl PaintBuildCoreExt for RuntimeCore {
+    fn build(&mut self) -> bool {
         let (_paint_time, _blend) = (crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint), crate::theme::scope(self.paint.srgb_blend));
         self.motion.landed.flush_pending();
         let s = self.env.scale;
@@ -745,6 +747,11 @@ impl RuntimeCore {
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildCoreExt {
+    fn build(&mut self) -> bool;
 }
 
 /// Maps a logical-point `[x, y, w, h]` IME area through `node_turn` (device-pixel edges) at `s`.

@@ -1,5 +1,7 @@
 //! Replay a kept subtree's instances, drawn rects, inherited state, and sticky frames at a new scroll offset.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::runtime::paint::retained::keep::copy_prev_slices;
 

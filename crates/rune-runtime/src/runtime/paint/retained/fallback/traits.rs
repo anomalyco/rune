@@ -1,6 +1,8 @@
 //! Single-pass subtree trait detection and external anchored-overlay checks for
 //! [`crate::El::retained_layer`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::NodeId;
 
 use crate::present::LayerTraits;
@@ -10,11 +12,11 @@ use crate::runtime::paint::retained::virtual_window::{
     has_blocking_viewport_root_observer, has_non_visible_rows_observer,
 };
 
-impl RuntimeCore {
+impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
     /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
     /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
     /// and external anchored overlays/popovers targeting a node inside this subtree).
-    #[doc(hidden)] pub fn detect_subtree_traits(
+    fn detect_subtree_traits(
         &self,
         root_idx: usize,
         args: RetainedOpenArgs,
@@ -361,7 +363,7 @@ impl RuntimeCore {
 
     /// Returns the nearest strict ancestor of `node_idx` below `root_idx` that is a scroll
     /// viewport, if any.
-    #[doc(hidden)] pub fn inner_scroll_ancestor(
+    fn inner_scroll_ancestor(
         &self,
         root_idx: usize,
         node_idx: usize,
@@ -449,4 +451,14 @@ impl RuntimeCore {
                 || st.nudge.due().is_some()
         })
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedFallbackTraitsCoreExt {
+    fn detect_subtree_traits(&self, root_idx: usize, args: RetainedOpenArgs) -> (LayerTraits, bool);
+    fn has_anchored_overlay_in_subtree(&self, root_idx: usize) -> bool;
+    fn inner_scroll_ancestor(&self, root_idx: usize, node_idx: usize) -> Option<usize>;
+    fn has_inner_scroll_ancestor(&self, root_idx: usize, node_idx: usize) -> bool;
+    fn nested_virtual_list_unsettled(&self, node_idx: usize) -> bool;
+    fn inner_scroller_active(&self, id: NodeId) -> bool;
 }

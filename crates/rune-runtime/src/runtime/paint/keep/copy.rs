@@ -1,5 +1,7 @@
 //! Paint keep: copying a subtree from the last paint, as it was or shifted, the records
 //! the next paint copies it from, and gated zero-overhead miss-reason telemetry.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::frame::stage::PaintKeepMissReason;
 
@@ -149,7 +151,7 @@ impl PaintKeep {
 }
 
 
-impl RuntimeCore {
+impl PaintKeepCopyCoreExt for RuntimeCore {
     /// Zero-allocation O(1) cold-path classifier for a node whose `SCAN_CLEAN` bit is clear.
     #[cold]
     #[inline(never)]
@@ -280,7 +282,7 @@ impl RuntimeCore {
     /// paint, and returns how many nodes it holds.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
+    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep() {
             if self.paint.keep.track_reasons && self.paint.keep.recording {
@@ -463,14 +465,14 @@ impl RuntimeCore {
         Some(copied_end - i)
     }
 
-    #[doc(hidden)] pub fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases) {
+    fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases) {
         let k = &mut self.paint.keep;
         k.open.pop();
         k.open_starts.pop();
         (k.prev[o], [self.instances.len(), self.hit.hits.len(), self.hit.wheel_hits.len(), self.hit.overlay_hits.len(), self.hit.help_hits.len(), self.hit.drop_hits.len(), k.pages.len(), k.images.len()])
     }
 
-    #[doc(hidden)] pub fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>) {
+    fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>) {
         // Copying popped `i` from `k.open` and skipped `keep_close`, so fold its shift
         // metadata (INNER_CLIP, bounds, cull, hits, visibility) into its freshly painted parent.
         let k = &mut self.paint.keep;
@@ -503,7 +505,7 @@ impl RuntimeCore {
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
 
-    #[doc(hidden)] pub fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
+    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
         let paint = &mut self.paint;
         let (has_cold, has_clips, has_mods) = (!paint.keep.inh_cold.is_empty(), !paint.keep.inh_clips.is_empty(), !paint.keep.inh_mods.is_empty());
         if !has_cold && !has_clips && !has_mods {
@@ -766,6 +768,23 @@ impl RuntimeCore {
         k.pass_unshifted_hits = k.pass_unshifted_hits.saturating_add(len as u64);
         self.finish_kept_copy(i, o, len, r.inst_start, bases[0], Some([0.0, 0.0]));
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepCopyCoreExt {
+    fn classify_unclean_node(&self, i: usize) -> PaintKeepMissReason;
+    fn classify_shift_plan_miss(&self, o: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), inh_base: u64) -> PaintKeepMissReason;
+    fn record_unfit_miss_cold(&mut self, i: usize);
+    fn record_unclean_miss_cold(&mut self, i: usize);
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>>;
+    fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
+    fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize>;
+    fn begin_kept_copy(&mut self, o: usize) -> (PaintRec, KeepBases);
+    fn finish_kept_copy(&mut self, i: usize, o: usize, len: usize, r_inst0: u32, inst_at: usize, dot_shift: Option<[f32; 2]>);
+    fn can_coalesce_keep_siblings(&self, i: usize, o: usize, r: PaintRec, inh: u64, layer: u32, vp_changed: bool, tree_order: bool) -> bool;
+    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize);
+    fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize;
+    fn keep_copy(&mut self, i: usize, o: usize, end: usize, glyph_count: &mut usize);
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

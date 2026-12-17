@@ -1,15 +1,17 @@
 //! Per-node shutter motion-blur resolution (`El::motion_blur`, `El::live_motion_blur`,
 //! `El::live_motion_blur_affine`).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::prop;
 
 use crate::runtime::RuntimeCore;
 use crate::runtime::motion::props::{P_MOTION_BLUR, P_MOTION_BLUR_AFFINE, P_SCALE};
 use crate::runtime::types::Node;
 
-impl RuntimeCore {
+impl PaintBuildLayersMotionBlurCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn resolve_node_motion_blur(
+    fn resolve_node_motion_blur(
         &self,
         n: &Node,
         layer_instance: u32,
@@ -137,4 +139,10 @@ impl RuntimeCore {
             spec.smooth_shutter(),
         )
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildLayersMotionBlurCoreExt {
+    fn resolve_node_motion_blur(&self, n: &Node, layer_instance: u32, box_rect: [f32; 4], eff_scale: f32) -> Option<crate::render::LayerMotionBlurDraw>;
+    fn compute_node_motion_blur_cold(&self, n: &Node, cfg: Option<crate::el::motion::MotionBlur>, arg0: (bool, bool), layer_instance: u32, box_rect: [f32; 4], eff_scale: f32) -> Option<crate::render::LayerMotionBlurDraw>;
 }

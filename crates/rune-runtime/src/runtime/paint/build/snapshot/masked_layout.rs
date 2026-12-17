@@ -10,6 +10,8 @@
 //! uncached `Keep::Secret` shaping, and runs one side-effect-free snapshot paint pass over the
 //! masked geometry before restoring all live layout, text, paint, scroll, and IME state.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
@@ -191,9 +193,9 @@ impl Drop for MaskedSnapshotGuard<'_> {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
     /// Whether the currently presented tree contains any non-empty unmasked `.secure()` text leaf.
-    #[doc(hidden)] pub fn has_unmasked_secure_text(&self) -> bool {
+    fn has_unmasked_secure_text(&self) -> bool {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.as_str());
         let menu_held = self.menu_held_input();
@@ -203,7 +205,7 @@ impl RuntimeCore {
     /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
     /// measured as the constant-length bullet mask (`MULTILINE_SECURE_MASK`), runs one
     /// side-effect-free snapshot paint pass over the masked geometry, and restores all live state.
-    #[doc(hidden)] pub fn rebuild_masked_snapshot(&mut self) {
+    fn rebuild_masked_snapshot(&mut self) {
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         if present_len == 0
             || self.commit.layout.mounted_node_index(self.tree.nodes[0].id.0) != Some(0)
@@ -560,4 +562,10 @@ impl RuntimeCore {
         }
         drop(guard);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotMaskedLayoutCoreExt {
+    fn has_unmasked_secure_text(&self) -> bool;
+    fn rebuild_masked_snapshot(&mut self);
 }

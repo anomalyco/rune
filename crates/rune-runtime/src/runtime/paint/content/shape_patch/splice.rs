@@ -1,6 +1,8 @@
 //! Validates and applies the in-place splice of dirty `El::shape_with_rev` leaves (see the
 //! parent module).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::iter::repeat_n;
 
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
@@ -67,7 +69,7 @@ fn shift_u32(v: u32, delta: isize) -> u32 {
     (v as isize + delta) as u32
 }
 
-impl RuntimeCore {
+impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
     fn is_unlifted_shape_leaf(&self, i: usize) -> bool {
         let Some(n) = self.tree.nodes.get(i) else {
             return false;
@@ -101,13 +103,13 @@ impl RuntimeCore {
     /// `self.instances` in [`crate::el::PassiveShapeMode::Live`], avoiding a second full-tree
     /// `build()`. Validates all dirty nodes before mutating any state so a fallback to
     /// `self.build()` starts cleanly.
-    #[doc(hidden)] pub fn try_splice_dirty_versioned_shapes_impl(&mut self) -> bool {
+    fn try_splice_dirty_versioned_shapes_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PromoteHeldPaint)
     }
 
     /// The splice is this frame's only paint pass. Leave concurrently published active
     /// shapes to their revision-snapshot path and certify uploads against the previous frame.
-    #[doc(hidden)] pub fn try_splice_passive_frame_impl(&mut self) -> bool {
+    fn try_splice_passive_frame_impl(&mut self) -> bool {
         self.splice_versioned_leaves(SplicePass::PassiveFrame)
     }
 
@@ -645,4 +647,12 @@ impl RuntimeCore {
         }
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentShapePatchSpliceCoreExt {
+    fn is_unlifted_shape_leaf(&self, i: usize) -> bool;
+    fn try_splice_dirty_versioned_shapes_impl(&mut self) -> bool;
+    fn try_splice_passive_frame_impl(&mut self) -> bool;
+    fn splice_versioned_leaves(&mut self, pass: SplicePass) -> bool;
 }

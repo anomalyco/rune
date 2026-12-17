@@ -1,5 +1,7 @@
 //! Per-node alpha-cast drop shadow layer emission (`El::drop_shadow`).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::render::{DropShadowEntry, Instance, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS, NO_CLIP};
 use crate::runtime::RuntimeCore;
 use crate::runtime::motion::props::P_SHADOWS;
@@ -8,14 +10,14 @@ use crate::runtime::paint::blend::{apply_color_filters_premul, premul};
 use crate::runtime::paint::inh::{Inh, InhCold};
 use crate::runtime::paint::intersect;
 
-impl RuntimeCore {
+impl PaintBuildLayersDropShadowCoreExt for RuntimeCore {
     /// Opens a `LAYER_DROP_SHADOW_PARAM` isolated scope around node `i` when it carries at least
     /// one visible alpha-cast shadow (authored or retreating). Consumes ancestor clips/fades and
     /// leaves `own_round` to apply inside the layer so the shadow extends outside the element's
     /// own rounded clip. Returns the opening marker's instance index when emitted.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    #[doc(hidden)] pub fn maybe_open_drop_shadow_layer(
+    fn maybe_open_drop_shadow_layer(
         &mut self,
         i: usize,
         pinh: &Inh,
@@ -163,4 +165,11 @@ impl RuntimeCore {
         }
         LayerDropShadowDraw::new(layer_instance, box_rect, &entries[..len])
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildLayersDropShadowCoreExt {
+    fn maybe_open_drop_shadow_layer(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, box_rect: [f32; 4], eff_scale: f32, skip_paint: bool, paint_visible_alpha: bool, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>) -> Option<usize>;
+    fn open_drop_shadow_layer_cold(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, box_rect: [f32; 4], eff_scale: f32, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>) -> Option<usize>;
+    fn resolve_drop_shadows(&self, i: usize, pcold: &InhCold, layer_instance: u32, box_rect: [f32; 4], eff_scale: f32) -> Option<LayerDropShadowDraw>;
 }

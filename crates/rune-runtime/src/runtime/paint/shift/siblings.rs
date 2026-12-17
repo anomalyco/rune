@@ -2,6 +2,8 @@
 //! (`ShiftMode::Offscreen` or unclipped `ShiftMode::Visible`) sharing an identical scroll shift
 //! into one bulk slice copy + one fused metadata rebase pass.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline(always)]

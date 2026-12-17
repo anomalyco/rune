@@ -1,6 +1,8 @@
 //! High-precision vertical scroll-phase paint geometry (`f64` root-space origin and scroll phase
 //! cancellation), applied independently of box-edge snapping (`El::pixel_snap(false)` and turned
 //! subtrees keep unquantized fills, borders, and clips while still cancelling vertical reflow).
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 use crate::runtime::paint::inh::quantize_px_f64;
@@ -133,9 +135,9 @@ fn apply_row_dy_exact(
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildScrollPoseCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn snaps_scroll_y(&self, s: f32) -> bool {
+    fn snaps_scroll_y(&self, s: f32) -> bool {
         self.host.renderer_kind.is_cpu() || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides())
     }
 
@@ -177,7 +179,7 @@ impl RuntimeCore {
     /// Applies growth `row_dy` (exact `f64`), virtual-list `scene_origin`, causal pinned-growth
     /// below-fold phase (`row_phase_pt`), and stationary/moving below-fold cohort `RigidGlide`.
     #[inline]
-    #[doc(hidden)] pub fn apply_row_pose(
+    fn apply_row_pose(
         &mut self,
         i: usize,
         pinh: &mut Inh,
@@ -315,7 +317,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn growth_row_snapped_bottom_for(
+    fn growth_row_snapped_bottom_for(
         &self,
         i: usize,
         exact_override: Option<rune_motion::Rect>,
@@ -407,6 +409,15 @@ impl RuntimeCore {
             row_h, rest_h, off_d_rest_y, pinh, pcold, rigid_px_y, after_phase, scale,
         )
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScrollPoseCoreExt {
+    fn snaps_scroll_y(&self, s: f32) -> bool;
+    fn enclosing_scroll_row_ctx(&self, i: usize, own_rdy_exact: f64) -> Option<(usize, bool, bool, f64)>;
+    fn apply_row_pose(&mut self, i: usize, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, s: f32);
+    fn apply_row_pose_active_cold(&mut self, i: usize, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, arg0: (f32, f64, f64, f64, f64), s: f32);
+    fn growth_row_snapped_bottom_for(&self, i: usize, exact_override: Option<rune_motion::Rect>, rest: Option<rune_motion::Rect>, presented_y: f32, r_paint_exact_bottom: f32, row_h: f32, off_d_rest_y: f32, pinh: &Inh, pcold: &InhCold, rigid_px_y: f32, scale: f32) -> Option<f32>;
 }
 
 #[inline]

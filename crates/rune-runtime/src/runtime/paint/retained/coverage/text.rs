@@ -1,18 +1,20 @@
 //! Coverage of glyph lines and paragraphs omitted from a retained scroll capture.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::ops::Range;
 
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::content::{TextLeaf, clip::band_line_range};
 use crate::runtime::rect::intersect;
 
-impl RuntimeCore {
+impl PaintRetainedCoverageTextCoreExt for RuntimeCore {
     /// Verifies exact glyph-line and paragraph emission coverage for text node `leaf.i` inside an
     /// active scrollable retained capture, shrinking `proven_interval` strictly away from any
     /// omitted line bands, skipped off-window paragraphs, or unshaped waiting `Lazy` paragraphs.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn record_captured_text_coverage_impl(&mut self, leaf: &TextLeaf) {
+    fn record_captured_text_coverage_impl(&mut self, leaf: &TextLeaf) {
         let (present, keep) = (&mut self.paint.present, &mut self.paint.keep);
         let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) else {
             return;
@@ -193,6 +195,11 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedCoverageTextCoreExt {
+    fn record_captured_text_coverage_impl(&mut self, leaf: &TextLeaf);
 }
 
 #[inline]

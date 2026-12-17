@@ -5,6 +5,8 @@
 //! retained-layer opening and fallback retries, focused input caret/IME setup, and marquee
 //! registration) out of line shrinks `RuntimeCore::build`'s stack frame, register spills,
 //! machine-code footprint, and unwind tables while keeping the steady-state loop dense in I-cache.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -24,10 +26,10 @@ impl TurnBuildResult {
     };
 }
 
-impl RuntimeCore {
+impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn record_paint_rank_cold(&mut self, n_nodes: usize, i: usize, paint_index: usize) {
+    fn record_paint_rank_cold(&mut self, n_nodes: usize, i: usize, paint_index: usize) {
         if let Some(rank) = self.paint.paint_rank.as_mut() {
             rank.resize(n_nodes, 0);
             rank[i] = paint_index as u32;
@@ -36,7 +38,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn apply_sticky_first_fade_cold(
+    fn apply_sticky_first_fade_cold(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -54,7 +56,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn apply_sticky_reveal_cold(&mut self, pr: usize, span: f32, pinh: &mut Inh) {
+    fn apply_sticky_reveal_cold(&mut self, pr: usize, span: f32, pinh: &mut Inh) {
         let held = if self.tree.has_sticky {
             self.scroll
                 .stuck
@@ -71,7 +73,7 @@ impl RuntimeCore {
     /// Resolves an anchored overlay (`El::above`), returning `false` when unresolved and suppressed.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn apply_anchored_overlay_cold(
+    fn apply_anchored_overlay_cold(
         &mut self,
         i: usize,
         node_id: NodeId,
@@ -143,7 +145,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn reopen_raised_for_build_cold(
+    fn reopen_raised_for_build_cold(
         &mut self,
         node_parent: Option<usize>,
         pinh: &mut Inh,
@@ -160,7 +162,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn resolve_flight_inh_cold(
+    fn resolve_flight_inh_cold(
         &mut self,
         i: usize,
         node_id: NodeId,
@@ -202,7 +204,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_node_turn_cold(
+    fn apply_node_turn_cold(
         &mut self,
         i: usize,
         next: Option<usize>,
@@ -335,7 +337,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn maybe_open_retained_for_build_cold(
+    fn maybe_open_retained_for_build_cold(
         &mut self,
         i: usize,
         s: f32,
@@ -391,7 +393,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn resolve_node_ime_caret_cold(
+    fn resolve_node_ime_caret_cold(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -451,7 +453,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn note_marquee_for_build_cold(
+    fn note_marquee_for_build_cold(
         &mut self,
         i: usize,
         s: f32,
@@ -487,7 +489,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn maybe_retry_retained_fallback_cold(
+    fn maybe_retry_retained_fallback_cold(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
         active_cache: &mut Option<ActiveCache>,
@@ -497,4 +499,19 @@ impl RuntimeCore {
         self.close_layers(None, layers, active_cache, glyph_count);
         self.take_retained_fallback_retry(layers)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSlowPathsCoreExt {
+    fn record_paint_rank_cold(&mut self, n_nodes: usize, i: usize, paint_index: usize);
+    fn apply_sticky_first_fade_cold(&mut self, i: usize, node_parent: Option<usize>, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>);
+    fn apply_sticky_reveal_cold(&mut self, pr: usize, span: f32, pinh: &mut Inh);
+    fn apply_anchored_overlay_cold(&mut self, i: usize, node_id: NodeId, parent_cold: u32, p: &rune_motion::Presented, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>) -> bool;
+    fn reopen_raised_for_build_cold(&mut self, node_parent: Option<usize>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &mut Vec<(usize, usize, usize)>, s: f32);
+    fn resolve_flight_inh_cold(&mut self, i: usize, node_id: NodeId, node_parent: Option<usize>, flight_in_place: bool, presented_y: f32, s: f32, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>) -> Option<pose::FlightDest>;
+    fn apply_node_turn_cold(&mut self, i: usize, next: Option<usize>, p: &rune_motion::Presented, pinh: &Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold: &mut InhCold, arg0: ([f32; 4], f32, f32, f32), own_turn: Option<crate::render::LayerTransform>, gpu_presence_k: Option<f32>, row_mask: f32, hairline_alpha: f32, default_ring: Option<usize>, effective_opacity: f32, paint_own: f32, is_flight: bool, arg1: ( &mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>, &mut bool, ), layers: &mut Vec<(usize, usize, usize)>) -> TurnBuildResult;
+    fn maybe_open_retained_for_build_cold(&mut self, i: usize, s: f32, r: [f32; 4], r_exact: [f32; 4], parent_rigid: [f32; 2], blur: f32, is_turned: bool, in_cache: bool, lifted: bool, isolate: bool, layer_depth: usize, fallback_baked: Option<super::super::retained::BakedRetainedFallback>, arg0: ( &mut [f32; 4], &mut [f32; 4], [f32; 4], [f32; 4], &mut Option<([f32; 4], [f32; 4])>, &mut bool, &mut Option<layers::MixedMaskFade>, ));
+    fn resolve_node_ime_caret_cold(&mut self, i: usize, r: [f32; 4], sc: f32, s: f32, now: f64, gliding: bool, node_turn: Option<Turn>) -> Option<([f32; 4], [f32; 4])>;
+    fn note_marquee_for_build_cold(&mut self, i: usize, s: f32, pinh: &Inh, pcold_buf: Option<&InhCold>, mq_ok: bool, clips: [[f32; 4]; 3]);
+    fn maybe_retry_retained_fallback_cold(&mut self, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) -> bool;
 }

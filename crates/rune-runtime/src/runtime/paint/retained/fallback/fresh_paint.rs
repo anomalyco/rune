@@ -3,6 +3,8 @@
 //! active `pixel_snap.easing()`), baking the live pose directly through `RigidGlide` during
 //! `RuntimeCore::build` instead of rounding and replaying a stale integer-snapped slice.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 use rune_paint::{Instance, Kind, pack_clip_radii, pack_fade, unpack_clip_radii, unpack_fade};
 
@@ -21,7 +23,7 @@ use crate::runtime::paint::pixel_snap;
     #[doc(hidden)] pub moving: bool,
 }
 
-impl RuntimeCore {
+impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
     #[inline]
     fn retained_subtree_end_exclusive(&self, root_idx: usize) -> usize {
         let n_nodes = self.tree.nodes.len();
@@ -36,7 +38,7 @@ impl RuntimeCore {
     }
 
     /// Fast pre-paint check for static subtree traits that force a retained layer onto fallback.
-    #[doc(hidden)] pub fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
+    fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
         let root_scroll_axes = self.tree.nodes[root_idx]
             .scroll
             .map(|_| self.tree.nodes[root_idx].scroll_axes);
@@ -113,7 +115,7 @@ impl RuntimeCore {
     /// Returns `true` when `root_idx`'s subtree contains a shape leaf whose resolved `Shape` has
     /// unshiftable operations (unboxed `Op::Rect` / `Op::RectGradient`, expanded strokes, diagram
     /// paths, or gradient meshes) that must paint fresh across fractional poses.
-    #[doc(hidden)] pub fn subtree_has_unshiftable_shape(&self, root_idx: usize) -> bool {
+    fn subtree_has_unshiftable_shape(&self, root_idx: usize) -> bool {
         let sub_end = self.retained_subtree_end_exclusive(root_idx);
         for j in root_idx..sub_end {
             let Some(vc) = self.tree.nodes[j].vis.cold.get() else {
@@ -153,7 +155,7 @@ impl RuntimeCore {
     /// Returns `true` when `root_idx`'s subtree contains shape or grid ops that can emit
     /// non-quantized / expanded-stroke or gradient triangles whose `f32` vertices are not
     /// associative under `Instance::translate`.
-    #[doc(hidden)] pub fn subtree_has_unquantized_shape_ops(&self, root_idx: usize) -> bool {
+    fn subtree_has_unquantized_shape_ops(&self, root_idx: usize) -> bool {
         let sub_end = self.retained_subtree_end_exclusive(root_idx);
         for j in root_idx..sub_end {
             if let Some(vc) = self.tree.nodes[j].vis.cold.get()
@@ -178,7 +180,7 @@ impl RuntimeCore {
     /// translate an integer-snapped slice (atlas masks, shapes, or active `pixel_snap.easing()`).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn maybe_prepare_retained_fallback_paint_impl(
+    fn maybe_prepare_retained_fallback_paint_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -303,7 +305,7 @@ impl RuntimeCore {
     /// Returns `true` when it stepped `RigidGlide` for node `i` (skipping a duplicate step).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn apply_baked_retained_fallback_scroll_impl(
+    fn apply_baked_retained_fallback_scroll_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -380,7 +382,7 @@ impl RuntimeCore {
     /// scratch for one fresh same-frame ordinary paint pass.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn take_retained_fallback_retry_impl(
+    fn take_retained_fallback_retry_impl(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> bool {
@@ -400,6 +402,18 @@ impl RuntimeCore {
         self.paint.layer_scratch = std::mem::take(layers);
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedFallbackFreshPaintCoreExt {
+    fn retained_subtree_end_exclusive(&self, root_idx: usize) -> usize;
+    fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool;
+    fn subtree_has_unshiftable_shape(&self, root_idx: usize) -> bool;
+    fn subtree_has_integer_baked_leaves(&self, root_idx: usize) -> bool;
+    fn subtree_has_unquantized_shape_ops(&self, root_idx: usize) -> bool;
+    fn maybe_prepare_retained_fallback_paint_impl(&mut self, i: usize, s: f32, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>) -> Option<BakedRetainedFallback>;
+    fn apply_baked_retained_fallback_scroll_impl(&mut self, i: usize, s: f32, dx: &mut f32, dy: &mut f32, next_rigid: &mut [f32; 2], next_cold: &mut InhCold) -> bool;
+    fn take_retained_fallback_retry_impl(&mut self, layers: &mut Vec<(usize, usize, usize)>) -> bool;
 }
 
 /// Repacks `inst.fade` when `intersect_instance_clip` tightens any clip edge from `prev_clip`

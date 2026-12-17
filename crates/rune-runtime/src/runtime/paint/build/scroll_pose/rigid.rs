@@ -1,6 +1,8 @@
 //! Rigid-translation glide stepping and whole-pixel scroll snapping for scroll viewports and
 //! growth stacks.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Environment variable overriding whole-pixel scroll snapping (`"1"` / `"true"` / `"on"` / `"yes"`
@@ -141,10 +143,10 @@ fn scroll_driver_velocity_x(motion: XMotion) -> Option<(f64, bool)> {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
     /// Whether growth stack `id` currently has active row growth, climbs, or slides.
     #[inline]
-    #[doc(hidden)] pub fn growth_stack_moving(&self, id: rune_motion::NodeId) -> bool {
+    fn growth_stack_moving(&self, id: rune_motion::NodeId) -> bool {
         self.motion.has_active_growth
             && self.motion.stacks.get(&id).is_some_and(|stack| {
                 stack.moving || stack.growing || stack.slides.shifts().next().is_some()
@@ -154,7 +156,7 @@ impl RuntimeCore {
     /// Whether growth stack `id` may step or mutate `RigidGlide` state this frame (moving growth
     /// or an active/settling/snapped `RigidTrack`).
     #[inline]
-    #[doc(hidden)] pub fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool {
+    fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool {
         self.paint.pixel_snap.has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
     }
 
@@ -228,7 +230,7 @@ impl RuntimeCore {
     /// Resting vertical scroll offset (points) a pinned `stick_bottom` viewport `i` settles to
     /// once all enclosing growth stacks finish animating.
     #[inline]
-    #[doc(hidden)] pub fn viewport_pinned_aim_y(
+    fn viewport_pinned_aim_y(
         &self,
         i: usize,
         st: &ScrollState,
@@ -256,7 +258,7 @@ impl RuntimeCore {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn debug_scroll_rigid_motion_y(
+    fn debug_scroll_rigid_motion_y(
         &self,
         i: usize,
         st: &ScrollState,
@@ -285,7 +287,7 @@ impl RuntimeCore {
     /// Updates inherited continuous rigid-translation glide state (`next_cold.rigid_corr` /
     /// `next_cold.rigid_gliding`) for scroll viewports and growth stacks so all descendants
     /// share one uniform sub-pixel shift while moving and ease smoothly onto `round(rigid)` at rest.
-    #[doc(hidden)] pub fn step_node_rigid_glide(
+    fn step_node_rigid_glide(
         &mut self,
         i: usize,
         pcold: &InhCold,
@@ -552,7 +554,19 @@ impl RuntimeCore {
     }
 }
 
-impl RuntimeCore {
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScrollPoseRigidCoreExt {
+    fn growth_stack_moving(&self, id: rune_motion::NodeId) -> bool;
+    fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool;
+    fn scroll_rigid_motion_y(&self, i: usize, st: &ScrollState, stuck_y: bool) -> (bool, bool, bool, bool);
+    fn viewport_pinned_aim_y(&self, i: usize, st: &ScrollState) -> Option<f64>;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn debug_scroll_rigid_motion_y(&self, i: usize, st: &ScrollState) -> (bool, bool, bool, bool);
+    fn enclosing_scroll_snapped_y(&self, i: usize) -> bool;
+    fn step_node_rigid_glide(&mut self, i: usize, pcold: &InhCold, next_cold: &mut InhCold, next_rigid: [f32; 2], arg0: (Option<f64>, bool), s: f32);
+}
+
+impl PaintBuildScrollPoseRigid2CoreExt for RuntimeCore {
     /// Whether the active rigid-scroll snap policy for a cached `ScrollSlot` (`cycle/scroll.rs`)
     /// would change `rigid_gliding` on either axis for the stepped `(next_x_motion, next_mode)`
     /// compared to the slot's recorded `slot_gliding`.
@@ -562,7 +576,7 @@ impl RuntimeCore {
     /// transitions, as well as runtime changes to `outline_gliding`, `reduced_motion`, `settled`,
     /// `renderer_kind`, or `time_scale`.
     #[inline]
-    #[doc(hidden)] pub fn scroll_slot_snap_mode_changed(
+    fn scroll_slot_snap_mode_changed(
         &self,
         node_id: rune_motion::NodeId,
         (axes_x, axes_y): (bool, bool),
@@ -599,4 +613,9 @@ impl RuntimeCore {
         }
         false
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScrollPoseRigid2CoreExt {
+    fn scroll_slot_snap_mode_changed(&self, node_id: rune_motion::NodeId, arg0: (bool, bool), next_x_motion: XMotion, next_mode: scroll_mode::ScrollMode, slot_gliding: [bool; 2], s: f32) -> bool;
 }

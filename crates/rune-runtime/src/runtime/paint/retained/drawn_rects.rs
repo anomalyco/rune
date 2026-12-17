@@ -1,6 +1,8 @@
 //! Quiet `El::drawn_rect_into` synchronization, `O(1)` IEEE-754 `f64` scroll-threshold interval
 //! computation, and observer report-state verification for [`crate::El::retained_layer`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
@@ -53,12 +55,12 @@ fn ordered_u64_to_f64(u: u64) -> f64 {
     ordered_u64_to_f64(hi)
 }
 
-impl RuntimeCore {
+impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// Returns the baked scroll offset at capture time for node `root_node`: if `root_node` is a
     /// real scroll viewport, aligns each axis with the actual scroll pose baked into child
     /// instances at `self.env.scale`; otherwise uses `spec.scroll.initial_offset` (or `Vec2::ZERO`).
     #[inline]
-    #[doc(hidden)] pub fn baked_scroll_offset_for_capture(
+    fn baked_scroll_offset_for_capture(
         &self,
         root_node: NodeId,
         spec: &crate::present::RetainedLayerSpec,
@@ -105,7 +107,7 @@ impl RuntimeCore {
     /// Updates every captured descendant read-only `El::drawn_rect_into` target inside active
     /// retained layers to match `frame` (and optional `plan` projection) at effective device scale
     /// via `Live::store_quiet` (zero `live_pending` wakes).
-    #[doc(hidden)] pub fn sync_captured_drawn_rects_for_frame(
+    fn sync_captured_drawn_rects_for_frame(
         &self,
         frame: &crate::present::PresentedFrame,
         plan: Option<&PosePlan>,
@@ -144,7 +146,7 @@ impl RuntimeCore {
     /// `PresentedFrame` after `Full` `build()` passes, `write_drawn_rects()`, and
     /// `reconcile_retired_pose_frame()`.
     #[inline]
-    #[doc(hidden)] pub fn sync_captured_drawn_rects_latest(&self) {
+    fn sync_captured_drawn_rects_latest(&self) {
         if !rune_core::render_used::retained_layer_used()
             || self.paint.keep.retained.drawn_rect_groups().is_empty()
         {
@@ -163,11 +165,11 @@ impl RuntimeCore {
     /// Returns `true` when every captured descendant `El::drawn_rect_into` target on the active
     /// retained layer still has zero visual `El::live_*` subscribers across all windows.
     #[inline]
-    #[doc(hidden)] pub fn captured_drawn_rects_unsubscribed(&self) -> bool {
+    fn captured_drawn_rects_unsubscribed(&self) -> bool {
         self.paint.keep.retained.all_drawn_rects_unsubscribed()
     }
 
-    #[doc(hidden)] pub fn capture_retained_drawn_rects(
+    fn capture_retained_drawn_rects(
         &mut self,
         cap: &OpenRetainedCapture,
         base_scroll_offset: Vec2,
@@ -244,7 +246,7 @@ impl RuntimeCore {
     /// around `ref_y` for scroll viewport `viewport_idx` in `O(1)`, intersecting detached
     /// `stick_bottom` (`y < st.max - 1.0`) and declarative root threshold observers
     /// (`on_at_bottom`, `on_far_from_bottom`, `on_near_top`).
-    #[doc(hidden)] pub fn compute_viewport_threshold_bounds_at(
+    fn compute_viewport_threshold_bounds_at(
         &self,
         viewport_idx: usize,
         scroll_max_y: f64,
@@ -362,7 +364,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn compute_viewport_threshold_bounds(
+    fn compute_viewport_threshold_bounds(
         &self,
         viewport_idx: usize,
         st: &crate::runtime::ScrollState,
@@ -373,7 +375,7 @@ impl RuntimeCore {
     /// Verifies that every attached root scroll-threshold observer (`on_at_bottom`,
     /// `on_far_from_bottom`, `on_near_top`) on `viewport_idx` has already delivered its `Some(_)`
     /// state matching `ref_y` (failing closed on `None` or pending un-reported flips).
-    #[doc(hidden)] pub fn verify_viewport_observers_reported_at(
+    fn verify_viewport_observers_reported_at(
         &self,
         viewport_idx: usize,
         st: &crate::runtime::ScrollState,
@@ -425,7 +427,7 @@ impl RuntimeCore {
     /// `ScrollThresholdBounds`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn retained_scroll_observers_settled_impl(&self) -> bool {
+    fn retained_scroll_observers_settled_impl(&self) -> bool {
         let Some(bridge) = self.paint.present.as_deref() else {
             return true;
         };
@@ -449,7 +451,7 @@ impl RuntimeCore {
     /// `base_stream_rev` with all input and observer actions drained, preventing unchanged-frame
     /// host short-circuits from skipping `maybe_stage_arm_retained_pose`.
     #[inline]
-    #[doc(hidden)] pub fn wants_pending_pose_arm(&self) -> bool {
+    fn wants_pending_pose_arm(&self) -> bool {
         rune_core::render_used::retained_layer_used()
             && !self.has_pending_input()
             && !self.stale()
@@ -465,7 +467,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn invalidate_armed_pose_from_host_impl(&mut self, reason: PoseRejectReason) {
+    fn invalidate_armed_pose_from_host_impl(&mut self, reason: PoseRejectReason) {
         let active_gesture = self.wheel_ease_pose_active() || self.touch_coast_animating();
         if let Some(bridge) = self.paint.present.as_deref_mut() {
             let keep_rearm =
@@ -484,7 +486,7 @@ impl RuntimeCore {
     /// Synchronizes presenter scroll tracks for retained layers rooted on real scroll viewports
     /// whenever a full commit re-captured at a newer `ScrollState` offset, preserving exact logical
     /// `st.offset as f32` whenever its snapped visual pose matches `content.base_scroll_offset`.
-    #[doc(hidden)] pub fn sync_viewport_scroll_offsets_after_commit(
+    fn sync_viewport_scroll_offsets_after_commit(
         &self,
         bridge: &mut PresentBridge,
         frame: &mut std::sync::Arc<crate::present::PresentedFrame>,
@@ -528,4 +530,20 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedDrawnRectsCoreExt {
+    fn baked_scroll_offset_for_capture(&self, root_node: NodeId, spec: &crate::present::RetainedLayerSpec) -> Vec2;
+    fn sync_captured_drawn_rects_for_frame(&self, frame: &crate::present::PresentedFrame, plan: Option<&PosePlan>);
+    fn sync_captured_drawn_rects_latest(&self);
+    fn captured_drawn_rects_unsubscribed(&self) -> bool;
+    fn capture_retained_drawn_rects(&mut self, cap: &OpenRetainedCapture, base_scroll_offset: Vec2);
+    fn compute_viewport_threshold_bounds_at(&self, viewport_idx: usize, scroll_max_y: f64, ref_y: f64, require_unpinned: Option<&crate::runtime::ScrollState>) -> Result<(f64, bool, f64, bool), ()>;
+    fn compute_viewport_threshold_bounds(&self, viewport_idx: usize, st: &crate::runtime::ScrollState) -> Result<(f64, bool, f64, bool), ()>;
+    fn verify_viewport_observers_reported_at(&self, viewport_idx: usize, st: &crate::runtime::ScrollState, ref_y: f64) -> bool;
+    fn retained_scroll_observers_settled_impl(&self) -> bool;
+    fn wants_pending_pose_arm(&self) -> bool;
+    fn invalidate_armed_pose_from_host_impl(&mut self, reason: PoseRejectReason);
+    fn sync_viewport_scroll_offsets_after_commit(&self, bridge: &mut PresentBridge, frame: &mut std::sync::Arc<crate::present::PresentedFrame>, now_s: f64);
 }

@@ -5,6 +5,8 @@
 //! `AnimSource::SCROLL`-only isolation during flings) while keeping `RuntimeCore::scroll` and
 //! `PresentBridge` strictly synchronized on every `PoseOnly` frame.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use crate::present::{
@@ -35,7 +37,7 @@ struct CoastPoseStep {
     deferred_hand: Option<(NodeId, f64)>,
 }
 
-impl RuntimeCore {
+impl PaintRetainedTouchPoseCoreExt for RuntimeCore {
     /// Routes a resolved direct touch-pan offset update on `viewport_id` into the armed retained
     /// pose fast path, using the exact same fail-closed guards as wheel/trackpad scrolling.
     ///
@@ -43,7 +45,7 @@ impl RuntimeCore {
     /// with exact telemetry so elastic edges and RTL mirrors never drift from CPU paint.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn route_touch_scroll_to_retained_pose_impl(
+    fn route_touch_scroll_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         before_offset: Option<(f64, f64)>,
@@ -96,7 +98,7 @@ impl RuntimeCore {
     /// post-lift `Full` frame re-arms `PresentBridge` for zero-rebuild `PoseOnly` fling frames.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn request_lazy_pose_arm_for_touch_coast_impl(
+    fn request_lazy_pose_arm_for_touch_coast_impl(
         &mut self,
         viewport_id: NodeId,
     ) {
@@ -161,7 +163,7 @@ impl RuntimeCore {
     /// `verify_armed_virtual_window_live`, while post-lift `TouchScroll::Coasting` fails closed
     /// here (via `viewport_allows_pose_only_scroll` / `structural_virtual_list_for_viewport`) so
     /// virtual rows remount seamlessly across fling coasts.
-    #[doc(hidden)] pub fn can_pose_only_touch_coast(
+    fn can_pose_only_touch_coast(
         &self,
         armed: &ArmedPoseLayer,
     ) -> Result<(), PoseRejectReason> {
@@ -255,7 +257,7 @@ impl RuntimeCore {
 
     /// Whether an active touch-scroll fling is currently coasting and animating.
     #[inline]
-    #[doc(hidden)] pub fn touch_coast_animating(&self) -> bool {
+    fn touch_coast_animating(&self) -> bool {
         matches!(
             self.pointer.touch_scroll(),
             Some(TouchScroll::Coasting { .. })
@@ -265,7 +267,7 @@ impl RuntimeCore {
     /// Whether `bridge`'s staged pose frame belongs solely to the unconsumed final pan delta
     /// recorded when a deferred web touch-scroll lift launched the active coasting viewport.
     #[inline]
-    #[doc(hidden)] pub fn bridge_ready_is_deferred_touch_pan(&self, bridge: &PresentBridge) -> bool {
+    fn bridge_ready_is_deferred_touch_pan(&self, bridge: &PresentBridge) -> bool {
         let Some((vp, expected_frame)) = self.paint.deferred_touch_coast_pan else {
             return false;
         };
@@ -290,7 +292,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn prepare_deferred_touch_coast_for_pose_impl(&mut self) -> bool {
+    fn prepare_deferred_touch_coast_for_pose_impl(&mut self) -> bool {
         self.paint.deferred_touch_coast_pan = None;
         let Some(TouchScroll::Coasting { id, .. }) = self.pointer.touch_scroll() else {
             return false;
@@ -360,7 +362,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn step_retained_pose_only_with_coast_impl(
+    fn step_retained_pose_only_with_coast_impl(
         &mut self,
         dt_s: f64,
         target_size_px: [u32; 2],
@@ -608,4 +610,17 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedTouchPoseCoreExt {
+    fn route_touch_scroll_to_retained_pose_impl(&mut self, viewport_id: NodeId, before_offset: Option<(f64, f64)>) -> bool;
+    fn request_lazy_pose_arm_for_touch_coast_impl(&mut self, viewport_id: NodeId);
+    fn can_pose_only_touch_coast(&self, armed: &ArmedPoseLayer) -> Result<(), PoseRejectReason>;
+    fn touch_coast_animating(&self) -> bool;
+    fn bridge_ready_is_deferred_touch_pan(&self, bridge: &PresentBridge) -> bool;
+    fn prepare_deferred_touch_coast_for_pose_impl(&mut self) -> bool;
+    fn step_retained_pose_only_with_coast_impl(&mut self, dt_s: f64, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason>;
+    fn advance_touch_coast_for_pose(&mut self, dt_s: f64) -> Result<Option<CoastPoseStep>, PoseRejectReason>;
+    fn rollback_touch_coast_pose(&mut self, rb: CoastPoseRollback, reason: PoseRejectReason, revert_bridge_delta: bool);
 }

@@ -4,6 +4,8 @@
 //! invalidating only the subtrees whose recorded `prev_pages` sample an evicted page (both
 //! across frame boundaries in `keep_begin` and mid-frame in `keep_open`).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::text::MAX_OVERFLOW_PAGES;
 
@@ -126,13 +128,13 @@ impl PageTrack {
         })
 }
 
-impl RuntimeCore {
+impl PaintKeepPagesCoreExt for RuntimeCore {
     /// Resets current-frame `PaintKeep` recording buffers before a same-frame fallback retry
     /// without swapping away the previous frame's kept buffers. Preserves `PaintKeep` for clean
     /// subtrees outside the retried retained layer(s) whenever Pass 1 was already `k.on`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn keep_reset_retry(&mut self) {
+    fn keep_reset_retry(&mut self) {
         let n = self.tree.nodes.len();
         let k = &mut self.paint.keep;
         let preserve_keep = k.on
@@ -185,7 +187,7 @@ impl RuntimeCore {
     /// layer subtree(s) and their ancestors, leaving unrelated clean subtrees reusable.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
+    fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
         let n = self.tree.nodes.len();
         let (present, keep) = (&self.paint.present, &mut self.paint.keep);
         if evicted_pages != 0 {
@@ -233,4 +235,10 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepPagesCoreExt {
+    fn keep_reset_retry(&mut self);
+    fn keep_finish_retry_begin(&mut self, evicted_pages: u32);
 }

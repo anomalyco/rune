@@ -1,5 +1,7 @@
 //! `PaintKeep` frame-buffer swapping, previous-frame read views, and viewport edge queries.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Per-node `Scene` rect & non-rect presentation stamp captured when growth-row virtual lists are
@@ -237,10 +239,10 @@ impl PaintKeep {
     }
 }
 
-impl RuntimeCore {
+impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// Before a paint clears them: last paint's output and side tables become the record copies
     /// come from.
-    #[doc(hidden)] pub fn keep_swap(&mut self) {
+    fn keep_swap(&mut self) {
         let had_markers = self.paint.has_compositor_markers;
         let k = &mut self.paint.keep;
         k.page_track.swap(&self.text.atlas);
@@ -340,7 +342,7 @@ impl RuntimeCore {
     /// Records every mounted growth-row virtual list's current `scene_origin()` and sizes
     /// `cur_scene_stamps` lazily (staying 0-cap when no growth-row virtual list is mounted),
     /// clearing active slots to `SceneStamp::NONE` so stale stamps never leak across swaps.
-    #[doc(hidden)] pub fn prepare_virtual_origins(&mut self, n: usize) {
+    fn prepare_virtual_origins(&mut self, n: usize) {
         let k = &mut self.paint.keep;
         k.cur_virtual_origins.clear();
         k.stepped_virtual_origins.clear();
@@ -369,7 +371,7 @@ impl RuntimeCore {
     /// and `cur_virtual_origins`, clearing `SCAN_MOVED` on non-animating descendants whose
     /// `Scene` presented rect shifted strictly by `(0.0, -delta_origin)` with unchanged epoch
     /// and non-rect presentation state.
-    #[doc(hidden)] pub fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
+    fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
         let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
         let k = &mut self.paint.keep;
         if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {
@@ -458,6 +460,13 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepBuffersCoreExt {
+    fn keep_swap(&mut self);
+    fn prepare_virtual_origins(&mut self, n: usize);
+    fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool);
 }
 
 #[inline]
