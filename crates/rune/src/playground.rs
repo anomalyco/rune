@@ -151,7 +151,7 @@ impl<S: 'static> Playground<S> {
     pub fn new() -> Self {
         let shortcut = if cfg!(target_os = "macos") { "Shift+Cmd+D" } else { "Ctrl+Shift+D" };
         Playground::from_spec(
-            PlaygroundSpec {
+            PlaygroundSpec::<S> {
                 pages: Vec::new(),
                 triggers: Vec::new(),
                 sides: Vec::new(),
