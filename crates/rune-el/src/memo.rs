@@ -707,7 +707,7 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
                 e.commit = keep_epoch;
             }
             retention::revive_entry(&mut cache.gauges, e);
-            let eff_vrow = if virtual_row != 0 { virtual_row } else { e.virtual_row };
+            let eff_vrow = if e.virtual_row != 0 { e.virtual_row } else { virtual_row };
             e.virtual_row = eff_vrow;
             if let Some(c) = e.cold.get()
                 && !c.nested.is_empty()

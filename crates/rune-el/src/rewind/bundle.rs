@@ -95,7 +95,9 @@ impl Clip {
                 }
                 last[i] = *now;
             }
-            write!(out, r#"{{"t":{:.3},"n":1"#, (self.time(k) - start_t) * 1000.0)?;
+            let raw_ms = (self.time(k) - start_t) * 1000.0;
+            let ms = if raw_ms.is_finite() { raw_ms } else { 0.0 };
+            write!(out, r#"{{"t":{ms:.3},"n":1"#)?;
             if !metas.is_empty() { write!(out, r#","m":[{metas}]"#)?; }
             if !elems.is_empty() { write!(out, r#","e":[{elems}]"#)?; }
             if !gone.is_empty() { write!(out, r#","g":[{gone}]"#)?; }
@@ -442,5 +444,26 @@ mod tests {
         let h_px = u32::from_be_bytes([png_tall[20], png_tall[21], png_tall[22], png_tall[23]]);
         assert_eq!(h_px, MAX_TILE_H + 16);
         std::fs::remove_dir_all(&dir_tall).ok();
+
+        let mut wide_tape = Tape::new(1e307, 1 << 16);
+        for t in [0.0, 1e306] {
+            wide_tape.begin(t, (400.0, 300.0));
+            wide_tape.sample_tagged(1, q, false, Some("box"), String::new);
+            wide_tape.end();
+        }
+        let wide_clip = Clip::from_tape(&wide_tape);
+        assert_eq!(wide_clip.len(), 2);
+        let dir_ts = temp_bundle_dir("ts-overflow");
+        wide_clip.write_bundle(&dir_ts, 0..wide_clip.len(), "wide-ts").unwrap();
+        let trace_ts = std::fs::read_to_string(dir_ts.join("trace.jsonl")).unwrap();
+        let ts_lines: Vec<&str> = trace_ts.lines().collect();
+        assert_eq!(ts_lines.len(), 3);
+        for line in &ts_lines {
+            assert!(!line.contains("inf") && !line.contains("NaN"), "{line}");
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
+        let frame1: serde_json::Value = serde_json::from_str(ts_lines[2]).unwrap();
+        assert_eq!(frame1["t"].as_f64(), Some(0.0));
+        std::fs::remove_dir_all(&dir_ts).ok();
     }
 }

@@ -281,6 +281,29 @@ fn keep_nested_rows_preserves_child_virtual_row_when_parent_is_zero() {
     assert_eq!(cache2.entries[child_key.as_str()].virtual_row, row_a);
     assert_eq!(cache2.entries[grand_key.as_str()].virtual_row, row_a);
     assert!(cache2.digest_entries.values().all(|e| e.virtual_row == row_a));
+
+    // Reuse outer row A containing inner row B: B must stay tagged as B rather than A.
+    let row_b = virtual_row_tag("inner-list", "row-b");
+    assert_ne!(row_a, row_b);
+    let outer_a_key = format!("\0v{row_a}/outer-a");
+    let inner_b_key = format!("\0v{row_a}/outer-a/\0v{row_b}/inner-b");
+    let g3 = enter_test_scope(MemoCache::default());
+    drop(in_virtual_row(row_a, || {
+        memo("outer-a", 1u32, || {
+            in_virtual_row(row_b, || memo("inner-b", 1u32, || text("b")))
+        })
+    }));
+    let (cache3, _) = g3.finish();
+    assert_eq!(cache3.entries[outer_a_key.as_str()].virtual_row, row_a);
+    assert_eq!(cache3.entries[inner_b_key.as_str()].virtual_row, row_b);
+
+    let g4 = enter_test_scope(cache3);
+    drop(in_virtual_row(row_a, || {
+        memo("outer-a", 1u32, || panic!("outer-a should reuse"))
+    }));
+    let (cache4, _) = g4.finish();
+    assert_eq!(cache4.entries[outer_a_key.as_str()].virtual_row, row_a);
+    assert_eq!(cache4.entries[inner_b_key.as_str()].virtual_row, row_b);
 }
 
 #[test]

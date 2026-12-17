@@ -430,6 +430,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn anchor_size_stays_64_bytes() {
         assert_eq!(std::mem::size_of::<Anchor>(), 64);
