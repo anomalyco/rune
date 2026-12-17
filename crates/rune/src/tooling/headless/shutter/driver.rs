@@ -243,14 +243,12 @@ impl<S: 'static> HeadlessStepper<S> {
         if self.inner.rendered_any && (target_time_s - self.inner.time_s).abs() <= 1e-12 {
             return self.execute_shuttered_frame(shutter, self.inner.frame_index, self.inner.time_s, false);
         }
+        let dt = 1.0 / self.inner.config.fps;
+        let from_s = if self.inner.rendered_any { self.inner.time_s } else { 0.0 };
+        let (_, full_steps, _, has_remainder) = super::super::stepper::checked_seek_steps(from_s, target_time_s, dt)?;
         if !self.inner.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
         }
-        let dt = 1.0 / self.inner.config.fps;
-        let delta = (target_time_s - self.inner.time_s).max(0.0);
-        let full_steps = ((delta / dt) + 1e-9).floor() as u64;
-        let remainder = target_time_s - (self.inner.time_s + full_steps as f64 * dt);
-        let has_remainder = remainder > 1e-9;
         if full_steps == 0 {
             let next_idx = self.inner.frame_index.saturating_add(1);
             return self.execute_shuttered_frame(shutter, next_idx, target_time_s, false);
@@ -282,30 +280,49 @@ impl<S: 'static> HeadlessStepper<S> {
         {
             self.ensure_sinks_healthy()?;
             self.inner.shutter_accum.begin(self.inner.wp, self.inner.hp);
-            let mut combined: Option<PassTimings> = None;
-            for sub in 0..shutter.samples {
-                let sub_t = shutter.sample_time_from(nominal_time_s, sub, self.inner.config.fps);
-                let sub_dt = (sub_t - self.inner.virtual_clock_s).max(0.0);
-                let sub_timings = self.execute_rendered_frame_inner(
-                    sub_dt,
-                    frame_index,
-                    sub_t,
-                    is_first_frame && sub == 0,
-                    false,
-                    false,
-                )?;
-                self.inner.virtual_clock_s += sub_dt;
-                let raw = self.inner.target.read(&self.inner.gpu.device);
-                self.inner.shutter_accum.accumulate_raw(
-                    &raw,
-                    self.inner.target_format,
-                    self.inner.alpha.is_none(),
-                    self.inner.renderer.srgb_blend(),
-                );
-                merge_shutter_timings(&mut combined, sub_timings, frame_index, nominal_time_s);
-            }
-            self.deliver_shuttered_sinks(nominal_time_s)?;
+            let frame_start = crate::time::now();
+            let mut frame_scope = self.inner.observability.enter_frame(&mut self.inner.reports);
+            let saved_attempt = frame_scope.saved_attempt();
+            let result = (|| -> Result<(Option<PassTimings>, Option<Instant>), String> {
+                let mut combined: Option<PassTimings> = None;
+                let mut encoded_stamp = None;
+                for sub in 0..shutter.samples {
+                    let sub_t = shutter.sample_time_from(nominal_time_s, sub, self.inner.config.fps);
+                    let sub_dt = (sub_t - self.inner.virtual_clock_s).max(0.0);
+                    let sub_timings = self.execute_rendered_frame_inner(
+                        sub_dt,
+                        frame_index,
+                        sub_t,
+                        is_first_frame && sub == 0,
+                        false,
+                        false,
+                    )?;
+                    encoded_stamp = self.inner.reports.stamp();
+                    self.inner.virtual_clock_s += sub_dt;
+                    let raw = self.inner.target.read(&self.inner.gpu.device);
+                    self.inner.shutter_accum.accumulate_raw(
+                        &raw,
+                        self.inner.target_format,
+                        self.inner.alpha.is_none(),
+                        self.inner.renderer.srgb_blend(),
+                    );
+                    merge_shutter_timings(&mut combined, sub_timings, frame_index, nominal_time_s);
+                }
+                self.deliver_shuttered_sinks(nominal_time_s)?;
+                Ok((combined, encoded_stamp))
+            })();
+            frame_scope.end();
+            let (combined, encoded_stamp) = match result {
+                Ok(out) => out,
+                Err(err) => {
+                    self.inner.reports.end_attempt(saved_attempt);
+                    return Err(err);
+                }
+            };
             let timings = combined.unwrap_or(PassTimings { frame_index, time_s: nominal_time_s, ..PassTimings::default() });
+            self.inner.reports.set_cache_counts(timings.cache_counts);
+            let _ = self.inner.reports.drawn(encoded_stamp, None, frame_start, timings.update_ms);
+            self.inner.reports.end_attempt(saved_attempt);
             self.inner.frame_index = frame_index;
             self.inner.time_s = nominal_time_s;
             self.inner.rendered_any = true;

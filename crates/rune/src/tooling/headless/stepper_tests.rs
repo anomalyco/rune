@@ -179,6 +179,30 @@ fn stepper_config_validation_rejects_invalid_values() {
 }
 
 #[test]
+fn stepper_config_fps_bounds_and_seek_step_cap() {
+    assert!(HeadlessStepperConfig::default().fps(1e-4).validate().is_ok());
+    assert!(HeadlessStepperConfig::default().fps(100_000.0).validate().is_ok());
+    for bad_fps in [0.5e-4, 100_001.0, f64::MIN_POSITIVE, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(HeadlessStepperConfig::default().fps(bad_fps).validate().is_err(), "fps={bad_fps}");
+    }
+    assert!(HeadlessStepperConfig::default().scale(f32::NAN).validate().is_err());
+    assert!(HeadlessStepperConfig::default().scale(-1.0).validate().is_err());
+    assert!(HeadlessStepperConfig::default().size(f32::INFINITY, 10.0).validate().is_err());
+    assert!(HeadlessStepperConfig::default().size(10.0, f32::NAN).validate().is_err());
+
+    assert_eq!(super::stepper::checked_seek_steps(0.0, 10_000_000.0, 1.0).unwrap().1, 10_000_000);
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.5, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(1.0, 10_000_001.5, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.0 / 60.0, 1.0 / 60.0).is_ok());
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.0 / 60.0 + 0.01, 1.0 / 60.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_001.0, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, f64::MAX, 1.0 / 60.0).is_err());
+    assert!(super::stepper::checked_seek_steps(-f64::MAX, f64::MAX, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, 1.0, 0.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, f64::NAN, 1.0).is_err());
+}
+
+#[test]
 fn stage_accumulator_tracks_nested_and_repeated_layout_and_paint_spans() {
     let t0 = crate::time::now();
     let t1 = t0 + Duration::from_millis(2);
@@ -226,14 +250,15 @@ fn headless_stepper_size_is_pointer_sized_and_independent_of_state() {
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use serde_json::Value;
 
+    use super::super::shutter::Shutter;
     use super::*;
     use crate::render::Gpu;
-    use crate::{App, AppSpec, Color, Cx, El, Tx, el};
+    use crate::{App, AppSpec, Color, Cx, El, FrameGate, FrameObservation, Tx, el};
 
     #[derive(Default)]
     struct AnimState {
@@ -599,5 +624,74 @@ mod gpu_tests {
         if let Err(payload) = handle.join() {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn stepper_shuttered_frame_fires_encoded_and_observation_once_and_caps_seek() {
+        let Some(gpu) = Gpu::test_headless() else { return };
+        let gpu = Arc::new(gpu);
+        let encoded = Arc::new(AtomicUsize::new(0));
+        let obs_encoded = Arc::new(AtomicUsize::new(0));
+        let redraw_begins = Arc::new(AtomicUsize::new(0));
+        let redraw_ends = Arc::new(AtomicUsize::new(0));
+        let redraw_open = Arc::new(AtomicBool::new(false));
+        let (enc, obs_enc, rb, re, ro) = (
+            Arc::clone(&encoded),
+            Arc::clone(&obs_encoded),
+            Arc::clone(&redraw_begins),
+            Arc::clone(&redraw_ends),
+            Arc::clone(&redraw_open),
+        );
+        let app = anim_app()
+            .on_frame_encoded(move |_| { enc.fetch_add(1, Ordering::Relaxed); })
+            .on_frame_observation_when(FrameGate::new(true), move |ev| match ev {
+                FrameObservation::Encoded(_) => {
+                    assert!(!ro.load(Ordering::Relaxed), "Redraw::End must precede Encoded");
+                    obs_enc.fetch_add(1, Ordering::Relaxed);
+                }
+                FrameObservation::Stage(stage) if stage.stage() == FrameStage::Redraw => match stage.boundary() {
+                    StageBoundary::Begin => {
+                        ro.store(true, Ordering::Relaxed);
+                        rb.fetch_add(1, Ordering::Relaxed);
+                    }
+                    StageBoundary::End => {
+                        ro.store(false, Ordering::Relaxed);
+                        re.fetch_add(1, Ordering::Relaxed);
+                    }
+                },
+                _ => {}
+            });
+        let mut shuttered = HeadlessStepper::with_gpu(
+            app,
+            Arc::clone(&gpu),
+            HeadlessStepperConfig::default().fps(60.0).scale(1.0).shutter(Shutter::new(4, 180.0)),
+        )
+        .expect("create shuttered stepper");
+        assert!(shuttered.seek_to_time(200_000.0).is_err());
+        assert!(shuttered.seek_to_time(10_000_000.0 / 60.0 + 0.01).is_err());
+        assert!(shuttered.seek_to_time(f64::MAX).is_err());
+        assert_eq!((encoded.load(Ordering::Relaxed), obs_encoded.load(Ordering::Relaxed)), (0, 0));
+
+        shuttered.step_frame().expect("shuttered frame 0");
+        assert_eq!(encoded.load(Ordering::Relaxed), 1);
+        assert_eq!(obs_encoded.load(Ordering::Relaxed), 1);
+        assert_eq!(redraw_begins.load(Ordering::Relaxed), 1);
+        assert_eq!(redraw_ends.load(Ordering::Relaxed), 1);
+
+        shuttered.step_frame().expect("shuttered frame 1");
+        assert_eq!(encoded.load(Ordering::Relaxed), 2);
+        assert_eq!(obs_encoded.load(Ordering::Relaxed), 2);
+        assert_eq!(redraw_begins.load(Ordering::Relaxed), 2);
+        assert_eq!(redraw_ends.load(Ordering::Relaxed), 2);
+
+        let mut plain = HeadlessStepper::with_gpu(
+            anim_app(),
+            gpu,
+            HeadlessStepperConfig::default().fps(60.0).scale(1.0),
+        )
+        .expect("create plain stepper");
+        assert!(plain.seek_to_time(200_000.0).is_err());
+        assert!(plain.seek_to_time(10_000_000.0 / 60.0 + 0.01).is_err());
+        assert!(plain.seek_to_time(f64::MAX).is_err());
     }
 }

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use crate::runtime::RuntimeCore;
 
 use super::Args;
-#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[cfg(any(not(all(target_arch = "wasm32", not(feature = "tooling"))), feature = "devtools", test))]
 use super::args::Length;
 use super::args::PreferPrefs;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
@@ -530,7 +530,7 @@ impl Args {
         self::try_parse_from(argv)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    #[cfg(any(not(all(target_arch = "wasm32", not(feature = "tooling"))), feature = "devtools", test))]
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.plan.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
             return Err("--plan needs a non-empty file path or - for stdin");
@@ -554,9 +554,6 @@ impl Args {
         {
             return Err("--plan cannot be combined with single-run capture, script, or listing flags");
         }
-        if self.plan.is_some() && self.at.is_some_and(|t| !t.is_finite() || t < 0.0) {
-            return Err("--at must be finite and non-negative");
-        }
         if self.plan.is_some() && self.theme.as_deref().is_some_and(|t| !matches!(t, "dark" | "light")) {
             return Err("--theme is dark or light");
         }
@@ -576,7 +573,14 @@ impl Args {
         if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
         if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
         if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
-        if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if !self.fps.is_finite() || !(1e-4..=100_000.0).contains(&self.fps) {
+            return Err("--fps must be finite and in 1e-4..=100000");
+        }
+        if !self.start.is_finite() || self.start < 0.0 { return Err("--start must be finite and non-negative"); }
+        if self.at.is_some_and(|t| !t.is_finite() || t < 0.0) { return Err("--at must be finite and non-negative"); }
+        if let Some(Length::Seconds(d)) = self.duration && (!d.is_finite() || d <= 0.0) {
+            return Err("--duration must be finite and above zero");
+        }
         if self.shutter.is_some_and(|s| s.validate().is_err()) { return Err("--shutter expects N or N:ANGLE (samples in 1..=64, angle in (0, 360])"); }
         if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
         if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
@@ -604,11 +608,6 @@ impl Args {
             }
             if self.duration == Some(Length::Auto) {
                 return Err("--inspect-socket with --duration requires a numeric duration in seconds, not auto");
-            }
-            if let Some(Length::Seconds(d)) = self.duration
-                && (!d.is_finite() || d <= 0.0)
-            {
-                return Err("--duration with --inspect-socket must be finite and above zero");
             }
             if self.desktop.is_some() {
                 return Err("--inspect-socket cannot combine with --desktop backdrop capture (use --realtime --inspect-socket for multi-window headless inspect with cross-window input)");

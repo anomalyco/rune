@@ -45,6 +45,21 @@ fn over_budget(events: usize, limit: usize) -> String {
     format!("input expanded to {events} events, exceeding the {limit}-event limit")
 }
 
+#[cold]
+#[inline(never)]
+fn bad_delta(gesture: &str, field: &str, value: f64) -> String {
+    format!("{gesture} \"{field}\" must be finite in f32: {value}")
+}
+
+fn finite_f32(e: &Value, gesture: &str, field: &str) -> Result<f32, String> {
+    let Some(raw) = e[field].as_f64() else { return Ok(0.0) };
+    let v = raw as f32;
+    if !raw.is_finite() || !v.is_finite() {
+        return Err(bad_delta(gesture, field, raw));
+    }
+    Ok(v)
+}
+
 /// `{"type": "scroll"}`: a trackpad swipe, deltas eased over `dur`, then (with "fling") the
 /// release velocity.
 pub(super) fn swipe(
@@ -57,8 +72,21 @@ pub(super) fn swipe(
     let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.2), "scroll")?;
     let fling = e["fling"].as_bool().unwrap_or(false);
     check_event_budget(out.len(), steps.saturating_add(1 + usize::from(fling)), max_events)?;
-    let dx = e["dx"].as_f64().unwrap_or(0.0) as f32;
-    let dy = e["dy"].as_f64().unwrap_or(0.0) as f32;
+    let dx = finite_f32(e, "scroll", "dx")?;
+    let dy = finite_f32(e, "scroll", "dy")?;
+    let fling_vel = if fling {
+        let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
+        let (vx, vy) = (v(dx), v(dy));
+        if !vx.is_finite() {
+            return Err(bad_delta("scroll", "dx", f64::from(vx)));
+        }
+        if !vy.is_finite() {
+            return Err(bad_delta("scroll", "dy", f64::from(vy)));
+        }
+        Some((vx, vy))
+    } else {
+        None
+    };
     out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
     let mut prev = (0.0, 0.0);
     for s in 1..=steps {
@@ -67,15 +95,18 @@ pub(super) fn swipe(
         out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Wheel(dx * f - prev.0, dy * f - prev.1), pos: pos.clone() });
         prev = (dx * f, dy * f);
     }
-    if fling {
-        let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
-        out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(v(dx), v(dy)), pos });
+    if let Some((vx, vy)) = fling_vel {
+        out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(vx, vy), pos });
     }
     Ok(())
 }
 
 /// `{"type": "resize", "dw": …, "dh": …, "dur": …}`: a person dragging the window's corner, one
 /// viewport step a frame on a smoothstep hand, as a live resize delivers it.
+///
+/// Finite `f64` deltas wider than `f32::MAX` clamp to `f32::MIN..=f32::MAX` rather than failing so
+/// every emitted `Kind::Resize` stays finite while preserving the live inspect resize contract that
+/// accepts overflowing finite `f64` deltas, emits `(0, 0)` on step 0, and clamps at apply time.
 pub(super) fn resize(
     out: &mut Vec<Ev>,
     e: &Value,
@@ -84,14 +115,21 @@ pub(super) fn resize(
 ) -> Result<(), String> {
     let (dur, steps) = gesture_steps(e["dur"].as_f64().unwrap_or(0.3), "resize")?;
     check_event_budget(out.len(), steps.saturating_add(1), max_events)?;
-    let d = |k: &str| e[k].as_f64().unwrap_or(0.0) as f32;
+    let delta = |field: &str| -> Result<f32, String> {
+        let Some(raw) = e[field].as_f64() else { return Ok(0.0) };
+        if !raw.is_finite() {
+            return Err(bad_delta("resize", field, raw));
+        }
+        Ok(raw.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32)
+    };
+    let (total_dw, total_dh) = (delta("dw")?, delta("dh")?);
     for s in 0..=steps {
         let (dw, dh) = if s == 0 {
             (0.0, 0.0)
         } else {
             let f = s as f32 / steps as f32;
             let f = f * f * (3.0 - 2.0 * f);
-            (d("dw") * f, d("dh") * f)
+            (total_dw * f, total_dh * f)
         };
         out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Resize(dw, dh), pos: Pos::Rel(0.0, 0.0) });
     }
@@ -101,8 +139,14 @@ pub(super) fn resize(
 /// One step of a scripted resize: (0, 0) marks where it starts, and content follows at once.
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 pub(crate) fn step_resize(rt: &mut RuntimeCore, from: &mut (f32, f32), (dw, dh): (f32, f32), scale: f32) {
+    const MAX_RESIZE_DIMENSION: f32 = 16_384.0;
     if (dw, dh) == (0.0, 0.0) { *from = rt.window_viewport(); }
-    rt.set_viewport(((from.0 + dw).max(1.0), (from.1 + dh).max(1.0)), scale);
+    let clamp_axis = |base: f32, delta: f32| {
+        let base = if base.is_finite() { base } else { 1.0 };
+        let target = if delta.is_nan() { base } else { base + delta };
+        target.clamp(1.0, MAX_RESIZE_DIMENSION)
+    };
+    rt.set_viewport((clamp_axis(from.0, dw), clamp_axis(from.1, dh)), scale);
 }
 
 #[cfg(test)]
@@ -169,5 +213,43 @@ mod tests {
             }
         });
         println!("a {gesture} with a {dur} s dur pushed {} events", out.len());
+    }
+
+    #[test]
+    fn swipe_rejects_non_finite_f32_and_step_resize_clamps_bounds() {
+        for bad in [
+            json!({ "dx": 1e40, "dur": 0.05 }),
+            json!({ "dy": -1e300, "dur": 0.05 }),
+            json!({ "dx": 1e38, "dur": 0.05, "fling": true }),
+            json!({ "dy": -1e38, "dur": 0.05, "fling": true }),
+        ] {
+            let mut out = Vec::new();
+            assert!(swipe(&mut out, &bad, 0.0, Pos::Rel(0.0, 0.0), None).is_err(), "{bad}");
+            assert!(out.is_empty());
+        }
+        let mut out = Vec::new();
+        swipe(&mut out, &json!({ "dx": 12.0, "dy": -24.0, "dur": 0.05, "fling": true }), 0.0, Pos::Rel(0.0, 0.0), None).unwrap();
+        assert!(out.iter().all(|ev| match ev.kind {
+            Kind::Wheel(x, y) | Kind::Fling(x, y) => x.is_finite() && y.is_finite(),
+            _ => true,
+        }));
+
+        let mut resized = Vec::new();
+        resize(&mut resized, &json!({ "dw": 1e300, "dh": -1e300, "dur": 0.05 }), 0.0, None).unwrap();
+        assert!(matches!(resized.first().map(|ev| &ev.kind), Some(Kind::Resize(dw, dh)) if (*dw, *dh) == (0.0, 0.0)));
+        assert!(resized.iter().all(|ev| matches!(ev.kind, Kind::Resize(w, h) if w.is_finite() && h.is_finite())));
+
+        let mut rt = crate::Runtime::new((), |_: &(), _: &mut crate::Cx<()>| crate::el(), (400.0, 300.0), crate::Env::new(false, 1.0));
+        let mut from = (0.0, 0.0);
+        step_resize(rt.core_mut(), &mut from, (0.0, 0.0), 1.0);
+        assert_eq!(rt.core().window_viewport(), (400.0, 300.0));
+        step_resize(rt.core_mut(), &mut from, (50_000.0, 50_000.0), 1.0);
+        assert_eq!(rt.core().window_viewport(), (16_384.0, 16_384.0));
+        step_resize(rt.core_mut(), &mut from, (-50_000.0, -50_000.0), 1.0);
+        assert_eq!(rt.core().window_viewport(), (1.0, 1.0));
+        step_resize(rt.core_mut(), &mut from, (f32::NAN, 25.0), 1.0);
+        assert_eq!(rt.core().window_viewport(), (400.0, 325.0));
+        step_resize(rt.core_mut(), &mut from, (f32::INFINITY, f32::NEG_INFINITY), 1.0);
+        assert_eq!(rt.core().window_viewport(), (16_384.0, 1.0));
     }
 }

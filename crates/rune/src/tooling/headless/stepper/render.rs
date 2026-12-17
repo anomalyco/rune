@@ -435,7 +435,7 @@ pub(super) fn submit_and_deliver_core(
 }
 
 pub(super) struct FinishTimingsArgs {
-    pub(super) saved_attempt: rune_present::timing::encoded::SavedAttempt,
+    pub(super) saved_attempt: Option<rune_present::timing::encoded::SavedAttempt>,
     pub(super) encoded_stamp: Option<crate::time::Instant>,
     pub(super) frame_start: crate::time::Instant,
     pub(super) frame_index: u64,
@@ -472,9 +472,13 @@ pub(super) fn finish_timings_core(
     args: FinishTimingsArgs,
 ) -> PassTimings {
     let cache_counts = rt_core.cache_counts();
-    reports.set_cache_counts(cache_counts);
-    let _ = reports.drawn(args.encoded_stamp, None, args.frame_start, args.update_ms);
-    reports.end_attempt(args.saved_attempt);
+    if args.record
+        && let Some(saved_attempt) = args.saved_attempt
+    {
+        reports.set_cache_counts(cache_counts);
+        let _ = reports.drawn(args.encoded_stamp, None, args.frame_start, args.update_ms);
+        reports.end_attempt(saved_attempt);
+    }
 
     let (layout_ms, paint_ms) = {
         let acc = stage_acc.borrow();

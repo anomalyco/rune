@@ -54,8 +54,8 @@ pub(in crate::tooling::headless) struct StepperInner<S: 'static> {
     settle_ready: Option<(Duration, Box<dyn FnMut(&S) -> bool>)>,
     window_key: String,
     on_ready: Option<crate::app::OnWindow>,
-    reports: FrameReports,
-    observability: HostObservability,
+    pub(super) reports: FrameReports,
+    pub(super) observability: HostObservability,
     stage_acc: Rc<RefCell<StageAccumulator>>,
     /// Declared before `gpu` so renderer background workers join before `Gpu` drops.
     pub(super) renderer: Box<Renderer>,
@@ -349,14 +349,12 @@ impl<S: 'static> HeadlessStepper<S> {
         if self.inner.rendered_any && (target_time_s - self.inner.time_s).abs() <= 1e-12 {
             return self.execute_rendered_frame(0.0, self.inner.frame_index, self.inner.time_s, false);
         }
+        let dt = 1.0 / self.inner.config.fps;
+        let from_s = if self.inner.rendered_any { self.inner.time_s } else { 0.0 };
+        let (delta, full_steps, remainder, has_remainder) = checked_seek_steps(from_s, target_time_s, dt)?;
         if !self.inner.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
         }
-        let dt = 1.0 / self.inner.config.fps;
-        let delta = (target_time_s - self.inner.time_s).max(0.0);
-        let full_steps = ((delta / dt) + 1e-9).floor() as u64;
-        let remainder = target_time_s - (self.inner.time_s + full_steps as f64 * dt);
-        let has_remainder = remainder > 1e-9;
         if full_steps == 0 {
             let next_idx = self.inner.frame_index.saturating_add(1);
             return self.execute_rendered_frame(delta, next_idx, target_time_s, false);
@@ -583,10 +581,43 @@ fn seek_back_frame(from: u64, to: u64) -> String {
     format!("cannot seek backward from frame {from} to frame {to}")
 }
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+const MAX_SEEK_STEPS: u64 = 10_000_000;
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+pub(in crate::tooling::headless) fn checked_seek_steps(
+    from_s: f64,
+    target_s: f64,
+    dt: f64,
+) -> Result<(f64, u64, f64, bool), String> {
+    let delta = target_s - from_s;
+    if !delta.is_finite() || delta < 0.0 || !dt.is_finite() || dt <= 0.0 {
+        return Err(bad_seek_time(target_s));
+    }
+    let steps = ((delta / dt) + 1e-9).floor();
+    if !steps.is_finite() || steps < 0.0 || steps > MAX_SEEK_STEPS as f64 {
+        return Err(seek_too_many_steps(from_s, target_s, steps));
+    }
+    let full_steps = steps as u64;
+    let remainder = target_s - (from_s + full_steps as f64 * dt);
+    let has_remainder = remainder > 1e-9;
+    let total_steps = full_steps + u64::from(has_remainder);
+    if total_steps > MAX_SEEK_STEPS {
+        return Err(seek_too_many_steps(from_s, target_s, total_steps as f64));
+    }
+    Ok((delta, full_steps, remainder, has_remainder))
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]
 #[inline(never)]
 fn bad_seek_time(t: f64) -> String {
     format!("seek_to_time target must be finite and non-negative, got {t}")
+}
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[cold]
+#[inline(never)]
+fn seek_too_many_steps(from: f64, to: f64, steps: f64) -> String {
+    format!("seek_to_time from {from:.6}s to {to:.6}s requires {steps} steps, exceeding the {MAX_SEEK_STEPS} limit")
 }
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cold]

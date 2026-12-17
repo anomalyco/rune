@@ -74,7 +74,20 @@ pub(crate) fn mark_time(v: &str) -> Option<String> {
 
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn try_num(s: &str) -> Result<f64, String> {
-    s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))
+    let v: f64 = s.trim().parse().map_err(|_| flag_err(format_args!("not a number: {s}")))?;
+    if !v.is_finite() {
+        return Err(flag_err(format_args!("not a finite number: {s}")));
+    }
+    Ok(v)
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(super) fn parse_usize_flag(flag: &str, s: &str, min: usize) -> Result<usize, String> {
+    s.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v >= min)
+        .ok_or_else(|| flag_err(format_args!("{flag} must be a whole number >= {min}: {s}")))
 }
 
 #[cfg(any(
