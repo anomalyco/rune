@@ -21,18 +21,50 @@ pub(crate) fn room(paint: &DiagramStyle) -> f32 {
     paint.max_width - 2.0 * CARD_PAD - 2.0
 }
 
-pub(crate) fn title_font(paint: &DiagramStyle) -> TextStyle {
+/// Clamps `font`'s numeric metrics to finite ranges with a strictly positive size so derived
+/// fonts and text layout cannot produce non-positive sizes, `NaN`, or `f32` overflow.
+pub(crate) fn sanitize_font(font: TextStyle) -> TextStyle {
+    let size = if font.size.is_finite() && font.size > 0.0 {
+        font.size.clamp(0.5, 1024.0)
+    } else {
+        13.0
+    };
+    let weight = if font.weight.is_finite() {
+        font.weight.clamp(0.0, 1000.0)
+    } else {
+        400.0
+    };
+    let line_height = if font.line_height.is_finite() && font.line_height > 0.0 {
+        font.line_height.min(4096.0)
+    } else {
+        0.0
+    };
     TextStyle {
-        size: paint.font.size + 1.0,
-        line_height: paint.font.line_height + 2.0,
-        weight: 600.0,
-        ..paint.font
+        size,
+        weight,
+        line_height,
+        ..font
     }
+}
+
+pub(crate) fn title_font(paint: &DiagramStyle) -> TextStyle {
+    let base = sanitize_font(paint.font);
+    sanitize_font(TextStyle {
+        size: base.size + 1.0,
+        line_height: if base.line_height > 0.0 {
+            base.line_height + 2.0
+        } else {
+            0.0
+        },
+        weight: 600.0,
+        ..base
+    })
 }
 
 /// Monospace runs a point smaller than the text around them, so they match its x-height.
 pub(crate) fn mono_size(font: TextStyle) -> f32 {
-    (font.size - 1.0).max(font.size * 0.88)
+    let s = sanitize_font(font).size;
+    (s - 1.0).max(s * 0.88).max(0.5)
 }
 
 /// The byte ranges of a label's shown text that are code. `whole`: all of it is.

@@ -16,7 +16,7 @@ use crate::DiagramStyle;
 use crate::FenceId;
 use crate::bridge::{self, PendingJob};
 use crate::canvas::Scene;
-use crate::canvas::model::Hover;
+use crate::canvas::model::{Hover, sanitize_font};
 use crate::error::MermaidError;
 use crate::fetch::{CompiledModule, fetch_and_compile};
 use crate::measure::{
@@ -512,6 +512,7 @@ pub(crate) fn render_scene_or_enqueue(
         return SceneDispatch::Pending;
     };
 
+    let style = sanitize_wire_style(style);
     if compiled.abi == ModuleAbi::ZeroImportWorker && bridge::can_use_worker() {
         let fence_key = fence.map(|f| FenceKey {
             document: f.document,
@@ -520,7 +521,7 @@ pub(crate) fn render_scene_or_enqueue(
         });
         let job = PendingJob {
             src: src.to_owned(),
-            style: *style,
+            style,
             hover,
             growing,
             fence: fence_key,
@@ -539,7 +540,7 @@ pub(crate) fn render_scene_or_enqueue(
 
     match render_scene_sync(
         src,
-        style,
+        &style,
         hover,
         growing,
         fence,
@@ -671,6 +672,24 @@ pub(crate) fn forget_fence(id: FenceId) {
     });
 }
 
+/// Sanitizes style fields before wire encoding so degenerate caller fonts or widths match native
+/// layout fallbacks instead of failing strict `encode_style_request` validation.
+fn sanitize_wire_style(style: &DiagramStyle) -> DiagramStyle {
+    let max_width = if style.max_width.is_finite() {
+        style.max_width.max(0.0)
+    } else if style.max_width == f32::INFINITY {
+        f32::INFINITY
+    } else {
+        680.0
+    };
+    let min_scale = if style.min_scale.is_finite() {
+        style.min_scale.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
+    DiagramStyle { font: sanitize_font(style.font), max_width, min_scale, ..*style }
+}
+
 /// Renders `src` directly to a self-contained static SVG document via `mermaid.wasm`.
 pub(crate) fn render_svg(
     src: &str,
@@ -680,8 +699,9 @@ pub(crate) fn render_svg(
     if src.len() > MAX_SRC_BYTES {
         return Err(MermaidError::InternalError);
     }
+    let style = sanitize_wire_style(style);
     let mut style_bytes = Vec::with_capacity(256);
-    encode_style_request(style, None, None, &mut style_bytes)
+    encode_style_request(&style, None, None, &mut style_bytes)
         .map_err(|_| MermaidError::InternalError)?;
     let flags = if framed { FLAG_SVG_FRAMED } else { 0 };
     let font_epoch = rune::text::font_epoch();

@@ -7,7 +7,7 @@ use super::code;
 use super::geometry::{dist, lerp};
 use super::hover::{Hover, Trace};
 use super::ink;
-use super::model::{Label, Op, Scene, room};
+use super::model::{Label, Op, Scene, room, sanitize_font};
 use super::parts::{Mark, Names, pieces};
 use crate::DiagramStyle;
 
@@ -54,6 +54,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
     if s.is_empty() {
         return Measured::default();
     }
+    let font = sanitize_font(font);
     let (text, code) = code::split(s);
     let spans = code.spans(font, None);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -90,6 +91,7 @@ pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
 /// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
 /// even and none is a lone word.
 pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
+    let font = sanitize_font(font);
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         if s.is_empty() {
@@ -328,7 +330,7 @@ impl Canvas {
                 code: m.code.clone(),
                 at,
                 size: m.size,
-                font,
+                font: sanitize_font(font),
                 color,
                 wrap: m.wrap,
                 align,

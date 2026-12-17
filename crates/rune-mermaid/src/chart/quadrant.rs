@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use rune::{Align, Color};
 
-use super::{bold, small, soft, strong};
-use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, over_color, room};
+use super::{bold, chart_room, sanitize_fit_paint, small, soft, strong};
+use crate::canvas::{Canvas, Measured, Scene, ellipse, measure, measure_wrap, over_color};
 use crate::error::{ParseFail, Skipped, SourceLine};
 use crate::{DiagramStyle, clean, parse_color_spec, word};
 
@@ -146,7 +146,7 @@ pub(crate) fn draw(q: &Quadrant, paint: &DiagramStyle) -> Option<Scene> {
     let ys: Vec<Measured> = q.y.iter().map(|t| measure_wrap(t, note, 96.0)).collect();
     let yw = ys.iter().map(|m| m.size[0]).fold(0.0, f32::max);
     let x0 = if yw > 0.0 { yw + 12.0 } else { 0.0 };
-    let side = (room(paint) - x0).clamp(220.0, 440.0);
+    let side = (chart_room(paint, 0.0) - x0).clamp(220.0, 440.0);
     let half = side / 2.0;
     let (x1, y1) = (x0 + side, side);
 
@@ -195,7 +195,7 @@ pub(crate) fn draw(q: &Quadrant, paint: &DiagramStyle) -> Option<Scene> {
         let m = measure(&p.name, note);
         c.label_at(&m, [at[0] - m.size[0] / 2.0, at[1] + r + 3.0], note, paint.text, Align::Center);
     }
-    c.finish_fit(paint)
+    c.finish_fit(&sanitize_fit_paint(paint))
 }
 
 #[cfg(test)]
