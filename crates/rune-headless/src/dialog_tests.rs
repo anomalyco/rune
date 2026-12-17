@@ -672,3 +672,39 @@ fn on_key_and_on_key_handler_compose_with_content_and_escape_dismissal() {
     assert!(!rt.state.open);
     assert_eq!(rt.state.log, vec!["content-enter", "dialog-enter", "dialog-escape", "closed"]);
 }
+
+#[test]
+fn non_modal_dialog_chains_caller_on_escape_on_content() {
+    struct App {
+        open: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("chain-esc")
+            .open(s.open)
+            .modal(false)
+            .label("Inspector")
+            .on_close(|a: &mut App| {
+                a.log.push("builder-close");
+                a.open = false;
+            })
+            .content(
+                col()
+                    .size(200.0, 100.0)
+                    .on_escape(|a: &mut App, _| a.log.push("caller-escape"))
+                    .child(text("Body")),
+            )
+            .build(&mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mut rt =
+        Runtime::new(App { open: true, log: Vec::new() }, view, (400.0, 300.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Escape);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.log, ["caller-escape", "builder-close"]);
+}

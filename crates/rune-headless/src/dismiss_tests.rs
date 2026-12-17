@@ -269,3 +269,51 @@ fn spatial_popover_transition_keeps_scrim_full_window_and_dismiss_transition_ove
     );
     assert!(ov_animating, "exiting content should keep runtime animating");
 }
+
+#[test]
+fn escape_dismiss_helpers_chain_caller_on_escape() {
+    use rune::{Key, KeyEvent, Mods, TxHandler};
+
+    use super::{escape_dismiss, escape_dismiss_handler, escape_dismiss_tx};
+
+    struct App {
+        mode: u8,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let surface = col()
+            .key("surf")
+            .size(120.0, 60.0)
+            .on_escape(|a: &mut App, _| a.log.push("caller"));
+        let wrapped = match s.mode {
+            0 => escape_dismiss(surface, |a: &mut App| a.log.push("dismiss")),
+            1 => escape_dismiss_tx(surface, |a: &mut App, _| a.log.push("dismiss")),
+            2 => escape_dismiss_handler(
+                surface,
+                TxHandler::new(|a: &mut App, _| a.log.push("dismiss")),
+            ),
+            3 => Dismiss::non_modal_handler(
+                "scrim",
+                TxHandler::new(|a: &mut App, _| a.log.push("dismiss")),
+            )
+            .mount(surface, &mut layer),
+            _ => Dismiss::escape_only_handler(TxHandler::new(|a: &mut App, _| {
+                a.log.push("dismiss");
+            }))
+            .mount(surface, &mut layer),
+        };
+        layer.push(wrapped);
+        root(col().w_full().h_full(), layer)
+    }
+
+    for mode in 0..5u8 {
+        let mut rt =
+            Runtime::new(App { mode, log: Vec::new() }, view, (200.0, 120.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.log, ["caller", "dismiss"], "mode={mode}");
+    }
+}

@@ -557,3 +557,84 @@ fn combobox_active_index_and_hover_ignore_out_of_bounds_indices() {
     on_combobox_option_hover(&mut state, &opts, &[0, 1], 0);
     assert_eq!(state.active(), Some("ok"));
 }
+
+#[test]
+fn combobox_chains_caller_trigger_search_and_option_handlers() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        current: Option<String>,
+        log: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let search = rune::text_input(s.combo.search(), rune::TextStyle::new(14.0, 400.0))
+            .single_line()
+            .key("search")
+            .size(160.0, 24.0)
+            .on_input_change_handler(rune::TxHandler::new(|a: &mut App, _| {
+                a.log.push("caller-change");
+            }))
+            .on_input_key_handler(rune::KeyHandler::new(|a: &mut App, ev, _| {
+                if ev.key == Key::Down {
+                    a.log.push("caller-key");
+                }
+                false
+            }));
+        let cb = Combobox::new("cb", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Model")
+            .current(s.current.as_deref())
+            .trigger(
+                row()
+                    .key("cb-trigger")
+                    .size(160.0, 28.0)
+                    .on_press(|a: &mut App| a.log.push("caller-trigger")),
+            )
+            .search_input(search)
+            .render_option(|st| {
+                row()
+                    .size(160.0, 24.0)
+                    .on_press(|a: &mut App| a.log.push("caller-option"))
+                    .child(text(&st.option.label).a11y_hidden())
+            })
+            .on_search_change(|a: &mut App, _, _| a.log.push("builder-change"))
+            .on_choose(|a: &mut App, id, _| {
+                a.current = Some(id.to_owned());
+                a.log.push("builder-choose");
+            });
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("fast", "Fast"),
+            ComboboxOption::new("smart", "Smart"),
+            ComboboxOption::new("mini", "Mini"),
+        ],
+        current: Some("fast".into()),
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_el(&mut rt, "cb-trigger");
+    assert!(rt.state.combo.is_open());
+    assert!(rt.state.combo.search().focused);
+    assert_eq!(rt.state.log, ["caller-trigger"]);
+
+    rt.state.log.clear();
+    press(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.combo.active(), Some("smart"));
+    assert_eq!(rt.state.log, ["caller-key"]);
+
+    rt.state.log.clear();
+    press(&mut rt, Key::Text("m".into()), Mods::default());
+    assert_eq!(rt.state.log, ["caller-change", "builder-change"]);
+
+    rt.state.log.clear();
+    click_el(&mut rt, "cb-option-mini");
+    assert_eq!(rt.state.current.as_deref(), Some("mini"));
+    assert_eq!(rt.state.log, ["caller-option", "builder-choose"]);
+}

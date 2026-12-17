@@ -201,14 +201,14 @@ impl ComboboxChipRemove {
         if !self.disabled {
             if let Some(handler) = self.on_press {
                 let announcement = self.announcement;
-                btn = btn.on_press(TxHandler::from_erased(move |s, tx| {
+                btn = btn.chain_on_press(TxHandler::from_erased(move |s, tx| {
                     if let Some(msg) = &announcement {
                         tx.announce(msg.clone(), LiveRegion::Polite);
                     }
                     handler.call(s, tx);
                 }));
             } else {
-                btn = btn.on_press(TxHandler::any(|_| {}));
+                btn = btn.chain_on_press(TxHandler::any(|_| {}));
             }
         }
         btn

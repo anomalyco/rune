@@ -20,19 +20,19 @@ pub fn outside_dismiss_handler(key: impl Into<String>, on_dismiss: TxHandler) ->
     scrim_handler(key, on_dismiss)
 }
 
-/// Wires `Escape` dismissal onto a non-modal surface using [`El::on_escape`].
+/// Wires `Escape` dismissal onto a non-modal surface using [`El::chain_on_escape`].
 pub fn escape_dismiss<S: 'static>(surface: El, on_dismiss: impl Fn(&mut S) + 'static) -> El {
-    surface.on_escape(move |s: &mut S, _: &mut Tx| on_dismiss(s))
+    surface.chain_on_escape(move |s: &mut S, _: &mut Tx| on_dismiss(s))
 }
 
 /// [`escape_dismiss`] whose callback also receives [`Tx`].
 pub fn escape_dismiss_tx<S: 'static>(surface: El, on_dismiss: impl Fn(&mut S, &mut Tx) + 'static) -> El {
-    surface.on_escape(on_dismiss)
+    surface.chain_on_escape(on_dismiss)
 }
 
 /// [`escape_dismiss_tx`] accepting a pre-erased [`TxHandler`].
 pub fn escape_dismiss_handler(surface: El, on_dismiss: TxHandler) -> El {
-    surface.on_escape_handler(on_dismiss)
+    surface.chain_on_escape_handler(on_dismiss)
 }
 
 /// Composable overlay dismissal pairing an optional outside-press scrim with a surface wrapper
@@ -66,7 +66,7 @@ impl Dismiss {
     }
 
     /// Creates a non-modal dismissal: mounts an outside-press scrim and attaches
-    /// [`El::on_escape`] without trapping Tab focus.
+    /// [`El::chain_on_escape`] without trapping Tab focus.
     pub fn non_modal<S: 'static>(scrim_key: impl Into<String>, on_dismiss: impl Fn(&mut S) + 'static) -> Self {
         Self::non_modal_tx(scrim_key, move |s: &mut S, _: &mut Tx| on_dismiss(s))
     }
@@ -84,7 +84,7 @@ impl Dismiss {
         let outside = on_dismiss.clone();
         Self {
             scrim: Some(scrim_handler(scrim_key, outside)),
-            wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
+            wrap: Box::new(move |e: El| e.chain_on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
             transition: None,
@@ -125,7 +125,7 @@ impl Dismiss {
     pub fn escape_only_handler(on_dismiss: TxHandler) -> Self {
         Self {
             scrim: None,
-            wrap: Box::new(move |e: El| e.on_escape_handler(on_dismiss)),
+            wrap: Box::new(move |e: El| e.chain_on_escape_handler(on_dismiss)),
             wheel_outside: false,
             is_modal: false,
             transition: None,

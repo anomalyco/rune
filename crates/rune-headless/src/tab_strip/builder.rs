@@ -395,7 +395,7 @@ impl TabStrip {
                     {
                         let cb = on_close.clone();
                         let id = item.id.clone();
-                        btn = btn.on_press(TxHandler::from_erased(move |s, tx| {
+                        btn = btn.chain_on_press(TxHandler::from_erased(move |s, tx| {
                             cb(s, i, &id, tx);
                         }));
                     }
@@ -455,7 +455,7 @@ impl TabStrip {
             let on_reorder = self.on_reorder.clone();
             let ranges = group_ranges;
 
-            list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
+            list = list.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
                 // Only fall back to `selected` when focus sits on the tablist container itself;
                 // leave keys on non-tab descendants (such as a focusable close button) alone.
                 let focused_idx = match focused_nav_index(&meta, tx) {
