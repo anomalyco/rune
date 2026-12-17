@@ -2,8 +2,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::buffer::UnicodeBuffer;
 use super::context::OuterContext;
-use super::digest::{FirstGlyphDigest, NO_DIGEST};
+use super::digest::{FirstGlyphDigest, NO_DIGEST, hash_gsub};
 use super::features::Feature;
 use super::gsub::Gsub;
 use super::layout::{GlyphInfo, LookupEntry};
@@ -11,7 +12,7 @@ use super::parity_tests::{
     base_tables, build_layout_langs, build_lookup, build_sfnt, cov1, gsub_single2, pu16, pu32,
 };
 use super::shape::{Direction, ShapeBuffer, ShapePlan};
-use super::shaper::ShaperData;
+use super::shaper::{ShapeOptions, ShaperData, TableView};
 use crate::be::{GlyphId, Tag, tags};
 use crate::sfnt::FontRef;
 
@@ -367,16 +368,22 @@ fn inter_regular_parity_and_buffer_bytes() {
 
 #[test]
 fn mismatched_font_skips_cached_gsub_digests() {
-    let make_font = |target_gid: u16, replacement_gid: u16| -> Vec<u8> {
-        let single = build_lookup(
-            1,
-            &[&gsub_single2(&[1, 2], &[replacement_gid, replacement_gid])],
-        );
+    let make_font = |target_gid: u16, interior: bool| -> Vec<u8> {
+        let single = build_lookup(1, &[&gsub_single2(&[1, 2], &[4, 5])]);
         let c_empty = cov1(&[]);
+        let c_pad = cov1(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]);
         let c_target = cov1(&[target_gid]);
         let s_empty = chain_fmt3(&[], &[&c_empty], &[], &[]);
+        let s_pad = chain_fmt3(&[], &[&c_pad], &[], &[]);
         let s_hit = chain_fmt3(&[], &[&c_target], &[], &[(0, 0)]);
-        let chain = build_lookup(GSUB_CHAIN_CONTEXT, &[&s_empty, &s_empty, &s_empty, &s_hit]);
+        let chain = if interior {
+            build_lookup(
+                GSUB_CHAIN_CONTEXT,
+                &[&s_pad, &s_hit, &s_pad, &s_pad, &s_pad, &s_pad, &s_pad, &s_pad],
+            )
+        } else {
+            build_lookup(GSUB_CHAIN_CONTEXT, &[&s_empty, &s_empty, &s_empty, &s_hit])
+        };
         let gsub = build_layout_langs(
             tags::DFLT,
             &[0],
@@ -389,28 +396,71 @@ fn mismatched_font_skips_cached_gsub_digests() {
         build_sfnt(tables)
     };
 
-    // Identical GSUB offset, length, and zeroed checksum; only the trailing coverage GID differs.
-    let bytes_a = make_font(1, 4);
-    let bytes_b = make_font(2, 5);
-    let font_a = FontRef::from_data(&bytes_a).unwrap();
-    let font_b = FontRef::from_data(&bytes_b).unwrap();
-    let rec_a = font_a.table_record(tags::GSUB).unwrap();
-    let rec_b = font_b.table_record(tags::GSUB).unwrap();
-    assert_eq!((rec_a.checksum, rec_a.offset, rec_a.length), (0, rec_b.offset, rec_b.length));
+    for interior in [false, true] {
+        // Equal GSUB offset, length, and zeroed checksum; for `interior = true`, head, middle,
+        // and tail 8-byte windows are also identical and only an interior coverage byte differs.
+        let bytes_a = make_font(1, interior);
+        let bytes_b = make_font(2, interior);
+        let font_a = FontRef::from_data(&bytes_a).unwrap();
+        let font_b = FontRef::from_data(&bytes_b).unwrap();
+        let rec_a = font_a.table_record(tags::GSUB).unwrap();
+        let rec_b = font_b.table_record(tags::GSUB).unwrap();
+        assert_eq!((rec_a.checksum, rec_a.offset, rec_a.length), (0, rec_b.offset, rec_b.length));
+        if interior {
+            let ga = font_a.table_data(tags::GSUB).unwrap();
+            let gb = font_b.table_data(tags::GSUB).unwrap();
+            let mid = ga.len() / 2;
+            assert_eq!(&ga[..8], &gb[..8]);
+            assert_eq!(&ga[mid..mid + 8], &gb[mid..mid + 8]);
+            assert_eq!(&ga[ga.len() - 8..], &gb[gb.len() - 8..]);
+            assert_ne!(ga, gb);
+        }
 
-    let plan_a = ShapePlan::new(&font_a, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
-    assert_eq!(plan_a.gsub_digests.len(), 1);
-    let digest_a = font_a.gsub().unwrap().unwrap().build_context_digest(1).unwrap();
-    assert!(!digest_a.may_contain(GlyphId(2)));
+        let plan_a = ShapePlan::new(&font_a, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+        let plan_b = ShapePlan::new(&font_b, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+        assert_eq!(plan_a.gsub_digests.len(), 1);
+        let digest_a = font_a.gsub().unwrap().unwrap().build_context_digest(1).unwrap();
+        assert!(!digest_a.may_contain(GlyphId(2)));
 
-    let plan_b = ShapePlan::new(&font_b, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
-    let (mut buf_mismatch, mut buf_expected) = (ShapeBuffer::new(), ShapeBuffer::new());
-    plan_a.shape(&font_b, "ab", &[], &mut buf_mismatch).unwrap();
-    plan_b.shape(&font_b, "ab", &[], &mut buf_expected).unwrap();
+        let data_a = ShaperData::new(&font_a);
+        let data_b = ShaperData::new(&font_b);
+        assert_eq!(plan_a.gsub_digests.for_view(TableView::new(&font_a, None), 2).len(), 1);
+        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, None), 2).is_empty());
+        assert_eq!(plan_a.gsub_digests.for_view(TableView::new(&font_a, Some(&data_a)), 1).len(), 1);
+        assert!(plan_a.gsub_digests.for_view(TableView::new(&font_b, Some(&data_b)), 1).is_empty());
 
-    assert_eq!(buf_mismatch.glyphs(), buf_expected.glyphs());
-    assert_eq!(buf_mismatch.glyphs()[0].gid, GlyphId(1));
-    assert_eq!(buf_mismatch.glyphs()[1].gid, GlyphId(5));
+        let (mut buf_mismatch, mut buf_expected) = (ShapeBuffer::new(), ShapeBuffer::new());
+        plan_a.shape(&font_b, "ab", &[], &mut buf_mismatch).unwrap();
+        plan_b.shape(&font_b, "ab", &[], &mut buf_expected).unwrap();
+        assert_eq!(buf_mismatch.glyphs(), buf_expected.glyphs());
+        assert_eq!(buf_mismatch.glyphs()[0].gid, GlyphId(1));
+        assert_eq!(buf_mismatch.glyphs()[1].gid, GlyphId(5));
+
+        let mut ub = UnicodeBuffer::new();
+        ub.add('a', 0);
+        ub.add('b', 1);
+        let gb = data_b
+            .shaper(&font_b)
+            .build()
+            .shape(ub, ShapeOptions::new().plan(Some(&plan_a)));
+        assert_eq!(gb.glyph_infos()[0].glyph_id, 1);
+        assert_eq!(gb.glyph_infos()[1].glyph_id, 5);
+    }
+}
+
+#[test]
+fn hash_gsub_detects_single_byte_flips_and_trailing_zeros() {
+    let mut base = [0x5Au8; 67];
+    let sig_base = hash_gsub(&base).unwrap();
+    assert_ne!(sig_base, hash_gsub(&base[..66]).unwrap());
+    let mut with_zero = [0u8; 68];
+    with_zero[..67].copy_from_slice(&base);
+    assert_ne!(sig_base, hash_gsub(&with_zero).unwrap());
+    for pos in [0, 7, 8, 15, 16, 33, 63, 64, 66] {
+        base[pos] ^= 1;
+        assert_ne!(sig_base, hash_gsub(&base).unwrap(), "pos={pos}");
+        base[pos] ^= 1;
+    }
 }
 
 fn clear_gsub_digests(plan: &mut ShapePlan) {

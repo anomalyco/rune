@@ -1,8 +1,8 @@
 //! Precomputed conservative first-glyph digests for bounded format-3 contextual `GSUB` lookups.
 //!
-//! Passing a different [`FontRef`] to [`crate::ShapePlan::shape`] than the one compiled with is
-//! unsupported; [`GsubDigests`] additionally checks an `O(1)` `GSUB` table signature and fails
-//! closed (returning `&[]`) on any mismatch.
+//! Passing a different [`crate::FontRef`] to [`crate::ShapePlan::shape`] than the one compiled with
+//! is unsupported; [`GsubDigests`] additionally verifies a full-table 128-bit `GSUB` content
+//! fingerprint (cached on [`crate::ShaperData`] for `O(1)` checks) and fails closed on mismatch.
 
 use alloc::vec::Vec;
 
@@ -11,7 +11,7 @@ use crate::error::FontError;
 use crate::ot::context::{MAX_CONTEXT_LENGTH, cov_at};
 use crate::ot::gsub::Gsub;
 use crate::ot::layout::{LookupEntry, LookupHeader};
-use crate::sfnt::FontRef;
+use crate::ot::shaper::TableView;
 
 const DIGEST_WORDS: usize = 8;
 const DIGEST_BITS: usize = DIGEST_WORDS * 64;
@@ -144,37 +144,63 @@ impl FirstGlyphDigest {
     }
 }
 
-/// `O(1)` fingerprint of a font's `GSUB` table record plus head/mid/tail bytes (so synthetic
-/// fonts with a zeroed SFNT checksum and matching length are still distinguished).
+const MAX_GSUB_HASH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_UNCACHED_HASH_BYTES_PER_GLYPH: usize = 8192;
+
+/// Deterministic 128-bit full-table content fingerprint of a `GSUB` table plus its byte length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GsubSig {
-    checksum: u32,
-    offset: u32,
+pub(crate) struct GsubSig {
     length: u32,
-    head: u64,
-    mid: u64,
-    tail: u64,
+    lo: u64,
+    hi: u64,
 }
 
 #[inline]
-fn sample_u64(data: &[u8], start: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    let slice = &data[start..data.len().min(start + 8)];
-    buf[..slice.len()].copy_from_slice(slice);
-    u64::from_le_bytes(buf)
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
 }
 
-#[inline]
-fn gsub_sig(font: &FontRef<'_>) -> Option<GsubSig> {
-    let rec = font.table_record(tags::GSUB)?;
-    let data = slice_at(font.data(), rec.offset as usize, rec.length as usize)?;
+/// Computes a deterministic full-table 128-bit fingerprint of `data`, returning `None` when `data`
+/// exceeds [`MAX_GSUB_HASH_BYTES`].
+pub(crate) fn hash_gsub(data: &[u8]) -> Option<GsubSig> {
+    if data.len() > MAX_GSUB_HASH_BYTES {
+        return None;
+    }
+    let length = u32::try_from(data.len()).ok()?;
+    let mut lo = 0x243f_6a88_85a3_08d3u64 ^ u64::from(length);
+    let mut hi = 0x1319_8a2e_0370_7344u64 ^ u64::from(length).rotate_left(32);
+    let mut chunks = data.chunks_exact(16);
+    for chunk in chunks.by_ref() {
+        let a = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let b = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        lo = (lo ^ a).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(27);
+        hi = (hi ^ b).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 16];
+        tail[..rem.len()].copy_from_slice(rem);
+        let a = u64::from_le_bytes([
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+        ]);
+        let b = u64::from_le_bytes([
+            tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15],
+        ]);
+        lo = (lo ^ a).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hi = (hi ^ b).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
     Some(GsubSig {
-        checksum: rec.checksum,
-        offset: rec.offset,
-        length: rec.length,
-        head: sample_u64(data, 0),
-        mid: sample_u64(data, data.len() / 2),
-        tail: sample_u64(data, data.len().saturating_sub(8)),
+        length,
+        lo: mix64(lo ^ hi.rotate_left(17)),
+        hi: mix64(hi ^ lo.rotate_left(41)),
     })
 }
 
@@ -188,7 +214,7 @@ pub(crate) struct GsubDigests {
 impl GsubDigests {
     pub(crate) fn build(
         gsub: Option<Gsub<'_>>,
-        font: &FontRef<'_>,
+        tv: TableView<'_>,
         lookups: &mut [LookupEntry],
     ) -> Result<Self, FontError> {
         let Some(gsub) = gsub else {
@@ -199,7 +225,12 @@ impl GsubDigests {
         if entries.is_empty() {
             return Ok(Self::default());
         }
-        let Some(sig) = gsub_sig(font) else {
+        let sig = if let Some(data) = tv.data {
+            data.gsub_sig
+        } else {
+            tv.font.table_data(tags::GSUB).and_then(hash_gsub)
+        };
+        let Some(sig) = sig else {
             for entry in lookups {
                 entry.digest = NO_DIGEST;
             }
@@ -211,16 +242,41 @@ impl GsubDigests {
         })
     }
 
-    /// Returns the digest table when `font`'s `GSUB` signature matches; otherwise returns `&[]`
-    /// so lookup execution falls back cleanly to the unfiltered matcher.
+    /// Returns the digest table when `tv`'s full `GSUB` fingerprint matches; otherwise returns
+    /// `&[]` so lookup execution falls back cleanly to the unfiltered matcher.
+    ///
+    /// When [`crate::ShaperData`] is attached, this is an `O(1)` comparison against its cached
+    /// single-face `gsub_sig`. Without `ShaperData`, the full `GSUB` slice is hashed only when its
+    /// length is amortized by `glyph_count` (and capped at [`MAX_GSUB_HASH_BYTES`]).
     #[inline]
-    pub(crate) fn for_font(&self, font: &FontRef<'_>) -> &[FirstGlyphDigest] {
+    pub(crate) fn for_view(&self, tv: TableView<'_>, glyph_count: usize) -> &[FirstGlyphDigest] {
         if self.entries.is_empty() {
             return &[];
         }
-        match self.sig {
-            Some(expected) if gsub_sig(font) == Some(expected) => &self.entries,
-            _ => &[],
+        let Some(expected) = self.sig else {
+            return &[];
+        };
+        let actual = if let Some(data) = tv.data {
+            data.gsub_sig
+        } else {
+            let max_bytes = glyph_count
+                .saturating_mul(MAX_UNCACHED_HASH_BYTES_PER_GLYPH)
+                .min(MAX_GSUB_HASH_BYTES);
+            if expected.length as usize > max_bytes {
+                return &[];
+            }
+            let Some(raw) = tv.font.table_data(tags::GSUB) else {
+                return &[];
+            };
+            if raw.len() != expected.length as usize {
+                return &[];
+            }
+            hash_gsub(raw)
+        };
+        if actual == Some(expected) {
+            &self.entries
+        } else {
+            &[]
         }
     }
 

@@ -437,7 +437,7 @@ impl ShapePlan {
             complex,
             has_rphf,
             has_thai_ot,
-            gsub_digests: super::digest::GsubDigests::build(gsub, font, &mut gsub_lookups)?,
+            gsub_digests: super::digest::GsubDigests::build(gsub, tv, &mut gsub_lookups)?,
             gsub_lookups,
             gpos_lookups,
             global_features,
@@ -651,8 +651,8 @@ impl ShapePlan {
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(
                 self.complex, self.script, cmap, gsub, &self.gsub_lookups,
-                self.gsub_digests.for_font(&tv.font), gdef.as_ref(), outer, has_fraction,
-                &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
+                self.gsub_digests.for_view(tv, buf.glyphs.len()), gdef.as_ref(), outer,
+                has_fraction, &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
                 &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
             )?;
         }
