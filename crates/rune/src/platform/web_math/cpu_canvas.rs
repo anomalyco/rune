@@ -31,13 +31,13 @@ pub(crate) const CPU_BOOT_MAX_PIXELS: u64 = 2_000_000;
 pub(crate) const CPU_PERMANENT_MAX_DPR: f32 = 2.0;
 
 /// Soft physical pixel area target for permanent or recovery CPU canvas backing buffers
-/// (`6,000,000` px; keeps `3024 x 1964` 14" MacBook Pro at full `2.0x`). High-DPR displays above
-/// this area scale down toward `min(native_scale, 1.0)` so `1x` desktop monitors such as `4K @ 1x`
-/// stay crisp at `1.0x`.
-pub(crate) const CPU_PERMANENT_SOFT_MAX_PIXELS: u64 = 6_000_000;
+/// (`8,300,000` px, matching [`CPU_PERMANENT_HARD_MAX_PIXELS`]; covers `4K` = `8,294,400` px at
+/// `1x`–`2x` DPR and `3456 x 2234` 16" MacBook Pro at `2.0x`). High-DPR displays above this area
+/// scale down toward `min(native_scale, 1.0)` before applying the hard ceiling.
+pub(crate) const CPU_PERMANENT_SOFT_MAX_PIXELS: u64 = 8_300_000;
 
 /// Hard physical pixel area ceiling for permanent or recovery CPU canvas backing buffers
-/// (`8,300,000` px, covering `4K @ 1x` = `8,294,400` px) so `5K`/`8K` viewports never blow up
+/// (`8,300,000` px, covering full `4K` = `8,294,400` px) so `5K`/`8K` viewports never blow up
 /// Wasm linear memory or software frame upload latency.
 pub(crate) const CPU_PERMANENT_HARD_MAX_PIXELS: u64 = 8_300_000;
 
@@ -46,7 +46,7 @@ pub(crate) const CPU_PERMANENT_HARD_MAX_PIXELS: u64 = 8_300_000;
 pub(crate) enum CpuBackingCap {
     /// Temporary `CpuReason::PendingGpu` boot surface (`<= 1.25x` DPR, `<= 2.0M` px).
     Boot,
-    /// Permanent or recovery CPU surface (`<= 2.0x` DPR, `<= 6.0M` soft px floored at
+    /// Permanent or recovery CPU surface (`<= 2.0x` DPR, `<= 8.3M` soft px floored at
     /// `min(native_scale, 1.0)`, `<= 8.3M` hard px).
     Permanent,
     /// Uncapped native physical resolution (used when a CPU compositor or visible in-canvas
@@ -148,9 +148,9 @@ fn fit_scale_to_max_pixels(
 ///
 /// - [`CpuBackingCap::Boot`]: enforces `<= 1.25x` DPR and `<= 2.0M` physical pixels so Frame 0
 ///   never permanently inflates `WebAssembly.Memory` before WebGPU hand-over.
-/// - [`CpuBackingCap::Permanent`]: enforces `<= 2.0x` DPR and `<= 6.0M` soft pixels (floored at
-///   `min(native_scale, 1.0)` so `4K @ 1x` stays crisp at `1.0x`), then caps extreme `5K`/`8K`
-///   viewports at `<= 8.3M` hard pixels.
+/// - [`CpuBackingCap::Permanent`]: enforces `<= 2.0x` DPR and `<= 8.3M` soft pixels (floored at
+///   `min(native_scale, 1.0)`, matching the `8.3M` hard ceiling so full `4K` at `1x`–`2x` and
+///   16" MacBook Pro stay native 1:1), then caps `5K`/`8K` viewports at `<= 8.3M` hard pixels.
 /// - [`CpuBackingCap::Native`]: returns `native_scale` unchanged.
 pub(crate) fn cpu_backing_scale_for_size(
     native_size: (u32, u32),
