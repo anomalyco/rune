@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::MslWriter;
+use super::ptr_ident::parse_ptr_args;
 use super::helpers::{
     MslIoRole, builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
     msl_type_from_resolved,
@@ -296,6 +297,11 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "struct {wrap} {{ {ret_ty} _depth [[depth(any)]]; }};").ok();
                 return Some(RetWrap::Bare(wrap));
             }
+            (Some(WgslStage::Fragment), Some("sample_mask")) => {
+                let wrap = format!("_RuneFsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _mask [[sample_mask]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
             _ => {}
         }
         let st @ (WgslStage::Vertex | WgslStage::Fragment) = stage? else { return None };
@@ -331,7 +337,7 @@ impl<'a> MslWriter<'a> {
             writeln!(self.out, "{line}").ok();
         }
         writeln!(self.out, "}};").ok();
-        Some(RetWrap::Struct { wrap_name, src_name: sn, fields })
+        Some(RetWrap::Struct { wrap_name, src_name: msl_ident(&sn), fields })
     }
 
     pub(super) fn plan_stage_in(&mut self, f: &FnDecl, stage: WgslStage) -> Option<StageInPlan> {
@@ -348,9 +354,8 @@ impl<'a> MslWriter<'a> {
         let mut unpacks = Vec::new();
 
         for (idx, p) in f.params.iter().enumerate() {
-            let pname = msl_ident(&p.name);
+            let pname = self.bind_param(&p.name);
             self.locals.insert(p.name.clone(), None);
-            self.param_names.insert(pname.clone());
             self.local_ast_tys.insert(p.name.clone(), p.ty.clone());
             if let Some(pt) = self.resolve_type_expr(&p.ty) {
                 self.local_tys.insert(p.name.clone(), pt);
@@ -419,7 +424,8 @@ impl<'a> MslWriter<'a> {
                         }
                     }
                 }
-                unpacks.push(format!("const {sn} {pname} = {sn}{{ {} }};", inits.join(", ")));
+                let msl_sn = msl_ident(&sn);
+                unpacks.push(format!("const {msl_sn} {pname} = {msl_sn}{{ {} }};", inits.join(", ")));
             } else {
                 let msl_ty = self.msl_type_expr(&p.ty);
                 let attr = builtin_attr_name(&p.attrs).map(msl_builtin_attr).unwrap_or("");
@@ -463,16 +469,19 @@ impl<'a> MslWriter<'a> {
                 "array" => {
                     let TemplateArg::Type(elem_te) = args.first()? else { return None };
                     let elem = self.resolve_type_expr(elem_te)?;
-                    Some(Type::Array { elem: Box::new(elem), len: None, stride: 0 })
+                    let len = match args.get(1) {
+                        Some(TemplateArg::Expr(e)) => self.module.eval_const_u32(e),
+                        _ => None,
+                    };
+                    Some(Type::Array { elem: Box::new(elem), len, stride: 0 })
+                }
+                "atomic" => {
+                    Some(Type::Atomic(self.template_scalar_arg(args.first()).unwrap_or(Scalar::U32)))
                 }
                 "ptr" => {
-                    let TemplateArg::Type(inner_te) = args.get(1)? else { return None };
+                    let (space, inner_te, access) = parse_ptr_args(args)?;
                     let inner = self.resolve_type_expr(inner_te)?;
-                    Some(Type::Ptr {
-                        space: AddressSpace::Function,
-                        inner: Box::new(inner),
-                        access: AccessMode::ReadWrite,
-                    })
+                    Some(Type::Ptr { space, inner: Box::new(inner), access })
                 }
                 _ => None,
             },
@@ -510,7 +519,12 @@ impl<'a> MslWriter<'a> {
                     Type::Ptr { inner, .. } => Some(*inner),
                     other => Some(other),
                 },
-                UnOp::Neg | UnOp::BitNot | UnOp::Not | UnOp::AddrOf => self.resolve_expr_type(expr),
+                UnOp::AddrOf => {
+                    let inner = self.resolve_expr_type(expr)?;
+                    let (space, access) = self.resolve_place_view(expr);
+                    Some(Type::Ptr { space, inner: Box::new(inner), access })
+                }
+                UnOp::Neg | UnOp::BitNot | UnOp::Not => self.resolve_expr_type(expr),
             },
             Expr::Member { base, field } => {
                 let base_ty = match self.resolve_expr_type(base)? {

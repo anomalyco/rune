@@ -10,6 +10,113 @@ use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Type, ValidatedModule};
 
+/// Per-function resolved bindings used only when an entry-point-unfiltered module reuses
+/// `@group/@binding` coordinates across disjoint entry points.
+pub(super) struct FnScope {
+    pub(super) globals: Vec<GlobalSlot>,
+    pub(super) workgroup_globals: Vec<(String, Type)>,
+    pub(super) private_globals: Vec<PrivateGlobal>,
+    pub(super) sizes_buffer: Option<u8>,
+}
+
+/// Returns `true` if two module globals share identical `(@group, @binding)` coordinates.
+pub(super) fn has_duplicate_group_binding(module: &ValidatedModule) -> bool {
+    let mut seen = HashSet::new();
+    for g in module.globals() {
+        if let (Some(gr), Some(bi)) = (g.group, g.binding)
+            && !seen.insert((gr, bi))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves per-entry-point and per-helper binding subsets for a whole-module emission whose
+/// globals reuse `@group/@binding` coordinates across disjoint entry points.
+pub(super) fn resolve_scoped_globals(
+    module: &ValidatedModule,
+    opts: &MslOptions,
+) -> Result<(ResolvedGlobals, HashMap<String, FnScope>), WgslError> {
+    let mut all_globals = Vec::new();
+    let mut all_workgroups = Vec::new();
+    let mut all_privates = Vec::new();
+    let mut sized_bindings = Vec::new();
+    let mut sized_indices = HashMap::new();
+    for g in module.globals() {
+        match g.space {
+            AddressSpace::Workgroup => all_workgroups.push((g.name.clone(), g.ty.clone())),
+            AddressSpace::Private => {
+                let init = module
+                    .ast
+                    .globals
+                    .iter()
+                    .find(|ag| ag.name == g.name)
+                    .and_then(|ag| ag.init.clone());
+                all_privates.push(PrivateGlobal { name: g.name.clone(), ty: g.ty.clone(), init });
+            }
+            _ => {
+                if g.space == AddressSpace::Storage
+                    && type_is_runtime_sized(&g.ty, module)
+                    && let (Some(gr), Some(bi)) = (g.group, g.binding)
+                {
+                    sized_indices.insert(g.name.clone(), sized_bindings.len());
+                    sized_bindings.push((gr, bi));
+                }
+                all_globals.push(GlobalSlot {
+                    name: g.name.clone(),
+                    space: g.space,
+                    access: g.access,
+                    ty: g.ty.clone(),
+                    slot: MslBindTarget::default(),
+                });
+            }
+        }
+    }
+    let array_len_fns =
+        if sized_bindings.is_empty() { HashSet::new() } else { collect_array_length_fns(module) };
+    let mut scopes = HashMap::new();
+    for f in &module.ast.functions {
+        if entry_stage(&f.attrs).is_some() {
+            let mut ep_opts = opts.clone();
+            ep_opts.entry_point = Some(f.name.clone());
+            let res = resolve_globals(module, &ep_opts)?;
+            scopes.insert(
+                f.name.clone(),
+                FnScope {
+                    globals: res.globals,
+                    workgroup_globals: res.workgroup_globals,
+                    private_globals: res.private_globals,
+                    sizes_buffer: res.sizes_buffer,
+                },
+            );
+        } else {
+            let (_, reach_g) = collect_reachable_from_fn(module, &f.name);
+            let globals =
+                all_globals.iter().filter(|g| reach_g.contains(&g.name)).cloned().collect();
+            let private_globals =
+                all_privates.iter().filter(|pg| reach_g.contains(&pg.name)).cloned().collect();
+            let sizes_buffer = array_len_fns.contains(&f.name).then_some(0);
+            scopes.insert(
+                f.name.clone(),
+                FnScope { globals, workgroup_globals: Vec::new(), private_globals, sizes_buffer },
+            );
+        }
+    }
+    let sizes_buffer = (!sized_bindings.is_empty()).then_some(0);
+    let resolved = ResolvedGlobals {
+        globals: all_globals,
+        workgroup_globals: all_workgroups,
+        private_globals: all_privates,
+        reachable_fns: None,
+        sized_bindings,
+        sized_indices,
+        sizes_buffer,
+        array_len_fns,
+    };
+    Ok((resolved, scopes))
+}
+
 /// Reachable module-scope `var<private>` global and its optional AST initializer.
 #[derive(Clone)]
 pub(super) struct PrivateGlobal {
@@ -296,9 +403,9 @@ pub(super) fn alloc_slot(
     Err(WgslError::msg(format!("exhausted all 256 MSL {kind} binding slots (0..=255)")))
 }
 
-fn collect_reachable(
+pub(super) fn collect_reachable_from_fn(
     module: &ValidatedModule,
-    entry_name: &str,
+    fn_name: &str,
 ) -> (HashSet<String>, HashSet<String>) {
     let fns: HashMap<&str, &FnDecl> =
         module.ast.functions.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -310,15 +417,22 @@ fn collect_reachable(
         visited_fns: HashSet::new(),
         reachable_globals: HashSet::new(),
     };
-    if let Some(entry) = module
-        .ast
-        .functions
-        .iter()
-        .find(|f| f.name == entry_name && entry_stage(&f.attrs).is_some())
-    {
-        walker.visit_fn(entry);
+    if let Some(&decl) = walker.fns.get(fn_name) {
+        walker.visit_fn(decl);
     }
     (walker.visited_fns, walker.reachable_globals)
+}
+
+fn collect_reachable(
+    module: &ValidatedModule,
+    entry_name: &str,
+) -> (HashSet<String>, HashSet<String>) {
+    if module.ast.functions.iter().any(|f| f.name == entry_name && entry_stage(&f.attrs).is_some())
+    {
+        collect_reachable_from_fn(module, entry_name)
+    } else {
+        (HashSet::new(), HashSet::new())
+    }
 }
 
 struct ReachabilityWalker<'a> {
@@ -464,19 +578,22 @@ fn collect_top_level_names(module: &ValidatedModule, names: &mut HashSet<String>
         insert_name(&g.name, names);
     }
     for c in &module.ast.consts {
-        names.insert(c.name.clone());
+        insert_name(&c.name, names);
     }
     for o in &module.ast.overrides {
-        names.insert(o.name.clone());
+        insert_name(&o.name, names);
     }
     for a in &module.ast.aliases {
-        names.insert(a.name.clone());
+        insert_name(&a.name, names);
     }
     for s in &module.ast.structs {
-        names.insert(s.name.clone());
+        insert_name(&s.name, names);
     }
     for func in &module.ast.functions {
-        names.insert(func.name.clone());
+        insert_name(&func.name, names);
+        if func.name == "main" {
+            names.insert("main_".to_owned());
+        }
     }
 }
 
@@ -630,7 +747,7 @@ fn collect_expr_names(expr: &Expr, names: &mut HashSet<String>) {
             collect_expr_names(right, names);
         }
         Expr::Call { callee, template_args, args } => {
-            names.insert(callee.clone());
+            insert_name(callee, names);
             for ta in template_args {
                 if let TemplateArg::Expr(e) = ta {
                     collect_expr_names(e, names);

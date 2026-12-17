@@ -390,9 +390,13 @@ impl<'a> MslWriter<'a> {
         if self.renames.contains_key(name) || self.msl_texture_kind(expr) != Some(MslTexKind::External) {
             return None;
         }
-        self.ext_param_names
-            .get(name)
-            .or_else(|| (!self.locals.contains_key(name)).then(|| self.ext_global_names.get(name)).flatten())
+        self.ext_param_names.get(name).or_else(|| {
+            (!self.locals.contains_key(name))
+                .then(|| {
+                    self.ext_global_arg_names.get(name).or_else(|| self.ext_global_names.get(name))
+                })
+                .flatten()
+        })
     }
 
     pub(super) fn write_ext_tex_helper_param(&mut self, name: &str) {

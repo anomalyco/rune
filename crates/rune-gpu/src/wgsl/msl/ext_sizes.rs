@@ -9,10 +9,10 @@ use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
 use super::helpers::{
-    bin_op_str, builtin_attr_name, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
+    bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
     msl_type_from_resolved,
 };
-use super::stage_in::StageInPlan;
+use super::ptr_ident::{emit_angle_conv, emit_fmod_binary};
 use super::MslWriter;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{
@@ -26,6 +26,7 @@ pub(super) type RtaAlias = (usize, u32, String);
 pub(super) struct MslHelperNames {
     used: HashSet<String>,
     pub(super) mat_mul_assign: String,
+    pub(super) fmod_assign: String,
     pub(super) tex_dims2: String,
     pub(super) tex_dims3: String,
     pub(super) ext_transfer: String,
@@ -43,6 +44,7 @@ impl MslHelperNames {
     pub(super) fn allocate(module: &ValidatedModule) -> Self {
         let mut used = collect_module_names(module);
         let mat_mul_assign = alloc_helper_name(&mut used, "_rune_mat_mul_assign");
+        let fmod_assign = alloc_helper_name(&mut used, "_rune_fmod_assign");
         let tex_dims2 = alloc_helper_name(&mut used, "_rune_tex_dims2");
         let tex_dims3 = alloc_helper_name(&mut used, "_rune_tex_dims3");
         let ext_transfer = alloc_helper_name(&mut used, "_RuneExtTexTransfer");
@@ -55,7 +57,7 @@ impl MslHelperNames {
         let sizes_struct = alloc_helper_name(&mut used, "_mslBufferSizes");
         let sizes_param = alloc_helper_name(&mut used, "_buffer_sizes");
         Self {
-            used, mat_mul_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
+            used, mat_mul_assign, fmod_assign, tex_dims2, tex_dims3, ext_transfer, ext_params,
             ext_convert, ext_dims, ext_sample, ext_load, sample2d_clamp, sizes_struct, sizes_param,
         }
     }
@@ -72,49 +74,6 @@ impl MslHelperNames {
             self.alloc(&format!("{base}_params")),
         ]
     }
-}
-
-/// Emits `struct _mslBufferSizes { uint size0; ... };`.
-pub(super) fn write_sizes_struct(out: &mut String, struct_name: &str, count: usize) {
-    writeln!(out, "struct {struct_name} {{").ok();
-    for i in 0..count {
-        writeln!(out, "    uint size{i};").ok();
-    }
-    out.push_str("};\n\n");
-}
-
-/// Returns the raw MSL byte size of a `var<workgroup>` global (unrounded; Metal rounds up to 16B).
-pub(super) fn msl_workgroup_type_size(ty: &Type, module: &ValidatedModule) -> u32 {
-    match ty {
-        Type::Scalar(s) | Type::Atomic(s) => s.size(),
-        Type::Vec(3, s) => s.size().saturating_mul(4),
-        Type::Vec(n, s) => s.size().saturating_mul(u32::from(*n)),
-        Type::Mat(c, r, s) => {
-            let col = if *r == 3 { s.size() * 4 } else { s.size() * u32::from(*r) };
-            col.saturating_mul(u32::from(*c))
-        }
-        Type::Array { len: Some(n), stride, .. } => stride.saturating_mul(*n),
-        Type::Struct(sn) => module.struct_layout(sn).map_or(0, |sl| sl.size),
-        _ => 0,
-    }
-}
-
-/// Returns the emitted MSL parameter name if `f` already binds `@builtin(local_invocation_index)`.
-pub(super) fn existing_local_idx_param(
-    f: &FnDecl,
-    stage_in: Option<&StageInPlan>,
-) -> Option<String> {
-    if let Some(plan) = stage_in {
-        return plan.extra_params.iter().find_map(|ep| {
-            ep.strip_suffix(" [[thread_index_in_threadgroup]]")?
-                .rsplit_once(' ')
-                .map(|(_, name)| name.to_owned())
-        });
-    }
-    f.params
-        .iter()
-        .find(|p| builtin_attr_name(&p.attrs) == Some("local_invocation_index"))
-        .map(|p| msl_ident(&p.name))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,27 +167,43 @@ fn combine_binary_types(op: BinOp, lt: Option<Type>, rt: Option<Type>) -> Option
 }
 
 impl<'a> MslWriter<'a> {
-    pub(super) fn write_workgroup_params(&mut self, first: &mut bool) {
-        for (idx, ((name, ty), ptr)) in self.workgroup_globals.iter().zip(&self.wg_ptr_names).enumerate() {
+    pub(super) fn write_workgroup_params(&mut self, workgroups: &[(String, Type)], first: &mut bool) {
+        for (idx, (name, ty)) in workgroups.iter().enumerate() {
+            let ptr = self.wg_ptr_names[name.as_str()].clone();
             self.param_names.insert(ptr.clone());
             self.used_names.insert(ptr.clone());
-            self.param_names.insert(msl_ident(name));
             if !*first { self.out.push_str(", "); }
             *first = false;
             write!(self.out, "threadgroup {}* {ptr} [[threadgroup({idx})]]", msl_type_from_resolved(ty)).ok();
         }
     }
 
-    pub(super) fn write_workgroup_prologue(&mut self, li: Option<&str>) {
-        for ((name, ty), ptr) in self.workgroup_globals.iter().zip(&self.wg_ptr_names) {
+    pub(super) fn write_workgroup_prologue(&mut self, workgroups: &[(String, Type)], li: Option<&str>) {
+        let mut targets = Vec::with_capacity(workgroups.len());
+        for (name, ty) in workgroups {
+            let ptr = self.wg_ptr_names[name.as_str()].clone();
+            let base = msl_ident(name);
             let msl_ty = msl_type_from_resolved(ty);
-            writeln!(self.out, "    threadgroup {msl_ty}& {} = *{ptr};", msl_ident(name)).ok();
+            if self.param_names.contains(&base) || self.param_names.contains(name.as_str()) {
+                if !self.locals.contains_key(name) {
+                    let alias = self.alloc_numbered(&format!("_rune_wg_{name}"));
+                    self.param_names.insert(alias.clone());
+                    self.renames.insert(name.clone(), alias.clone());
+                    writeln!(self.out, "    threadgroup {msl_ty}& {alias} = *{ptr};").ok();
+                    targets.push(alias);
+                } else {
+                    targets.push(format!("(*{ptr})"));
+                }
+            } else {
+                self.param_names.insert(base.clone());
+                writeln!(self.out, "    threadgroup {msl_ty}& {base} = *{ptr};").ok();
+                targets.push(base);
+            }
         }
         if let Some(li_name) = li {
             writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
-            let globals = self.workgroup_globals.clone();
-            for (name, ty) in &globals {
-                self.write_zero_init_target(&msl_ident(name), ty, 2);
+            for (target, (_, ty)) in targets.iter().zip(workgroups) {
+                self.write_zero_init_target(target, ty, 2);
             }
             writeln!(self.out, "    }}\n    threadgroup_barrier(mem_flags::mem_threadgroup);").ok();
         }
@@ -425,6 +400,11 @@ impl<'a> MslWriter<'a> {
                 Type::Ptr { inner, .. } => Some(*inner),
                 other => Some(other),
             },
+            Expr::Unary { op: UnOp::AddrOf, expr } => {
+                let inner = self.resolve_msl_expr_type(expr, None)?;
+                let (space, access) = self.resolve_place_view(expr);
+                Some(Type::Ptr { space, inner: Box::new(inner), access })
+            },
             Expr::Member { base, field } => {
                 let base_ty = match self.resolve_msl_expr_type(base, None)? {
                     Type::Ptr { inner, .. } => *inner,
@@ -620,6 +600,11 @@ impl<'a> MslWriter<'a> {
             Expr::Lit(Literal::Float(v, sfx)) => format_msl_float(*v, *sfx),
             Expr::Ident(name) => self.renames.get(name).cloned().unwrap_or_else(|| msl_ident(name)),
             Expr::Unary { op, expr } => {
+                if *op == UnOp::AddrOf
+                    && let Some(rta) = self.emit_addr_of_rta(expr)
+                {
+                    return rta;
+                }
                 if *op == UnOp::Neg
                     && let Some(Type::Mat(_, _, s)) = self.resolve_msl_expr_type(expr, expected)
                 {
@@ -648,24 +633,19 @@ impl<'a> MslWriter<'a> {
                         (s, s)
                     }
                 };
-                format!(
-                    "({} {} {})",
-                    self.emit_expr_with_expected(left, le),
-                    bin_op_str(*op),
-                    self.emit_expr_with_expected(right, re),
-                )
+                let l_str = self.emit_expr_with_expected(left, le);
+                let r_str = self.emit_expr_with_expected(right, re);
+                if *op == BinOp::Mod
+                    && let Some(s @ (Scalar::F32 | Scalar::F16)) = le
+                {
+                    let lt = self.resolve_msl_expr_type(left, le);
+                    let rt = self.resolve_msl_expr_type(right, re);
+                    return emit_fmod_binary(left, &l_str, lt.as_ref(), right, &r_str, rt.as_ref(), s);
+                }
+                format!("({l_str} {} {r_str})", bin_op_str(*op))
             }
-            Expr::Member { base, field } => {
-                format!("{}.{}", self.emit_expr_with_expected(base, None), msl_ident(field))
-            }
-            Expr::Index { base, index } => {
-                let suffix = if self.is_wrapped_msl_uniform_array(base) { ".v" } else { "" };
-                format!(
-                    "{}[{}]{suffix}",
-                    self.emit_expr_with_expected(base, None),
-                    self.emit_expr_with_expected(index, None),
-                )
-            }
+            Expr::Member { base, field } => self.emit_member_access(base, field),
+            Expr::Index { base, index } => self.emit_index_access(base, index),
             Expr::Call { callee, template_args, args } => {
                 self.emit_call_with_expected(callee, template_args, args, expected)
             }
@@ -727,9 +707,12 @@ impl<'a> MslWriter<'a> {
                 };
                 format!("as_type<{target}>({})", a[0])
             }
-            "dpdx" if a.len() == 1 => format!("dfdx({})", a[0]),
-            "dpdy" if a.len() == 1 => format!("dfdy({})", a[0]),
+            "dpdx" if a.len() == 1 => format!("metal::dfdx({})", a[0]),
+            "dpdy" if a.len() == 1 => format!("metal::dfdy({})", a[0]),
             "inverseSqrt" if a.len() == 1 => format!("rsqrt({})", a[0]),
+            "radians" | "degrees" if a.len() == 1 => {
+                emit_angle_conv(callee, &a[0], self.float_builtin_scalar(args, expected))
+            }
             "sign" if a.len() == 1 => format!("_rune_sign({})", a[0]),
             "workgroupBarrier" => "threadgroup_barrier(mem_flags::mem_threadgroup)".to_owned(),
             "storageBarrier" => "threadgroup_barrier(mem_flags::mem_device)".to_owned(),
@@ -744,47 +727,19 @@ impl<'a> MslWriter<'a> {
             "atomicXor" if a.len() == 2 => format!("atomic_fetch_xor_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
             "atomicExchange" if a.len() == 2 => format!("atomic_exchange_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
             "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),
-            _ if self.struct_names.contains(callee) => format!("{callee}{{{}}}", a.join(", ")),
+            _ if self.struct_names.contains(callee) => {
+                format!("{}{{{}}}", msl_ident(callee), a.join(", "))
+            }
             _ => {
                 if let Some(msl_ty) = self.msl_ctor_name(callee, template_args) {
-                    return if self.struct_names.contains(&msl_ty) {
+                    return if matches!(self.module.aliases.get(callee), Some(Type::Struct(_))) {
                         format!("{msl_ty}{{{}}}", a.join(", "))
                     } else {
                         format!("{msl_ty}({})", a.join(", "))
                     };
                 }
-                let pass_sizes = self.sizes_buffer.is_some() && self.array_len_fns.contains(callee);
                 if self.helper_names.contains(callee) {
-                    let mut full = Vec::with_capacity(a.len() + self.globals.len() + self.private_globals.len() + 1);
-                    for (arg_expr, arg_str) in args.iter().zip(a) {
-                        if let Some(parts) = self.ext_tex_parts_of(Some(arg_expr)) {
-                            full.extend(parts.iter().cloned());
-                        } else {
-                            full.push(arg_str);
-                        }
-                    }
-                    for g in &self.globals {
-                        if let Some(parts) = (g.ty == Type::TextureExternal)
-                            .then(|| self.ext_global_names.get(&g.name))
-                            .flatten()
-                        {
-                            full.extend(parts.iter().cloned());
-                        } else {
-                            full.push(g.name.clone());
-                        }
-                    }
-                    for pg in &self.private_globals {
-                        let arg = self
-                            .private_arg_names
-                            .get(&pg.name)
-                            .cloned()
-                            .unwrap_or_else(|| msl_ident(&pg.name));
-                        full.push(arg);
-                    }
-                    if pass_sizes {
-                        full.push(self.names.sizes_param.clone());
-                    }
-                    return format!("{callee}({})", full.join(", "));
+                    return self.emit_helper_call(callee, args, a);
                 }
                 format!("{callee}({})", a.join(", "))
             }
