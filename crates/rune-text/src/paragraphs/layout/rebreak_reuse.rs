@@ -131,11 +131,9 @@ impl FreshRowReuse {
         replaced_len: usize,
         epoch: u64,
     ) -> Self {
-        let mut enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
+        let enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
         #[cfg(test)]
-        {
-            enabled &= !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
-        }
+        let enabled = enabled && !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
         Self::new(enabled, epoch)
     }
 
