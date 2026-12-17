@@ -21,6 +21,7 @@ use crate::{
 };
 
 use super::app::{AppOverlayDefaults, OverlayApp, OverlayDefaults, OverlayHost};
+use super::options::{clamp_f32, sanitize_coord, sanitize_dim};
 use super::presence::Presence;
 use super::requests::{KeyRequest, Visibility};
 use super::sizing::{
@@ -373,6 +374,7 @@ impl HeadlessOverlay {
     /// Resolves and applies the overlay's global logical frame on `desktop` (or `virtual_area`
     /// when `--size` overrides the virtual display for a single-window overlay run).
     pub(crate) fn resolve_frame(&mut self, desktop: &dyn HeadlessDesktop, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let pinned = (!self.retarget_display
             && self.placed.is_some()
             && !self.host.core.options.follow_pointer
@@ -383,7 +385,7 @@ impl HeadlessOverlay {
             resolve_display(desktop, &self.host.core.options.display, self.virtual_area, pinned, project_outside);
         let core = &mut self.host.core;
         let mode = core.sizing.mode;
-        let mut at = Placement { size: core.canvas_size, ..core.at };
+        let mut at = Placement { size: (sanitize_dim(core.canvas_size.0), sanitize_dim(core.canvas_size.1)), ..core.at };
         if mode.fits_any() && !matches!(core.options.placement, Some(OverlayPlacement::FullScreen)) {
             let ((min_w, min_h), (max_w, max_h)) =
                 effective_bounds(core.sizing, Some(area), scale, DEFAULT_MAX_PHYS_DIM);
@@ -411,14 +413,19 @@ impl HeadlessOverlay {
             local_pointer,
             core.pointer_edge,
         );
-        let frame = [origin.0 + local[0], origin.1 + local[1], local[2].max(1.0), local[3].max(1.0)];
+        let frame = [
+            clamp_f32(f64::from(sanitize_coord(origin.0)) + f64::from(sanitize_coord(local[0]))),
+            clamp_f32(f64::from(sanitize_coord(origin.1)) + f64::from(sanitize_coord(local[1]))),
+            sanitize_dim(local[2]),
+            sanitize_dim(local[3]),
+        ];
         core.at.size = (frame[2], frame[3]);
         core.last_work_area = Some(area);
         self.display_id = display_id;
         self.frame = frame;
         self.placement_dirty = false;
         self.retarget_display = false;
-        let phys_origin = ((frame[0] * scale).round() as i32, (frame[1] * scale).round() as i32);
+        let phys_origin = ((f64::from(frame[0]) * f64::from(scale)).round() as i32, (f64::from(frame[1]) * f64::from(scale)).round() as i32);
         {
             let rt = self.host.app.rt_mut();
             rt.set_viewport((frame[2], frame[3]), scale);
@@ -462,7 +469,12 @@ impl HeadlessOverlay {
                 }
                 PresenceEffect::Hidden => {
                     self.host.core.presence = Presence::Hidden { release_at: None };
-                    app_ref.driver(|rt, app| rt.set_live_visible(app, false));
+                    app_ref.driver(|rt, app| {
+                        rt.set_live_visible(app, false);
+                        for id in rt.take_after_presented() {
+                            let _ = rt.deliver_after_presented(app, id, crate::PresentedOutcome::Discarded);
+                        }
+                    });
                     let _ran = app_ref.run_after_hidden();
                     for id in self.host.core.after_committed.take_waiting_ids() {
                         let _ = app_ref.deliver_after_committed(id, super::CommittedOutcome::NotCommitted);
@@ -489,7 +501,11 @@ impl HeadlessOverlay {
         let _closed = self.host.app.close_after_presented();
         self.host.core.close_after_committed(&mut *self.host.app);
         let app_ref: &mut dyn OverlayApp = &mut *self.host.app;
-        app_ref.driver(|rt, app| rt.cancel_file_dialogs(app));
+        app_ref.driver(|rt, app| {
+            rt.cancel_after_presented(app);
+            rt.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+            rt.cancel_file_dialogs(app);
+        });
         if was_drawing {
             app_ref.keys_lost();
             app_ref.rt_mut().cancel_pointer();
@@ -642,6 +658,9 @@ impl HeadlessOverlay {
             let eff = self.presence.step(PresenceEvent::Hide { fade: 0.0, t });
             self.apply_presence_effects(eff);
             changes.release_keys = true;
+        }
+        if !self.presence.drawing() {
+            let _ran = self.host.app.run_after_hidden();
         }
         let new_committed = self.host.app.take_after_committed();
         if !new_committed.is_empty() {

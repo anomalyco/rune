@@ -6,6 +6,8 @@
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::machine::Effects;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use super::options::{sanitize_coord, sanitize_dim};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::OverlayPlacement;
 
 mod content;
@@ -105,11 +107,11 @@ pub(crate) fn resolve_content_size(
 ) -> (f32, f32) {
     if matches!(placement, Some(OverlayPlacement::FullScreen)) {
         let full = work_area.unwrap_or(fixed_size);
-        return (full.0.max(1.0), full.1.max(1.0));
+        return (sanitize_dim(full.0), sanitize_dim(full.1));
     }
     let base = match placement {
-        Some(OverlayPlacement::Rect { width, height, .. }) => (width.max(1.0), height.max(1.0)),
-        _ => (fixed_size.0.max(1.0), fixed_size.1.max(1.0)),
+        Some(OverlayPlacement::Rect { width, height, .. }) => (sanitize_dim(width), sanitize_dim(height)),
+        _ => (sanitize_dim(fixed_size.0), sanitize_dim(fixed_size.1)),
     };
     if config.mode.is_fixed() {
         return base;
@@ -118,17 +120,24 @@ pub(crate) fn resolve_content_size(
     let fit_axis = |v: f32, lo: f32, hi: f32| ceil_logical_to_pixels(v, scale).clamp(lo, hi);
     let w = if config.mode.fits_width() { fit_axis(measured.0, min.0, max.0) } else { base.0 };
     let h = if config.mode.fits_height() { fit_axis(measured.1, min.1, max.1) } else { base.1 };
-    (w.max(1.0), h.max(1.0))
+    (sanitize_dim(w), sanitize_dim(h))
 }
 
 /// Whether `next` differs materially from `current` at backing `scale` (avoids floating-point
 /// churn at repeating fractional scales such as `1.5`).
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn size_changed(current: (f32, f32), next: (f32, f32), scale: f32) -> bool {
+    if current.0.is_finite() != next.0.is_finite() || current.1.is_finite() != next.1.is_finite() {
+        return true;
+    }
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let cur_px = ((current.0 * s).round() as i64, (current.1 * s).round() as i64);
-    let nxt_px = ((next.0 * s).round() as i64, (next.1 * s).round() as i64);
-    cur_px != nxt_px || (current.0 - next.0).abs() > 1e-3 || (current.1 - next.1).abs() > 1e-3
+    let axis_changed = |a: f32, b: f32| {
+        if !a.is_finite() {
+            return a.is_nan() != b.is_nan() || (!a.is_nan() && a.is_sign_positive() != b.is_sign_positive());
+        }
+        (a * s).round() as i64 != (b * s).round() as i64 || (a - b).abs() > 1e-3
+    };
+    axis_changed(current.0, next.0) || axis_changed(current.1, next.1)
 }
 
 /// Like `overlay::options::local_rect_with_pointer_policy`, preserving `(x, y)` on
@@ -143,9 +152,9 @@ pub(crate) fn local_rect_for_pointer_with_policy(
     policy: crate::PointerEdgePolicy,
 ) -> [f32; 4] {
     if let Some(OverlayPlacement::Rect { x, y, width, height }) = placement {
-        let w = if sizing.fits_width() { at.size.0.max(1.0) } else { width.max(1.0) };
-        let h = if sizing.fits_height() { at.size.1.max(1.0) } else { height.max(1.0) };
-        return [x, y, w, h];
+        let w = sanitize_dim(if sizing.fits_width() { at.size.0 } else { width });
+        let h = sanitize_dim(if sizing.fits_height() { at.size.1 } else { height });
+        return [sanitize_coord(x), sanitize_coord(y), w, h];
     }
     crate::overlay::options::local_rect_with_pointer_policy(at, placement, area, pointer, policy)
 }

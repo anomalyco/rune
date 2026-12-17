@@ -568,3 +568,52 @@ fn resolve_live_display_index_keeps_pinned_monitor_when_allow_overflow_crosses_i
         Some(0),
     );
 }
+
+#[test]
+fn placement_and_pixel_delta_saturate_and_guard_non_finite_scale() {
+    use crate::PointerEdgePolicy;
+    use crate::overlay::geometry::pixel_delta_points;
+
+    let extreme = ((i32::MAX, i32::MIN), (1920, 1080));
+    let at = spec(ScreenEdge::Top, 0.0, Align::Start, 0.0, (100.0, 40.0));
+    assert_eq!(
+        position_in(extreme, extreme, 2.0, at, Some(OverlayPlacement::Rect { x: 100.0, y: -100.0, width: 50.0, height: 50.0 })),
+        PhysicalPosition::new(i32::MAX, i32::MIN),
+    );
+    let display = ((10, 20), (1920, 1080));
+    assert_eq!(
+        position_in(display, display, f64::NAN, at, Some(OverlayPlacement::Rect { x: f32::NAN, y: f32::INFINITY, width: 50.0, height: 50.0 })),
+        PhysicalPosition::new(10, 20),
+    );
+
+    let shifted = ((1000, -1000), (1920, 1080));
+    assert_eq!(
+        position_in_with_pointer_policy(
+            shifted,
+            shifted,
+            2.0,
+            at,
+            Some(OverlayPlacement::AtPointer { offset: (f32::MAX, -f32::MAX) }),
+            Some((1000, -1000)),
+            PointerEdgePolicy::AllowOverflow,
+        ),
+        PhysicalPosition::new(i32::MAX, i32::MIN),
+    );
+
+    let work = ((100, 200), (1920, 1080));
+    let bad_at = spec(ScreenEdge::Top, f32::INFINITY, Align::Start, f32::NAN, (f32::NAN, f32::INFINITY));
+    for scale in [f64::NAN, 0.0, -2.0, f64::INFINITY] {
+        assert_eq!(position_in(work, work, scale, bad_at, None), PhysicalPosition::new(100, 200));
+    }
+    let huge_at = spec(ScreenEdge::Bottom, 0.0, Align::End, 0.0, (f32::MAX, f32::MAX));
+    assert_eq!(position_in(work, work, 1.0, huge_at, None), PhysicalPosition::new(i32::MIN, i32::MIN));
+
+    assert_eq!(
+        pixel_delta_points((i32::MAX, i32::MIN), (i32::MIN, i32::MAX), 2.0),
+        (2_147_483_648.0, -2_147_483_648.0),
+    );
+    for scale in [f64::NAN, 0.0, -1.0, f64::INFINITY] {
+        assert_eq!(pixel_delta_points((15, -5), (5, 5), scale), (10.0, -10.0));
+    }
+    assert_eq!(pixel_delta_points((10, -10), (0, 0), 1e-300), (f32::MAX, f32::MIN));
+}

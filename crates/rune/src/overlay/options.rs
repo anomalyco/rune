@@ -616,23 +616,42 @@ impl OverlayCapabilities {
 }
 
 #[inline]
+pub(crate) fn sanitize_dim(v: f32) -> f32 {
+    if v.is_finite() { v.max(1.0) } else { 1.0 }
+}
+
+#[inline]
+pub(crate) fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+pub(crate) fn clamp_f32(v: f64) -> f32 {
+    if v.is_finite() { v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32 } else { 0.0 }
+}
+
+#[inline]
 fn place_axis(p: f32, d: f32, len: f32, area_len: f32, max_pos: f32, policy: PointerEdgePolicy) -> f32 {
+    let hi = f64::from(sanitize_coord(max_pos).max(0.0));
+    let area = f64::from(sanitize_coord(area_len).max(0.0));
+    let len = f64::from(sanitize_dim(len));
+    let (p, d) = (f64::from(sanitize_coord(p)), f64::from(sanitize_coord(d)));
     match policy {
-        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, max_pos),
+        PointerEdgePolicy::Clamp => (p + d).clamp(0.0, hi) as f32,
         PointerEdgePolicy::Flip => {
             let primary = p + d;
-            if primary >= 0.0 && primary + len <= area_len {
-                primary
+            if primary >= 0.0 && primary + len <= area {
+                primary as f32
             } else {
                 let flipped = p - d - len;
-                if flipped >= 0.0 && flipped + len <= area_len {
-                    flipped
+                if flipped >= 0.0 && flipped + len <= area {
+                    flipped as f32
                 } else {
-                    primary.clamp(0.0, max_pos)
+                    primary.clamp(0.0, hi) as f32
                 }
             }
         }
-        PointerEdgePolicy::AllowOverflow => p.clamp(0.0, area_len) + d,
+        PointerEdgePolicy::AllowOverflow => clamp_f32(p.clamp(0.0, area) + d),
     }
 }
 
@@ -646,16 +665,13 @@ pub(crate) fn place_at_pointer(
     area: (f32, f32),
     policy: PointerEdgePolicy,
 ) -> (f32, f32) {
-    let w = if size.0.is_finite() { size.0.max(1.0) } else { 1.0 };
-    let h = if size.1.is_finite() { size.1.max(1.0) } else { 1.0 };
-    let aw = if area.0.is_finite() && area.0 > 0.0 { area.0 } else { 0.0 };
-    let ah = if area.1.is_finite() && area.1 > 0.0 { area.1 } else { 0.0 };
+    let (w, h) = (sanitize_dim(size.0), sanitize_dim(size.1));
+    let (aw, ah) = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
     let max_x = (aw - w).max(0.0);
     let max_y = (ah - h).max(0.0);
     match pointer {
         Some((px, py)) if px.is_finite() && py.is_finite() => {
-            let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
-            let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
+            let (dx, dy) = (sanitize_coord(offset.0), sanitize_coord(offset.1));
             (
                 place_axis(px, dx, w, aw, max_x, policy),
                 place_axis(py, dy, h, ah, max_y, policy),
@@ -674,37 +690,34 @@ pub(crate) fn local_rect_with_pointer_policy(
     pointer: Option<(f32, f32)>,
     policy: PointerEdgePolicy,
 ) -> [f32; 4] {
+    let area = (sanitize_coord(area.0).max(0.0), sanitize_coord(area.1).max(0.0));
+    let (w, h) = (sanitize_dim(at.size.0), sanitize_dim(at.size.1));
     let (edge, margin, align, inset) = match placement {
-        Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0, area.1],
-        Some(OverlayPlacement::Rect { x, y, width, height }) => return [x, y, width.max(1.0), height.max(1.0)],
+        Some(OverlayPlacement::FullScreen) => return [0.0, 0.0, area.0.max(1.0), area.1.max(1.0)],
+        Some(OverlayPlacement::Rect { x, y, width, height }) => {
+            return [sanitize_coord(x), sanitize_coord(y), sanitize_dim(width), sanitize_dim(height)];
+        }
         Some(OverlayPlacement::AtPointer { offset } | OverlayPlacement::FollowPointer { offset }) => {
-            let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
             let (x, y) = place_at_pointer((w, h), offset, pointer, area, policy);
             return [x, y, w, h];
         }
         Some(OverlayPlacement::Edge { edge, margin, align, inset }) => (edge, margin, align, inset),
         None => (at.edge, at.margin, at.align, at.inset),
     };
-    let (w, h) = (at.size.0.max(1.0), at.size.1.max(1.0));
-    let (x, y) = match edge {
-        ScreenEdge::Top => (
-            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
-            margin,
-        ),
-        ScreenEdge::Bottom => (
-            match align { Align::Start => inset, Align::Center => (area.0 - w) / 2.0, Align::End => area.0 - w - inset },
-            area.1 - h - margin,
-        ),
-        ScreenEdge::Left => (
-            margin,
-            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
-        ),
-        ScreenEdge::Right => (
-            area.0 - w - margin,
-            match align { Align::Start => inset, Align::Center => (area.1 - h) / 2.0, Align::End => area.1 - h - inset },
-        ),
+    let (margin, inset) = (f64::from(sanitize_coord(margin)), f64::from(sanitize_coord(inset)));
+    let (aw, ah, wf, hf) = (f64::from(area.0), f64::from(area.1), f64::from(w), f64::from(h));
+    let axis = |span: f64, len: f64| match align {
+        Align::Start => inset,
+        Align::Center => (span - len) / 2.0,
+        Align::End => span - len - inset,
     };
-    [x, y, w, h]
+    let (x, y) = match edge {
+        ScreenEdge::Top => (axis(aw, wf), margin),
+        ScreenEdge::Bottom => (axis(aw, wf), ah - hf - margin),
+        ScreenEdge::Left => (margin, axis(ah, hf)),
+        ScreenEdge::Right => (aw - wf - margin, axis(ah, hf)),
+    };
+    [clamp_f32(x), clamp_f32(y), w, h]
 }
 
 /// Bounds in logical points, local to a display, using `pointer` (in the same local logical space)
@@ -734,13 +747,42 @@ pub(crate) fn choose_display(bounds: &[[f64; 4]], primary: Option<usize>, reques
 /// same space.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn scale_under(frame: [f64; 4], displays: &[([f64; 4], f64)]) -> Option<f64> {
-    let overlap = |d: [f64; 4]| {
-        let w = (frame[0] + frame[2]).min(d[0] + d[2]) - frame[0].max(d[0]);
-        let h = (frame[1] + frame[3]).min(d[1] + d[3]) - frame[1].max(d[1]);
-        w.max(0.0) * h.max(0.0)
+    let valid = |r: [f64; 4]| r.into_iter().all(f64::is_finite) && r[2] > 0.0 && r[3] > 0.0;
+    if !valid(frame) {
+        return None;
+    }
+    // Dekker's FastTwoSum on opposite-sign finite f64 inputs (cannot overflow) avoids both
+    // `a0 + aw` overflow near `f64::MAX` and catastrophic cancellation like `[-1e20, 1e20]`.
+    let fast_two_sum = |a: f64, b: f64| {
+        let (x, y) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+        let s = x + y;
+        (s, y - (s - x))
     };
-    displays.iter().map(|&(d, scale)| (overlap(d), scale)).filter(|(area, _)| *area > 0.0)
-        .max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, scale)| scale)
+    let span = |a0: f64, aw: f64, b0: f64, bw: f64| {
+        let (lo, lw, hi, hw) = if a0 <= b0 { (a0, aw, b0, bw) } else { (b0, bw, a0, aw) };
+        let rem = if lo >= 0.0 {
+            let (d, e) = fast_two_sum(hi, -lo);
+            (lw - d) - e
+        } else {
+            let (s, e) = fast_two_sum(lo, lw);
+            (s - hi) + e
+        };
+        rem.clamp(0.0, hw)
+    };
+    displays
+        .iter()
+        .filter(|&&(d, scale)| valid(d) && scale.is_finite() && scale > 0.0)
+        .filter_map(|&(d, scale)| {
+            let (w, h) = (span(frame[0], frame[2], d[0], d[2]), span(frame[1], frame[3], d[1], d[3]));
+            if !(w > 0.0 && h > 0.0) {
+                return None;
+            }
+            let area = w * h;
+            let key = if area <= 0.0 { (0u8, w.ln() + h.ln()) } else if area.is_finite() { (1, area) } else { (2, w.ln() + h.ln()) };
+            Some((key, scale))
+        })
+        .max_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| a.0.1.total_cmp(&b.0.1)))
+        .map(|(_, scale)| scale)
 }
 
 #[cfg(test)]

@@ -90,3 +90,72 @@ fn display_id_from_raw_is_distinct_ordered_and_safe_in_displays() {
     assert!(!synthetic_display.wide_color());
     assert_eq!(synthetic_display.native_bounds(), [1512.0, -100.0, 3840.0, 2160.0]);
 }
+
+#[test]
+fn placement_helpers_and_scale_under_guard_non_finite_and_overflow() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
+        assert_eq!(sanitize_dim(bad), 1.0);
+    }
+    assert_eq!(sanitize_dim(42.5), 42.5);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(sanitize_coord(bad), 0.0);
+    }
+    assert_eq!(sanitize_coord(-12.5), -12.5);
+
+    for policy in [PointerEdgePolicy::Clamp, PointerEdgePolicy::Flip] {
+        let pos = place_at_pointer((10.0, 10.0), (f32::MAX, f32::MAX), Some((f32::MAX, f32::MAX)), (1000.0, 600.0), policy);
+        assert_eq!(pos, (990.0, 590.0));
+    }
+    let overflow = place_at_pointer((10.0, 10.0), (f32::MAX, -f32::MAX), Some((f32::MAX, 0.0)), (f32::MAX, f32::MAX), PointerEdgePolicy::AllowOverflow);
+    assert_eq!(overflow, (f32::MAX, f32::MIN));
+    assert_eq!(
+        place_at_pointer((20.0, 10.0), (f32::NAN, f32::INFINITY), Some((100.0, 50.0)), (400.0, 300.0), PointerEdgePolicy::Clamp),
+        (100.0, 50.0),
+    );
+
+    let at = crate::overlay::Placement {
+        size: (10.0, f32::NAN),
+        edge: ScreenEdge::Top,
+        margin: f32::INFINITY,
+        align: Align::End,
+        inset: -f32::MAX,
+    };
+    assert_eq!(local_rect(at, Some(OverlayPlacement::FullScreen), (f32::NAN, 0.0)), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(local_rect(at, Some(OverlayPlacement::FullScreen), (-10.0, f32::INFINITY)), [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(
+        local_rect(at, Some(OverlayPlacement::Rect { x: f32::NAN, y: f32::NEG_INFINITY, width: f32::INFINITY, height: -4.0 }), (800.0, 600.0)),
+        [0.0, 0.0, 1.0, 1.0],
+    );
+    assert_eq!(local_rect(at, None, (f32::MAX, 100.0)), [f32::MAX, 0.0, 10.0, 1.0]);
+    let ptr = local_rect_with_pointer_policy(
+        crate::overlay::Placement { size: (f32::NAN, f32::INFINITY), ..at },
+        Some(OverlayPlacement::AtPointer { offset: (f32::MAX, f32::NAN) }),
+        (f32::MAX, f32::MAX),
+        Some((f32::MAX, 50.0)),
+        PointerEdgePolicy::AllowOverflow,
+    );
+    assert!(ptr.into_iter().all(f32::is_finite));
+    assert_eq!((ptr[2], ptr[3]), (1.0, 1.0));
+
+    let valid = [([0.0, 0.0, 100.0, 100.0], 2.0)];
+    for bad in [[f64::NAN, 0.0, 10.0, 10.0], [0.0, 0.0, 0.0, 10.0], [0.0, 0.0, 10.0, -1.0], [0.0, 0.0, f64::INFINITY, 10.0]] {
+        assert_eq!(scale_under(bad, &valid), None);
+    }
+    let mixed = [
+        ([0.0, 0.0, 100.0, 100.0], f64::NAN),
+        ([0.0, 0.0, 100.0, 100.0], 0.0),
+        ([0.0, 0.0, 100.0, 100.0], -1.0),
+        ([0.0, 0.0, 100.0, 100.0], f64::INFINITY),
+        ([f64::NAN, 0.0, 100.0, 100.0], 3.0),
+        ([0.0, 0.0, -50.0, 100.0], 3.0),
+        ([50.0, 0.0, 100.0, 100.0], 1.5),
+    ];
+    assert_eq!(scale_under([0.0, 0.0, 100.0, 100.0], &mixed), Some(1.5));
+    let huge = [([1.5e308, 1.5e308, 1.0e308, 1.0e308], 1.5), ([1.2e308, 1.2e308, 1.0e308, 1.0e308], 2.0)];
+    assert_eq!(scale_under([1.0e308, 1.0e308, 1.0e308, 1.0e308], &huge), Some(2.0));
+    assert_eq!(scale_under([-1.5e308, 0.0, 1.0e308, 100.0], &[([1.5e308, 0.0, 1.0e308, 100.0], 2.0)]), None);
+    assert_eq!(scale_under([-1e20, 0.0, 1e20, 100.0], &[([-1920.0, 0.0, 1920.0, 1080.0], 2.0)]), Some(2.0));
+    assert_eq!(scale_under([-1e20, 0.0, 1920.0, 100.0], &[([-1e20, 0.0, 1920.0, 1080.0], 1.5)]), Some(1.5));
+    assert_eq!(scale_under([-1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), None);
+    assert_eq!(scale_under([1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), Some(2.0));
+}
