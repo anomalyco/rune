@@ -504,6 +504,7 @@ fn resolve_texture_view_range_enforces_dimension_compatibility_and_single_layer_
         (Td::D3, ext3, 8, mk(Some(Tvd::D3), 0, Some(2))),
         (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 0, Some(2))),
         (Td::D1, ext1_4, 4, mk(None, 0, Some(2))),
+        (Td::D1, ext1_4, 4, mk(Some(Tvd::D1), 1, Some(1))),
         (Td::D2, sq4, 4, mk(Some(Tvd::D2), 0, Some(2))),
         (Td::D2, sq4, 4, mk(Some(Tvd::D2), 1, Some(2))),
     ] {

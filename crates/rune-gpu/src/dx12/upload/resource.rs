@@ -307,10 +307,10 @@ pub(crate) fn resolve_texture_view_range(
     if view_dim.compatible_texture_dimension() != tex_dim {
         return Err(Dx12Error::InvalidArgument(format!("texture view dimension {view_dim:?} incompatible with {tex_dim:?}")));
     }
-    let layer_count = if tex_dim == types::TextureDimension::D3 {
+    let layer_count = if matches!(tex_dim, types::TextureDimension::D1 | types::TextureDimension::D3) {
         let len = desc.array_layer_count.unwrap_or(1);
         (base_layer == 0 && len == 1).then_some(len)
-            .ok_or_else(|| Dx12Error::InvalidArgument("3D texture view requires base_array_layer == 0 and array_layer_count == 1".into()))?
+            .ok_or_else(|| Dx12Error::InvalidArgument(format!("{tex_dim:?} texture view requires base_array_layer == 0 and array_layer_count == 1")))?
     } else {
         let def = match view_dim {
             Tvd::D1 | Tvd::D2 | Tvd::D3 => 1,
