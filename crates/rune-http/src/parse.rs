@@ -285,9 +285,13 @@ fn decode_field_text(bytes: &[u8]) -> String {
 }
 
 fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
+    let mut saw_token = false;
     for part in value.split(|&b| b == b',') {
         let token = trim_ows(part);
-        if token.is_empty() || !token.iter().copied().all(is_tchar) {
+        if token.is_empty() {
+            continue;
+        }
+        if !token.iter().copied().all(is_tchar) {
             return Err(Error::InvalidResponse(
                 "malformed Transfer-Encoding header".to_owned(),
             ));
@@ -296,6 +300,12 @@ fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
             .map_err(|_| Error::InvalidResponse("malformed Transfer-Encoding header".to_owned()))?
             .to_ascii_lowercase();
         out.push(lower);
+        saw_token = true;
+    }
+    if !saw_token {
+        return Err(Error::InvalidResponse(
+            "malformed Transfer-Encoding header".to_owned(),
+        ));
     }
     Ok(())
 }
