@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -11,24 +11,34 @@ use super::check::{Scalar, Type, ValidatedModule};
 #[cfg(test)]
 mod batch1_tests;
 #[cfg(test)]
+mod batch2_tests;
+#[cfg(test)]
 mod binding_tests;
 mod bindings;
 mod ext_sizes;
 #[cfg(test)]
 mod ext_sizes_tests;
 mod helpers;
+mod ptr_ident;
 mod stage_in;
 mod texture;
-use bindings::{PrivateGlobal, ResolvedGlobals, collect_used_names, resolve_globals};
-use ext_sizes::{
-    MslHelperNames, RtaAlias, existing_local_idx_param, msl_workgroup_type_size, scalar_of_type,
-    write_sizes_struct,
+use bindings::{
+    FnScope, PrivateGlobal, ResolvedGlobals, collect_used_names, has_duplicate_group_binding,
+    resolve_globals, resolve_scoped_globals,
 };
+use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
 use helpers::*;
-use stage_in::{IoStructRoles, RetWrap, collect_io_struct_roles, expr_contains_call};
+use ptr_ident::{
+    build_module_idents, collect_helper_workgroups, existing_local_idx_param,
+    msl_workgroup_type_size, write_msl_fmod_assign_helpers, write_msl_mat_mul_assign_helpers,
+    write_msl_tex_dims_helpers, write_sizes_struct,
+};
+use stage_in::{
+    IoStructRoles, RetWrap, collect_f16_consts, collect_io_struct_roles, collect_struct_usage,
+};
 use texture::{
-    alloc_ext_tex_globals, format_ext_tex_params, is_ext_tex_type, write_ext_tex_helpers,
-    write_ext_tex_types, write_sample2d_clamp_helper,
+    alloc_ext_tex_globals, is_ext_tex_type, write_ext_tex_helpers, write_ext_tex_types,
+    write_sample2d_clamp_helper,
 };
 use super::{WgslError, WgslStage};
 
@@ -77,7 +87,7 @@ pub fn emit_msl(module: &ValidatedModule, opts: &MslOptions) -> Result<MslOutput
         .entry_points()
         .iter()
         .filter(|e| opts.entry_point.as_deref().is_none_or(|n| n == e.name))
-        .map(|e| (msl_fn_name(&e.name, true), e.stage, e.workgroup_size))
+        .map(|e| (w.module_fn_name(&e.name), e.stage, e.workgroup_size))
         .collect();
     let workgroup_memory = if eps.iter().any(|(_, st, _)| *st == WgslStage::Compute) {
         w.workgroup_globals.iter().map(|(_, ty)| msl_workgroup_type_size(ty, module)).collect()
@@ -107,9 +117,19 @@ pub(super) struct MslWriter<'a> {
     pub(super) out: String,
     pub(super) globals: Vec<GlobalSlot>,
     pub(super) workgroup_globals: Vec<(String, Type)>,
-    pub(super) wg_ptr_names: Vec<String>,
+    pub(super) wg_ptr_names: HashMap<String, String>,
     pub(super) private_globals: Vec<PrivateGlobal>,
     pub(super) private_arg_names: HashMap<String, String>,
+    pub(super) wg_arg_names: HashMap<String, String>,
+    pub(super) global_arg_names: HashMap<String, String>,
+    pub(super) ext_global_arg_names: HashMap<String, [String; 4]>,
+    pub(super) emitted_locals: HashMap<String, String>,
+    pub(super) f16_consts: HashSet<String>,
+    pub(super) module_idents: HashMap<String, String>,
+    pub(super) module_ident_owners: HashMap<String, String>,
+    pub(super) emit_error: RefCell<Option<WgslError>>,
+    pub(super) fn_scopes: Option<HashMap<String, FnScope>>,
+    pub(super) helper_workgroups: HashMap<String, Vec<(String, Type)>>,
     pub(super) helper_names: HashSet<String>,
     pub(super) struct_names: HashSet<String>,
     pub(super) io_structs: HashMap<String, WgslStage>,
@@ -128,10 +148,11 @@ pub(super) struct MslWriter<'a> {
     pub(super) used_names: HashSet<String>,
     /// Lexical rename map (`wgsl_name -> msl_name`) for locals that shadow `param_names`.
     pub(super) renames: HashMap<String, String>,
-    rename_counter: usize,
+    pub(super) rename_counter: usize,
     /// Stack tracking loop/switch nesting for WGSL `continuing` block propagation on `continue`.
     continuing_stack: Vec<LoopFrame>,
-    need_mat_mul_assign: bool,
+    pub(super) need_mat_mul_assign: bool,
+    pub(super) need_fmod_assign: bool,
     pub(super) need_tex_dims_helper: Cell<bool>,
     pub(super) need_ext_tex_helpers: Cell<bool>,
     pub(super) need_sample2d_clamp: Cell<bool>,
@@ -149,6 +170,13 @@ pub(super) struct MslWriter<'a> {
 
 impl<'a> MslWriter<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a MslOptions) -> Result<Self, WgslError> {
+        let (resolved, fn_scopes) =
+            if opts.entry_point.is_none() && has_duplicate_group_binding(module) {
+                let (r, s) = resolve_scoped_globals(module, opts)?;
+                (r, Some(s))
+            } else {
+                (resolve_globals(module, opts)?, None)
+            };
         let ResolvedGlobals {
             globals,
             workgroup_globals,
@@ -158,43 +186,30 @@ impl<'a> MslWriter<'a> {
             sized_indices,
             sizes_buffer,
             array_len_fns,
-        } = resolve_globals(module, opts)?;
+        } = resolved;
 
         let struct_names = module.structs().keys().cloned().collect();
         let IoStructRoles {
             io_structs, vs_out_structs, frag_out_structs, conflicting_io_structs, helper_names,
         } = collect_io_struct_roles(module, reachable_fns.as_ref());
+        let (module_idents, module_ident_owners) = build_module_idents(module);
+        let f16_consts = collect_f16_consts(module);
         let mut names = MslHelperNames::allocate(module);
-        let wg_ptr_names = workgroup_globals.iter().map(|(n, _)| names.alloc(&format!("_tg_{n}"))).collect();
+        for emitted in module_idents.values() {
+            names.reserve(emitted);
+        }
+        let wg_ptr_names = workgroup_globals
+            .iter()
+            .map(|(n, _)| (n.clone(), names.alloc(&format!("_tg_{n}"))))
+            .collect();
         let ext_global_names = alloc_ext_tex_globals(&globals, &mut names);
-
-        let mut uniform_structs = HashSet::new();
-        let mut storage_structs = HashSet::new();
-        let mut buffer_structs = HashSet::new();
-        for g in module.globals() {
-            match g.space {
-                AddressSpace::Uniform => {
-                    collect_buffer_structs_for(&g.ty, module, true, &mut uniform_structs);
-                    collect_buffer_structs_for(&g.ty, module, true, &mut buffer_structs);
-                }
-                AddressSpace::Storage | AddressSpace::Immediate => {
-                    collect_buffer_structs_for(&g.ty, module, false, &mut storage_structs);
-                    collect_buffer_structs_for(&g.ty, module, false, &mut buffer_structs);
-                }
-                _ => {}
-            }
-        }
-        let mut uniform_only_structs = HashSet::new();
-        let mut shared_uniform_structs = HashSet::new();
-        for sn in &uniform_structs {
-            if msl_struct_needs_uniform_variant(sn, module, &mut HashSet::new()) {
-                if storage_structs.contains(sn) || io_structs.contains_key(sn) {
-                    shared_uniform_structs.insert(sn.clone());
-                } else {
-                    uniform_only_structs.insert(sn.clone());
-                }
-            }
-        }
+        let (buffer_structs, uniform_only_structs, shared_uniform_structs) =
+            collect_struct_usage(module, &io_structs);
+        let helper_workgroups = if fn_scopes.is_none() {
+            collect_helper_workgroups(module, &helper_names, &workgroup_globals)
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             module,
             opts,
@@ -204,6 +219,16 @@ impl<'a> MslWriter<'a> {
             wg_ptr_names,
             private_globals,
             private_arg_names: HashMap::new(),
+            wg_arg_names: HashMap::new(),
+            global_arg_names: HashMap::new(),
+            ext_global_arg_names: HashMap::new(),
+            emitted_locals: HashMap::new(),
+            f16_consts,
+            module_idents,
+            module_ident_owners,
+            emit_error: RefCell::new(None),
+            fn_scopes,
+            helper_workgroups,
             helper_names,
             struct_names,
             io_structs,
@@ -222,6 +247,7 @@ impl<'a> MslWriter<'a> {
             rename_counter: 0,
             continuing_stack: Vec::new(),
             need_mat_mul_assign: false,
+            need_fmod_assign: false,
             need_tex_dims_helper: Cell::new(false),
             need_ext_tex_helpers: Cell::new(false),
             need_sample2d_clamp: Cell::new(false),
@@ -250,7 +276,7 @@ impl<'a> MslWriter<'a> {
             let declared = c.ty.as_ref().and_then(|t| self.resolve_type_expr(t));
             let ty_str = c.ty.as_ref().map(|t| self.msl_type_expr(t)).unwrap_or_else(|| "auto".to_owned());
             let expr = self.emit_expr_with_expected(&c.init, declared.as_ref().and_then(scalar_of_type));
-            writeln!(self.out, "constant {ty_str} {} = {expr};", c.name).ok();
+            writeln!(self.out, "constant {ty_str} {} = {expr};", self.module_ident(&c.name)).ok();
         }
         // Top-level overrides specialized to constants
         for o in &self.module.ast.overrides {
@@ -263,7 +289,7 @@ impl<'a> MslWriter<'a> {
                 .ty
                 .as_ref()
                 .map(|t| self.msl_type_expr(t))
-                .or_else(|| resolved_o.as_ref().map(msl_type_from_resolved))
+                .or_else(|| resolved_o.as_ref().map(|t| self.msl_type_resolved(t)))
                 .unwrap_or_else(|| "float".to_owned());
             let val = if let Some(&v) = self.opts.overrides.get(&o.name) {
                 match ty_str.as_str() {
@@ -278,7 +304,7 @@ impl<'a> MslWriter<'a> {
             } else {
                 "0".to_owned()
             };
-            writeln!(self.out, "constant {ty_str} {} = {val};", o.name).ok();
+            writeln!(self.out, "constant {ty_str} {} = {val};", self.module_ident(&o.name)).ok();
         }
         if !self.module.ast.consts.is_empty() || !self.module.ast.overrides.is_empty() {
             self.out.push('\n');
@@ -322,8 +348,14 @@ impl<'a> MslWriter<'a> {
         if self.need_mat_mul_assign {
             write_msl_mat_mul_assign_helpers(&mut preamble, &self.names.mat_mul_assign);
         }
+        if self.need_fmod_assign {
+            write_msl_fmod_assign_helpers(&mut preamble, &self.names.fmod_assign);
+        }
         if self.need_tex_dims_helper.get() {
             write_msl_tex_dims_helpers(&mut preamble, &self.names.tex_dims2, &self.names.tex_dims3);
+        }
+        if let Some(err) = self.emit_error.borrow_mut().take() {
+            return Err(err);
         }
         if !preamble.is_empty() {
             self.out.insert_str(helper_insert, &preamble);
@@ -331,30 +363,20 @@ impl<'a> MslWriter<'a> {
         Ok(())
     }
 
-    fn resolve_private_name(&mut self, pg: &PrivateGlobal) -> String {
-        let base = msl_ident(&pg.name);
-        let name = if self.param_names.contains(&base) || self.param_names.contains(&pg.name) {
-            let renamed = self.alloc_numbered(&format!("_rune_priv_{}", pg.name));
-            self.param_names.insert(renamed.clone());
-            renamed
-        } else {
-            self.param_names.insert(base.clone());
-            self.local_tys.insert(pg.name.clone(), pg.ty.clone());
-            base
-        };
-        self.private_arg_names.insert(pg.name.clone(), name.clone());
-        name
-    }
-
     fn write_function(&mut self, f: &FnDecl, stage: Option<WgslStage>) -> Result<(), WgslError> {
         self.locals.clear();
         self.local_tys.clear();
         self.local_ast_tys.clear();
         self.private_arg_names.clear();
+        self.wg_arg_names.clear();
+        self.global_arg_names.clear();
+        self.ext_global_arg_names.clear();
+        self.emitted_locals.clear();
         self.ext_param_names.clear();
         self.rta_aliases.clear();
         self.param_names.clear();
         self.used_names = collect_used_names(self.module, f);
+        self.used_names.extend(self.module_idents.values().cloned());
         self.renames.clear();
         self.rename_counter = 0;
         self.continuing_stack.clear();
@@ -386,7 +408,7 @@ impl<'a> MslWriter<'a> {
         let wrap_ret = self.plan_ret_wrap(f, stage, &ret_ty);
         let actual_ret = wrap_ret.as_ref().map_or(ret_ty.as_str(), RetWrap::msl_type);
 
-        write!(self.out, "{stage_kw}{actual_ret} {}(", msl_fn_name(&f.name, stage.is_some())).ok();
+        write!(self.out, "{stage_kw}{actual_ret} {}(", self.module_fn_name(&f.name)).ok();
         let mut first = true;
         if let Some(plan) = &stage_in {
             if !plan.fields.is_empty() {
@@ -407,14 +429,17 @@ impl<'a> MslWriter<'a> {
                 }
                 first = false;
                 self.locals.insert(p.name.clone(), None);
-                let pname = msl_ident(&p.name);
-                self.param_names.insert(pname.clone());
                 self.local_ast_tys.insert(p.name.clone(), p.ty.clone());
                 if stage.is_none() && is_ext_tex_type(self.module, &p.ty) {
+                    self.param_names.insert(msl_ident(&p.name));
                     self.write_ext_tex_helper_param(&p.name);
                     continue;
                 }
+                let pname = self.bind_param(&p.name);
                 if let Some(pt) = self.resolve_type_expr(&p.ty) {
+                    if let Type::Ptr { space: AddressSpace::Uniform, inner, .. } = &pt {
+                        self.locals.insert(p.name.clone(), Some((**inner).clone()));
+                    }
                     self.local_tys.insert(p.name.clone(), pt);
                 }
                 let ty = self.msl_type_expr(&p.ty);
@@ -426,38 +451,45 @@ impl<'a> MslWriter<'a> {
                 write!(self.out, "{ty} {pname}{attr}").ok();
             }
         }
-        // Pass bound globals to both entry points (with [[buffer/texture/sampler]]) and helpers.
-        for g in &self.globals {
-            if !first {
-                self.out.push_str(", ");
-            }
-            first = false;
-            self.param_names.insert(g.name.clone());
-            let decl = if g.ty == Type::TextureExternal {
-                let parts = &self.ext_global_names[&g.name];
-                for part in parts {
-                    self.param_names.insert(part.clone());
-                    self.used_names.insert(part.clone());
-                }
-                let slots = stage.is_some().then(|| g.slot.external_texture.unwrap_or(([0, 1, 2], 0)));
-                format_ext_tex_params(parts, slots, &self.names.ext_params)
-            } else {
-                msl_global_param(g, stage.is_some(), &self.shared_uniform_structs, self.module)
-            };
-            self.out.push_str(&decl);
-        }
+        let (fn_globals, fn_privates, fn_workgroups, fn_sizes_buf) = match &self.fn_scopes {
+            Some(scopes) => match scopes.get(&f.name) {
+                Some(sc) => (
+                    sc.globals.clone(),
+                    sc.private_globals.clone(),
+                    sc.workgroup_globals.clone(),
+                    sc.sizes_buffer,
+                ),
+                None => (Vec::new(), Vec::new(), Vec::new(), None),
+            },
+            None => (
+                self.globals.clone(),
+                self.private_globals.clone(),
+                if stage.is_some() {
+                    self.workgroup_globals.clone()
+                } else {
+                    self.helper_workgroups.get(&f.name).cloned().unwrap_or_default()
+                },
+                self.sizes_buffer,
+            ),
+        };
+        self.write_global_params(&fn_globals, stage.is_some(), &mut first);
         if stage.is_none() {
-            let privs = self.private_globals.clone();
-            for pg in &privs {
-                if !first {
-                    self.out.push_str(", ");
-                }
+            for pg in &fn_privates {
+                if !first { self.out.push_str(", "); }
                 first = false;
                 let pname = self.resolve_private_name(pg);
-                write!(self.out, "thread {}& {pname}", msl_type_from_resolved(&pg.ty)).ok();
+                let pty = self.msl_type_resolved(&pg.ty);
+                write!(self.out, "thread {pty}& {pname}").ok();
+            }
+            for (wname, wty) in &fn_workgroups {
+                if !first { self.out.push_str(", "); }
+                first = false;
+                let param = self.resolve_workgroup_name(wname, wty);
+                let ty_s = self.msl_type_resolved(wty);
+                write!(self.out, "threadgroup {ty_s}& {param}").ok();
             }
         }
-        if let Some(slot) = self.sizes_buffer
+        if let Some(slot) = fn_sizes_buf
             && (stage.is_some() || self.array_len_fns.contains(&f.name))
         {
             if !first {
@@ -472,9 +504,9 @@ impl<'a> MslWriter<'a> {
                 write!(self.out, "constant {sty}& {sparam}").ok();
             }
         }
-        let wg_li = if stage == Some(WgslStage::Compute) && !self.workgroup_globals.is_empty() {
-            self.write_workgroup_params(&mut first);
-            Some(existing_local_idx_param(f, stage_in.as_ref()).unwrap_or_else(|| {
+        let wg_li = if stage == Some(WgslStage::Compute) && !fn_workgroups.is_empty() {
+            self.write_workgroup_params(&fn_workgroups, &mut first);
+            Some(existing_local_idx_param(f, stage_in.as_ref(), &self.renames).unwrap_or_else(|| {
                 let n = self.alloc_unique("_rune_local_idx");
                 self.param_names.insert(n.clone());
                 if !first {
@@ -488,11 +520,10 @@ impl<'a> MslWriter<'a> {
         };
         self.out.push_str(") {\n");
         if stage == Some(WgslStage::Compute) {
-            self.write_workgroup_prologue(wg_li.as_deref());
+            self.write_workgroup_prologue(&fn_workgroups, wg_li.as_deref());
         }
         if stage.is_some() {
-            let privs = self.private_globals.clone();
-            for pg in &privs {
+            for pg in &fn_privates {
                 let var_name = self.resolve_private_name(pg);
                 let init_str = pg
                     .init
@@ -502,7 +533,7 @@ impl<'a> MslWriter<'a> {
                 writeln!(
                     self.out,
                     "    {} {var_name} = {init_str};",
-                    msl_type_from_resolved(&pg.ty)
+                    self.msl_type_resolved(&pg.ty)
                 )
                 .ok();
             }
@@ -519,31 +550,6 @@ impl<'a> MslWriter<'a> {
         Ok(())
     }
 
-    fn bind_local(&mut self, name: &str, init_uniform: Option<Type>) -> String {
-        let base = msl_ident(name);
-        let needs_rename = self.param_names.contains(name)
-            || self.param_names.contains(&base)
-            || self.renames.contains_key(name);
-        self.locals.insert(name.to_owned(), init_uniform);
-        if needs_rename {
-            let renamed = loop {
-                let id = self.rename_counter;
-                self.rename_counter += 1;
-                let candidate = format!("_rune_loc_{name}_{id}");
-                if !self.param_names.contains(&candidate)
-                    && self.used_names.insert(candidate.clone())
-                {
-                    break candidate;
-                }
-            };
-            self.renames.insert(name.to_owned(), renamed.clone());
-            renamed
-        } else {
-            self.used_names.insert(base.clone());
-            base
-        }
-    }
-
     fn record_local_ty(&mut self, name: &str, ty: Option<Type>) {
         if let Some(t) = ty {
             self.local_tys.insert(name.to_owned(), t);
@@ -553,13 +559,17 @@ impl<'a> MslWriter<'a> {
     }
 
     fn write_scoped_stmts(&mut self, stmts: &[Stmt], indent: usize, wrap_ret: Option<&RetWrap>) {
-        let (saved_locals, saved_local_tys, saved_renames, saved_rta) =
-            (self.locals.clone(), self.local_tys.clone(), self.renames.clone(), self.rta_aliases.clone());
+        let saved = (
+            self.locals.clone(),
+            self.local_tys.clone(),
+            self.renames.clone(),
+            self.emitted_locals.clone(),
+            self.rta_aliases.clone(),
+        );
         for s in stmts {
             self.write_stmt(s, indent, wrap_ret);
         }
-        (self.locals, self.local_tys, self.renames, self.rta_aliases) =
-            (saved_locals, saved_local_tys, saved_renames, saved_rta);
+        (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
     }
 
     fn write_stmt(&mut self, stmt: &Stmt, indent: usize, wrap_ret: Option<&RetWrap>) {
@@ -581,7 +591,11 @@ impl<'a> MslWriter<'a> {
                 let msl_name = self.bind_local(name, init_u);
                 self.record_local_ty(name, resolved_ty);
                 self.record_rta_alias(name, rta);
-                writeln!(self.out, "{pad}const {ty_str} {msl_name} = {rhs};").ok();
+                if ty_str.ends_with('*') {
+                    writeln!(self.out, "{pad}{ty_str} const {msl_name} = {rhs};").ok();
+                } else {
+                    writeln!(self.out, "{pad}const {ty_str} {msl_name} = {rhs};").ok();
+                }
             }
             Stmt::Var { name, ty, init, .. } => {
                 let init_u = init.as_ref().and_then(|e| self.resolve_msl_uniform_type(e));
@@ -646,8 +660,13 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::For { init, cond, update, body, .. } => {
-                let (saved_locals, saved_local_tys, saved_renames, saved_rta) =
-                    (self.locals.clone(), self.local_tys.clone(), self.renames.clone(), self.rta_aliases.clone());
+                let saved = (
+                    self.locals.clone(),
+                    self.local_tys.clone(),
+                    self.renames.clone(),
+                    self.emitted_locals.clone(),
+                    self.rta_aliases.clone(),
+                );
                 let init_s = init.as_deref().map(|s| self.inline_simple_stmt(s)).unwrap_or_default();
                 let cond_s = cond.as_ref().map(|e| self.emit_expr(e)).unwrap_or_default();
                 let upd_s = update.as_deref().map(|s| self.inline_simple_stmt(s)).unwrap_or_default();
@@ -655,8 +674,7 @@ impl<'a> MslWriter<'a> {
                 self.continuing_stack.push(LoopFrame::Plain);
                 self.write_scoped_stmts(body, indent + 1, wrap_ret);
                 self.continuing_stack.pop();
-                (self.locals, self.local_tys, self.renames, self.rta_aliases) =
-                    (saved_locals, saved_local_tys, saved_renames, saved_rta);
+                (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
                 writeln!(self.out, "{pad}}}").ok();
             }
             Stmt::While { cond, body, .. } => {
@@ -732,26 +750,6 @@ impl<'a> MslWriter<'a> {
                 let s = self.emit_expr(e);
                 writeln!(self.out, "{pad}{s};").ok();
             }
-        }
-    }
-
-    fn emit_assign_expr(&mut self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
-        let l = self.emit_expr(lhs);
-        let rhs_exp = if matches!(op, AssignOp::Shl | AssignOp::Shr) {
-            Some(Scalar::U32)
-        } else {
-            self.resolve_msl_expr_type(lhs, None).as_ref().and_then(scalar_of_type)
-        };
-        let r = self.emit_expr_with_expected(rhs, rhs_exp);
-        if op == AssignOp::Mul && matches!(self.resolve_msl_expr_type(rhs, rhs_exp), Some(Type::Mat(..))) {
-            if expr_contains_call(lhs) {
-                self.need_mat_mul_assign = true;
-                format!("{}({l}, {r})", self.names.mat_mul_assign)
-            } else {
-                format!("{l} = ({l} * {r})")
-            }
-        } else {
-            format!("{l} {} {r}", assign_op_str(op))
         }
     }
 

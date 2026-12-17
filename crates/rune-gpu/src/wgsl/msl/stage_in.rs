@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::MslWriter;
+use super::ext_sizes::scalar_of_type;
 use super::helpers::{
-    MslIoRole, builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
-    msl_type_from_resolved,
+    MslIoRole, builtin_attr_name, collect_buffer_structs_for, entry_stage, msl_builtin_attr,
+    msl_field_attr, msl_ident, msl_struct_needs_uniform_variant,
 };
+use super::ptr_ident::parse_ptr_args;
 use crate::wgsl::WgslStage;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{
@@ -107,6 +109,114 @@ pub(super) struct IoStructRoles {
     /// `vs_out`/`fs_in` `[[user(locnN)]]`, `vs_out`+`fs_in` with `@invariant`, and `fs_out`).
     pub(super) conflicting_io_structs: HashSet<String>,
     pub(super) helper_names: HashSet<String>,
+}
+
+/// Classifies structs into `(buffer_structs, uniform_only_structs, shared_uniform_structs)`.
+pub(super) fn collect_struct_usage(
+    module: &ValidatedModule,
+    io_structs: &HashMap<String, WgslStage>,
+) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
+    let mut uniform_structs = HashSet::new();
+    let mut storage_structs = HashSet::new();
+    let mut buffer_structs = HashSet::new();
+    for g in module.globals() {
+        match g.space {
+            AddressSpace::Uniform => {
+                collect_buffer_structs_for(&g.ty, module, true, &mut uniform_structs);
+                collect_buffer_structs_for(&g.ty, module, true, &mut buffer_structs);
+            }
+            AddressSpace::Storage | AddressSpace::Immediate => {
+                collect_buffer_structs_for(&g.ty, module, false, &mut storage_structs);
+                collect_buffer_structs_for(&g.ty, module, false, &mut buffer_structs);
+            }
+            _ => {}
+        }
+    }
+    let mut uniform_only = HashSet::new();
+    let mut shared_uniform = HashSet::new();
+    for sn in &uniform_structs {
+        if msl_struct_needs_uniform_variant(sn, module, &mut HashSet::new()) {
+            if storage_structs.contains(sn) || io_structs.contains_key(sn) {
+                shared_uniform.insert(sn.clone());
+            } else {
+                uniform_only.insert(sn.clone());
+            }
+        }
+    }
+    (buffer_structs, uniform_only, shared_uniform)
+}
+
+fn type_expr_is_f16(ty: &TypeExpr, aliases: &HashMap<String, Type>) -> bool {
+    match ty {
+        TypeExpr::Named(n) => {
+            matches!(n.as_str(), "f16" | "vec2h" | "vec3h" | "vec4h")
+                || parse_mat_alias(n).is_some_and(|(_, _, s)| s == Scalar::F16)
+                || aliases.get(n).and_then(scalar_of_type) == Some(Scalar::F16)
+        }
+        TypeExpr::Template { name, args }
+            if matches!(name.as_str(), "vec2" | "vec3" | "vec4")
+                || parse_mat_dims(name).is_some() =>
+        {
+            matches!(args.first(), Some(TemplateArg::Type(t)) if type_expr_is_f16(t, aliases))
+        }
+        _ => false,
+    }
+}
+
+fn expr_is_f16(expr: &Expr, f16s: &HashSet<String>, module: &ValidatedModule) -> bool {
+    match expr {
+        Expr::Lit(Literal::Float(_, Some('h'))) => true,
+        Expr::Ident(n) => f16s.contains(n.as_str()),
+        Expr::Unary { op: UnOp::Neg, expr } => expr_is_f16(expr, f16s, module),
+        Expr::Binary { op, left, right }
+            if !matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    | BinOp::LogAnd | BinOp::LogOr
+            ) => expr_is_f16(left, f16s, module) || expr_is_f16(right, f16s, module),
+        Expr::Member { base, field }
+            if matches!(field.len(), 1..=4) && field.bytes().all(|b| b"xyzwrgba".contains(&b)) => {
+            expr_is_f16(base, f16s, module)
+        }
+        Expr::Call { callee, template_args, args } => {
+            if let Some((_, _, s)) = parse_mat_alias(callee) { return s == Scalar::F16; }
+            if matches!(callee.as_str(), "f16" | "vec2h" | "vec3h" | "vec4h")
+                || module.aliases.get(callee).and_then(scalar_of_type) == Some(Scalar::F16)
+            { return true; }
+            if matches!(callee.as_str(), "vec2" | "vec3" | "vec4") || parse_mat_dims(callee).is_some() {
+                return match template_args.first() {
+                    Some(TemplateArg::Type(t)) => type_expr_is_f16(t, &module.aliases),
+                    _ => args.iter().any(|a| expr_is_f16(a, f16s, module)),
+                };
+            }
+            if callee == "bitcast" {
+                return matches!(template_args.first(), Some(TemplateArg::Type(t)) if type_expr_is_f16(t, &module.aliases));
+            }
+            !module.structs().contains_key(callee.as_str())
+                && !matches!(
+                    callee.as_str(),
+                    "array" | "f32" | "i32" | "u32" | "bool" | "vec2f" | "vec3f" | "vec4f"
+                        | "vec2i" | "vec3i" | "vec4i" | "vec2u" | "vec3u" | "vec4u" | "any" | "all"
+                )
+                && args.iter().any(|a| expr_is_f16(a, f16s, module))
+        }
+        _ => false,
+    }
+}
+
+/// Collects module-scope `const` and `override` names whose concrete scalar type is `f16`.
+pub(super) fn collect_f16_consts(module: &ValidatedModule) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for c in &module.ast.consts {
+        if c.ty.as_ref().map_or_else(
+            || expr_is_f16(&c.init, &out, module),
+            |ty| type_expr_is_f16(ty, &module.aliases),
+        ) { out.insert(c.name.clone()); }
+    }
+    for (name, (ty, _)) in &module.overrides {
+        if scalar_of_type(ty) == Some(Scalar::F16) { out.insert(name.clone()); }
+    }
+    out
 }
 
 pub(super) fn collect_io_struct_roles(
@@ -296,6 +406,11 @@ impl<'a> MslWriter<'a> {
                 writeln!(self.out, "struct {wrap} {{ {ret_ty} _depth [[depth(any)]]; }};").ok();
                 return Some(RetWrap::Bare(wrap));
             }
+            (Some(WgslStage::Fragment), Some("sample_mask")) => {
+                let wrap = format!("_RuneFsOut_{}", f.name);
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _mask [[sample_mask]]; }};").ok();
+                return Some(RetWrap::Bare(wrap));
+            }
             _ => {}
         }
         let st @ (WgslStage::Vertex | WgslStage::Fragment) = stage? else { return None };
@@ -316,7 +431,7 @@ impl<'a> MslWriter<'a> {
             let f_msl_ty = decl
                 .and_then(|d| d.fields.get(fidx))
                 .map(|df| self.msl_type_expr(&df.ty))
-                .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
+                .unwrap_or_else(|| self.msl_type_resolved(&fl.ty));
             let fname = msl_ident(&fl.name);
             let attr = fl
                 .binding
@@ -331,7 +446,7 @@ impl<'a> MslWriter<'a> {
             writeln!(self.out, "{line}").ok();
         }
         writeln!(self.out, "}};").ok();
-        Some(RetWrap::Struct { wrap_name, src_name: sn, fields })
+        Some(RetWrap::Struct { wrap_name, src_name: self.module_ident(&sn), fields })
     }
 
     pub(super) fn plan_stage_in(&mut self, f: &FnDecl, stage: WgslStage) -> Option<StageInPlan> {
@@ -348,9 +463,8 @@ impl<'a> MslWriter<'a> {
         let mut unpacks = Vec::new();
 
         for (idx, p) in f.params.iter().enumerate() {
-            let pname = msl_ident(&p.name);
+            let pname = self.bind_param(&p.name);
             self.locals.insert(p.name.clone(), None);
-            self.param_names.insert(pname.clone());
             self.local_ast_tys.insert(p.name.clone(), p.ty.clone());
             if let Some(pt) = self.resolve_type_expr(&p.ty) {
                 self.local_tys.insert(p.name.clone(), pt);
@@ -389,7 +503,7 @@ impl<'a> MslWriter<'a> {
                         let f_msl_ty = decl
                             .and_then(|d| d.fields.get(fidx))
                             .map(|df| self.msl_type_expr(&df.ty))
-                            .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
+                            .unwrap_or_else(|| self.msl_type_resolved(&fl.ty));
                         match &fl.binding {
                             Some(b @ FieldBinding::Location { .. }) => {
                                 let attr = msl_field_attr(
@@ -419,7 +533,8 @@ impl<'a> MslWriter<'a> {
                         }
                     }
                 }
-                unpacks.push(format!("const {sn} {pname} = {sn}{{ {} }};", inits.join(", ")));
+                let msl_sn = self.module_ident(&sn);
+                unpacks.push(format!("const {msl_sn} {pname} = {msl_sn}{{ {} }};", inits.join(", ")));
             } else {
                 let msl_ty = self.msl_type_expr(&p.ty);
                 let attr = builtin_attr_name(&p.attrs).map(msl_builtin_attr).unwrap_or("");
@@ -463,16 +578,19 @@ impl<'a> MslWriter<'a> {
                 "array" => {
                     let TemplateArg::Type(elem_te) = args.first()? else { return None };
                     let elem = self.resolve_type_expr(elem_te)?;
-                    Some(Type::Array { elem: Box::new(elem), len: None, stride: 0 })
+                    let len = match args.get(1) {
+                        Some(TemplateArg::Expr(e)) => self.module.eval_const_u32(e),
+                        _ => None,
+                    };
+                    Some(Type::Array { elem: Box::new(elem), len, stride: 0 })
+                }
+                "atomic" => {
+                    Some(Type::Atomic(self.template_scalar_arg(args.first()).unwrap_or(Scalar::U32)))
                 }
                 "ptr" => {
-                    let TemplateArg::Type(inner_te) = args.get(1)? else { return None };
+                    let (space, inner_te, access) = parse_ptr_args(args)?;
                     let inner = self.resolve_type_expr(inner_te)?;
-                    Some(Type::Ptr {
-                        space: AddressSpace::Function,
-                        inner: Box::new(inner),
-                        access: AccessMode::ReadWrite,
-                    })
+                    Some(Type::Ptr { space, inner: Box::new(inner), access })
                 }
                 _ => None,
             },
@@ -500,9 +618,19 @@ impl<'a> MslWriter<'a> {
                     return Some(ty.clone());
                 }
                 self.module.ast.consts.iter().find(|c| c.name == *name).and_then(|c| {
-                    c.ty.as_ref()
+                    let ty = c
+                        .ty
+                        .as_ref()
                         .and_then(|t| self.resolve_type_expr(t))
-                        .or_else(|| self.resolve_expr_type(&c.init))
+                        .or_else(|| self.resolve_expr_type(&c.init))?;
+                    if self.f16_consts.contains(name.as_str()) {
+                        return Some(match ty {
+                            Type::Scalar(Scalar::F32) => Type::Scalar(Scalar::F16),
+                            Type::Vec(n, Scalar::F32) => Type::Vec(n, Scalar::F16),
+                            other => other,
+                        });
+                    }
+                    Some(ty)
                 })
             }
             Expr::Unary { op, expr } => match op {
@@ -510,7 +638,12 @@ impl<'a> MslWriter<'a> {
                     Type::Ptr { inner, .. } => Some(*inner),
                     other => Some(other),
                 },
-                UnOp::Neg | UnOp::BitNot | UnOp::Not | UnOp::AddrOf => self.resolve_expr_type(expr),
+                UnOp::AddrOf => {
+                    let inner = self.resolve_expr_type(expr)?;
+                    let (space, access) = self.resolve_place_view(expr);
+                    Some(Type::Ptr { space, inner: Box::new(inner), access })
+                }
+                UnOp::Neg | UnOp::BitNot | UnOp::Not => self.resolve_expr_type(expr),
             },
             Expr::Member { base, field } => {
                 let base_ty = match self.resolve_expr_type(base)? {
