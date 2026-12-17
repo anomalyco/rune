@@ -74,13 +74,13 @@ fn key_distinguishes_all_eleven_fields_and_float_bit_patterns() {
     let base = sample_key(7);
     let mut variants = vec![base.clone()];
 
-    let mut push = |mutate: fn(&mut StageCacheKey)| {
+    let push = |variants: &mut Vec<StageCacheKey>, mutate: fn(&mut StageCacheKey)| {
         let mut k = base.clone();
         mutate(&mut k);
         variants.push(k);
     };
 
-    push(|k| k.source_hash[0] ^= 1);
+    push(&mut variants, |k| k.source_hash[0] ^= 1);
     for bit in 0..6u8 {
         let mut checks = ShaderRuntimeChecks::checked();
         match bit {
@@ -95,10 +95,10 @@ fn key_distinguishes_all_eleven_fields_and_float_bit_patterns() {
         k.checks_bits = pack_checks(&checks);
         variants.push(k);
     }
-    push(|k| k.stage = ShaderStage::Vertex);
-    push(|k| k.stage = ShaderStage::Compute);
-    push(|k| k.entry_point = None);
-    push(|k| k.entry_point = Some(Box::from("fs_other")));
+    push(&mut variants, |k| k.stage = ShaderStage::Vertex);
+    push(&mut variants, |k| k.stage = ShaderStage::Compute);
+    push(&mut variants, |k| k.entry_point = None);
+    push(&mut variants, |k| k.entry_point = Some(Box::from("fs_other")));
     for bits in [
         0.0f64.to_bits(),
         (-0.0f64).to_bits(),
@@ -110,26 +110,26 @@ fn key_distinguishes_all_eleven_fields_and_float_bit_patterns() {
         k.constants = Box::from([(Box::from("g"), bits)]);
         variants.push(k);
     }
-    push(|k| k.resources.immediates_buffer = Some(0));
-    push(|k| k.resources.sizes_buffer = Some(2));
-    push(|k| {
+    push(&mut variants, |k| k.resources.immediates_buffer = Some(0));
+    push(&mut variants, |k| k.resources.sizes_buffer = Some(2));
+    push(&mut variants, |k| {
         k.resources.resources.insert(
             ResourceBinding { group: 0, binding: 0 },
             BindTarget { buffer: Some(0), mutable: false, ..Default::default() },
         );
     });
-    push(|k| {
+    push(&mut variants, |k| {
         k.resources.resources.insert(
             ResourceBinding { group: 0, binding: 0 },
             BindTarget { buffer: Some(0), mutable: true, ..Default::default() },
         );
     });
-    push(|k| k.immediates_size = 16);
-    push(|k| k.binding_arrays = Box::from([(0, 0, 4)]));
-    push(|k| k.binding_arrays = Box::from([(0, 0, 8)]));
-    push(|k| k.points = true);
+    push(&mut variants, |k| k.immediates_size = 16);
+    push(&mut variants, |k| k.binding_arrays = Box::from([(0, 0, 4)]));
+    push(&mut variants, |k| k.binding_arrays = Box::from([(0, 0, 8)]));
+    push(&mut variants, |k| k.points = true);
     variants.push(base.clone().with_msl_lang((3, 0)));
-    push(|k| k.compile_fn = 2);
+    push(&mut variants, |k| k.compile_fn = 2);
 
     let mut cache = StageCache::with_capacity(64);
     for (idx, key) in variants.iter().enumerate() {
@@ -487,7 +487,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
             let bgl_a = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_ro] });
             let bgl_slot = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[u_pad, s_ro] });
             let bgl_rw = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &[s_rw] });
-            let pl = |bgl, imm| {
+            let pl = |bgl: &exports::BindGroupLayout, imm: u32| {
                 device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
                     label: None,
                     bind_group_layouts: &[Some(bgl)],
@@ -502,7 +502,7 @@ fn main(@builtin(local_invocation_index) lid: u32) {
                 pl(&bgl_a, 32),
             );
             let attr = [VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 }];
-            let build = |layout, topology, fs_entry, constants| {
+            let build = |layout: &exports::PipelineLayout, topology: PrimitiveTopology, fs_entry: &str, constants: &[(&str, f64)]| {
                 let _p = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
                     label: None,
                     layout: Some(layout),
