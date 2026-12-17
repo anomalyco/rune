@@ -420,19 +420,19 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     *timing.lock().unwrap_or_else(|e| e.into_inner()) = Some((wall_ms, cpu_ms));
 }
 
-impl Renderer {
+impl EffectWarmWorkerFxExt for crate::Renderer {
     /// Starts the background worker that compiles the named, still-unbuilt effect pipelines
     /// ([`PrewarmEffects`]) once the window rests.
     ///
     /// Called only after the first frame finishes so startup latency is untouched; subsequent
     /// calls are an O(1) no-op until a `Classic -> Windfoil` shader swap resets the state machine.
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn has_active_effect_warm_worker(&self) -> bool {
+    fn has_active_effect_warm_worker(&self) -> bool {
         matches!(self.effect_warm.state, State::Warming { .. })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn warm_effects_spawn_impl(&mut self, device: &rune_gpu::Device) {
+    fn warm_effects_spawn_impl(&mut self, device: &rune_gpu::Device) {
         let wanted = self.effect_warm.wanted;
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
@@ -491,11 +491,11 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn warm_effects(&mut self, _device: &rune_gpu::Device) {}
+    fn warm_effects(&mut self, _device: &rune_gpu::Device) {}
 
     /// The effects whose pipelines this renderer has built (or tried to), by any path.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn built_effects(&self) -> PrewarmEffects {
+    fn built_effects(&self) -> PrewarmEffects {
         let mut built = PrewarmEffects::NONE;
         for feature in [breaker::Feature::Isolation, breaker::Feature::PlusLighter, breaker::Feature::LayerBlur] {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
@@ -511,7 +511,7 @@ impl Renderer {
     /// non-blockingly takes in what it has handed over, drops any warmed pipelines whose feature
     /// was already compiled synchronously, and reaps finished worker handles.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn poll_effect_warm_impl(&mut self) {
+    fn poll_effect_warm_impl(&mut self) {
         if let Some(link) = &self.effect_warm.link { link.frame(); }
         self.effect_warm.poll();
         let built = self.built_effects();
@@ -525,7 +525,7 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn poll_effect_warm(&mut self) {}
+    fn poll_effect_warm(&mut self) {}
 
     /// Drops retained `wgpu::ShaderModule`s (and DX12 HAL `shader_cache` COM blobs) once per
     /// shader as soon as both pinned-pipeline compilation and post-first-frame `effect_warm`
@@ -534,7 +534,7 @@ impl Renderer {
     /// Never fires while `effect_warm` is `Idle` or `Warming` so startup warming does not
     /// recompile the uber shader from WGSL.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn maybe_drop_startup_shader_modules(&mut self, device: &rune_gpu::Device) {
+    fn maybe_drop_startup_shader_modules(&mut self, device: &rune_gpu::Device) {
         if self.pinned.is_none()
             || self.pinned_building.is_building()
             || !matches!(self.effect_warm.state, State::Ready(_) | State::Consumed)
@@ -561,7 +561,7 @@ impl Renderer {
     /// worker built it (waiting for the rest of a build it is in the middle of,
     /// `EffectWarm::warmed_for`), or `None` to fall back to synchronous compilation.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn harvest_warmed_feature_impl(
+    fn harvest_warmed_feature_impl(
         &mut self,
         device: &rune_gpu::Device,
         feature: breaker::Feature,
@@ -645,7 +645,7 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn harvest_warmed_feature(
+    fn harvest_warmed_feature(
         &mut self,
         _device: &rune_gpu::Device,
         _feature: crate::breaker::Feature,
@@ -656,21 +656,21 @@ impl Renderer {
     /// Harvests pre-compiled affine layer pipelines, atomically claiming `PrewarmEffects::AFFINE`
     /// (or waiting for an in-flight `AFFINE` build) so the UI thread and worker never compile it twice.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn harvest_warmed_affine_impl(&mut self) -> Option<layers::affine::AffinePipelines> {
+    fn harvest_warmed_affine_impl(&mut self) -> Option<layers::affine::AffinePipelines> {
         let affine = self.effect_warm.warmed_for(PrewarmEffects::AFFINE)?.affine.take();
         self.effect_warm.finish_if_empty();
         affine
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn harvest_warmed_mask_impl(&mut self) -> Option<layers::mask::MaskPipelines> {
+    fn harvest_warmed_mask_impl(&mut self) -> Option<layers::mask::MaskPipelines> {
         let mask = self.effect_warm.warmed_for(PrewarmEffects::MASK)?.mask.take();
         self.effect_warm.finish_if_empty();
         mask
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn harvest_warmed_scroll_fade_blur_impl(
+    fn harvest_warmed_scroll_fade_blur_impl(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
         let sfb = self
@@ -683,7 +683,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn try_harvest_warmed_blur_atlas_impl(&mut self, device: &rune_gpu::Device) -> bool {
+    fn try_harvest_warmed_blur_atlas_impl(&mut self, device: &rune_gpu::Device) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.breakers.refuse_blur_atlas {
             if let Some(w) = self.effect_warm.peek_warmed() { w.blur_atlas = None; }
@@ -706,7 +706,7 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn harvest_warmed_backdrop_blur_impl(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
+    fn harvest_warmed_backdrop_blur_impl(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
         let warmed = self.effect_warm.warmed_for(PrewarmEffects::BACKDROP_BLUR)?;
         let blur = warmed.backdrop_blur.take();
         self.effect_warm.finish_if_empty();
@@ -714,12 +714,12 @@ impl Renderer {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
+    fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
         None
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn wait_effect_warm(&mut self) {
+    fn wait_effect_warm(&mut self) {
         self.effect_warm.wait();
     }
 
@@ -748,7 +748,7 @@ impl Renderer {
     ///     renderer
     /// }
     /// ```
-    pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>) {
+    fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>) {
         let effects = effects.into();
         if !effects.is_empty() {
             super::hooks::register_for_effects(effects);
@@ -760,38 +760,80 @@ impl Renderer {
 
     /// The effects this renderer compiles ahead of their first use
     /// ([`Self::set_prewarm_effects`]); none by default.
-    pub fn prewarm_effects(&self) -> PrewarmEffects {
+    fn prewarm_effects(&self) -> PrewarmEffects {
         self.effect_warm.wanted
     }
 
 
 
     /// Hidden benchmark hook: waits for any in-flight effect warming worker to finish.
-    #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn bench_wait_effect_warm(&mut self) {
+    fn bench_wait_effect_warm(&mut self) {
         self.effect_warm.wait();
     }
 
     /// Hidden benchmark hook: waits for any in-flight pinned-pipeline worker to finish.
-    #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn bench_wait_pinned(&mut self) {
+    fn bench_wait_pinned(&mut self) {
         self.wait_pinned();
     }
 
     /// Hidden benchmark hook: returns a shared handle holding the worker's `(wall_ms, cpu_ms)`.
-    #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn bench_effect_warm_timing(&self) -> Arc<Mutex<Option<(f64, f64)>>> {
+    fn bench_effect_warm_timing(&self) -> Arc<Mutex<Option<(f64, f64)>>> {
         self.effect_warm.timing.clone()
     }
 
     /// Hidden benchmark hook: calibrates the Windows thread-cycle clock before measuring worker CPU.
-    #[doc(hidden)]
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn bench_calibrate_cpu_clock() {
+    fn bench_calibrate_cpu_clock() {
         #[cfg(windows)]
         crate::host::calibrate_cpu_clock();
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmWorkerFxExt {
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    fn has_active_effect_warm_worker(&self) -> bool;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn warm_effects_spawn_impl(&mut self, p0: &rune_gpu::Device);
+    #[cfg(target_arch = "wasm32")]
+    fn warm_effects(&mut self, p0: &rune_gpu::Device);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn built_effects(&self) -> PrewarmEffects;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_effect_warm_impl(&mut self);
+    #[cfg(target_arch = "wasm32")]
+    fn poll_effect_warm(&mut self);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn maybe_drop_startup_shader_modules(&mut self, p0: &rune_gpu::Device);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_feature_impl(&mut self, p0: &rune_gpu::Device, p1: breaker::Feature) -> Option<breaker::Verdict>;
+    #[cfg(target_arch = "wasm32")]
+    fn harvest_warmed_feature(&mut self, p0: &rune_gpu::Device, p1: crate::breaker::Feature) -> Option<crate::breaker::Verdict>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_affine_impl(&mut self) -> Option<layers::affine::AffinePipelines>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_mask_impl(&mut self) -> Option<layers::mask::MaskPipelines>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_scroll_fade_blur_impl(&mut self) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_harvest_warmed_blur_atlas_impl(&mut self, p0: &rune_gpu::Device) -> bool;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harvest_warmed_backdrop_blur_impl(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur>;
+    #[cfg(target_arch = "wasm32")]
+    fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur>;
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    fn wait_effect_warm(&mut self);
+    fn set_prewarm_effects(&mut self, p0: impl Into<PrewarmEffects>);
+    fn prewarm_effects(&self) -> PrewarmEffects;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bench_wait_effect_warm(&mut self);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bench_wait_pinned(&mut self);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bench_effect_warm_timing(&self) -> Arc<Mutex<Option<(f64, f64)>>>;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bench_calibrate_cpu_clock();
 }

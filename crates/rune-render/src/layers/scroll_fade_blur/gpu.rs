@@ -12,7 +12,8 @@ use super::{
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
-use crate::{BlendMode, Instance, Kind, LayerSpec, Renderer};
+use crate::layers::LayersPrivFxExt as _;
+use crate::{BlendMode, Instance, Kind, LayerSpec};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,9 +281,9 @@ fn hash_exempt(exempt: &[ScrollFadeExemptRange]) -> u64 {
     h.finish()
 }
 
-impl Renderer {
+impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
     /// Ensures Pass 1 and Pass 2 pipelines exist for active scroll-fade-blur layers.
-    pub fn ensure_scroll_fade_blur_pipelines(
+    fn ensure_scroll_fade_blur_pipelines(
         &mut self,
         device: &rune_gpu::Device,
         plus_lighter: bool,
@@ -331,188 +332,10 @@ impl Renderer {
         }
     }
 
-    fn make_strip_target(
-        &mut self,
-        device: &rune_gpu::Device,
-        cap_bucket: [u32; 2],
-        tmp_bucket: [u32; 2],
-        geom: StripGeometry,
-    ) -> Option<StripTarget> {
-        let max_dim = self.max_texture_dim;
-        if cap_bucket[0] == 0 || cap_bucket[1] == 0 || tmp_bucket[0] == 0 || tmp_bucket[1] == 0
-            || cap_bucket[0] > max_dim || cap_bucket[1] > max_dim
-            || tmp_bucket[0] > max_dim || tmp_bucket[1] > max_dim
-        {
-            return None;
-        }
-        let src = self.make_target(device, cap_bucket);
-        let fmt = self.layer_format();
-        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some("scroll fade blur strip"),
-            size: rune_gpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: rune_gpu::TextureDimension::D2,
-            format: fmt,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
-        let tmp_view = tmp.create_view(&Default::default());
-        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scroll fade blur pass1 uniforms"),
-            size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("scroll fade blur pass2 uniforms"),
-            size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
-            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
-        let pass1_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
-            label: Some("scroll fade blur pass1"),
-            layout: &pipelines.pass1_bind_layout,
-            entries: &[
-                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&src.view) },
-                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.image_sampler) },
-                rune_gpu::BindGroupEntry { binding: 2, resource: pass1_uniform.as_entire_binding() },
-            ],
-        });
-        let pass2_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
-            label: Some("scroll fade blur pass2"),
-            layout: &pipelines.pass2_uniform_layout,
-            entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: pass2_uniform.as_entire_binding() }],
-        });
-        let composite = Self::bind_group(
-            device,
-            &self.bind_layout,
-            &self.globals,
-            self.uber.outlines(),
-            &self.atlas,
-            &tmp,
-            &self.image_sampler,
-            None,
-        );
-        let quad = rune_staging::OwnedBuffer::from(Self::instance_buffer(device, 1));
-        let src_slab_gen = src.slab_gen;
-        Some(StripTarget {
-            src,
-            tmp,
-            tmp_view,
-            pass1_uniform,
-            pass1_bind,
-            pass2_uniform,
-            pass2_bind,
-            composite,
-            composite_parent: None,
-            composite_binding: self.layers.bindings,
-            composite_slab_gen: src_slab_gen,
-            quad,
-            pass1_cache: DescriptorSlot::new(),
-            pass2_cache: DescriptorSlot::new(),
-            quad_cache: DescriptorSlot::new(),
-            geom,
-            child_composites: Vec::new(),
-            rendered_sig: None,
-            skip_render: false,
-        })
-    }
-
-    fn compute_strip_render_sig(
-        &self,
-        layer_index: usize,
-        geom: &StripGeometry,
-        valid_bounds: [f32; 4],
-        exempt: &[ScrollFadeExemptRange],
-        instances: &[Instance],
-    ) -> Option<StripRenderSig> {
-        let l = self.layers.plan[layer_index];
-        let start = (l.begin as usize).checked_add(1)?;
-        let end = l.end as usize;
-        if start > end || end > instances.len() {
-            return None;
-        }
-        let ef = self.effects.partition_point(|(at, _)| *at <= l.begin);
-        if self.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
-            return None;
-        }
-        #[cfg(feature = "media")]
-        if let Some(s) = &self.surfaces
-            && (0..s.len()).any(|k| {
-                let before = s.before_instance(k);
-                before > l.begin && before <= l.end
-            })
-        {
-            return None;
-        }
-        let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-        for (child_idx, child) in self.layers.plan.iter().enumerate().skip(layer_index + 1) {
-            if child.begin >= l.end {
-                break;
-            }
-            if child.cache.is_some()
-                || child.shader.is_some()
-                || child.mask.is_some()
-                || child.motion_blur.is_some()
-                || child.drop_shadow.is_some()
-                || child.scroll_fade_blur.is_some()
-                || child.fade_stops.is_some()
-            {
-                return None;
-            }
-            let disp = self.layers.planner.dispositions.get(child_idx).copied()?;
-            let (tag, dr) = match disp {
-                Disposition::Skip => (0u32, [0.0; 4]),
-                Disposition::Inline => (1u32, [0.0; 4]),
-                Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
-                Disposition::Render { rect, cache: None } => (2u32, rect),
-                _ => return None,
-            };
-            let r = crate::hash_bits::f32x4_bits(dr);
-            crate::hash_bits::mix_words(
-                &mut child_h1,
-                &mut child_h2,
-                &[tag, r[0], r[1], r[2], r[3], crate::hash_bits::f32_bits(child.blur)],
-            );
-        }
-        let slice = &instances[start..end];
-        let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
-        let (mut h1, mut h2) = crate::hash_bits::hash_instances(slice);
-        crate::hash_bits::mix_words(
-            &mut h1,
-            &mut h2,
-            &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32],
-        );
-        Some(StripRenderSig {
-            cap_rect: crate::hash_bits::f32x4_bits(geom.cap_rect),
-            tmp_rect: crate::hash_bits::f32x4_bits(geom.tmp_rect),
-            edge_dir: crate::hash_bits::f32x4_bits(geom.edge_dir),
-            valid_bounds: crate::hash_bits::f32x4_bits(valid_bounds),
-            curve: [
-                crate::hash_bits::f32_bits(geom.strip_width_px),
-                crate::hash_bits::f32_bits(geom.sigma_edge_px),
-            ],
-            format: self.layer_format(),
-            srgb_blend: self.srgb_blend,
-            fade_stops: [
-                crate::hash_bits::f32_bits(self.fade_stops[0]),
-                crate::hash_bits::f32_bits(self.fade_stops[1]),
-            ],
-            bindings: self.layers.bindings,
-            atlas_gen: self.layers.atlas_content_gen,
-            image_gen: if has_images { self.layers.image_content_gen } else { 0 },
-            exempt_hash: hash_exempt(exempt),
-            len: slice.len() as u32,
-            hash: (h1, h2),
-        })
-    }
-
     /// Materializes strip targets for every `Disposition::ScrollFadeBlur` layer, reuses fitting
     /// strips from the previous frame, and immediately drops any unused strips (e.g. when an edge
     /// returns to strength `0`).
-    pub fn prepare_scroll_fade_blurs(
+    fn prepare_scroll_fade_blurs(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
@@ -718,7 +541,7 @@ impl Renderer {
     }
 
     /// Rebinds each active strip's composite bind group to its nearest materialized parent layer.
-    pub fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
+    fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
         if self.layers.scroll_fade_blur.active.is_empty() {
             return;
         }
@@ -768,5 +591,198 @@ impl Renderer {
         #[cfg(any(test, feature = "test-hooks"))]
         { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
     }
+}
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScrollFadeBlurGpuFxExt {
+    fn ensure_scroll_fade_blur_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn prepare_scroll_fade_blurs(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance]);
+    fn rebind_scroll_fade_blur_composites(&mut self, p0: &rune_gpu::Device);
+}
+
+impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
+
+    fn make_strip_target(
+        &mut self,
+        device: &rune_gpu::Device,
+        cap_bucket: [u32; 2],
+        tmp_bucket: [u32; 2],
+        geom: StripGeometry,
+    ) -> Option<StripTarget> {
+        let max_dim = self.max_texture_dim;
+        if cap_bucket[0] == 0 || cap_bucket[1] == 0 || tmp_bucket[0] == 0 || tmp_bucket[1] == 0
+            || cap_bucket[0] > max_dim || cap_bucket[1] > max_dim
+            || tmp_bucket[0] > max_dim || tmp_bucket[1] > max_dim
+        {
+            return None;
+        }
+        let src = self.make_target(device, cap_bucket);
+        let fmt = self.layer_format();
+        let tmp = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("scroll fade blur strip"),
+            size: rune_gpu::Extent3d { width: tmp_bucket[0], height: tmp_bucket[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: fmt,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+        let tmp_view = tmp.create_view(&Default::default());
+        let pass1_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("scroll fade blur pass1 uniforms"),
+            size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let pass2_uniform = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("scroll fade blur pass2 uniforms"),
+            size: std::mem::size_of::<ScrollFadeBlurUniforms>() as u64,
+            usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
+        let pass1_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: Some("scroll fade blur pass1"),
+            layout: &pipelines.pass1_bind_layout,
+            entries: &[
+                rune_gpu::BindGroupEntry { binding: 0, resource: rune_gpu::BindingResource::TextureView(&src.view) },
+                rune_gpu::BindGroupEntry { binding: 1, resource: rune_gpu::BindingResource::Sampler(&self.image_sampler) },
+                rune_gpu::BindGroupEntry { binding: 2, resource: pass1_uniform.as_entire_binding() },
+            ],
+        });
+        let pass2_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
+            label: Some("scroll fade blur pass2"),
+            layout: &pipelines.pass2_uniform_layout,
+            entries: &[rune_gpu::BindGroupEntry { binding: 0, resource: pass2_uniform.as_entire_binding() }],
+        });
+        let composite = Self::bind_group(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &tmp,
+            &self.image_sampler,
+            None,
+        );
+        let quad = rune_staging::OwnedBuffer::from(Self::instance_buffer(device, 1));
+        let src_slab_gen = src.slab_gen;
+        Some(StripTarget {
+            src,
+            tmp,
+            tmp_view,
+            pass1_uniform,
+            pass1_bind,
+            pass2_uniform,
+            pass2_bind,
+            composite,
+            composite_parent: None,
+            composite_binding: self.layers.bindings,
+            composite_slab_gen: src_slab_gen,
+            quad,
+            pass1_cache: DescriptorSlot::new(),
+            pass2_cache: DescriptorSlot::new(),
+            quad_cache: DescriptorSlot::new(),
+            geom,
+            child_composites: Vec::new(),
+            rendered_sig: None,
+            skip_render: false,
+        })
+    }
+
+    fn compute_strip_render_sig(
+        &self,
+        layer_index: usize,
+        geom: &StripGeometry,
+        valid_bounds: [f32; 4],
+        exempt: &[ScrollFadeExemptRange],
+        instances: &[Instance],
+    ) -> Option<StripRenderSig> {
+        let l = self.layers.plan[layer_index];
+        let start = (l.begin as usize).checked_add(1)?;
+        let end = l.end as usize;
+        if start > end || end > instances.len() {
+            return None;
+        }
+        let ef = self.effects.partition_point(|(at, _)| *at <= l.begin);
+        if self.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
+            return None;
+        }
+        #[cfg(feature = "media")]
+        if let Some(s) = &self.surfaces
+            && (0..s.len()).any(|k| {
+                let before = s.before_instance(k);
+                before > l.begin && before <= l.end
+            })
+        {
+            return None;
+        }
+        let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+        for (child_idx, child) in self.layers.plan.iter().enumerate().skip(layer_index + 1) {
+            if child.begin >= l.end {
+                break;
+            }
+            if child.cache.is_some()
+                || child.shader.is_some()
+                || child.mask.is_some()
+                || child.motion_blur.is_some()
+                || child.drop_shadow.is_some()
+                || child.scroll_fade_blur.is_some()
+                || child.fade_stops.is_some()
+            {
+                return None;
+            }
+            let disp = self.layers.planner.dispositions.get(child_idx).copied()?;
+            let (tag, dr) = match disp {
+                Disposition::Skip => (0u32, [0.0; 4]),
+                Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
+                Disposition::Render { rect, cache: None } => (2u32, rect),
+                _ => return None,
+            };
+            let r = crate::hash_bits::f32x4_bits(dr);
+            crate::hash_bits::mix_words(
+                &mut child_h1,
+                &mut child_h2,
+                &[tag, r[0], r[1], r[2], r[3], crate::hash_bits::f32_bits(child.blur)],
+            );
+        }
+        let slice = &instances[start..end];
+        let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
+        let (mut h1, mut h2) = crate::hash_bits::hash_instances(slice);
+        crate::hash_bits::mix_words(
+            &mut h1,
+            &mut h2,
+            &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32],
+        );
+        Some(StripRenderSig {
+            cap_rect: crate::hash_bits::f32x4_bits(geom.cap_rect),
+            tmp_rect: crate::hash_bits::f32x4_bits(geom.tmp_rect),
+            edge_dir: crate::hash_bits::f32x4_bits(geom.edge_dir),
+            valid_bounds: crate::hash_bits::f32x4_bits(valid_bounds),
+            curve: [
+                crate::hash_bits::f32_bits(geom.strip_width_px),
+                crate::hash_bits::f32_bits(geom.sigma_edge_px),
+            ],
+            format: self.layer_format(),
+            srgb_blend: self.srgb_blend,
+            fade_stops: [
+                crate::hash_bits::f32_bits(self.fade_stops[0]),
+                crate::hash_bits::f32_bits(self.fade_stops[1]),
+            ],
+            bindings: self.layers.bindings,
+            atlas_gen: self.layers.atlas_content_gen,
+            image_gen: if has_images { self.layers.image_content_gen } else { 0 },
+            exempt_hash: hash_exempt(exempt),
+            len: slice.len() as u32,
+            hash: (h1, h2),
+        })
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScrollFadeBlurGpuPrivFxExt {
+    fn make_strip_target(&mut self, p0: &rune_gpu::Device, p1: [u32; 2], p2: [u32; 2], p3: StripGeometry) -> Option<StripTarget>;
+    fn compute_strip_render_sig(&self, p0: usize, p1: &StripGeometry, p2: [f32; 4], p3: &[ScrollFadeExemptRange], p4: &[Instance]) -> Option<StripRenderSig>;
 }

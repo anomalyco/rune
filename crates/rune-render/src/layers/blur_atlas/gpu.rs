@@ -2,6 +2,8 @@
 //! incremental `LoadOp::Load` for waking cohort tiles), 0/1/3-pass Direct/Reduced quad & uniform
 //! deduplication, and lazy `TileCaptureSlot` projections.
 
+use super::rebind::LayersBlurAtlasRebindSuperFxExt as _;
+use super::capture::LayersBlurAtlasCaptureSuperFxExt as _;
 use std::mem::size_of;
 
 use super::super::plan::{Disposition, rect_of};
@@ -51,12 +53,12 @@ pub(super) fn quads_bytes_eq_3(
     quads_bytes_eq(c0, a) && quads_bytes_eq(c1, b) && quads_bytes_eq(c2, c)
 }
 
-impl Renderer {
+impl LayersBlurAtlasGpuFxExt for crate::Renderer {
     /// Materializes or reuses atlas pages (strict `1.25×` padded-area slack cap), decides per-tile
     /// Pass 0 capture reuse (`Skip` / `Incremental` / `Full`) over an always-immutable sharp
     /// `page.texture`, uploads deduplicated 0/1/3-pass blur & composite quads/uniforms, and
     /// prepares lazy `TileCaptureSlot` projections for non-plain children.
-    pub fn prepare_blur_atlas(
+    fn prepare_blur_atlas(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
@@ -761,4 +763,9 @@ impl Renderer {
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.watch_peak();
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasGpuFxExt {
+    fn prepare_blur_atlas(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance], p3: BlurAtlasPlan, p4: bool);
 }

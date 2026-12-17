@@ -36,12 +36,9 @@ impl IndexedGap {
     }
 }
 
-/// NaN-safe half-open axis-aligned rectangle overlap test: returns `true` when any coordinate is
-/// non-finite so degenerate records conservatively stay unbatched.
-#[inline]
-pub fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
-    !(a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3])
-}
+pub use rune_paint::backdrop_math::rects_overlap;
+#[cfg(test)]
+pub(crate) use rune_paint::backdrop_math::{gap_touches_region, summarize_gap};
 
 #[inline]
 fn union_rect(cur: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
@@ -175,17 +172,6 @@ pub(super) fn summarize_indexed_gap(
     summarize_gap_inner::<true>(start, end, instances, surfaces, layer_at)
 }
 
-#[inline]
-pub(crate) fn summarize_gap(
-    start: u32,
-    end: u32,
-    instances: &[Instance],
-    surfaces: &[u32],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> GapSummary {
-    summarize_gap_inner::<false>(start, end, instances, surfaces, layer_at).summary
-}
-
 fn scan_gap_range(
     mut idx: u32,
     end: u32,
@@ -251,18 +237,6 @@ pub(super) fn indexed_gap_touches_region(
         }
     }
     false
-}
-
-pub(crate) fn gap_touches_region(
-    gap: GapSummary,
-    region_px: [f32; 4],
-    instances: &[Instance],
-    layer_at: &impl Fn(u32) -> Option<LayerStep>,
-) -> bool {
-    if gap.barrier { return true; }
-    let Some(union) = gap.bounds else { return false; };
-    if !rects_overlap(union, region_px) { return false; }
-    scan_gap_range(gap.start, gap.end, region_px, instances, layer_at)
 }
 
 /// Groups eligible `BackdropBlur` records by render pass (`target`) and merges consecutive

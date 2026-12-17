@@ -69,13 +69,13 @@ fn shift_composite_quad(mut quad: Instance, dx: f32, dy: f32) -> Instance {
     quad
 }
 
-impl Renderer {
+impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
     /// Computes a collision-resistant **static capture** fingerprint for one blurred tile
     /// (`instances[l.begin + 1 .. l.end)` + all descendant layer dispositions/sigs + sampled
     /// image/glyph content gens), deliberately EXCLUDING outer `l.opacity`, `l.turn` (presence
     /// scale), `l.blur` (σ), `l.clip`, `l.fade`, and `l.hole` so pure animation frames reuse the
     /// sharp capture texture with zero Pass 0 work.
-    pub(super) fn compute_tile_capture_sig(
+    fn compute_tile_capture_sig(
         &self,
         layer_index: usize,
         capture_rect: [i32; 4],
@@ -249,83 +249,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_plain_capture_span(
-        &self,
-        instances: &[Instance],
-        span: Range<u32>,
-        cull_end: u32,
-        dx: f32,
-        dy: f32,
-        page_size: [u32; 2],
-        tile_scissor: [u32; 4],
-        cur_scissor: [u32; 4],
-        additive: bool,
-        cur_bind: &mut BatchBind,
-        out_inst: &mut Vec<Instance>,
-        out_cmds: &mut Vec<CaptureCmd>,
-    ) {
-        let full_scissor = [0, 0, page_size[0], page_size[1]];
-        let mut push_vis = |vis: Range<u32>| {
-            for raw_idx in vis {
-                let Some(raw) = instances.get(raw_idx as usize) else { continue };
-                let mut shifted = *raw;
-                shifted.translate(dx, dy);
-                let bind = match raw.kind() {
-                    Some(Kind::Image) => {
-                        *cur_bind = BatchBind::Image(raw.params[0] as usize);
-                        *cur_bind
-                    }
-                    Some(Kind::Glyph) => {
-                        let g = raw.params[2] as usize;
-                        if g > 0 {
-                            *cur_bind = BatchBind::Glyph(g - 1);
-                        } else if matches!(*cur_bind, BatchBind::Glyph(_)) {
-                            *cur_bind = BatchBind::Image(0);
-                        }
-                        *cur_bind
-                    }
-                    _ => *cur_bind,
-                };
-                let (x0, y0, x1, y1) = shifted.layer_bounds_non_scope();
-                let fits_tile = cur_scissor == tile_scissor
-                    && x0 >= tile_scissor[0] as f32
-                    && y0 >= tile_scissor[1] as f32
-                    && x1 <= (tile_scissor[0] + tile_scissor[2]) as f32
-                    && y1 <= (tile_scissor[1] + tile_scissor[3]) as f32;
-                let scissor = if fits_tile { full_scissor } else { cur_scissor };
-                let idx = out_inst.len() as u32;
-                out_inst.push(shifted);
-                if let Some(CaptureCmd::Plain {
-                    bind: pb,
-                    scissor: ps,
-                    range: pr,
-                    additive: pa,
-                }) = out_cmds.last_mut()
-                    && *pb == bind
-                    && *ps == scissor
-                    && *pa == additive
-                    && pr.1 == idx
-                {
-                    pr.1 = idx + 1;
-                } else {
-                    out_cmds.push(CaptureCmd::Plain {
-                        bind,
-                        scissor,
-                        range: (idx, idx + 1),
-                        additive,
-                    });
-                }
-            }
-        };
-        if !self.uploads.occlusion.is_empty() {
-            self.uploads.occlusion.for_each_visible(span, cull_end, push_vis);
-        } else {
-            push_vis(span);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn collect_tile_capture_range(
+    fn collect_tile_capture_range(
         &self,
         instances: &[Instance],
         range: Range<u32>,
@@ -468,7 +392,7 @@ impl Renderer {
 
     /// Marks uncached `Disposition::Render` descendants of a `BlurAtlas` tile whose sharp capture
     /// is skipped this frame with `skip_render = true` so their own offscreen passes skip too.
-    pub(super) fn mark_skipped_tile_descendants(&mut self, tile_layer_index: usize) {
+    fn mark_skipped_tile_descendants(&mut self, tile_layer_index: usize) {
         let end = self.layers.plan[tile_layer_index].end;
         let mut c = tile_layer_index + 1;
         while c < self.layers.plan.len() && self.layers.plan[c].begin < end {
@@ -482,4 +406,95 @@ impl Renderer {
             c += 1;
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersBlurAtlasCaptureSuperFxExt {
+    fn compute_tile_capture_sig(&self, p0: usize, p1: [i32; 4], p2: &[Instance], p3: &[Option<(u64, u64)>]) -> ((u64, u64), u64, bool);
+    fn collect_tile_capture_range(&self, p0: &[Instance], p1: Range<u32>, p2: u32, p3: Blend, p4: f32, p5: f32, p6: [u32; 2], p7: [u32; 4], p8: [u32; 4], p9: &mut BatchBind, p10: &mut Vec<Instance>, p11: &mut Vec<Instance>, p12: &mut Vec<CaptureCmd>);
+    fn mark_skipped_tile_descendants(&mut self, p0: usize);
+}
+
+impl LayersBlurAtlasCapturePrivFxExt for crate::Renderer {
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_plain_capture_span(
+        &self,
+        instances: &[Instance],
+        span: Range<u32>,
+        cull_end: u32,
+        dx: f32,
+        dy: f32,
+        page_size: [u32; 2],
+        tile_scissor: [u32; 4],
+        cur_scissor: [u32; 4],
+        additive: bool,
+        cur_bind: &mut BatchBind,
+        out_inst: &mut Vec<Instance>,
+        out_cmds: &mut Vec<CaptureCmd>,
+    ) {
+        let full_scissor = [0, 0, page_size[0], page_size[1]];
+        let mut push_vis = |vis: Range<u32>| {
+            for raw_idx in vis {
+                let Some(raw) = instances.get(raw_idx as usize) else { continue };
+                let mut shifted = *raw;
+                shifted.translate(dx, dy);
+                let bind = match raw.kind() {
+                    Some(Kind::Image) => {
+                        *cur_bind = BatchBind::Image(raw.params[0] as usize);
+                        *cur_bind
+                    }
+                    Some(Kind::Glyph) => {
+                        let g = raw.params[2] as usize;
+                        if g > 0 {
+                            *cur_bind = BatchBind::Glyph(g - 1);
+                        } else if matches!(*cur_bind, BatchBind::Glyph(_)) {
+                            *cur_bind = BatchBind::Image(0);
+                        }
+                        *cur_bind
+                    }
+                    _ => *cur_bind,
+                };
+                let (x0, y0, x1, y1) = shifted.layer_bounds_non_scope();
+                let fits_tile = cur_scissor == tile_scissor
+                    && x0 >= tile_scissor[0] as f32
+                    && y0 >= tile_scissor[1] as f32
+                    && x1 <= (tile_scissor[0] + tile_scissor[2]) as f32
+                    && y1 <= (tile_scissor[1] + tile_scissor[3]) as f32;
+                let scissor = if fits_tile { full_scissor } else { cur_scissor };
+                let idx = out_inst.len() as u32;
+                out_inst.push(shifted);
+                if let Some(CaptureCmd::Plain {
+                    bind: pb,
+                    scissor: ps,
+                    range: pr,
+                    additive: pa,
+                }) = out_cmds.last_mut()
+                    && *pb == bind
+                    && *ps == scissor
+                    && *pa == additive
+                    && pr.1 == idx
+                {
+                    pr.1 = idx + 1;
+                } else {
+                    out_cmds.push(CaptureCmd::Plain {
+                        bind,
+                        scissor,
+                        range: (idx, idx + 1),
+                        additive,
+                    });
+                }
+            }
+        };
+        if !self.uploads.occlusion.is_empty() {
+            self.uploads.occlusion.for_each_visible(span, cull_end, push_vis);
+        } else {
+            push_vis(span);
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersBlurAtlasCapturePrivFxExt {
+    fn emit_plain_capture_span(&self, p0: &[Instance], p1: Range<u32>, p2: u32, p3: f32, p4: f32, p5: [u32; 2], p6: [u32; 4], p7: [u32; 4], p8: bool, p9: &mut BatchBind, p10: &mut Vec<Instance>, p11: &mut Vec<CaptureCmd>);
 }

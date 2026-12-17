@@ -428,10 +428,10 @@ fn merge_work(acc: Option<[u32; 2]>, want: [u32; 2]) -> Option<[u32; 2]> {
     Some(match acc { Some(p) => [p[0].max(want[0]), p[1].max(want[1])], None => want })
 }
 
-impl Renderer {
+impl LayersDropShadowGpuFxExt for crate::Renderer {
     /// Ensures lazy drop-shadow pipelines exist for every active target format when the frame
     /// contains at least one visible drop-shadow layer.
-    pub fn ensure_drop_shadow_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
+    fn ensure_drop_shadow_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 0;
         let mut has_ds = false;
@@ -478,45 +478,9 @@ impl Renderer {
         }
     }
 
-    /// Advances idle reclamation on kept non-shadow frames that bypass `prepare_drop_shadows`.
-    #[inline]
-    pub(in crate::layers) fn tick_drop_shadow_idle(&mut self) {
-        if !self.layers.drop_shadow.has_targets()
-            || !self.layers.drop_shadow.active.is_empty()
-            || !self.layers.pending_drop_shadows.is_empty()
-        {
-            return;
-        }
-        self.tick_drop_shadow_idle_cold();
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn tick_drop_shadow_idle_cold(&mut self) {
-        self.layers.encode_tracker.prune_finished();
-        let rotate_in_flight = self.take_drop_shadow_in_flight();
-        let layer_stamp = self.layers.frame_stamp;
-        let ds = &mut self.layers.drop_shadow;
-        let stamp = ds.advance_clock(layer_stamp, true);
-        ds.trim_cache(stamp, false);
-        let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
-        ds.spare_accum.clear();
-        ds.trim_idle_work(stamp, rotate_in_flight);
-        if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
-        if !ds.has_targets() { ds.scratch.clear_and_shrink(); }
-    }
-
-    #[inline]
-    fn take_drop_shadow_in_flight(&self) -> bool {
-        self.layers.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel)
-            || self.uploads.unsubmitted_flush.load(Ordering::Acquire)
-            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
-            || self.layers.drop_shadow.has_unsubmitted_work()
-    }
-
     /// Prepares cached/fresh `R8Unorm` blur targets and uploads dynamic uniform blocks for all
     /// visible `LAYER_DROP_SHADOW_PARAM` layers in the current frame.
-    pub fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
+    fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
         self.layers.encode_tracker.prune_finished();
         let rotate_in_flight = self.take_drop_shadow_in_flight();
         let stamp = self.layers.drop_shadow.advance_clock(self.layers.frame_stamp, false);
@@ -767,5 +731,63 @@ impl Renderer {
         if !any_accum { self.layers.drop_shadow.spare_accum.clear(); }
         self.layers.drop_shadow.scratch = scratch;
     }
+}
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersDropShadowGpuFxExt {
+    fn ensure_drop_shadow_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn prepare_drop_shadows(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance]);
+}
+
+impl LayersDropShadowGpuLayerFxExt for crate::Renderer {
+
+    /// Advances idle reclamation on kept non-shadow frames that bypass `prepare_drop_shadows`.
+    #[inline]
+    fn tick_drop_shadow_idle(&mut self) {
+        if !self.layers.drop_shadow.has_targets()
+            || !self.layers.drop_shadow.active.is_empty()
+            || !self.layers.pending_drop_shadows.is_empty()
+        {
+            return;
+        }
+        self.tick_drop_shadow_idle_cold();
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(in crate::layers) trait LayersDropShadowGpuLayerFxExt {
+    fn tick_drop_shadow_idle(&mut self);
+}
+
+impl LayersDropShadowGpuPrivFxExt for crate::Renderer {
+
+    #[cold]
+    #[inline(never)]
+    fn tick_drop_shadow_idle_cold(&mut self) {
+        self.layers.encode_tracker.prune_finished();
+        let rotate_in_flight = self.take_drop_shadow_in_flight();
+        let layer_stamp = self.layers.frame_stamp;
+        let ds = &mut self.layers.drop_shadow;
+        let stamp = ds.advance_clock(layer_stamp, true);
+        ds.trim_cache(stamp, false);
+        let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
+        ds.spare_accum.clear();
+        ds.trim_idle_work(stamp, rotate_in_flight);
+        if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
+        if !ds.has_targets() { ds.scratch.clear_and_shrink(); }
+    }
+
+    #[inline]
+    fn take_drop_shadow_in_flight(&self) -> bool {
+        self.layers.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel)
+            || self.uploads.unsubmitted_flush.load(Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
+            || self.layers.drop_shadow.has_unsubmitted_work()
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersDropShadowGpuPrivFxExt {
+    fn tick_drop_shadow_idle_cold(&mut self);
+    fn take_drop_shadow_in_flight(&self) -> bool;
 }

@@ -4,13 +4,9 @@ use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
 pub use rune_paint::{
-    ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+    ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderTexture, LAYER_SHADER_PARAM, MAX_SHADER_TEXTURES,
+    MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
 };
-
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker that carries a custom
-/// element shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
-pub const LAYER_SHADER_PARAM: f32 = 2.0;
 
 /// Maximum number of compiled element-shader pipelines retained in the per-device and
 /// per-renderer LRU caches.
@@ -71,23 +67,9 @@ crate::pod::impl_pod_zeroable!(UniformBlock {
     params: [[f32; 4]; 16], tex: [ShaderTexUniform; MAX_SHADER_TEXTURES],
 });
 
-/// Resolved per-frame auxiliary `Pixels` texture slot on [`ElementShaderDraw`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ElementShaderTexture {
-    /// Image atlas page index in `Renderer::images` (`None` when unbound or empty).
-    pub page: Option<u32>,
-    /// Atlas sub-rect in texels `[origin_x, origin_y, width, height]`.
-    pub atlas_uv: [f32; 4],
-    /// Placed rect in element-local device pixels `[offset_x, offset_y, width, height]`.
-    pub place_rect: [f32; 4],
-    /// Source image pixel dimensions `[width, height]`.
-    pub size: [f32; 2],
-    /// Sampling and color-space bitmask matching `KIND_IMAGE`.
-    pub flags: u32,
-    /// Content revision tag (`(pixels_id, generation_and_frame)`) hashed into `state_hash`.
-    pub content_tag: (u64, u64),
-}
-
+// Kept local (instead of re-exporting `rune_paint::ElementShaderDraw`) until out-of-fence
+// `crates/rune/src/runtime/paint/build/subtree_tests.rs:460` stops calling inherent
+// `.uniform_block(...)` without an extension-trait import.
 /// Resolved per-frame draw descriptor emitted by `RuntimeCore` for one `El::shader` layer.
 #[derive(Clone, Debug)]
 pub struct ElementShaderDraw {

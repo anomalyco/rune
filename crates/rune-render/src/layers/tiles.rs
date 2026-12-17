@@ -22,24 +22,15 @@ pub mod cull;
 pub mod grid;
 pub use grid::*;
 pub mod gpu;
-mod over_budget;
+pub(crate) mod over_budget;
 #[cfg(test)]
 mod tests;
 pub use cull::*;
 pub use gpu::scope_is_tileable;
 
-/// Edge length of one square `El::cache` tile in device pixels (multiple of 64 px bucket).
-pub const CACHE_TILE_SIZE: u32 = 512;
-/// Maximum width or height (device pixels) eligible for tiled `El::cache` backing.
-/// Safely inside `NO_CLIP` (`±1e6`) and IEEE 754 `f32` exact integer range (`2^24`).
-pub const MAX_TILED_CACHE_DIM: u32 = 1 << 18;
-/// Maximum absolute coordinate (device pixels) eligible for tiled `El::cache` backing so every
-/// tile edge `origin + col * tile_size` is bit-exact in `f32` and unclipped by `NO_CLIP`.
-pub const MAX_TILED_COORD: f32 = (1u32 << 19) as f32;
-/// Hard cap on visible tiles for a single layer in one frame.
-pub const MAX_VISIBLE_TILES_PER_LAYER: usize = 256;
-/// Allocation bucket quantum matching `plan::BUCKET`.
-const TILE_BUCKET: u32 = 64;
+pub use rune_paint::subtree_capture::{
+    CACHE_TILE_SIZE, MAX_TILED_CACHE_DIM, MAX_TILED_COORD, MAX_VISIBLE_TILES_PER_LAYER,
+};
 /// Maximum pooled `Vec<u64>` coord buffers kept across frames for `sync_resident_cache_tiles`.
 const MAX_RESIDENT_COORD_POOL: usize = 16;
 /// Capacity ceiling per pooled coord buffer retained after an unusually wide tile burst.

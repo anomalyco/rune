@@ -56,12 +56,12 @@ fn mix_opt_cache(h1: &mut u64, h2: &mut u64, cache: Option<(u64, u64)>) {
     }
 }
 
-impl Renderer {
+impl BackdropBlurPrefixFxExt for crate::Renderer {
     /// Computes the fail-closed prefix signature covering everything rendered into the root pass
     /// up to and including the final `KIND_BACKDROP_BLUR` record of a single root-pass batch, or
     /// `None` when multi-batch, layer-hosted, custom-effect, async-pending, or unconfirmed state
     /// requires fresh pyramid encoding.
-    pub(crate) fn compute_backdrop_prefix_sig(
+    fn compute_backdrop_prefix_sig(
         &self,
         instances: &[Instance],
         viewport: (u32, u32),
@@ -449,7 +449,7 @@ impl Renderer {
     /// Returns canonicalized `LoadOp::Clear` color bits iff this root pass draws the complete
     /// frame `0..self.count` into an unscaled 1-mip, 1-sample 2D target matching the viewport.
     #[inline]
-    pub(crate) fn root_pass_clear_bits(
+    fn root_pass_clear_bits(
         &self,
         view: &rune_gpu::TextureView,
         load: &rune_gpu::LoadOp<rune_gpu::Color>,
@@ -478,7 +478,7 @@ impl Renderer {
     /// Returns `Some(epoch)` when an unsplit whole-frame `ActivePass::Owned` root pass may
     /// composite every visible `KIND_BACKDROP_BLUR` record directly from the confirmed resident
     /// pyramid without splitting the render pass or running blur downsample/upsample passes.
-    pub(crate) fn whole_pass_cached_blur_epoch(
+    fn whole_pass_cached_blur_epoch(
         &self,
         view: &rune_gpu::TextureView,
         format: rune_gpu::TextureFormat,
@@ -542,11 +542,19 @@ impl Renderer {
     /// frames allocate a fresh pyramid while `encoder` remains unsubmitted, preventing out-of-order
     /// submission overwrites.
     #[inline]
-    pub(crate) fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
+    fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
         if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
             self.layers
                 .encode_tracker
                 .record_reader(encoder, std::sync::Arc::clone(&pyr.encode_sync));
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait BackdropBlurPrefixFxExt {
+    fn compute_backdrop_prefix_sig(&self, p0: &[Instance], p1: (u32, u32), p2: bool) -> Option<BackdropPrefixSig>;
+    fn root_pass_clear_bits(&self, p0: &rune_gpu::TextureView, p1: &rune_gpu::LoadOp<rune_gpu::Color>, p2: &std::ops::Range<u32>, p3: bool) -> Option<[u64; 4]>;
+    fn whole_pass_cached_blur_epoch(&self, p0: &rune_gpu::TextureView, p1: rune_gpu::TextureFormat, p2: &rune_gpu::LoadOp<rune_gpu::Color>, p3: &std::ops::Range<u32>, p4: bool) -> Option<u64>;
+    fn record_backdrop_blur_read(&self, p0: &mut rune_gpu::CommandEncoder);
 }

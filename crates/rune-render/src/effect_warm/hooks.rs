@@ -119,18 +119,22 @@ pub(crate) fn is_registered() -> bool {
     false
 }
 
-impl crate::Renderer {
+impl EffectWarmHooksFxExt for crate::Renderer {
     /// Internal host setter used by window/surface setup after `App::prewarm_effects` /
     /// `WindowSpec::prewarm_effects` already registered any non-empty requested hooks, avoiding
     /// statically rooting `effect_warm` in plain apps that keep `PrewarmEffects::NONE`.
-    #[doc(hidden)]
-    pub fn set_prewarm_effects_if_hooked(&mut self, effects: PrewarmEffects) {
+    fn set_prewarm_effects_if_hooked(&mut self, effects: PrewarmEffects) {
         debug_assert!(
             effects.is_empty() || is_registered(),
             "non-empty PrewarmEffects passed to set_prewarm_effects_if_hooked without EFFECT_WARM_HOOK registered"
         );
         self.effect_warm.set_wanted(effects);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmHooksFxExt {
+    fn set_prewarm_effects_if_hooked(&mut self, p0: PrewarmEffects);
 }
 
 /// Test-only inspection of whether `EFFECT_WARM_HOOK` has been registered.
@@ -141,8 +145,8 @@ pub fn effect_warm_registered() -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Renderer {
-    pub fn warm_effects(&mut self, device: &rune_gpu::Device) {
+impl EffectWarmHooks2FxExt for crate::Renderer {
+    fn warm_effects(&mut self, device: &rune_gpu::Device) {
         if self.is_host_lost_or_terminal_failed() {
             return;
         }
@@ -171,14 +175,14 @@ impl Renderer {
     }
 
     #[inline]
-    pub fn poll_effect_warm(&mut self) {
+    fn poll_effect_warm(&mut self) {
         if let Some(h) = get() {
             (h.poll_effect_warm)(self);
         }
     }
 
     #[inline]
-    pub fn harvest_warmed_feature(
+    fn harvest_warmed_feature(
         &mut self,
         device: &rune_gpu::Device,
         feature: breaker::Feature,
@@ -187,40 +191,53 @@ impl Renderer {
     }
 
     #[inline]
-    pub(crate) fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines> {
+    fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines> {
         get().and_then(|h| (h.harvest_warmed_affine)(self))
     }
 
     #[inline]
-    pub(crate) fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines> {
+    fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines> {
         get().and_then(|h| (h.harvest_warmed_mask)(self))
     }
 
     #[inline]
-    pub(crate) fn harvest_warmed_scroll_fade_blur(
+    fn harvest_warmed_scroll_fade_blur(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
         get().and_then(|h| (h.harvest_warmed_scroll_fade_blur)(self))
     }
 
     #[inline]
-    pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &rune_gpu::Device) -> bool {
+    fn try_harvest_warmed_blur_atlas(&mut self, device: &rune_gpu::Device) -> bool {
         is_registered()
             && layers::hooks::shader_effects()
                 .is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
     }
 
     #[inline]
-    pub fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
+    fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
         get().and_then(|h| (h.harvest_warmed_backdrop_blur)(self))
     }
 
     /// Hidden benchmark hook: triggers post-first-frame effect warming explicitly.
-    #[doc(hidden)]
-    pub fn bench_trigger_effect_warm(&mut self, device: &rune_gpu::Device) {
+    fn bench_trigger_effect_warm(&mut self, device: &rune_gpu::Device) {
         if !self.effect_warm.wanted.is_empty() {
             register_for_effects(self.effect_warm.wanted);
         }
         self.warm_effects(device);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmHooks2FxExt {
+    fn warm_effects(&mut self, p0: &rune_gpu::Device);
+    fn poll_effect_warm(&mut self);
+    fn harvest_warmed_feature(&mut self, p0: &rune_gpu::Device, p1: breaker::Feature) -> Option<breaker::Verdict>;
+    fn harvest_warmed_affine(&mut self) -> Option<layers::affine::AffinePipelines>;
+    fn harvest_warmed_mask(&mut self) -> Option<layers::mask::MaskPipelines>;
+    fn harvest_warmed_scroll_fade_blur(&mut self) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>;
+    fn try_harvest_warmed_blur_atlas(&mut self, p0: &rune_gpu::Device) -> bool;
+    fn harvest_warmed_backdrop_blur(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur>;
+    fn bench_trigger_effect_warm(&mut self, p0: &rune_gpu::Device);
 }

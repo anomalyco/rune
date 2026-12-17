@@ -11,20 +11,7 @@ pub const GUTTER: u32 = 1;
 /// Atlas texture dimension rounding step (matches `layers::plan::BUCKET`).
 pub const ATLAS_BUCKET: u32 = 64;
 
-/// One viewport-visible entering/exiting presence-blur reservation collected during paint
-/// (including delayed nodes still waiting at `opacity == 0`) so Frame 1 packs the full cohort
-/// into a single atlas allocation with zero mid-entrance reallocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlurCohortSlot {
-    /// Stable node identity (`NodeId.0`).
-    pub node_id: u64,
-    /// Resting padded bounding box `[x, y, w, h]` in device pixels (including child drop-shadow
-    /// bleed and initial `ceil(3 * max_sigma_px)` blur halo).
-    pub rect: [i32; 4],
-    /// True when the slot's initial presence sigma exceeds `SMALL_SIGMA_MAX` (needs Direct/Reduced
-    /// scratch when it wakes so staggered rows never drop and reallocate `ScratchPool::primary`).
-    pub needs_direct_scratch: bool,
-}
+pub use rune_paint::BlurCohortSlot;
 
 /// Persistent placement of one cohort reservation inside a depth-0 atlas page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -207,9 +207,9 @@ pub fn detect_inline_cutouts(
     }
 }
 
-impl Renderer {
+impl LayersCutoutFxExt for crate::Renderer {
     /// Marks eligible leaf cutout layers in `self.layers.plan` before isolation feature checks.
-    pub fn detect_inline_cutouts(&mut self, instances: &[Instance]) {
+    fn detect_inline_cutouts(&mut self, instances: &[Instance]) {
         #[cfg(feature = "media")]
         let surface_positions: Vec<u32> = match &self.surfaces {
             Some(s) if !s.is_empty() => {
@@ -231,7 +231,7 @@ impl Renderer {
 
     /// Ensures the lazy inline cutout pipeline exists for every active target format when this
     /// frame contains at least one inline leaf cutout.
-    pub fn ensure_inline_cutout_pipelines(&mut self, device: &rune_gpu::Device) {
+    fn ensure_inline_cutout_pipelines(&mut self, device: &rune_gpu::Device) {
         if self.layers.inline_cutouts.is_empty() {
             return;
         }
@@ -255,7 +255,7 @@ impl Renderer {
     }
 
     /// Uploads uniform blocks for this frame's inline leaf cutouts.
-    pub fn upload_inline_cutouts(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
+    fn upload_inline_cutouts(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
         if self.layers.cutout.is_some() && !self.layers.inline_cutouts.is_empty() {
             let ctx = self.descriptor_ctx(staging);
             let layers = &mut self.layers;
@@ -272,7 +272,7 @@ impl Renderer {
     }
 
     /// Draws an inline leaf cutout directly into `pass` using the existing frame instance buffer.
-    pub fn draw_inline_cutout(
+    fn draw_inline_cutout(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -315,7 +315,7 @@ impl Renderer {
     }
 
     /// Draws an inline leaf cutout inside a scroll-fade-blur strip render pass.
-    pub fn draw_inline_cutout_strip(
+    fn draw_inline_cutout_strip(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -349,7 +349,7 @@ impl Renderer {
 
     /// Draws an inline leaf cutout inside a blur-atlas Pass 0 capture using the hosting tile's
     /// `TileCaptureSlot` projection.
-    pub(crate) fn draw_inline_cutout_into_atlas(
+    fn draw_inline_cutout_into_atlas(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -380,6 +380,16 @@ impl Renderer {
         self.frame_draw_counters.add_draws(1);
         pass.draw(0..4, draw.leaf_instance..draw.leaf_instance + 1);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersCutoutFxExt {
+    fn detect_inline_cutouts(&mut self, p0: &[Instance]);
+    fn ensure_inline_cutout_pipelines(&mut self, p0: &rune_gpu::Device);
+    fn upload_inline_cutouts(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging);
+    fn draw_inline_cutout(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: u32, p3: Option<usize>);
+    fn draw_inline_cutout_strip(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: u32, p3: &Target);
+    fn draw_inline_cutout_into_atlas(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: u32, p3: &super::blur_atlas::TileCaptureSlot);
 }
 #[cfg(test)]
 mod tests {

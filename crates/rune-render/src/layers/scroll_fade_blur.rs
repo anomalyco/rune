@@ -25,46 +25,14 @@ pub use pipelines::{scroll_fade_blur_composite_abi_hash, scroll_fade_blur_pass1_
 pub(crate) use pipelines::{compile_composite_wgsl_now, compile_pass1_wgsl_now};
 pub use wgsl::{composite_source, pass1_source};
 
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying progressive
-/// scroll-fade blur (distinct from `0.0` plain, `1.0` `El::cache`, `2.0` `El::shader`,
-/// `3.0` affine, `4.0` linear alpha mask, `5.0` perspective, and `6.0` motion blur).
-pub const LAYER_SCROLL_FADE_BLUR_PARAM: f32 = 7.0;
+pub use rune_paint::effects_pod::{
+    LAYER_SCROLL_FADE_BLUR_PARAM, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge,
+    ScrollFadeExemptRange,
+};
 
-/// Minimum active edge blur standard deviation in device pixels below which strip blur is skipped.
-pub const MIN_SCROLL_FADE_BLUR_PX: f32 = 1e-3;
-
-/// Per-edge progressive blur parameters for one side (`0` left, `1` top, `2` right, `3` bottom)
-/// of a [`LayerScrollFadeBlurDraw`], in window device pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ScrollFadeBlurEdge {
-    /// Active strip width in device pixels (`0.0` when this edge is not blurred).
-    pub strip_width_px: f32,
-    /// Effective Gaussian standard deviation at the viewport edge (`sigma_pt * scale * strength`),
-    /// clamped to `0.0..=MAX_SIGMA`. `0.0` when inactive.
-    pub sigma_edge_px: f32,
-}
-
-impl ScrollFadeBlurEdge {
-    #[inline]
-    pub fn is_active(self) -> bool {
-        self.strip_width_px.is_finite()
-            && self.sigma_edge_px.is_finite()
-            && self.strip_width_px > 0.0
-            && self.sigma_edge_px > MIN_SCROLL_FADE_BLUR_PX
-    }
-}
-
-/// Exempt sticky-subtree instance range inside a [`LayerScrollFadeBlurDraw`] scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollFadeExemptRange {
-    /// Inclusive start instance index inside `layer_instance + 1 .. end`.
-    pub start: u32,
-    /// Exclusive end instance index inside `layer_instance + 1 .. end`.
-    pub end: u32,
-    /// Bitmask of edges (`1 << edge`, `0..4`) this sticky subtree is exempt from.
-    pub edge_mask: u8,
-}
-
+// Kept local (instead of re-exporting `rune_paint::LayerScrollFadeBlurDraw`) until out-of-fence
+// `crates/rune/src/render/layers/scroll_fade_blur_tests.rs:81` stops calling inherent
+// `.strip_layout()` with an explicit named import list.
 /// Per-viewport progressive scroll-fade blur record emitted beside `Runtime::instances`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerScrollFadeBlurDraw {

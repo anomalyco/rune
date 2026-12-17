@@ -43,142 +43,13 @@ mod dxbc_freshness;
 pub mod effect_backdrop;
 #[cfg(not(any(feature = "layer-effects", test)))]
 #[doc(hidden)]
-#[allow(dead_code)]
 pub mod effect_backdrop {
+    use crate::Instance;
     use crate::backdrop_blur::LayerStep;
-    use crate::{Instance, Renderer};
-
-    pub const MAX_EFFECT_BACKDROP_BATCH: usize = 32;
-
-    #[inline]
-    fn canonicalize_f32(v: f32) -> f32 {
-        if v == 0.0 { 0.0 } else { v }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub struct EffectBackdropDraw {
-        pub at: u32,
-        pub rect_px: Option<[f32; 4]>,
-        pub coalesce: bool,
-    }
-
-    impl EffectBackdropDraw {
-        #[inline]
-        pub fn new(at: u32, rect_px: Option<[f32; 4]>, coalesce: bool) -> Self {
-            let rect_px = rect_px.map(|r| {
-                if r.iter().all(|v| v.is_finite()) && r[2] > r[0] && r[3] > r[1] {
-                    r.map(canonicalize_f32)
-                } else {
-                    [0.0; 4]
-                }
-            });
-            Self { at, rect_px, coalesce }
-        }
-
-        #[inline]
-        pub const fn bounded(at: u32) -> Self {
-            Self { at, rect_px: None, coalesce: false }
-        }
-
-        #[inline]
-        pub const fn coalesced(at: u32) -> Self {
-            Self { at, rect_px: None, coalesce: true }
-        }
-
-        #[inline]
-        pub fn with_rect(at: u32, rect_px: [f32; 4], coalesce: bool) -> Self {
-            Self::new(at, Some(rect_px), coalesce)
-        }
-
-        #[inline]
-        pub fn translate(&mut self, dx: f32, dy: f32) {
-            if let Some(r) = &mut self.rect_px {
-                r[0] = canonicalize_f32(r[0] + dx);
-                r[1] = canonicalize_f32(r[1] + dy);
-                r[2] = canonicalize_f32(r[2] + dx);
-                r[3] = canonicalize_f32(r[3] + dy);
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PlannedEffectBackdrop {
-        pub at: u32,
-        pub batch: u32,
-    }
-
-    #[derive(Default)]
-    pub struct EffectBackdropState {
-        pub pending: Vec<EffectBackdropDraw>,
-        pub planned: Vec<PlannedEffectBackdrop>,
-    }
-
-    #[inline]
-    pub fn slot_unclipped_rect_px(instance: &Instance, draw: &EffectBackdropDraw) -> Option<[f32; 4]> {
-        let raw = match draw.rect_px {
-            Some(r) => r,
-            None => {
-                let bleed = if instance.params[2].is_finite() { instance.params[2].max(0.0) } else { 0.0 };
-                let r = instance.rect;
-                [r[0] - bleed, r[1] - bleed, r[0] + r[2].max(0.0) + bleed, r[1] + r[3].max(0.0) + bleed]
-            }
-        };
-        (raw.iter().all(|v| v.is_finite()) && raw[2] > raw[0] && raw[3] > raw[1]).then_some(raw)
-    }
-
-    pub fn slot_scissor(
-        instance: &Instance,
-        draw: Option<&EffectBackdropDraw>,
-        origin: [f32; 2],
-        size: [u32; 2],
-        outer: Option<[u32; 4]>,
-        bound: Option<[u32; 4]>,
-    ) -> Option<([u32; 4], Option<[f32; 4]>)> {
-        let c = instance.clip;
-        if !c.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
-        let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
-        let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
-        for [ox, oy, ow, oh] in [outer, bound].into_iter().flatten() {
-            (x0, y0, x1, y1) = (
-                x0.max(ox),
-                y0.max(oy),
-                x1.min(ox.saturating_add(ow)),
-                y1.min(oy.saturating_add(oh)),
-            );
-        }
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        if instance.params[0] != 0.0 && let Some(d) = draw {
-            let u = slot_unclipped_rect_px(instance, d)?;
-            x0 = x0.max(edge(u[0].floor(), origin[0], size[0]));
-            y0 = y0.max(edge(u[1].floor(), origin[1], size[1]));
-            x1 = x1.min(edge(u[2].ceil(), origin[0], size[0]));
-            y1 = y1.min(edge(u[3].ceil(), origin[1], size[1]));
-            if x1 <= x0 || y1 <= y0 {
-                return None;
-            }
-            let copy_px = [
-                origin[0].floor() + x0 as f32,
-                origin[1].floor() + y0 as f32,
-                origin[0].ceil() + x1 as f32,
-                origin[1].ceil() + y1 as f32,
-            ];
-            return Some(([x0, y0, x1 - x0, y1 - y0], Some(copy_px)));
-        }
-        Some(([x0, y0, x1 - x0, y1 - y0], None))
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    pub struct EffectBackdropInput {
-        pub at: u32,
-        pub target: Option<usize>,
-        pub region_px: [f32; 4],
-        pub coalesce: bool,
-    }
+    pub use rune_paint::backdrop_math::{
+        EffectBackdropDraw, EffectBackdropInput, EffectBackdropState, MAX_EFFECT_BACKDROP_BATCH,
+        PlannedEffectBackdrop, slot_scissor, slot_unclipped_rect_px,
+    };
 
     pub fn plan_effect_backdrop_batches(
         inputs: &[EffectBackdropInput],
@@ -189,37 +60,6 @@ pub mod effect_backdrop {
         let mut order: Vec<usize> = (0..inputs.len()).collect();
         order.sort_by_key(|&i| inputs[i].at);
         order.into_iter().map(|i| vec![i]).collect()
-    }
-
-    impl Renderer {
-        #[doc(hidden)]
-        pub fn set_effect_backdrops(&mut self, draws: &[EffectBackdropDraw]) {
-            if self.layers.effect_backdrops.pending.as_slice() == draws {
-                return;
-            }
-            self.layers.effect_backdrops.pending.clear();
-            self.layers.effect_backdrops.pending.extend_from_slice(draws);
-            if !self.layers.effect_backdrops.pending.is_sorted_by_key(|d| d.at) {
-                self.layers.effect_backdrops.pending.sort_unstable_by_key(|d| d.at);
-            }
-        }
-
-        #[inline]
-        pub(crate) fn effect_backdrop_at(&self, at: u32) -> Option<&EffectBackdropDraw> {
-            let pending = &self.layers.effect_backdrops.pending;
-            let idx = pending.binary_search_by_key(&at, |d| d.at).ok()?;
-            pending.get(idx)
-        }
-
-        #[inline]
-        pub(crate) fn effect_backdrop_batch_at(&self, _at: u32) -> Option<u32> {
-            None
-        }
-
-        #[inline]
-        pub(crate) fn prepare_effect_backdrops(&mut self, _instances: &[Instance], _vp: (u32, u32)) {
-            self.layers.effect_backdrops.planned.clear();
-        }
     }
 }
 #[doc(hidden)]
@@ -248,8 +88,9 @@ pub mod layer_blur;
 pub mod layers;
 #[cfg(not(any(feature = "layer-effects", test)))]
 #[doc(hidden)]
-#[path = "layers_stub.rs"]
-pub mod layers;
+pub use layers_core::compat as layers;
+#[doc(hidden)]
+pub mod layers_core;
 #[doc(hidden)]
 pub mod metallib;
 #[doc(hidden)]
@@ -829,8 +670,7 @@ impl Renderer {
 
     #[doc(hidden)]
     pub fn set_presence_blur_cohort(&mut self, cohort: &[layers::blur_atlas::BlurCohortSlot]) {
-        self.layers.blur_atlas.cohort.clear();
-        self.layers.blur_atlas.cohort.extend_from_slice(cohort);
+        self.layers.set_blur_cohort(cohort);
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
@@ -899,6 +739,10 @@ impl Renderer {
     /// Makes and drops the 5x4 color-matrix filtered backdrop composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_backdrop_filter_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -911,6 +755,10 @@ impl Renderer {
     /// Makes and drops the affine/perspective layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_affine_layer)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -923,6 +771,10 @@ impl Renderer {
     /// Makes and drops the linear-mask layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_layer_mask)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -935,6 +787,10 @@ impl Renderer {
     /// Makes and drops the `ScrollFade::blur` Pass 1 pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_scroll_fade_blur_pass1)(device, self.layer_format());
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -947,6 +803,10 @@ impl Renderer {
     /// Makes and drops the `ScrollFade::blur` Pass 2 composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_scroll_fade_blur_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -959,6 +819,10 @@ impl Renderer {
     /// Makes and drops the drop-shadow `R8Unorm` alpha blur pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_drop_shadow_alpha_blur)(device);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -971,6 +835,10 @@ impl Renderer {
     /// Makes and drops the drop-shadow composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_drop_shadow_composite)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -983,6 +851,10 @@ impl Renderer {
     /// Makes and drops the inline leaf cutout pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_cutout(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_cutout)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -995,6 +867,10 @@ impl Renderer {
     /// Makes and drops the motion-blur layer composite pipeline from WGSL, for `regen_dxbc`.
     #[doc(hidden)]
     pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
+        if let Some(h) = layers_core::fx_make_hooks() {
+            (h.make_motion_blur)(device, &self.bind_layout, self.format);
+            return;
+        }
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
@@ -1054,13 +930,7 @@ fn renderer_init_failed(error: &str) -> ! {
     panic!("{error}")
 }
 
-pub fn corner_extent(radius: f32) -> f32 {
-    if radius < 0.0 {
-        -radius * CONTINUOUS_K
-    } else {
-        radius
-    }
-}
+pub use rune_paint::corner_extent;
 
 pub const CONTINUOUS_K: f32 = instance::shader_consts::CONTINUOUS_K;
 

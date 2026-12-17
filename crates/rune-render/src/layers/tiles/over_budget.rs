@@ -8,7 +8,6 @@ use super::{
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
     evaluate_tile_admission, scope_is_tileable,
 };
-use crate::Renderer;
 
 fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) -> bool) -> bool {
     while let Some(p) = parent {
@@ -20,35 +19,7 @@ fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) 
     false
 }
 
-impl Renderer {
-    fn count_accepted_tile_targets(&self, accepted: &[TiledCandidate]) -> usize {
-        let mut total = 0usize;
-        for cand in accepted {
-            if cand.has_contents {
-                total = total.saturating_add(cand.grid.visible_count());
-            } else {
-                for tp in cand.grid.visible_tiles() {
-                    let key = TileKey {
-                        node: cand.node,
-                        sig: cand.sig,
-                        col: tp.col,
-                        row: tp.row,
-                    };
-                    let want = [tp.rect[2], tp.rect[3]];
-                    if self.layers.tiled.retained.iter().any(|rt| {
-                        rt.is_confirmed()
-                            && rt.key == key
-                            && rt.tile_size == cand.grid.tile_size
-                            && rt.layer_size == cand.grid.layer_size
-                            && rt.target.content_size == want
-                    }) {
-                        total = total.saturating_add(1);
-                    }
-                }
-            }
-        }
-        total
-    }
+impl LayersTilesOverBudgetFxExt for crate::Renderer {
 
     /// Routes `Planned::Inline` `El::cache` layers with `bucket <= max_dim` into `out` when their
     /// monolithic bucket exceeds the remaining monolithic byte budget (excluding already-resident
@@ -58,7 +29,7 @@ impl Renderer {
     /// Returns the total retained-target slots reserved across all accepted tiled layers (both
     /// oversized and over-budget). Zero allocations on the common path when cumulative `<= max_dim`
     /// cache demand stays within `cache_budget` and no elided scope has resident tiles.
-    pub fn plan_over_budget_tiled_layers(
+    fn plan_over_budget_tiled_layers(
         &self,
         out: &mut TiledFramePlan,
         isolate: bool,
@@ -340,4 +311,45 @@ impl Renderer {
         }
         reserved_targets
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersTilesOverBudgetFxExt {
+    fn plan_over_budget_tiled_layers(&self, p0: &mut TiledFramePlan, p1: bool, p2: u32, p3: u64) -> usize;
+}
+
+impl LayersTilesOverBudgetPrivFxExt for crate::Renderer {
+    fn count_accepted_tile_targets(&self, accepted: &[TiledCandidate]) -> usize {
+        let mut total = 0usize;
+        for cand in accepted {
+            if cand.has_contents {
+                total = total.saturating_add(cand.grid.visible_count());
+            } else {
+                for tp in cand.grid.visible_tiles() {
+                    let key = TileKey {
+                        node: cand.node,
+                        sig: cand.sig,
+                        col: tp.col,
+                        row: tp.row,
+                    };
+                    let want = [tp.rect[2], tp.rect[3]];
+                    if self.layers.tiled.retained.iter().any(|rt| {
+                        rt.is_confirmed()
+                            && rt.key == key
+                            && rt.tile_size == cand.grid.tile_size
+                            && rt.layer_size == cand.grid.layer_size
+                            && rt.target.content_size == want
+                    }) {
+                        total = total.saturating_add(1);
+                    }
+                }
+            }
+        }
+        total
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersTilesOverBudgetPrivFxExt {
+    fn count_accepted_tile_targets(&self, p0: &[TiledCandidate]) -> usize;
 }

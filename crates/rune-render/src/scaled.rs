@@ -263,6 +263,8 @@ impl<S> ScaledPaint<S> {
 
 /// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
 /// `(0, 0)` in a `size` (device pixels) transparent target.
+// Kept local until `ElementShaderDraw` and `LayerScrollFadeBlurDraw` unify onto `rune_paint`
+// (see `element_shader/abi.rs` and `layers/scroll_fade_blur.rs`).
 #[doc(hidden)]
 pub struct SubtreeCapture<S = ()> {
     pub instances: Vec<Instance>,
