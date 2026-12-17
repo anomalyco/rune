@@ -727,3 +727,54 @@ fn standalone_line_number_gutter_supports_folds_and_toggle() {
     assert!(!rt.state.folds[0].collapsed);
     assert_eq!(find_text(&rt, "gutter-numbers"), "50\n51\n52\n53\n54");
 }
+
+#[test]
+fn layout_snapshot_floors_mid_utf8_offsets_unfolded_and_folded() {
+    let style = Kit::neutral(true).ty.mono;
+    let src = "hé\r\n你好\n😀z\nend";
+    let unfolded = CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style));
+    let folded = CodeLayoutSnapshot::build(src, &[FoldRange::collapsed(0, 1)], CodeLayoutOptions::new(style));
+
+    for snap in [&unfolded, &folded] {
+        for byte in (0..=src.len() + 4).chain([usize::MAX]) {
+            let floored = src.floor_char_boundary(byte.min(src.len()));
+            assert_eq!(snap.byte_to_line_col(byte), byte_to_line_col(src, byte), "byte={byte}");
+            assert_eq!(snap.visual_row_for_byte(byte), snap.visual_row_for_byte(floored), "byte={byte}");
+            assert_eq!(snap.position_for_byte(byte), snap.position_for_byte(floored), "byte={byte}");
+            let anchor = snap.anchor_for_byte(byte, 2.5);
+            assert_eq!(anchor.byte, floored, "byte={byte}");
+            assert!(src.is_char_boundary(anchor.byte));
+            assert_eq!((anchor.line, anchor.col), byte_to_line_col(src, byte));
+            assert_eq!(anchor.pixel_offset, 2.5);
+        }
+        for line in 0..=5 {
+            for col in (0..=10).chain([usize::MAX]) {
+                let got = snap.line_col_to_byte(line, col);
+                assert_eq!(got, line_col_to_byte(src, line, col), "line={line} col={col}");
+                assert!(src.is_char_boundary(got));
+            }
+        }
+    }
+
+    // Folded hidden line 1 ("你好" at 5..11) and visible line 2 ("😀z" at 12..17) floor mid-char.
+    assert_eq!(folded.byte_to_line_col(6), (1, 0));
+    assert_eq!(folded.line_col_to_byte(1, 2), 5);
+    assert_eq!(folded.anchor_for_byte(6, 0.0).byte, 5);
+    assert_eq!(folded.position_for_byte(6), [0.0, folded.y_for_byte(0)]);
+    assert_eq!(folded.byte_to_line_col(14), (2, 0));
+    assert_eq!(folded.line_col_to_byte(2, 3), 12);
+    assert_eq!(folded.anchor_for_byte(14, -1.5), SourceAnchor::new(2, 0, 12, -1.5));
+
+    // Wrapped multi-byte lines also resolve mid-char bytes identically to their floored start.
+    let wsrc = "你好世界测试\n😀a";
+    let wrapped = CodeLayoutSnapshot::build(
+        wsrc,
+        &[],
+        CodeLayoutOptions { wrap_width: Some(40.0), wrap_anywhere: true, ..CodeLayoutOptions::new(style) },
+    );
+    for byte in 0..=wsrc.len() {
+        let floored = wsrc.floor_char_boundary(byte);
+        assert_eq!(wrapped.visual_row_for_byte(byte), wrapped.visual_row_for_byte(floored));
+        assert_eq!(wrapped.position_for_byte(byte), wrapped.position_for_byte(floored));
+    }
+}

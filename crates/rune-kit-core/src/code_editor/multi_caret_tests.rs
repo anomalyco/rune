@@ -715,3 +715,59 @@ fn caret_stamp_detects_primary_and_secondary_affinity_changes() {
     multi.set_carets(Caret::caret(0), [Caret::caret(6)]);
     assert!(base.same_carets(&multi.caret_stamp()));
 }
+
+#[test]
+fn indent_style_spaces_clamps_to_bounds_without_overflow() {
+    const MIN_W: usize = IndentStyle::Spaces(0).width();
+    const MAX_W: usize = IndentStyle::Spaces(usize::MAX).width();
+    assert_eq!(MIN_W, 1);
+    assert_eq!(MAX_W, 256);
+    assert_eq!(IndentStyle::Spaces(1).width(), 1);
+    assert_eq!(IndentStyle::Spaces(4).width(), 4);
+    assert_eq!(IndentStyle::Spaces(256).width(), 256);
+    assert_eq!(IndentStyle::Spaces(257).width(), 256);
+    assert_eq!(IndentStyle::Tabs.width(), 4);
+
+    let pad = " ".repeat(256);
+    assert_eq!(IndentStyle::Spaces(0).unit().into_owned(), " ");
+    assert_eq!(IndentStyle::Spaces(256).unit().into_owned(), pad);
+    assert_eq!(IndentStyle::Spaces(usize::MAX).unit().into_owned(), pad);
+
+    let mut zero = TextEdit::new("a");
+    zero.set_caret(1);
+    assert!(indent_selection(&mut zero, IndentStyle::Spaces(0)));
+    assert_eq!(zero.text, "a ");
+    assert_eq!(zero.focus, 2);
+
+    let mut single = TextEdit::new("ab");
+    single.set_caret(2);
+    assert!(indent_selection(&mut single, IndentStyle::Spaces(usize::MAX)));
+    assert_eq!(single.text, format!("ab{}", " ".repeat(254)));
+    assert_eq!(single.focus, 256);
+
+    let mut tabbed = TextEdit::new("\tx");
+    tabbed.set_caret(2);
+    assert!(indent_selection(&mut tabbed, IndentStyle::Spaces(usize::MAX)));
+    assert_eq!(tabbed.text, format!("\tx{}", " ".repeat(255)));
+    assert_eq!(tabbed.focus, 257);
+
+    let mut block = TextEdit::new("a\nb");
+    block.set_selection(1, 3);
+    assert!(indent_selection(&mut block, IndentStyle::Spaces(usize::MAX)));
+    assert_eq!(block.text, format!("{pad}a\n{pad}b"));
+    assert_eq!(block.range(), (257, 515));
+    assert_valid_carets(&block);
+
+    let mut shared = TextEdit::new("ab");
+    shared.set_caret(0);
+    assert!(shared.add_caret(2));
+    assert!(indent_selection(&mut shared, IndentStyle::Spaces(usize::MAX)));
+    assert_eq!(shared.text, format!("{pad}ab"));
+    assert_eq!(shared.carets(), vec![Caret::caret(256), Caret::caret(258)]);
+
+    let wide_src = format!("{}x", " ".repeat(260));
+    let mut wide = TextEdit::new(wide_src.as_str());
+    wide.set_caret(0);
+    assert!(outdent_selection(&mut wide, IndentStyle::Spaces(usize::MAX)));
+    assert_eq!(wide.text, "    x");
+}

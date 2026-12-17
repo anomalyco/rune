@@ -203,6 +203,7 @@ struct LayoutRows {
     style: TextStyle,
     measurer: SnapshotMeasurer,
     display: Box<str>,
+    folded_source: Option<Box<str>>,
     line_starts: Box<[usize]>,
     line_ends: Box<[usize]>,
     visible_lines: Box<[VisibleLineMetrics]>,

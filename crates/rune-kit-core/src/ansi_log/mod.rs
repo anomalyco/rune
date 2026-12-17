@@ -374,9 +374,12 @@ impl AnsiLog {
         self.buf.max_lines
     }
 
-    /// Appends a UTF-8 chunk incrementally in `O(chunk.len())` time without re-parsing prior text.
+    /// Appends a UTF-8 chunk incrementally in `O(chunk.len())` time without re-parsing prior text,
+    /// flushing any incomplete trailing UTF-8 sequence left by [`Self::push_bytes`] as U+FFFD first
+    /// when `chunk` is non-empty.
     pub fn push(&mut self, chunk: &str) {
         if !chunk.is_empty() {
+            self.parser.flush_incomplete_utf8(&mut self.buf);
             self.parser.push(chunk, &mut self.buf);
         }
     }

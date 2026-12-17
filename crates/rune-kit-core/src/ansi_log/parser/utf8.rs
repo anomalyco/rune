@@ -2,6 +2,14 @@ use super::StreamParser;
 use crate::ansi_log::LogBuffer;
 
 impl StreamParser {
+    /// Flushes any buffered incomplete trailing UTF-8 sequence as U+FFFD and clears the buffer.
+    pub(in crate::ansi_log) fn flush_incomplete_utf8(&mut self, buf: &mut LogBuffer) {
+        if self.utf8_len > 0 {
+            self.utf8_len = 0;
+            self.push("\u{FFFD}", buf);
+        }
+    }
+
     /// Feeds raw bytes, reassembling incomplete trailing multi-byte UTF-8 sequences across chunks
     /// and emitting U+FFFD for invalid byte subsequences.
     pub(in crate::ansi_log) fn push_bytes(&mut self, mut bytes: &[u8], buf: &mut LogBuffer) {
