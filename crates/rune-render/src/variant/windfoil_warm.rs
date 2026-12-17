@@ -736,7 +736,10 @@ impl Renderer {
         let format = self.format;
         let layer_format = self.layer_format();
         let built = self.built_effects();
+        #[cfg(any(feature = "layer-effects", test))]
         let has_blur_atlas = self.layers.blur_atlas.pipelines.is_some();
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let has_blur_atlas = false;
         harvest_retained_effects_into(
             &c.windfoil_coordinator,
             &mut self.effect_warm,
