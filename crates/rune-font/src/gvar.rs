@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::be::{
     Cursor, F2Dot14, GlyphId, f2dot14_at, slice_at, tags, tail_at, try_reserve, try_resize_fill,
-    u16_at, u32_at,
+    u16_at, u32_at, vec_bytes,
 };
 use crate::error::FontError;
 use crate::var::has_non_zero_coords;
@@ -60,6 +60,30 @@ impl GvarScratch {
             total_dx: Vec::new(),
             total_dy: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            shared_points,
+            private_points,
+            deltas_x,
+            deltas_y,
+            tuple_dx,
+            tuple_dy,
+            touched,
+            total_dx,
+            total_dy,
+        } = self;
+        vec_bytes(shared_points)
+            .saturating_add(vec_bytes(private_points))
+            .saturating_add(vec_bytes(deltas_x))
+            .saturating_add(vec_bytes(deltas_y))
+            .saturating_add(vec_bytes(tuple_dx))
+            .saturating_add(vec_bytes(tuple_dy))
+            .saturating_add(vec_bytes(touched))
+            .saturating_add(vec_bytes(total_dx))
+            .saturating_add(vec_bytes(total_dy))
     }
 }
 

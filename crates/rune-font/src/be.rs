@@ -581,3 +581,9 @@ pub(crate) fn try_resize_fill<T: Copy>(
     vec.resize(len, value);
     Ok(())
 }
+
+/// Returns the heap capacity of `vec` in bytes, saturating on overflow.
+#[inline]
+pub(crate) fn vec_bytes<T>(vec: &Vec<T>) -> usize {
+    vec.capacity().saturating_mul(core::mem::size_of::<T>())
+}

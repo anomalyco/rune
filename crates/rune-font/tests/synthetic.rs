@@ -305,18 +305,19 @@ fn synthetic_variable_font_avar_iup_and_phantoms() {
     let mut scratch = GlyphScratch::new();
     let mut sink = RecordingSink::default();
     let m = font.outline_glyph(GlyphId(1), &coords, &mut scratch, &mut sink).unwrap();
-    // At scalar 0.5: pp0_dx = -5 (points shift +5 in X), pp1_dx = 25, advance = 300 + 30 = 330.
+    // At scalar 0.5: static pp0 = xMin(0) - lsb(20) = -20, pp0_dx = -5 -> points shift +25 in X;
+    // pp1_dx = 25, advance = 300 + 30 = 330.
     assert!(approx(m.advance_width, 330.0));
     assert!(approx(m.lsb, 25.0));
     // F2Dot14 quantizes 0.6 as 9830/16384, yielding 8193/16384 (~0.50006) after avar interpolation.
     let expected = [
-        Cmd::Move(5.0, 0.0),      // pt 0: 0 + 0 - (-5)
-        Cmd::Line(115.0, 0.0),    // pt 1: 100 + 10(IUP) + 5
-        Cmd::Line(225.0, 0.0),    // pt 2: 200 + 20 + 5
-        Cmd::Line(225.0, 100.0),  // pt 3: 200 + 20(IUP clamp) + 5
+        Cmd::Move(25.0, 0.0),    // pt 0: 0 + 0 + 25
+        Cmd::Line(135.0, 0.0),   // pt 1: 100 + 10(IUP) + 25
+        Cmd::Line(245.0, 0.0),   // pt 2: 200 + 20 + 25
+        Cmd::Line(245.0, 100.0), // pt 3: 200 + 20(IUP clamp) + 25
         Cmd::Close,
-        Cmd::Move(60.0, 60.0),    // pt 4: 50 + 5 + 5, 50 + 10
-        Cmd::Line(160.0, 60.0),   // pt 5: 150 + 5(uniform) + 5, 50 + 10
+        Cmd::Move(80.0, 60.0),  // pt 4: 50 + 5 + 25, 50 + 10
+        Cmd::Line(180.0, 60.0), // pt 5: 150 + 5(uniform) + 25, 50 + 10
         Cmd::Close,
     ];
     assert_eq!(sink.cmds.len(), expected.len());
@@ -643,8 +644,9 @@ fn synthetic_kern_v0_and_gpos_fmt1_and_composites() {
     assert_eq!(m.advance_width, 432.0); // USE_MY_METRICS from g_base
     assert_eq!(m.lsb, 17.0);
     // g_base shifted by (5,0) -> (15,20), (35,40). g_mark child 0 anchored to parent 1 (35,40).
-    assert_eq!(sink.cmds[3], Cmd::Move(35.0, 40.0));
-    assert_eq!(sink.cmds[4], Cmd::Line(45.0, 35.0));
+    // Root shifts once by -g_base.pp0 = -(xMin(10) - lsb(17)) = +7 (USE_MY_METRICS).
+    assert_eq!(sink.cmds[3], Cmd::Move(42.0, 40.0));
+    assert_eq!(sink.cmds[4], Cmd::Line(52.0, 35.0));
 
     let cache = AsciiCache::from_font(&font).unwrap();
     assert_eq!(cache.gid[b'A' as usize], 4);

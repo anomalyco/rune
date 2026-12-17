@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::be::{
     Cursor, F2Dot14, GlyphId, hypot_f32, i16_at, round_f32, round_f32_to_i32, tags, try_reserve,
-    u16_at, u32_at,
+    u16_at, u32_at, vec_bytes,
 };
 use crate::cff::CffScratch;
 use crate::error::FontError;
@@ -64,7 +64,8 @@ struct Component {
 struct LoadedGlyph {
     advance: f32,
     lsb: f32,
-    pp0_dx: f32,
+    /// Unscaled horizontal origin of TrueType phantom point 0: `(xMin - lsb) + gvar pp0.dx`.
+    pp0_x: f32,
 }
 
 /// Reusable scratch storage enabling zero-allocation glyph outline decoding after warmup.
@@ -94,6 +95,29 @@ impl GlyphScratch {
             cff: CffScratch::new(),
             hint: HintScratch::new(),
         }
+    }
+
+    /// Returns the total heap capacity in bytes retained by this scratch buffer's internal `Vec`s.
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        let Self {
+            points,
+            contour_ends,
+            local_contour_ends,
+            flags,
+            components,
+            gvar,
+            cff,
+            hint,
+        } = self;
+        vec_bytes(points)
+            .saturating_add(vec_bytes(contour_ends))
+            .saturating_add(vec_bytes(local_contour_ends))
+            .saturating_add(vec_bytes(flags))
+            .saturating_add(vec_bytes(components))
+            .saturating_add(gvar.allocated_bytes())
+            .saturating_add(cff.allocated_bytes())
+            .saturating_add(hint.allocated_bytes())
     }
 
     fn reset(&mut self) {
@@ -209,7 +233,14 @@ impl<'a> OutlineCtx<'a> {
         } else {
             base_lsb as f32
         };
-        Ok(LoadedGlyph { advance, lsb, pp0_dx })
+        // Include the static phantom-point 0 origin `xMin - lsb` (matching
+        // `skrifa-0.44.0/src/outline/glyf/mod.rs:541,1064` and `outline.rs:142-147`).
+        let pp0_x = (i32::from(orig_x_min) - i32::from(base_lsb)) as f32 + pp0_dx;
+        Ok(LoadedGlyph {
+            advance,
+            lsb,
+            pp0_x,
+        })
     }
 
     fn load_empty(
@@ -590,9 +621,9 @@ pub(crate) fn outline_glyf_glyph<S: OutlineSink + ?Sized>(
     scratch.reset();
     let mut ctx = OutlineCtx::from_font(font, coords)?;
     let loaded = ctx.load_glyph(gid, 0, scratch)?;
-    if loaded.pp0_dx != 0.0 {
+    if loaded.pp0_x != 0.0 {
         for pt in &mut scratch.points {
-            pt.x -= loaded.pp0_dx;
+            pt.x -= loaded.pp0_x;
         }
     }
     let bbox = compute_bbox(&scratch.points);

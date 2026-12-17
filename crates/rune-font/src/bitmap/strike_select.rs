@@ -51,11 +51,11 @@ pub enum BitmapData<'a> {
 pub struct SelectedBitmap<'a> {
     /// Raw bitmap payload.
     pub data: BitmapData<'a>,
-    /// Outer horizontal bearing in font units (`hmtx` LSB for `sbix` with a non-empty `glyf`
-    /// outline; `0.0` otherwise).
+    /// Outer horizontal bearing in font units (`hmtx` LSB for `sbix`, read independently of
+    /// whether `glyf` is empty or absent; `0.0` otherwise).
     pub bearing_x: f32,
-    /// Outer vertical bearing in font units (`glyf` `y_min` for `sbix` with a non-empty outline;
-    /// `0.0` otherwise).
+    /// Outer vertical bearing in font units (`glyf` header `y_min` for `sbix` when `loca`
+    /// points to a non-empty entry; `0.0` otherwise).
     pub bearing_y: f32,
     /// Inner horizontal bearing in strike pixels.
     pub inner_bearing_x: f32,
@@ -180,12 +180,11 @@ fn decode_sbix_glyph<'a>(
 }
 
 fn sbix_outer_bearings(font: &FontRef<'_>, gid: GlyphId) -> (f32, f32) {
-    // Matches `skrifa`/Skia/CoreText: outer LSB is applied only when `glyf` has a non-empty entry.
-    let Some(y_min) = glyf_y_min(font, gid) else {
-        return (0.0, 0.0);
-    };
+    // Matches `skrifa-0.44.0/src/bitmap.rs:165-177`: `bearing_x` is always `hmtx` LSB even when
+    // `glyf` is empty or absent; `bearing_y` is `glyf` `y_min` or `0.0`.
     let lsb = font.hmtx().ok().and_then(|hmtx| hmtx.lsb(gid)).unwrap_or(0) as f32;
-    (lsb, y_min as f32)
+    let y_min = glyf_y_min(font, gid).unwrap_or(0) as f32;
+    (lsb, y_min)
 }
 
 fn glyf_y_min(font: &FontRef<'_>, gid: GlyphId) -> Option<i16> {
@@ -213,10 +212,8 @@ fn glyf_y_min(font: &FontRef<'_>, gid: GlyphId) -> Option<i16> {
     if entry.len() < 10 {
         return None;
     }
-    let num_contours = i16_at(entry, 0)?;
-    if num_contours == 0 {
-        return None;
-    }
+    // Matches `skrifa-0.44.0/src/metrics.rs:358-364` and `read-fonts-0.41.0` `Glyph::read`:
+    // any non-empty 10+-byte `glyf` entry (including `num_contours == 0`) supplies `y_min`.
     i16_at(entry, 4)
 }
 

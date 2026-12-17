@@ -287,19 +287,19 @@ fn sbix_strike_selection_and_outer_bearings() {
             None
         );
 
-        // Missing in larger strikes falls back to 16; empty glyf zeroes outer bearings despite lsb=99.
+        // Missing in larger strikes falls back to 16; empty glyf keeps hmtx lsb=99 and y_min=0.
         let g2 = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(64.0), GlyphId(2)).unwrap();
         assert_eq!(g2.ppem_y, 16.0);
-        assert_eq!((g2.bearing_x, g2.bearing_y), (0.0, 0.0));
+        assert_eq!((g2.bearing_x, g2.bearing_y), (99.0, 0.0));
 
         // Non-PNG entry is skipped.
         assert_eq!(
             select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(3)),
             None
         );
-        // Zero-contour glyf zeroes outer bearings.
+        // Zero-contour 10-byte glyf entry keeps hmtx lsb=77 and header y_min=-80 (matching skrifa).
         let g4 = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(4)).unwrap();
-        assert_eq!((g4.bearing_x, g4.bearing_y), (0.0, 0.0));
+        assert_eq!((g4.bearing_x, g4.bearing_y), (77.0, -80.0));
         // Composite glyf + 'dupe' uses target PNG and g5's outer bearings.
         let g5 = select_bitmap_glyph(&font, BitmapFormat::Sbix, Some(48.0), GlyphId(5)).unwrap();
         assert_eq!((g5.bearing_x, g5.bearing_y), (-15.0, -40.0));

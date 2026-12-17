@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::be::vec_bytes;
 use crate::error::FontError;
 use crate::outline::{BboxSink, OutlineSink, Rect};
 
@@ -43,6 +44,20 @@ impl RecordedOutline {
         self.on_curve.clear();
         self.cmds.clear();
         self.contours.clear();
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            points,
+            on_curve,
+            cmds,
+            contours,
+        } = self;
+        vec_bytes(points)
+            .saturating_add(vec_bytes(on_curve))
+            .saturating_add(vec_bytes(cmds))
+            .saturating_add(vec_bytes(contours))
     }
 }
 
