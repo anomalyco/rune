@@ -7,7 +7,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
-use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
+use super::{VulkanError, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, UploadSlab, VulkanBuffer};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
@@ -234,6 +234,10 @@ pub struct VulkanCommandEncoder {
     pub(crate) pass_binds: super::pass_state::VkPassBindState,
     /// Active render pass attachment extent `(width, height)` (cleared on pass end / `finish()`).
     pub(crate) active_render_extent: Option<(u32, u32)>,
+    /// Deferred barrier tracker for consecutive independent buffer-to-buffer copies.
+    pub(crate) pending_transfer: PendingTransferBatch,
+    #[cfg(test)]
+    pub(crate) transfer_write_barriers: u32,
 }
 
 impl VulkanCommandEncoder {
@@ -266,6 +270,9 @@ impl VulkanCommandEncoder {
             pending_post_pass_transitions: Vec::new(),
             pass_binds: super::pass_state::PassBindState::new(),
             active_render_extent: None,
+            pending_transfer: PendingTransferBatch::new(),
+            #[cfg(test)]
+            transfer_write_barriers: 0,
         })
     }
 
@@ -279,6 +286,7 @@ impl VulkanCommandEncoder {
         }
     }
 
+    /// Returns the active command buffer without flushing deferred transfer barriers; prefer `with_raw_vk_cmd`.
     #[must_use] pub const fn raw_handle(&self) -> vk::CommandBuffer { self.active }
 
     pub(crate) fn record_query_reset(&mut self, qs: &super::query::VulkanQuerySet, range: core::ops::Range<u32>) {
@@ -305,6 +313,16 @@ impl VulkanCommandEncoder {
         if let Some(pool) = self.pool.as_mut() { pool.current_submission_commands = pool.current_submission_commands.saturating_add(count); }
     }
 
+    #[inline]
+    pub(crate) fn flush_pending_transfer_barrier(&mut self) {
+        if self.pending_transfer.clear() { self.emit_transfer_write_barrier(); self.record_cmd(1); }
+    }
+
+    fn end_buffer_copy(&mut self, src: BufferSpan, dst: BufferSpan, dst_usage: BufferUsages) {
+        if dst_usage.contains(BufferUsages::MAP_READ) { self.emit_transfer_write_barrier(); self.record_cmd(1); }
+        else { self.pending_transfer.record(src, dst); }
+    }
+
     pub fn copy_buffer_to_buffer(
         &mut self, src: &VulkanBuffer, src_offset: u64, dst: &VulkanBuffer, dst_offset: u64, size: u64,
     ) -> Result<(), VulkanError> {
@@ -313,13 +331,15 @@ impl VulkanCommandEncoder {
         let same = Arc::ptr_eq(&src.inner, &dst.inner);
         validate::validate_copy_buffer_to_buffer(src.usage(), src.size(), src_offset, dst.usage(), dst.size(), dst_offset, size, same)?;
         if size == 0 { return Ok(()); }
+        let (src_span, dst_span) = (BufferSpan::new(src.raw(), src_offset, src_offset + size), BufferSpan::new(dst.raw(), dst_offset, dst_offset + size));
+        if self.pending_transfer.needs_flush_before(src_span, dst_span) { self.flush_pending_transfer_barrier(); }
         let region = vk::BufferCopy { src_offset, dst_offset, size };
         // SAFETY: `self.active` is recording; `src` and `dst` are bounds-checked and retained.
         unsafe { self.shared.raw.cmd_copy_buffer(self.active, src.raw(), dst.raw(), &[region]) };
-        self.emit_transfer_write_barrier();
         self.uses.buffers.push(src.clone());
         self.uses.buffers.push(dst.clone());
-        self.record_cmd(2);
+        self.record_cmd(1);
+        self.end_buffer_copy(src_span, dst_span, dst.usage());
         Ok(())
     }
 
@@ -329,15 +349,18 @@ impl VulkanCommandEncoder {
     ) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &dst.inner.shared)?;
         if size > src.size { return Err(VulkanError::InvalidArgument("upload copy exceeds UploadRef size")); }
+        let src_end = src.offset.checked_add(size).ok_or(VulkanError::InvalidArgument("upload copy range overflowed"))?;
         validate_buffer_span(dst.size(), dst_offset, size)?;
         if size == 0 { return Ok(()); }
+        let (src_span, dst_span) = (BufferSpan::new(src.buffer, src.offset, src_end), BufferSpan::new(dst.raw(), dst_offset, dst_offset + size));
+        if self.pending_transfer.needs_flush_before(src_span, dst_span) { self.flush_pending_transfer_barrier(); }
         let region = vk::BufferCopy { src_offset: src.offset, dst_offset, size };
         // SAFETY: `src.slab` is retained in `self.uses.upload_slabs` and pinned on submit.
         unsafe { self.shared.raw.cmd_copy_buffer(self.active, src.buffer, dst.raw(), &[region]) };
-        self.emit_transfer_write_barrier();
         self.uses.upload_slabs.push(Arc::clone(&src.slab));
         self.uses.buffers.push(dst.clone());
-        self.record_cmd(2);
+        self.record_cmd(1);
+        self.end_buffer_copy(src_span, dst_span, dst.usage());
         Ok(())
     }
 
@@ -367,6 +390,7 @@ impl VulkanCommandEncoder {
     }
 
     fn record_buf_to_tex(&mut self, src: vk::Buffer, dst: &VulkanTexture, mip_level: u32, region: vk::BufferImageCopy) {
+        self.flush_pending_transfer_barrier();
         let (bl, lc) = (region.image_subresource.base_array_layer, region.image_subresource.layer_count);
         self.transition_subresources(dst, mip_level, 1, bl, lc, state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
         // SAFETY: `dst` subresources transitioned to `TRANSFER_DST_OPTIMAL`; caller retains `src` until submit completion.
@@ -386,6 +410,7 @@ impl VulkanCommandEncoder {
         if !src.usage().contains(TextureUsages::COPY_SRC) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer source lacks COPY_SRC")); }
         if !dst.usage().contains(BufferUsages::COPY_DST) { return Err(VulkanError::InvalidArgument("copy_texture_to_buffer destination lacks COPY_DST")); }
         let Some(region) = build_buf_img_copy_checked(dst.size(), dst_offset, bytes_per_row, rows_per_image, CopyTextureMeta::from_texture(src), mip_level, origin, extent, aspect)? else { return Ok(()); };
+        self.flush_pending_transfer_barrier();
         self.transition_subresources(src, mip_level, 1, region.image_subresource.base_array_layer, region.image_subresource.layer_count, state_for_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL));
         // SAFETY: `src` transitioned to `TRANSFER_SRC_OPTIMAL`; both retained.
         unsafe { self.shared.raw.cmd_copy_image_to_buffer(self.active, src.raw(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.raw(), &[region]) };
@@ -409,6 +434,7 @@ impl VulkanCommandEncoder {
     /// Transitions an acquired swapchain image to `COLOR_ATTACHMENT_OPTIMAL` for rendering (P1-3).
     pub fn transition_surface_for_render(&mut self, target: &VulkanSurfaceTexture) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &target.generation.device)?;
+        self.flush_pending_transfer_barrier();
         self.uses.touched_images.push(target.raw_image());
         if target.record_layout_barrier(&self.shared.raw, self.active, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL) { self.record_cmd(1); }
         Ok(())
@@ -416,6 +442,7 @@ impl VulkanCommandEncoder {
 
     pub fn transition_surface_for_present(&mut self, target: &VulkanSurfaceTexture) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &target.generation.device)?;
+        self.flush_pending_transfer_barrier();
         if target.record_layout_barrier(&self.shared.raw, self.active, vk::ImageLayout::PRESENT_SRC_KHR) {
             self.record_cmd(1);
         }
@@ -425,6 +452,7 @@ impl VulkanCommandEncoder {
     pub(crate) fn transition_subresources(
         &mut self, tex: &VulkanTexture, base_mip: u32, mip_count: u32, base_layer: u32, layer_count: u32, target: ImageAccessState,
     ) {
+        self.flush_pending_transfer_barrier();
         let tex_key = Arc::as_ptr(&tex.inner).addr();
         let aspect = super::texture_aspect_flags(tex.format(), TextureAspect::All);
         for mip in base_mip..base_mip.saturating_add(mip_count) {
@@ -452,6 +480,9 @@ impl VulkanCommandEncoder {
     }
 
     pub(crate) fn emit_transfer_write_barrier(&mut self) {
+        self.pending_transfer.clear();
+        #[cfg(test)]
+        { self.transfer_write_barriers = self.transfer_write_barriers.saturating_add(1); }
         let mb = vk::MemoryBarrier { src_access_mask: vk::AccessFlags::TRANSFER_WRITE, dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::HOST_READ, ..Default::default() };
         // SAFETY: global execution + memory barrier on recording `self.active`.
         unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &[mb], &[], &[]) };
@@ -478,6 +509,7 @@ impl VulkanCommandEncoder {
         buffer_barriers: &[vk::BufferMemoryBarrier],
         image_barriers: &[vk::ImageMemoryBarrier],
     ) {
+        self.flush_pending_transfer_barrier();
         // SAFETY: caller guarantees handle validity and lifetime through submission completion.
         unsafe {
             self.shared.raw.cmd_pipeline_barrier(
@@ -555,6 +587,7 @@ impl VulkanCommandEncoder {
             .map_err(|e| VulkanError::from_vk("vkCreateFramebuffer", e))?;
         if let Some(pool) = self.pool.as_mut() { pool.framebuffers.push(framebuffer); }
 
+        self.flush_pending_transfer_barrier();
         before_begin(self)?;
         for (tex, bm, mc, bl, lc, layout) in staged_transitions {
             self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(layout));
@@ -578,6 +611,7 @@ impl VulkanCommandEncoder {
 
     #[must_use]
     pub fn begin_compute_pass(&mut self) -> VulkanComputePass<'_> {
+        self.flush_pending_transfer_barrier();
         self.active_render_extent = None;
         self.pass_binds.reset();
         VulkanComputePass { encoder: self, end_timestamp: None }
@@ -598,6 +632,7 @@ impl VulkanCommandEncoder {
     pub(crate) fn finish_with(mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) -> Result<VulkanCommandBuffer, VulkanError> {
         self.active_render_extent = None;
         self.pass_binds.reset();
+        if self.recording { self.flush_pending_transfer_barrier(); }
         self.end_recording_with(end)?;
         let mut pool = self.pool.take();
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
@@ -611,6 +646,7 @@ impl VulkanCommandEncoder {
     pub(crate) fn discard_with(&mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) {
         self.active_render_extent = None;
         self.pass_binds.reset();
+        self.pending_transfer.clear();
         if let Some(mut pool) = self.pool.take() {
             if core::mem::replace(&mut self.recording, false) { end(&self.shared.raw, self.active).ok(); }
             pool.discarded.push(self.active);
