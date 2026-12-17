@@ -23,8 +23,8 @@ use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LO
 use crate::ot::lang::{LangTags, Language};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::{
-    hide_default_ignorables, normalize_missing_glyphs, resolve_script_tag,
-    zero_width_default_ignorables,
+    hide_default_ignorables, mark_hidden_default_ignorables, normalize_missing_glyphs,
+    resolve_script_tag, zero_width_default_ignorables,
 };
 use crate::ot::shaper::{Shaper, ShaperData, ShaperInstance, TableView};
 use crate::ot::value::resolve_attachments;
@@ -532,7 +532,6 @@ impl ShapePlan {
             text.char_indices().map(|(i, c)| (i as u32, c)),
             &cmap,
             self.direction.is_rtl(),
-            self.complex == ComplexShaper::Use,
             &mut buf.glyphs,
         )?;
         self.shape_slots(
@@ -575,7 +574,6 @@ impl ShapePlan {
             chars.iter().map(|&(c, cl)| (cl, c)),
             &cmap,
             self.direction.is_rtl(),
-            self.complex == ComplexShaper::Use,
             &mut buf.glyphs,
         )?;
         self.shape_slots(
@@ -605,7 +603,14 @@ impl ShapePlan {
         if cluster_level == BufferClusterLevel::MonotoneGraphemes {
             merge_grapheme_clusters(&mut buf.glyphs, &mut buf.attach_stack)?;
         }
-        normalize_missing_glyphs(cmap, self.complex, &mut buf.glyphs, &mut buf.complex_scratch)?;
+        normalize_missing_glyphs(
+            cmap,
+            self.complex,
+            self.use_morx,
+            cluster_level,
+            &mut buf.glyphs,
+            &mut buf.complex_scratch,
+        )?;
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);
 
         let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, is_rtl);
@@ -648,7 +653,7 @@ impl ShapePlan {
             )?;
         }
 
-        let has_hidden_ignorables = hide_default_ignorables(cmap, &mut buf.glyphs);
+        let has_hidden_ignorables = mark_hidden_default_ignorables(cmap, &mut buf.glyphs);
         if input_monotone {
             enforce_monotone_clusters(&mut buf.glyphs);
         }
@@ -771,6 +776,10 @@ impl ShapePlan {
             is_rtl,
             &mut buf.adv_prefix,
             &mut buf.attach_stack,
-        )
+        )?;
+        if has_hidden_ignorables {
+            hide_default_ignorables(cmap, &mut buf.glyphs);
+        }
+        Ok(())
     }
 }

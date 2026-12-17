@@ -5,8 +5,9 @@ use common::{
     load_repo, pi16, pu16,
 };
 use rune_font::{
-    Direction, FeatureSetting, FontRef, GlyphId, GlyphInfo, GlyphPosition, SFNT_TRUETYPE,
-    ShapeBuffer, ShapeOptions, ShapePlan, ShapedGlyph, ShaperData, UnicodeBuffer, tags,
+    BufferClusterLevel, Direction, FeatureSetting, FontRef, GlyphId, GlyphInfo, GlyphPosition,
+    SFNT_TRUETYPE, ShapeBuffer, ShapeOptions, ShapePlan, ShapedGlyph, ShaperData, UnicodeBuffer,
+    glyph_mask, is_default_ignorable, tags,
 };
 
 fn gids(buf: &ShapeBuffer) -> Vec<u16> {
@@ -244,7 +245,8 @@ fn default_ignorables_hidden_with_space_glyph_and_zeroed() {
     }
     pi16(&mut gp_s1, 40);
     pi16(&mut gp_s1, 100);
-    gp_s1.extend_from_slice(&cov1(&[5]));
+    // Cover both space (5) and ZWJ (9) so GPOS adjusts ZWJ before zero-width + space-swap.
+    gp_s1.extend_from_slice(&cov1(&[5, 9]));
     let gpos = build_layout(
         &[(tags::DIST, &[0])],
         &[build_lookup(1, 0, None, &[&gp_s1])],
@@ -330,4 +332,250 @@ fn buffer_allocated_bytes_tracks_retained_scratch_and_clear() {
     ub.push_str(&sample.repeat(8));
     let gb_large = shaper.shape(ub, ShapeOptions::new());
     assert!(gb_large.allocated_bytes() > gb_bytes);
+}
+
+#[test]
+fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
+    let data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let font = FontRef::from_data(&data).expect("parse Inter");
+    let cmap = font.cmap().unwrap();
+    let gid_space = cmap.map(' ').unwrap();
+    let gid_a = cmap.map('A').unwrap();
+    assert_ne!(cmap.map('\u{034F}').unwrap(), gid_space);
+
+    let mut buf = ShapeBuffer::new();
+    let plan = ShapePlan::new(&font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    plan.shape(&font, "AV", &[], &mut buf).unwrap();
+    let av_adv = buf.glyphs()[0].x_advance;
+    assert_eq!(av_adv, 1413.0 - 140.0);
+
+    // U+034F (CGJ) stays GDEF Mark during GPOS so `AV` keeps its -140 kerning, then swaps to
+    // Inter's space glyph at zero advance and offset after positioning.
+    plan.shape(&font, "A\u{034F}V", &[], &mut buf).unwrap();
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.glyphs()[0].gid, gid_a);
+    assert_eq!(buf.glyphs()[0].x_advance, av_adv);
+    let cgj = buf.glyphs()[1];
+    assert_eq!(cgj.gid, gid_space);
+    assert_eq!(
+        (cgj.x_advance, cgj.y_advance, cgj.x_offset, cgj.y_offset),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+
+    // Likewise, `A\u{034F}\u{0301}` keeps acute's MarkToBase offset onto `A` when `ccmp` is off.
+    let no_ccmp = ShapePlan::new(
+        &font,
+        tags::LATN,
+        None,
+        Direction::Ltr,
+        &[FeatureSetting::off(tags::CCMP)],
+        &[],
+    )
+    .unwrap();
+    no_ccmp.shape(&font, "A\u{0301}", &[], &mut buf).unwrap();
+    let acute_plain = buf.glyphs()[1];
+    assert!(acute_plain.x_offset != 0.0 || acute_plain.y_offset != 0.0);
+
+    no_ccmp
+        .shape(&font, "A\u{034F}\u{0301}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.glyphs()[1].gid, gid_space);
+    assert_eq!(buf.glyphs()[1].x_advance, 0.0);
+    assert_eq!(
+        (buf.glyphs()[2].x_offset, buf.glyphs()[2].y_offset),
+        (acute_plain.x_offset, acute_plain.y_offset)
+    );
+}
+
+#[test]
+fn indic_split_matras_and_harfrust_exceptions_are_respected() {
+    let mut buf = ShapeBuffer::new();
+
+    // Unmapped Sinhala U+0DDA must be split by the Indic shaper (not generic normalization) so its
+    // trailing U+0DCA carries `MatraPost` instead of `Halant` and leaves `ma` at cluster 6.
+    let sinh_bytes = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(
+            16,
+            &[
+                ('\u{0D9A}', 1),
+                ('\u{0DB8}', 2),
+                ('\u{0DD9}', 3),
+                ('\u{0DCA}', 4),
+            ],
+            &[],
+        ),
+    );
+    let sinh = FontRef::from_data(&sinh_bytes).unwrap();
+    let plan = ShapePlan::new(&sinh, tags::SINH, None, Direction::Ltr, &[], &[]).unwrap();
+    plan.shape(&sinh, "\u{0D9A}\u{0DDA}\u{0DB8}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![3, 1, 4, 2]);
+    assert_eq!(clusters(&buf), vec![0, 0, 0, 6]);
+    assert_eq!(buf.mask(2).unwrap() & glyph_mask::HALN, 0);
+
+    // HarfRust `indic.rs::decompose` excludes U+0931, U+09DC, U+09DD, and U+0B94 even when their
+    // canonical pieces are mapped.
+    let exc_bytes = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(
+            16,
+            &[
+                ('\u{0930}', 1),
+                ('\u{093C}', 2),
+                ('\u{09A1}', 3),
+                ('\u{09A2}', 4),
+                ('\u{09BC}', 5),
+                ('\u{0B92}', 6),
+                ('\u{0BD7}', 7),
+            ],
+            &[],
+        ),
+    );
+    let exc = FontRef::from_data(&exc_bytes).unwrap();
+    for (script, ch) in [
+        (tags::DEV2, "\u{0931}"),
+        (tags::BNG2, "\u{09DC}"),
+        (tags::BNG2, "\u{09DD}"),
+        (tags::TML2, "\u{0B94}"),
+    ] {
+        let p = ShapePlan::new(&exc, script, None, Direction::Ltr, &[], &[]).unwrap();
+        p.shape(&exc, ch, &[], &mut buf).unwrap();
+        assert_eq!(gids(&buf), vec![0], "expected no decomposition for {ch:?}");
+    }
+}
+
+#[test]
+fn cluster_level_characters_preserved_and_arabic_marks_reordered() {
+    let deep_bytes = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(
+            12,
+            &[('C', 1), ('\u{0327}', 3), ('\u{0301}', 4), ('\u{0323}', 5)],
+            &[],
+        ),
+    );
+    let deep = FontRef::from_data(&deep_bytes).unwrap();
+    let sdata = ShaperData::new(&deep);
+    let shaper = sdata.shaper(&deep).build();
+
+    let mut ub_chars = UnicodeBuffer::new();
+    ub_chars.set_script(tags::LATN);
+    ub_chars.set_cluster_level(BufferClusterLevel::Characters);
+    ub_chars.push_str("\u{1E08}\u{0323}");
+    let gb_chars = shaper.shape(ub_chars, ShapeOptions::new());
+    let ids: Vec<u32> = gb_chars.glyph_infos().iter().map(|i| i.glyph_id).collect();
+    let cls: Vec<u32> = gb_chars.glyph_infos().iter().map(|i| i.cluster).collect();
+    assert_eq!(ids, vec![1, 3, 5, 4]);
+    assert_eq!(cls, vec![0, 0, 3, 0]);
+
+    let mut ub_mono = gb_chars.clear();
+    ub_mono.set_script(tags::LATN);
+    ub_mono.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
+    ub_mono.push_str("\u{1E08}\u{0323}");
+    let gb_mono = shaper.shape(ub_mono, ShapeOptions::new());
+    let mono_cls: Vec<u32> = gb_mono.glyph_infos().iter().map(|i| i.cluster).collect();
+    assert_eq!(mono_cls, vec![0, 0, 0, 0]);
+
+    // Unmapped U+0623 decomposes to U+0627 + U+0654 (hamza above, UTR #53 MCM). Shadda (U+0651,
+    // mcc 27) moves before fatha (U+064E, mcc 31), and hamza above rotates ahead of both.
+    let arab_bytes = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(
+            12,
+            &[
+                ('\u{0627}', 1),
+                ('\u{0654}', 2),
+                ('\u{064E}', 3),
+                ('\u{0651}', 4),
+                ('\u{0655}', 5),
+            ],
+            &[],
+        ),
+    );
+    let arab = FontRef::from_data(&arab_bytes).unwrap();
+    let mut buf = ShapeBuffer::new();
+    let p_ltr = ShapePlan::new(&arab, tags::ARAB, None, Direction::Ltr, &[], &[]).unwrap();
+    p_ltr
+        .shape(&arab, "\u{0623}\u{064E}\u{0651}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![1, 2, 4, 3]);
+
+    // CCC220 MCM (U+0655 from U+0625) precedes CCC230 MCM (U+0654), both ahead of shadda + fatha.
+    p_ltr
+        .shape(&arab, "\u{0625}\u{064E}\u{0651}\u{0654}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![1, 5, 2, 4, 3]);
+
+    let p_rtl = ShapePlan::new(&arab, tags::ARAB, None, Direction::Rtl, &[], &[]).unwrap();
+    p_rtl
+        .shape(&arab, "\u{0623}\u{064E}\u{0651}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![3, 4, 2, 1]);
+
+    // Non-monotone `Characters` preserves caller cluster IDs across Arabic mark promotion too.
+    let a_data = ShaperData::new(&arab);
+    let a_shaper = a_data.shaper(&arab).build();
+    let mut ub_a = UnicodeBuffer::new();
+    ub_a.set_script(tags::ARAB);
+    ub_a.set_direction(Direction::Ltr);
+    ub_a.set_cluster_level(BufferClusterLevel::Characters);
+    ub_a.push_str("\u{0623}\u{064E}\u{0651}");
+    let gb_a = a_shaper.shape(ub_a, ShapeOptions::new());
+    let a_cls: Vec<u32> = gb_a.glyph_infos().iter().map(|i| i.cluster).collect();
+    assert_eq!(a_cls, vec![0, 0, 4, 2]);
+}
+
+#[test]
+fn hangul_fillers_not_hidden_and_unmatched_variation_selectors_retained() {
+    for ch in [
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{1BCA0}',
+        '\u{1BCA3}',
+    ] {
+        assert!(
+            !is_default_ignorable(ch),
+            "U+{:04X} must not be default-ignorable",
+            ch as u32
+        );
+    }
+
+    let mut buf = ShapeBuffer::new();
+    let filler_bytes = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(16, &[(' ', 5), ('a', 1), ('\u{3164}', 12)], &[]),
+    );
+    let filler = FontRef::from_data(&filler_bytes).unwrap();
+    let f_plan = ShapePlan::new(&filler, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    f_plan.shape(&filler, "a\u{3164}", &[], &mut buf).unwrap();
+    assert_eq!(gids(&buf), vec![1, 12]);
+    assert_eq!(buf.glyphs()[1].x_advance, 500.0);
+
+    // Unsupported U+FE0F stays in the buffer for GSUB, then hides to the space glyph if untouched.
+    let inter_data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let inter = FontRef::from_data(&inter_data).unwrap();
+    let icmap = inter.cmap().unwrap();
+    let i_space = icmap.map(' ').unwrap();
+    let i_plan = ShapePlan::new(&inter, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    i_plan.shape(&inter, "a\u{FE0F}", &[], &mut buf).unwrap();
+    assert_eq!(buf.len(), 2);
+    assert_eq!(buf.glyphs()[1].gid, i_space);
+    assert_eq!(buf.glyphs()[1].x_advance, 0.0);
+
+    let gsub = build_layout(
+        &[(tags::CCMP, &[0])],
+        &[build_lookup(1, 0, None, &[&gsub_single2(&[6], &[30])])],
+        None,
+    );
+    let mut tables = base_tables(32, &[(' ', 5), ('a', 1), ('\u{FE0F}', 6)], &[]);
+    tables.push((tags::GSUB, gsub));
+    let vs_bytes = build_sfnt(SFNT_TRUETYPE, tables);
+    let vs_font = FontRef::from_data(&vs_bytes).unwrap();
+    let vs_plan = ShapePlan::new(&vs_font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    vs_plan.shape(&vs_font, "a\u{FE0F}", &[], &mut buf).unwrap();
+    assert_eq!(gids(&buf), vec![1, 30]);
 }

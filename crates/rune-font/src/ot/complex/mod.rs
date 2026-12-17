@@ -191,6 +191,18 @@ pub(crate) fn sort_marks_by_class(
     scratch: &mut Vec<GlyphInfo>,
     class_of: fn(char) -> u8,
 ) -> Result<(), FontError> {
+    sort_marks_by_class_with_merge(glyphs, scratch, class_of, true)
+}
+
+/// Variant of [`sort_marks_by_class`] that merges clusters on reordered runs only when `merge` is
+/// `true` (matching HarfRust `Buffer::merge_clusters`, which skips merging under non-monotone
+/// cluster levels such as `BufferClusterLevel::Characters`).
+pub(crate) fn sort_marks_by_class_with_merge(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    class_of: fn(char) -> u8,
+    merge: bool,
+) -> Result<(), FontError> {
     let n = glyphs.len();
     let mut i = 0usize;
     while i < n {
@@ -251,7 +263,7 @@ pub(crate) fn sort_marks_by_class(
                 changed = true;
             }
         }
-        if changed {
+        if changed && merge {
             merge_clusters(&mut glyphs[start..end]);
         }
     }

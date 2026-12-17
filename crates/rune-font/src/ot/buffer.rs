@@ -498,18 +498,18 @@ fn map_ctx_cp(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> (char, GlyphId) {
 }
 /// Maps an iterator of `(cluster, char)` into internal shaping slots with RTL mirroring and
 /// variation-selector (`cmap` format 14) folding.
+///
+/// Unsupported and standalone variation selectors stay in the buffer (matching HarfRust
+/// `normalize::handle_variation_selector_cluster`) so `GSUB` can match them before post-position
+/// default-ignorable hiding.
 pub(crate) fn populate_glyphs(
     chars: impl Iterator<Item = (u32, char)>,
     cmap: &Cmap<'_>,
     is_rtl: bool,
-    keep_mongolian_vs: bool,
     out: &mut Vec<Slot>,
 ) -> Result<(), FontError> {
     let mut iter = chars.peekable();
     while let Some((cluster, ch)) = iter.next() {
-        if is_variation_selector(ch, keep_mongolian_vs) {
-            continue;
-        }
         // Match HarfBuzz `rotate_chars`: skip `rtlm` on glyphs already mirrored via cmap.
         let (mapped_ch, allow_rtlm) = if is_rtl {
             match rune_unicode::bidi_mirroring_glyph(ch)
@@ -523,13 +523,20 @@ pub(crate) fn populate_glyphs(
             (ch, false)
         };
         let mut gid = cmap.map(mapped_ch).unwrap_or(GlyphId::NOTDEF);
-        if let Some(&(_, next_ch)) = iter.peek()
-            && is_variation_selector(next_ch, keep_mongolian_vs)
+        if !is_variation_selector(mapped_ch)
+            && let Some(&(_, next_ch)) = iter.peek()
+            && is_variation_selector(next_ch)
         {
-            if let Some(VariationGlyph::Found(vg)) = cmap.map_variant(mapped_ch, next_ch) {
-                gid = vg;
+            match cmap.map_variant(mapped_ch, next_ch) {
+                Some(VariationGlyph::Found(vg)) => {
+                    gid = vg;
+                    let _ = iter.next();
+                }
+                Some(VariationGlyph::UseDefault) if gid != GlyphId::NOTDEF => {
+                    let _ = iter.next();
+                }
+                _ => {}
             }
-            let _ = iter.next();
         }
         try_reserve(out, 1)?;
         out.push(Slot {
@@ -543,10 +550,9 @@ pub(crate) fn populate_glyphs(
     Ok(())
 }
 
+/// Matches HarfRust `CharExt::is_variation_selector` (Mongolian FVS1–4 are routed to `GSUB`).
 #[inline]
-const fn is_variation_selector(ch: char, keep_mongolian: bool) -> bool {
+const fn is_variation_selector(ch: char) -> bool {
     let cp = ch as u32;
-    (cp >= 0xFE00 && cp <= 0xFE0F)
-        || (cp >= 0xE0100 && cp <= 0xE01EF)
-        || (!keep_mongolian && ((cp >= 0x180B && cp <= 0x180D) || cp == 0x180F))
+    (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)
 }
