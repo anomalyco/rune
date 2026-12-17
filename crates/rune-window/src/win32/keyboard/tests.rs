@@ -35,11 +35,24 @@ use super::super::ignore;
 use super::super::wndproc::ProcResult;
 use super::{KeyEventBuilder, effective_ctrl};
 
+fn layout_key_down(locale_id: u64, vkey: u16, fallback_sc: u8) -> (isize, PhysicalKey) {
+    // SAFETY: queries extended scancode for `vkey` on the given layout.
+    let mapped =
+        unsafe { MapVirtualKeyExW(u32::from(vkey), MAPVK_VK_TO_VSC_EX, hkl_from_u64(locale_id)) };
+    let sc = if mapped != 0 { mapped } else { u32::from(fallback_sc) };
+    let extended = (sc & 0xE000) == 0xE000;
+    (make_key_lparam((sc & 0xFF) as u8, extended, false), from_win32_scancode(sc))
+}
+
 fn synthetic_layout(hkl: u64, has_alt_graph: bool) -> Arc<Layout> {
+    let key_a = match layout_key_down(hkl, VK_A, 0x1E).1 {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(_) => KeyCode::KeyA,
+    };
     let mut plain = HashMap::new();
-    plain.insert(KeyCode::KeyA, Key::Character(SmolStr::new("a")));
+    plain.insert(key_a, Key::Character(SmolStr::new("a")));
     let mut ctrl_alt = HashMap::new();
-    ctrl_alt.insert(KeyCode::KeyA, Key::Character(SmolStr::new("x")));
+    ctrl_alt.insert(key_a, Key::Character(SmolStr::new("x")));
     let mut keys = HashMap::new();
     keys.insert(WindowsModifiers::empty(), plain);
     keys.insert(WindowsModifiers::CONTROL | WindowsModifiers::ALT, ctrl_alt);
@@ -84,8 +97,9 @@ fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
     let win = StandaloneHwnd::new();
     let hwnd = win.raw();
     let builder = KeyEventBuilder::default();
-    let down_a: isize = 0x001E_0001;
-    let down_b: isize = 0x0030_0001;
+    let hkl = LayoutCache::current_layout().hkl;
+    let (down_a, _) = layout_key_down(hkl, VK_A, 0x1E);
+    let (down_b, phys_b) = layout_key_down(hkl, VK_B, 0x30);
     let mut result = ProcResult::DefWindowProc(0);
 
     let stash_pending_a = || {
@@ -129,12 +143,11 @@ fn killfocus_and_subsequent_keydown_clear_stale_event_info() {
     let next_events =
         builder.process_message(hwnd, WM_KEYDOWN, usize::from(VK_B), down_b, false, &mut result);
     assert_eq!(next_events.len(), 1);
-    assert_eq!(next_events[0].event.physical_key, PhysicalKey::Code(KeyCode::KeyB));
+    assert_eq!(next_events[0].event.physical_key, phys_b);
     assert!(builder.event_info.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 
     // Stale `event_info` is also cleared before `is_fake` can return early on `Ctrl` + `AltGr`.
     // Use synthetic `Layout`s so both `has_alt_graph = true` and `false` run unconditionally.
-    let hkl = LayoutCache::current_layout().hkl;
     let empty_kbd = [0u8; 256];
     let down_ralt: isize = 0x0138_0001;
     let down_lctrl: isize = 0x001D_0001;
@@ -289,7 +302,7 @@ fn effective_ctrl_ignores_alt_graph_ctrl_alt_pair() {
     let win = StandaloneHwnd::new();
     let hwnd = win.raw();
     let hkl = LayoutCache::current_layout().hkl;
-    let down_a: isize = 0x001E_0001;
+    let (down_a, _) = layout_key_down(hkl, VK_A, 0x1E);
     let mut ctrl_alt_kbd = [0u8; 256];
     ctrl_alt_kbd[usize::from(VK_LCONTROL)] = 0x80;
     ctrl_alt_kbd[usize::from(VK_RMENU)] = 0x80;
