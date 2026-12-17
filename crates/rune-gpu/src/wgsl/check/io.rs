@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::wgsl::ast::{AttrArg, Attribute, Expr, FnDecl, Module, TypeExpr, is_entry_point_fn};
+use crate::wgsl::ast::{
+    AccessMode, AttrArg, Attribute, Expr, FnDecl, Module, TemplateArg, TypeExpr, is_entry_point_fn,
+};
 use crate::wgsl::lexer::Span;
 use crate::wgsl::{WgslError, WgslStage};
 
@@ -225,15 +227,10 @@ pub(super) fn resolve_io_item(
     Ok((binding, io))
 }
 
-fn push_locations(
-    ctx: &CheckCtx,
-    binding: Option<&FieldBinding>,
-    ty_expr: Option<&TypeExpr>,
-    out: &mut Vec<u32>,
-) {
+fn push_locations(ctx: &CheckCtx, binding: Option<&FieldBinding>, ty: &Type, out: &mut Vec<u32>) {
     if let Some(FieldBinding::Location { location, .. }) = binding {
         out.push(*location);
-    } else if let Some(TypeExpr::Named(sn)) = ty_expr
+    } else if let Type::Struct(sn) = ty
         && let Some(sl) = ctx.structs.get(sn)
     {
         for field in &sl.fields {
@@ -257,7 +254,7 @@ pub(super) fn collect_entry_point(
     let mut inputs = Vec::with_capacity(f.params.len());
     for (p, ty) in f.params.iter().zip(param_tys) {
         let (binding, io) = resolve_io_item(ctx, &p.attrs, &ty, p.span)?;
-        push_locations(ctx, binding.as_ref(), Some(&p.ty), &mut input_locations);
+        push_locations(ctx, binding.as_ref(), &ty, &mut input_locations);
         inputs.push(EntryPointIo {
             name: Some(p.name.clone()),
             ty,
@@ -271,7 +268,7 @@ pub(super) fn collect_entry_point(
     let mut output_locations = Vec::new();
     let output = if let Some(ty) = return_ty {
         let (binding, io) = resolve_io_item(ctx, &f.return_attrs, &ty, f.span)?;
-        push_locations(ctx, binding.as_ref(), f.return_ty.as_ref(), &mut output_locations);
+        push_locations(ctx, binding.as_ref(), &ty, &mut output_locations);
         Some(EntryPointIo {
             name: None,
             ty,
@@ -403,4 +400,84 @@ pub(super) fn validate_entry_point_derivatives<'a>(
         }
     }
     Ok(())
+}
+
+/// Validates `texture_storage_{2d,2d_array,3d}<format, access>` against the 40 WGSL storage texel
+/// formats in `wgsl::spv::tex_compare::storage_format_info` and the WGSL storage access modes.
+pub(super) fn resolve_storage_texture(
+    name: &str,
+    args: &[TemplateArg],
+    span: Span,
+) -> Result<(Type, usize), WgslError> {
+    if args.len() != 2 {
+        return Err(WgslError::at(
+            span,
+            format!("{name}<> expects 2 template arguments, got {}", args.len()),
+        ));
+    }
+    let format = match &args[0] {
+        TemplateArg::Type(TypeExpr::Named(f)) if is_valid_storage_format(f) => f.clone(),
+        TemplateArg::Type(TypeExpr::Named(f)) => {
+            return Err(WgslError::at(span, format!("unsupported storage texture format '{f}'")));
+        }
+        _ => return Err(WgslError::at(span, "expected storage texture format identifier")),
+    };
+    let access = match &args[1] {
+        TemplateArg::Type(TypeExpr::Named(a)) if a == "read" => AccessMode::Read,
+        TemplateArg::Type(TypeExpr::Named(a)) if a == "write" => AccessMode::Write,
+        TemplateArg::Type(TypeExpr::Named(a)) if a == "read_write" => AccessMode::ReadWrite,
+        _ => {
+            return Err(WgslError::at(
+                span,
+                "storage texture access mode must be 'read', 'write', or 'read_write'",
+            ));
+        }
+    };
+    Ok((Type::TextureStorage2d { format, access }, 0))
+}
+
+fn is_valid_storage_format(format: &str) -> bool {
+    matches!(
+        format,
+        "rgba32float"
+            | "rgba16float"
+            | "r32float"
+            | "rgba8unorm"
+            | "rgba8snorm"
+            | "rgba32sint"
+            | "rgba16sint"
+            | "rgba8sint"
+            | "r32sint"
+            | "rgba32uint"
+            | "rgba16uint"
+            | "rgba8uint"
+            | "r32uint"
+            | "rg32float"
+            | "rg16float"
+            | "rg11b10ufloat"
+            | "r16float"
+            | "rgba16unorm"
+            | "rgb10a2unorm"
+            | "rg16unorm"
+            | "rg8unorm"
+            | "r16unorm"
+            | "r8unorm"
+            | "rgba16snorm"
+            | "rg16snorm"
+            | "rg8snorm"
+            | "r16snorm"
+            | "r8snorm"
+            | "rg32sint"
+            | "rg16sint"
+            | "rg8sint"
+            | "r16sint"
+            | "r8sint"
+            | "rgb10a2uint"
+            | "rg32uint"
+            | "rg16uint"
+            | "rg8uint"
+            | "r16uint"
+            | "r8uint"
+            | "bgra8unorm"
+    )
 }
