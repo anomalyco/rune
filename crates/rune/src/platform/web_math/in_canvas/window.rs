@@ -94,6 +94,7 @@ impl PendingInCanvasWindow {
             rest_after,
             pending: Some(PendingState { spec: app_spec, state, runtime_config }),
             rt: None,
+            wake: None,
             outer: [0.0, 0.0, 1.0, 1.0],
             visible: false,
             presented: false,
@@ -193,6 +194,7 @@ struct TypedInCanvasWindow<S: 'static> {
     rest_after: std::time::Duration,
     pending: Option<PendingState<S>>,
     rt: Option<Box<Runtime<S>>>,
+    wake: Option<Waker>,
     outer: [f32; 4],
     visible: bool,
     presented: bool,
@@ -234,6 +236,9 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         if !visible {
             self.presented = false;
             self.handle.set_ready(false);
+            if let Some(rt) = &mut self.rt {
+                rt.with_scoped_driver(|core, app| core.cancel_after_presented(app));
+            }
         }
     }
 
@@ -284,7 +289,10 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
         let (origin, used_cascade) = if let Some(pl) = &self.initial_placement {
             let (lx, ly) = pl.logical_position();
             (clamp_origin((lx as f32, ly as f32), outer_size, canvas, self.metrics.titled), false)
-        } else if let Some((lx, ly)) = self.logical_position {
+        } else if let Some((lx, ly)) = self.logical_position
+            && (lx as f32).is_finite()
+            && (ly as f32).is_finite()
+        {
             ((lx as f32, ly as f32), false)
         } else if let Some((px, py)) = self.initial_position {
             ((px as f32 / s, py as f32 / s), false)
@@ -302,6 +310,7 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
 
     fn connect_shared(&mut self, wake: Waker) {
         self.handle.seed_click_through_flag(self.initial_click_through);
+        self.wake = Some(wake.clone());
         self.shared.core.connect(wake);
     }
 
@@ -415,13 +424,30 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
     }
 
     fn mark_presented(&mut self, canvas: (f32, f32), scale: f32) -> Option<(WindowHandle, OnWindow)> {
-        if !self.visible || self.presented {
+        if !self.visible {
             return None;
         }
-        self.presented = true;
-        self.handle.set_ready(true);
-        self.sync_handle_placement(canvas, scale);
-        self.on_ready.take().map(|cb| (self.handle.clone(), cb))
+        let ready = if self.presented {
+            None
+        } else {
+            self.presented = true;
+            self.handle.set_ready(true);
+            self.sync_handle_placement(canvas, scale);
+            self.on_ready.take().map(|cb| (self.handle.clone(), cb))
+        };
+        if let Some(rt) = &mut self.rt {
+            let core = rt.core_mut();
+            let ids = core.take_after_presented();
+            if !ids.is_empty() {
+                for id in ids {
+                    core.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+                }
+                if let Some(wake) = &self.wake {
+                    wake();
+                }
+            }
+        }
+        ready
     }
 
     fn sync_handle_placement(&self, canvas: (f32, f32), scale: f32) {
@@ -447,8 +473,20 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
             self.shared.core.set_window_error(Some(why));
         }
         self.shared.close_host();
+        if let Some(rt) = &mut self.rt {
+            rt.with_scoped_driver(|core, app| {
+                for _ in 0..16 {
+                    core.cancel_after_presented(app);
+                    core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+                    if !core.has_pending_after_presented() && !core.has_pending_frame_captures() {
+                        break;
+                    }
+                }
+            });
+        }
         self.rt = None;
         self.pending = None;
+        self.wake = None;
     }
 }
 

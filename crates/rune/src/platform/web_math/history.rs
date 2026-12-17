@@ -56,7 +56,10 @@ pub(crate) fn parse_origin(url: &str) -> Option<Origin> {
     };
     let (host, port_str) = if let Some(rest) = host_port.strip_prefix('[') {
         let (ipv6, after) = rest.split_once(']')?;
-        let port = after.strip_prefix(':');
+        if ipv6.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() { None } else { Some(after.strip_prefix(':')?) };
         (format!("[{}]", ipv6.to_ascii_lowercase()), port)
     } else if let Some((h, p)) = host_port.split_once(':') {
         (h.to_ascii_lowercase(), Some(p))
@@ -68,17 +71,21 @@ pub(crate) fn parse_origin(url: &str) -> Option<Origin> {
     }
     let default_port = if canon_scheme == "http" { 80 } else { 443 };
     let port = match port_str {
-        Some(p) if !p.is_empty() => {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let parsed = p.parse::<u16>().ok()?;
             (parsed != default_port).then_some(parsed)
         }
-        _ => None,
+        None => None,
     };
     Some(Origin { scheme: canon_scheme, host, port })
 }
 
 /// Returns whether two `http:`/`https:` URLs share the same origin (case-insensitive scheme and
 /// host, with default ports `80`/`443` normalized).
+#[cfg(test)]
 pub(crate) fn origins_match(a: &str, b: &str) -> bool {
     match (parse_origin(a), parse_origin(b)) {
         (Some(oa), Some(ob)) => oa == ob,
@@ -116,10 +123,15 @@ fn normalize_path(path: &str) -> String {
 /// the current page URL `base`, refusing cross-origin transitions cleanly with
 /// [`HistoryError::CrossOrigin`].
 pub(crate) fn resolve_same_origin(base: Option<&str>, target: &str) -> Result<String, HistoryError> {
-    if split_http_url(target).is_some() {
-        if let Some(base_url) = base
-            && parse_origin(base_url).is_some()
-            && !origins_match(base_url, target)
+    let has_scheme = target
+        .find([':', '/', '?', '#'])
+        .is_some_and(|i| target.as_bytes()[i] == b':');
+    if target.starts_with("//") || has_scheme {
+        let Some(target_origin) = parse_origin(target) else {
+            return Err(HistoryError::CrossOrigin);
+        };
+        if let Some(base_origin) = base.and_then(parse_origin)
+            && base_origin != target_origin
         {
             return Err(HistoryError::CrossOrigin);
         }

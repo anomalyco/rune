@@ -176,6 +176,11 @@ pub(crate) fn sanitize_dim(v: f32) -> f32 {
 }
 
 #[inline]
+pub(crate) fn sanitize_coord(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
 pub(crate) fn sanitize_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
 }
@@ -233,9 +238,11 @@ pub(crate) fn clamp_content_size(
         if min.0.is_finite() { min.0.max(1.0) } else { 1.0 },
         if min.1.is_finite() { min.1.max(1.0) } else { 1.0 },
     );
-    let max = max.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+    let max = max
+        .filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        .map(|(w, h)| (w.max(1.0), h.max(1.0)));
     let min = match max {
-        Some((mw, mh)) => (min.0.min(mw.max(1.0)), min.1.min(mh.max(1.0))),
+        Some((mw, mh)) => (min.0.min(mw), min.1.min(mh)),
         None => min,
     };
     let (mut w, mut h) = crate::window::frame::clamp_size(raw, min, max);
@@ -245,20 +252,31 @@ pub(crate) fn clamp_content_size(
         && rw > 0.0
         && rh > 0.0
     {
-        let target = rw / rh;
-        let current = w / h.max(1e-3);
-        if (current - target).abs() > 1e-4 {
-            let candidate_h = w / target;
-            let (max_w, max_h) = max.unwrap_or((f32::INFINITY, f32::INFINITY));
-            if candidate_h >= min.1 && candidate_h <= max_h {
-                h = candidate_h;
-            } else {
-                h = candidate_h.clamp(min.1, max_h);
-                w = (h * target).clamp(min.0, max_w);
+        let target = f64::from(rw) / f64::from(rh);
+        if target.is_finite() && target > 0.0 {
+            let min_w = f64::from(min.0);
+            let min_h = f64::from(min.1);
+            let (max_w, max_h) = match max {
+                Some((mw, mh)) => (f64::from(mw), f64::from(mh)),
+                None => (f64::from(f32::MAX), f64::from(f32::MAX)),
+            };
+            let mut wf = f64::from(w);
+            let mut hf = f64::from(h);
+            let current = wf / hf.max(1e-3);
+            if (current - target).abs() > 1e-4 {
+                let candidate_h = wf / target;
+                if candidate_h >= min_h && candidate_h <= max_h {
+                    hf = candidate_h;
+                } else {
+                    hf = candidate_h.clamp(min_h, max_h);
+                    wf = (hf * target).clamp(min_w, max_w);
+                }
             }
+            w = wf.clamp(1.0, f64::from(f32::MAX)) as f32;
+            h = hf.clamp(1.0, f64::from(f32::MAX)) as f32;
         }
     }
-    (w.max(1.0), h.max(1.0))
+    (sanitize_dim(w), sanitize_dim(h))
 }
 
 /// Computes the next outer rect while dragging `edge` by `delta` from `start_outer`.
@@ -347,9 +365,11 @@ pub(crate) fn anchored_outer_rect(
 /// Centers an outer window of `outer_size` inside `canvas`, keeping its top-left at least `(0, 0)`
 /// when the window is larger than the canvas.
 pub(crate) fn center_origin(outer_size: (f32, f32), canvas: (f32, f32)) -> (f32, f32) {
-    let x = ((canvas.0 - outer_size.0) * 0.5).max(0.0);
-    let y = ((canvas.1 - outer_size.1) * 0.5).max(0.0);
-    (x, y)
+    let cw = if canvas.0.is_finite() && canvas.0 > 0.0 { canvas.0 } else { 0.0 };
+    let ch = if canvas.1.is_finite() && canvas.1 > 0.0 { canvas.1 } else { 0.0 };
+    let ow = sanitize_dim(outer_size.0);
+    let oh = sanitize_dim(outer_size.1);
+    (((cw - ow) * 0.5).max(0.0), ((ch - oh) * 0.5).max(0.0))
 }
 
 /// Computes a wrapped diagonal cascade origin for an unpositioned newly opened window.

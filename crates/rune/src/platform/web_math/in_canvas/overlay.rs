@@ -12,7 +12,7 @@ use crate::runtime::{AppDriver, Runtime, RuntimeCore};
 use crate::text::TextSystem;
 use crate::{Env, KeyPolicy, OverlayInput, OverlayLevel, OverlayOptions, OverlaySupport, PointerButton, Waker};
 
-use super::{ZBand, point_in_rect, sanitize_dim, sanitize_scale};
+use super::{ZBand, point_in_rect, sanitize_coord, sanitize_dim, sanitize_scale};
 
 /// Defaults inherited from the owning `App<S>` when creating a web overlay.
 #[derive(Clone)]
@@ -101,9 +101,9 @@ impl PendingWebOverlay {
         let at = Placement {
             size: (sanitize_dim(spec.size.0), sanitize_dim(spec.size.1)),
             edge: spec.edge,
-            margin: spec.margin,
+            margin: sanitize_coord(spec.margin),
             align: spec.align,
-            inset: spec.inset,
+            inset: sanitize_coord(spec.inset),
         };
         let input = spec.options.input.resolved(spec.interactive);
         let level = spec.options.level;
@@ -143,7 +143,9 @@ impl PendingWebOverlay {
             rect: [0.0, 0.0, at.size.0, at.size.1],
             visible: false,
             available_notified: false,
+            wake: None,
             pending_presented: Vec::new(),
+            pending_committed: Vec::new(),
         }))
     }
 }
@@ -204,6 +206,8 @@ pub(super) trait InCanvasOverlay {
     fn close_now(&mut self);
 }
 
+type AfterCommitted<T> = Box<dyn FnOnce(&mut T, crate::CommittedOutcome, &mut Tx) + Send>;
+
 struct TypedInCanvasOverlay<T: 'static> {
     name: &'static str,
     shared: Arc<Shared<T>>,
@@ -222,7 +226,9 @@ struct TypedInCanvasOverlay<T: 'static> {
     rect: [f32; 4],
     visible: bool,
     available_notified: bool,
+    wake: Option<Waker>,
     pending_presented: Vec<crate::overlay::AfterPresented<T>>,
+    pending_committed: Vec<AfterCommitted<T>>,
 }
 
 impl<T: 'static> TypedInCanvasOverlay<T> {
@@ -234,7 +240,12 @@ impl<T: 'static> TypedInCanvasOverlay<T> {
             pointer,
             self.pointer_edge,
         );
-        let next = [next[0], next[1], sanitize_dim(next[2]), sanitize_dim(next[3])];
+        let next = [
+            sanitize_coord(next[0]),
+            sanitize_coord(next[1]),
+            sanitize_dim(next[2]),
+            sanitize_dim(next[3]),
+        ];
         let moved = self.rect != next;
         self.rect = next;
         let core = self.rt.core_mut();
@@ -250,13 +261,35 @@ impl<T: 'static> TypedInCanvasOverlay<T> {
         }
     }
 
+    fn fail_pending_committed(&mut self) {
+        for f in std::mem::take(&mut self.pending_committed) {
+            self.rt.update(|s, tx| f(s, crate::CommittedOutcome::NotCommitted, tx));
+        }
+    }
+
     fn close_queues(&mut self) {
         let u = crate::sync::lock_unpoisoned(&self.shared.updates).close();
         let h = crate::sync::lock_unpoisoned(&self.shared.after_hidden).close();
         let p = crate::sync::lock_unpoisoned(&self.shared.after_presented).close();
-        let pending = std::mem::take(&mut self.pending_presented);
-        drop((u, h, p, pending));
+        let c = crate::sync::lock_unpoisoned(&self.shared.after_committed).close();
+        drop((u, h));
         self.shared.core.closed.store(true, Ordering::Release);
+        for f in std::mem::take(&mut self.pending_presented).into_iter().chain(p) {
+            self.rt.update(|s, tx| f(s, crate::PresentedOutcome::Discarded, tx));
+        }
+        for f in std::mem::take(&mut self.pending_committed).into_iter().chain(c) {
+            self.rt.update(|s, tx| f(s, crate::CommittedOutcome::NotCommitted, tx));
+        }
+        self.rt.with_scoped_driver(|core, app| {
+            for _ in 0..16 {
+                core.cancel_after_presented(app);
+                core.cancel_frame_captures(app, crate::CaptureError::WindowClosed);
+                if !core.has_pending_after_presented() && !core.has_pending_frame_captures() {
+                    break;
+                }
+            }
+        });
+        self.wake = None;
         self.shared.core.finish_close();
     }
 }
@@ -338,6 +371,7 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
         *crate::sync::lock_unpoisoned(&self.shared.core.native) = (None, caps);
         self.shared.core.availability.store(1, Ordering::Release);
         *crate::sync::lock_unpoisoned(&self.shared.core.wake) = Some(wake.clone());
+        self.wake = Some(wake.clone());
         self.rt.set_live_waker(live_wake);
         self.rt.core_mut().wall_start = Some(wall_start);
         self.rt.core_mut().set_system_dark(env.system_dark);
@@ -386,12 +420,12 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
             geometry_dirty = true;
         }
         if let Some(margin) = req.margin {
-            self.at.margin = margin;
+            self.at.margin = sanitize_coord(margin);
             geometry_dirty = true;
         }
         if let Some((align, inset)) = req.align {
             self.at.align = align;
-            self.at.inset = inset;
+            self.at.inset = sanitize_coord(inset);
             geometry_dirty = true;
         }
         if let Some((w, h)) = req.size {
@@ -405,7 +439,10 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
             }
         }
         let presented = crate::sync::lock_unpoisoned(&self.shared.after_presented).take();
+        let committed = crate::sync::lock_unpoisoned(&self.shared.after_committed).take();
+        let had_waiters = !presented.is_empty() || !committed.is_empty();
         self.pending_presented.extend(presented);
+        self.pending_committed.extend(committed);
         if let Some(vis) = req.visibility {
             match vis {
                 Visibility::Show(_) => {
@@ -435,11 +472,17 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
                     for f in cancelled {
                         self.rt.update(|s, tx| f(s, crate::PresentedOutcome::Discarded, tx));
                     }
+                    self.rt.with_scoped_driver(|core, app| core.cancel_after_presented(app));
+                    self.fail_pending_committed();
                     self.flush_after_hidden();
                 }
             }
         } else if !self.visible {
+            self.fail_pending_committed();
             self.flush_after_hidden();
+        }
+        if self.visible && had_waiters {
+            out.changed = true;
         }
         if let Some(key_req) = req.keys {
             match key_req {
@@ -468,12 +511,25 @@ impl<T: 'static> InCanvasOverlay for TypedInCanvasOverlay<T> {
     }
 
     fn mark_presented(&mut self) {
-        if !self.visible || self.pending_presented.is_empty() {
+        if !self.visible {
             return;
         }
-        let callbacks = std::mem::take(&mut self.pending_presented);
-        for f in callbacks {
+        let ids = self.rt.core_mut().take_after_presented();
+        let presented = std::mem::take(&mut self.pending_presented);
+        let committed = std::mem::take(&mut self.pending_committed);
+        let any = !ids.is_empty() || !presented.is_empty() || !committed.is_empty();
+        for f in presented {
             self.rt.update(|s, tx| f(s, crate::PresentedOutcome::Presented(None), tx));
+        }
+        for f in committed {
+            self.rt.update(|s, tx| f(s, crate::CommittedOutcome::Committed, tx));
+        }
+        let core = self.rt.core_mut();
+        for id in ids {
+            core.answer_after_presented(id, crate::PresentedOutcome::Presented(None));
+        }
+        if any && let Some(wake) = &self.wake {
+            wake();
         }
     }
 

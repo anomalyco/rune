@@ -321,14 +321,20 @@ pub(crate) fn composite_bgra_over(
     }
     let copy_w = sw.min(dw - ox);
     let copy_h = sh.min(dh - oy);
-    if dst.len() < dw * dh * 4 || src.len() < sw * sh * 4 {
+    let Some(dst_stride) = dw.checked_mul(4) else { return };
+    let Some(dst_need) = dst_stride.checked_mul(dh) else { return };
+    let Some(src_stride) = sw.checked_mul(4) else { return };
+    let Some(src_need) = src_stride.checked_mul(sh) else { return };
+    let Some(copy_bytes) = copy_w.checked_mul(4) else { return };
+    if dst.len() < dst_need || src.len() < src_need {
         return;
     }
+    let ox_bytes = ox * 4;
     for row in 0..copy_h {
-        let d_off = ((oy + row) * dw + ox) * 4;
-        let s_off = row * sw * 4;
-        let d_row = &mut dst[d_off..d_off + copy_w * 4];
-        let s_row = &src[s_off..s_off + copy_w * 4];
+        let d_off = (oy + row) * dst_stride + ox_bytes;
+        let s_off = row * src_stride;
+        let d_row = &mut dst[d_off..d_off + copy_bytes];
+        let s_row = &src[s_off..s_off + copy_bytes];
         for (dp, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
             let sa = sp[3];
             if sa == 0 {
