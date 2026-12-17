@@ -231,6 +231,9 @@ pub struct MultiTrackMixer {
     channels: usize,
     next_track_id: u64,
     tracks: Vec<TrackSlot>,
+    /// Per-track linear gain-ramp state kept aligned with `tracks` so sub-span splitting never
+    /// changes ramp trajectories.
+    track_ramps: Vec<GainRamp>,
     /// Bounded, time-sorted scheduled events.
     events: Vec<MixerEvent>,
     /// Pre-allocated scratch buffer sized for `max_block_frames * MAX_CHANNELS` samples.
@@ -270,6 +273,7 @@ impl MultiTrackMixer {
             channels: usize::from(config.channels),
             next_track_id: 1,
             tracks: Vec::new(),
+            track_ramps: Vec::new(),
             events: Vec::with_capacity(config.max_events.min(DEFAULT_MAX_EVENTS)),
             track_scratch: vec![0.0; scratch_len].into_boxed_slice(),
             master_gain_bits: Arc::new(AtomicU32::new(config.master_gain.to_bits())),
@@ -359,6 +363,7 @@ impl MultiTrackMixer {
         let slot = TrackSlot::new(id, config.role, source, controls);
         let handle = slot.handle();
         self.tracks.push(slot);
+        self.track_ramps.push(GainRamp::default());
         Ok(handle)
     }
 
@@ -368,6 +373,7 @@ impl MultiTrackMixer {
             return Err(MixerError::TrackNotFound(id));
         };
         self.tracks.remove(pos);
+        self.track_ramps.remove(pos);
         self.events.retain(|e| e.track_id != id);
         Ok(())
     }
@@ -485,7 +491,7 @@ impl MultiTrackMixer {
         let solo_mode = self.config.solo_mode;
         let ramp_frames = self.config.ramp_frames;
 
-        for track in &mut self.tracks {
+        for (track, ramp) in self.tracks.iter_mut().zip(&mut self.track_ramps) {
             let muted = track.controls.is_muted();
             let solo = track.controls.is_solo();
             let audible = if any_solo {
@@ -499,34 +505,37 @@ impl MultiTrackMixer {
             } else {
                 track.gain_initialized = true;
                 track.smoothed_gain = target_gain;
+                ramp.reset(target_gain);
                 target_gain
             };
 
             if target_gain == 0.0 && (ramp_frames == 0 || prev_gain == 0.0) {
                 track.smoothed_gain = 0.0;
+                ramp.reset(0.0);
                 continue;
             }
+            ramp.set_target(prev_gain, target_gain, ramp_frames);
 
             let Ok(cursor) = u64::try_from(cursor) else {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             };
             let track_start = track.controls.start_frame();
             let leading_silence = track_start.saturating_sub(cursor).min(span as u64) as usize;
             let active_frames = span - leading_silence;
             if active_frames == 0 {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             }
 
             let Some(active_start) = cursor.checked_add(leading_silence as u64) else {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             };
             let source_offset = active_start - track_start;
             let total_src = track.source.total_frames();
             if source_offset >= total_src {
-                track.smoothed_gain = advance_smoothed_gain(prev_gain, target_gain, span, ramp_frames);
+                track.smoothed_gain = ramp.advance(prev_gain, target_gain, span);
                 continue;
             }
 
@@ -541,20 +550,11 @@ impl MultiTrackMixer {
                 .min(want);
 
             let (pan_l, pan_r) = stereo_pan_gains(track.controls.pan());
-            let gain_step = if ramp_frames > 0 && prev_gain != target_gain {
-                (target_gain - prev_gain) / (ramp_frames as f32)
-            } else {
-                0.0
-            };
-            let mut cur_gain = if ramp_frames == 0 {
-                target_gain
-            } else {
-                advance_smoothed_gain(prev_gain, target_gain, leading_silence, ramp_frames)
-            };
+            let mut cur_gain = ramp.advance(prev_gain, target_gain, leading_silence);
 
             for i in 0..read {
-                if ramp_frames > 0 && cur_gain != target_gain {
-                    cur_gain = step_towards(cur_gain, target_gain, gain_step);
+                if cur_gain != target_gain {
+                    cur_gain = ramp.step_one(cur_gain, target_gain);
                 }
                 let src_base = i * track_ch;
                 let dst_base = (leading_silence + i) * out_ch;
@@ -568,11 +568,7 @@ impl MultiTrackMixer {
             }
 
             let rem_after_read = active_frames.saturating_sub(read);
-            track.smoothed_gain = if ramp_frames == 0 {
-                target_gain
-            } else {
-                advance_smoothed_gain(cur_gain, target_gain, rem_after_read, ramp_frames)
-            };
+            track.smoothed_gain = ramp.advance(cur_gain, target_gain, rem_after_read);
         }
 
         Ok(())
@@ -622,17 +618,57 @@ fn step_towards(current: f32, target: f32, step: f32) -> f32 {
     }
 }
 
-#[inline]
-fn advance_smoothed_gain(current: f32, target: f32, frames: usize, ramp_frames: usize) -> f32 {
-    if ramp_frames == 0 || current == target {
-        return target;
+#[derive(Clone, Copy, Debug, Default)]
+struct GainRamp {
+    target: f32,
+    step: f32,
+    remaining: usize,
+}
+
+impl GainRamp {
+    #[inline]
+    fn reset(&mut self, gain: f32) {
+        self.target = gain;
+        self.step = 0.0;
+        self.remaining = 0;
     }
-    let step = (target - current) / (ramp_frames as f32);
-    let moved = current + step * (frames as f32);
-    if step > 0.0 {
-        moved.min(target)
-    } else {
-        moved.max(target)
+
+    #[inline]
+    fn set_target(&mut self, current: f32, target: f32, ramp_frames: usize) {
+        if ramp_frames == 0 || current == target {
+            self.reset(target);
+        } else if self.target != target || self.remaining == 0 {
+            self.target = target;
+            self.step = (target - current) / (ramp_frames as f32);
+            self.remaining = ramp_frames;
+        }
+    }
+
+    #[inline]
+    fn step_one(&mut self, current: f32, target: f32) -> f32 {
+        if self.remaining <= 1 || current == target {
+            self.reset(target);
+            target
+        } else {
+            self.remaining -= 1;
+            step_towards(current, target, self.step)
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self, mut current: f32, target: f32, frames: usize) -> f32 {
+        if frames == 0 {
+            return if self.remaining == 0 { target } else { current };
+        }
+        if frames >= self.remaining || current == target {
+            self.reset(target);
+            return target;
+        }
+        for _ in 0..frames {
+            current = step_towards(current, target, self.step);
+        }
+        self.remaining -= frames;
+        current
     }
 }
 

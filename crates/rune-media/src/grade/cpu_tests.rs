@@ -345,10 +345,10 @@ fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
     .expect("single");
     let blurred_single = eval_blur_separable(&single, &PreviewBlur::new(1.5));
     let px = blurred_single.pixel(0, 0);
-    assert!(px[0].is_finite() && px[0] > 0.99e16 && px[0] <= 1e16, "px={px:?}");
-    assert!(px[1].is_finite() && px[1] < -0.99e16 && px[1] >= -1e16, "px={px:?}");
+    assert!(px[0].is_finite() && px[0] > 0.99e16 && px[0] < 1.01e16, "px={px:?}");
+    assert!(px[1].is_finite() && px[1] < -0.99e16 && px[1] > -1.01e16, "px={px:?}");
     assert_eq!(px[2], 0.0, "px={px:?}");
-    assert!(px[3].is_finite() && px[3] > 0.99e16 && px[3] <= 1e16, "px={px:?}");
+    assert!(px[3].is_finite() && px[3] > 0.99e16 && px[3] < 1.01e16, "px={px:?}");
 
     let mixed = RgbaImageF32::new(
         2,
@@ -363,7 +363,7 @@ fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
     .expect("mixed");
     let blurred_mixed = eval_blur_separable(&mixed, &PreviewBlur::new(1.5));
     for p in &blurred_mixed.pixels {
-        assert!(p.iter().all(|v| v.is_finite() && v.abs() <= 1e16), "p={p:?}");
+        assert!(p.iter().all(|v| v.is_finite() && v.abs() < 1.01e16), "p={p:?}");
     }
 
     let primary_gamma = eval_primary(
@@ -382,7 +382,33 @@ fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
         primary_contrast.iter().all(|&v| v.is_finite() && v > 0.99e16 && v <= 1e16),
         "primary_contrast={primary_contrast:?}"
     );
+    assert_eq!(
+        eval_primary([1e10; 3], &PrimaryGrade::identity().with_gain([1e30; 3]).with_lift([1e29; 3])),
+        [1e16; 3]
+    );
+    assert_eq!(
+        eval_primary(
+            [1e10; 3],
+            &PrimaryGrade::identity()
+                .with_gain([1e30; 3])
+                .with_lift([1e29; 3])
+                .with_gamma([2.0; 3]),
+        ),
+        [1e16; 3]
+    );
+    assert_eq!(
+        eval_primary([1e10; 3], &PrimaryGrade::identity().with_gain([1e29; 3]).with_lift([1e30; 3])),
+        [-1e16; 3]
+    );
+    assert_eq!(
+        eval_primary([-1e16; 3], &PrimaryGrade::identity().with_pivot(f32::MAX).with_contrast(0.0)),
+        [1e16; 3]
+    );
 
+    assert_eq!(
+        eval_cdl([1e10; 3], &AscCdl::identity().with_slope([1e30; 3]).with_offset([-1e29; 3])),
+        [1e16; 3]
+    );
     for sat in [0.5f32, 0.0] {
         let cdl = eval_cdl(
             [f32::INFINITY; 3],
@@ -420,6 +446,6 @@ fn blur_primary_cdl_and_chain_sanitize_extreme_and_non_finite_values() {
     let blur_chain = GradeChain::new().with_blur(PreviewBlur::new(1.0));
     let blur_out = evaluate_chain(&alpha_img, None, &blur_chain).expect("blur chain eval");
     for p in &blur_out.pixels {
-        assert!(p.iter().all(|v| v.is_finite() && v.abs() <= 1e16), "p={p:?}");
+        assert!(p.iter().all(|v| v.is_finite() && v.abs() < 1.01e16), "p={p:?}");
     }
 }

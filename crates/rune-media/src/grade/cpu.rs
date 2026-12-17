@@ -141,14 +141,19 @@ pub fn eval_primary(rgb: [f32; 3], params: &PrimaryGrade) -> [f32; 3] {
         rgb[1] * exp_scale * wb[1],
         rgb[2] * exp_scale * wb[2],
     ];
+    let max_f32 = f64::from(f32::MAX);
     for ch in 0..3 {
-        c[ch] = c[ch] * gain[ch] + lift[ch] * (1.0 - c[ch]);
-        c[ch] = safe_pow_signed(c[ch], inv_gamma[ch]);
+        let x = f64::from(c[ch]);
+        let lg = (x * f64::from(gain[ch]) + f64::from(lift[ch]) * (1.0 - x))
+            .clamp(-max_f32, max_f32) as f32;
+        c[ch] = safe_pow_signed(lg, inv_gamma[ch]);
     }
     c = c.map(sanitize_sample_f32);
     if (contrast - 1.0).abs() > 1e-6 {
+        let pivot = f64::from(pivot);
+        let contrast = f64::from(contrast);
         for v in &mut c {
-            *v = (*v - pivot) * contrast + pivot;
+            *v = ((f64::from(*v) - pivot) * contrast + pivot).clamp(-max_f32, max_f32) as f32;
         }
         c = c.map(sanitize_sample_f32);
     }
@@ -186,8 +191,10 @@ pub fn eval_cdl(rgb: [f32; 3], params: &AscCdl) -> [f32; 3] {
     let sat = sanitize_finite(params.saturation, 1.0).max(0.0);
 
     let mut c = [0.0f32; 3];
+    let max_f32 = f64::from(f32::MAX);
     for ch in 0..3 {
-        let v = (rgb[ch] * slope[ch] + offset[ch]).max(0.0);
+        let v = (f64::from(rgb[ch]) * f64::from(slope[ch]) + f64::from(offset[ch]))
+            .clamp(0.0, max_f32) as f32;
         c[ch] = safe_pow_pos(v, power[ch]);
     }
     c = c.map(sanitize_sample_f32);
@@ -371,10 +378,10 @@ pub fn eval_blur_separable(src: &RgbaImageF32, params: &PreviewBlur) -> RgbaImag
             }
         }
         for acc in out_row.iter_mut() {
-            acc[0] = sanitize_sample_f32(acc[0] * inv);
-            acc[1] = sanitize_sample_f32(acc[1] * inv);
-            acc[2] = sanitize_sample_f32(acc[2] * inv);
-            acc[3] = sanitize_sample_f32(acc[3] * inv);
+            for ch in acc.iter_mut() {
+                let v = *ch * inv;
+                *ch = if v.is_finite() { v } else { sanitize_sample_f32(v) };
+            }
         }
     }
 
@@ -701,6 +708,16 @@ mod tests {
                         "mismatch at w={w} h={h} c={c}"
                     );
                 }
+            }
+        }
+
+        let boundary = RgbaImageF32::solid(3, 3, [1e16, -1e16, 0.5, 1e16]).unwrap();
+        let blur = PreviewBlur::new(2.0);
+        let actual = eval_blur_separable(&boundary, &blur);
+        let expected = eval_blur_naive_ref(&boundary, &blur);
+        for (a, e) in actual.pixels.iter().zip(&expected.pixels) {
+            for c in 0..4 {
+                assert_eq!(a[c].to_bits(), e[c].to_bits(), "boundary mismatch c={c}");
             }
         }
     }
