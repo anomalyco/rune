@@ -71,38 +71,42 @@ impl SimUniform {
     }
 }
 
-fn make_uniform(
+pub(crate) fn make_uniform(
     layer: &FxLayer,
     p: &FireParams,
     n: [u32; 2],
     cell: f32,
     grid_origin: [f32; 2],
 ) -> SimUniform {
+    let fin = crate::fin;
     let s = layer.shape;
     let r = s.rect;
-    let speed = (p.speed / 1.5).max(0.05);
+    let (rx, ry) = (fin(r.x, 0.0), fin(r.y, 0.0));
+    let (rw, rh) = (fin(r.w, 0.0).max(0.0), fin(r.h, 0.0).max(0.0));
+    let (hw, hh) = (rw * 0.5, rh * 0.5);
+    let (cx, cy) = (fin(rx + hw, 0.0), fin(ry + hh, 0.0));
+    let radius = fin(s.radius, 0.0).clamp(0.0, hw.min(hh));
+    let cell = fin(cell, 1.0).max(1e-3);
+    let (ox, oy) = (fin(grid_origin[0], 0.0), fin(grid_origin[1], 0.0));
+    let height = fin(p.height, 4.0).max(4.0);
+    let speed = (fin(p.speed, 0.0).clamp(0.0, 1e4) / 1.5).max(0.05);
     // Rise speed and buoyancy set how fast it climbs; cooling sets where the visible tips end
     // (the flame is visible until T falls to ~0.15, after about 1.9 / cooling seconds).
-    let rise = (p.height * 2.2).clamp(20.0, 140.0) * speed.sqrt();
+    let base_rise = fin(height * 2.2, 140.0).clamp(20.0, 140.0);
+    let rise = fin(base_rise * speed.sqrt(), 20.0).clamp(0.0, 1e6);
     // Visible until T falls to ~0.35: ln(1 / 0.35) / (height / rise).
-    let cooling = 1.15 * rise / p.height.max(4.0);
+    let cooling = fin(1.15 * rise / height, 0.0).max(0.0);
+    let scale = fin(p.scale, 2.0).max(2.0);
+    let smoke = fin(fin(p.smoke, 0.0).max(0.0) * 0.6, 0.0);
+    let warp = fin(0.25 + 0.6 * fin(p.warp, 0.0).clamp(0.0, 1e4), 0.25);
+    let swirl = fin(rise * (0.3 + 1.5 * fin(p.swirl, 0.0).clamp(0.0, 1e4)), 0.0);
     SimUniform {
         dims: [n[0] as f32, n[1] as f32, cell, DT],
-        origin: [grid_origin[0], grid_origin[1], 0.0, 0.0],
-        shape: [r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5],
-        shape2: [
-            s.radius,
-            (layer.seed % 65_536) as f32,
-            rise,
-            p.scale.max(2.0),
-        ],
-        fire: [
-            rise * 3.0,
-            cooling,
-            p.smoke.max(0.0) * 0.6,
-            0.25 + 0.6 * p.warp,
-        ],
-        fire2: [rise * (0.3 + 1.5 * p.swirl), speed, 1.4, 2.0],
+        origin: [ox, oy, 0.0, 0.0],
+        shape: [cx, cy, hw, hh],
+        shape2: [radius, (layer.seed % 65_536) as f32, rise, scale],
+        fire: [fin(rise * 3.0, 0.0), cooling, smoke, warp],
+        fire2: [swirl, speed, 1.4, 2.0],
     }
 }
 

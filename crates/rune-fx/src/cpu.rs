@@ -38,22 +38,26 @@ fn fade(f: f32) -> f32 {
 }
 /// Gradient noise, ~[-1, 1]; `per` > 0 makes it periodic in x.
 pub(crate) fn gnoise(x: f32, y: f32, per: i32, seed: u32) -> f32 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0.0;
+    }
     let (ix, iy) = (x.floor() as i32, y.floor() as i32);
     let (fx, fy) = (x - x.floor(), y - y.floor());
     let (x0, x1) = if per > 0 {
         let a = ix.rem_euclid(per);
         (a, (a + 1) % per)
     } else {
-        (ix, ix + 1)
+        (ix, ix.wrapping_add(1))
     };
     let dot = |cx: i32, cy: i32, dx: f32, dy: f32| {
         let g = grad(cx, cy, seed);
         g.0 * dx + g.1 * dy
     };
+    let iy1 = iy.wrapping_add(1);
     let a = dot(x0, iy, fx, fy);
     let b = dot(x1, iy, fx - 1.0, fy);
-    let c = dot(x0, iy + 1, fx, fy - 1.0);
-    let d = dot(x1, iy + 1, fx - 1.0, fy - 1.0);
+    let c = dot(x0, iy1, fx, fy - 1.0);
+    let d = dot(x1, iy1, fx - 1.0, fy - 1.0);
     let (ux, uy) = (fade(fx), fade(fy));
     let ab = a + (b - a) * ux;
     let cd = c + (d - c) * ux;
@@ -87,21 +91,35 @@ pub(crate) const EMBER_DRAG: f32 = 2.4;
 /// turbulence and cools (white -> orange -> red) until it vanishes.
 pub(crate) fn embers(p: &FireParams, rect: Rect, radius: f32, t: f32, seed: u32, data: &mut Vec<[f32; 4]>) -> (f32, f32) {
     let first = data.len() as f32;
+    if !t.is_finite() {
+        return (first, 0.0);
+    }
     let mut count = 0;
-    let life0 = p.ember_life.max(0.1);
+    let life0 = fin(p.ember_life, 0.1).max(0.1);
+    let (rx, ry, rw) = (fin(rect.x, 0.0), fin(rect.y, 0.0), fin(rect.w, 0.0).max(0.0));
+    let radius = fin(radius, 0.0).max(0.0);
+    let height = fin(p.height, 0.0);
+    let rise = fin(p.ember_rise, 0.0);
+    let size0 = fin(p.ember_size, 0.0).max(0.0);
     let k = EMBER_DRAG;
     for e in 0..p.embers.min(40) {
         let hk0 = hu(seed.wrapping_add(991), e * 7 + 3);
         let life = life0 * (0.6 + 0.8 * u01(hk0));
+        if !life.is_finite() || life <= 0.0 {
+            continue;
+        }
         let tau = t / life + u01(hk0 + 1);
+        if !tau.is_finite() {
+            continue;
+        }
         let kk = tau.floor();
         let a = tau - kk;
         let hk = hu(hk0, kk as i32 as u32);
         let age = a * life;
-        let x0 = rect.x + radius * 0.6 + (rect.w - radius * 1.2) * u01(hk + 2);
-        let y0 = rect.y - p.height * (0.1 + 0.45 * u01(hk + 3));
-        let v0 = -p.ember_rise * (1.0 + 0.8 * u01(hk + 4));
-        let vt = -p.ember_rise * 0.32;
+        let x0 = rx + radius * 0.6 + (rw - radius * 1.2) * u01(hk + 2);
+        let y0 = ry - height * (0.1 + 0.45 * u01(hk + 3));
+        let v0 = -rise * (1.0 + 0.8 * u01(hk + 4));
+        let vt = -rise * 0.32;
         let ek = (-k * age).exp();
         let y = y0 + vt * age + (v0 - vt) * (1.0 - ek) / k;
         let vy = vt + (v0 - vt) * ek;
@@ -114,15 +132,20 @@ pub(crate) fn embers(p: &FireParams, rect: Rect, radius: f32, t: f32, seed: u32,
         let (sin, cos) = (age * fq + ph).sin_cos();
         let x = x0 + drift * age + sway * sin * grow;
         let vx = drift + sway * (cos * fq * grow + sin * 3.0 * settle);
-        let sz = p.ember_size * (0.5 + 0.8 * u01(hk + 9)) * (1.0 - 0.4 * a);
+        let sz = size0 * (0.5 + 0.8 * u01(hk + 9)) * (1.0 - 0.4 * a);
         let attack = (age / 0.05).clamp(0.0, 1.0);
         let temp = (-age / (life * 0.42)).exp() * (1.0 - a * a) * (0.8 + 0.3 * u01(hk + 10)) * attack;
-        if temp < 0.004 {
+        if !temp.is_finite() || temp < 0.004 {
             continue;
         }
         let k_shutter = 0.6 / 60.0;
-        data.push([x, y, vx * k_shutter, vy * k_shutter]);
-        data.push([sz, temp, 0.0, 0.0]);
+        let q0 = [x, y, vx * k_shutter, vy * k_shutter];
+        let q1 = [sz, temp, 0.0, 0.0];
+        if !q0.into_iter().chain(q1).all(f32::is_finite) {
+            continue;
+        }
+        data.push(q0);
+        data.push(q1);
         count += 1;
     }
     (first, count as f32)
@@ -152,8 +175,18 @@ fn star_scale(a: f32) -> f32 {
 /// a burst (`SparkleParams::burst`) pops every star once and flings it out a little.
 pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced: bool, data: &mut Vec<[f32; 4]>) -> (f32, f32) {
     let first = data.len() as f32;
+    if !t.is_finite() || !p.life.is_finite() || p.life <= 0.0 {
+        return (first, 0.0);
+    }
+    if let Some(t0) = p.burst && !t0.is_finite() {
+        return (first, 0.0);
+    }
+    let (rx, ry) = (fin(rect.x, 0.0), fin(rect.y, 0.0));
+    let (rw, rh) = (fin(rect.w, 0.0).max(0.0), fin(rect.h, 0.0).max(0.0));
+    let margin = fin(p.margin, 0.0);
+    let size0 = fin(p.size, 0.0).max(0.0);
     let mut count = 0;
-    let (cx, cy, hw, hh) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5, rect.w * 0.5, rect.h * 0.5);
+    let (cx, cy, hw, hh) = (rx + rw * 0.5, ry + rh * 0.5, rw * 0.5, rh * 0.5);
     for k in 0..p.count.min(64) {
         let h0 = hu(seed.wrapping_add(313), k * 11 + 1);
         // (instance hash, age within its life, life)
@@ -173,26 +206,32 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
                 // Each cycle: lit for `life`, then dark for a while, so the stars take turns.
                 let life = p.life * (0.7 + 0.6 * u01(h0));
                 let cycle = life * (1.5 + 0.8 * u01(h0 + 2));
+                if !cycle.is_finite() || cycle <= 0.0 {
+                    continue;
+                }
                 let tau = t / cycle + u01(h0 + 1);
+                if !tau.is_finite() {
+                    continue;
+                }
                 let kk = tau.floor();
                 (hu(h0, kk as i32 as u32), (tau - kk) * cycle, life)
             }
         };
-        if age < 0.0 || age > life {
+        if !life.is_finite() || life <= 0.0 || !age.is_finite() || age < 0.0 || age > life {
             continue;
         }
-        let a = age / life;
+        let a = (age / life).clamp(0.0, 1.0);
         // Around the shape: a point on its outline, pushed out into the margin.
         let th = TAU * u01(hk + 2);
         let (dy, dx) = th.sin_cos();
         let edge = 1.0 / (dx.abs() / hw.max(1.0)).max(dy.abs() / hh.max(1.0));
-        let mut out = p.margin * (0.15 + 0.85 * u01(hk + 3));
+        let mut out = margin * (0.15 + 0.85 * u01(hk + 3));
         if p.burst.is_some() && !reduced {
             out *= 0.35 + 0.65 * (1.0 - (-age * 5.0).exp());
         }
         let pos = [cx + dx * (edge + out), cy + dy * (edge + out)];
         let v = u01(hk + 4);
-        let size = p.size * (0.45 + 0.9 * v * v);
+        let size = size0 * (0.45 + 0.9 * v * v);
         let (sc, env) = if reduced {
             (1.0, (PI * a).sin() * 0.7)
         } else {
@@ -200,14 +239,19 @@ pub(crate) fn sparkles(p: &SparkleParams, rect: Rect, t: f32, seed: u32, reduced
             let tw = 0.5 + 0.5 * (TAU * fq * age + TAU * u01(hk + 6)).sin();
             (star_scale(a), 1.0 - 0.3 * tw * tw)
         };
-        if sc * env < 0.01 {
+        if !(sc * env).is_finite() || sc * env < 0.01 {
             continue;
         }
         let spin = if reduced { 0.0 } else { (u01(hk + 7) - 0.5) * 1.2 * age };
         let ang = (u01(hk + 8) - 0.5) * 0.35 + spin;
         let (sa, ca) = ang.sin_cos();
-        data.push([pos[0], pos[1], size * sc, env]);
-        data.push([ca, sa, 0.0, 0.0]);
+        let q0 = [pos[0], pos[1], size * sc, env];
+        let q1 = [ca, sa, 0.0, 0.0];
+        if !q0.into_iter().chain(q1).all(f32::is_finite) {
+            continue;
+        }
+        data.push(q0);
+        data.push(q1);
         count += 1;
     }
     (first, count as f32)
@@ -218,14 +262,17 @@ pub(crate) const AURORA_SAMPLES: usize = 64;
 /// Aurora curtains: for k in 0..3, AURORA_SAMPLES heights then AURORA_SAMPLES warps, across the rect width.
 pub(crate) fn aurora(p: &AuroraParams, rect: Rect, t: f32, seed: u32, data: &mut Vec<[f32; 4]>) -> f32 {
     let first = data.len() as f32;
-    let tt = t * p.speed;
+    let tt = if t.is_finite() && p.speed.is_finite() { fold_t(t * p.speed) } else { 0.0 };
+    let rx = fin(rect.x, 0.0);
+    let rw = fin(rect.w, 0.0).max(0.0);
+    let scale = fin(p.scale, 1.0).max(1.0);
     let mut ys = [0.0f32; AURORA_SAMPLES];
     let mut ws = [0.0f32; AURORA_SAMPLES];
     for k in 0..3u32 {
         let fk = k as f32;
         for i in 0..AURORA_SAMPLES {
-            let x = rect.x + rect.w * i as f32 / (AURORA_SAMPLES - 1) as f32;
-            let qx = x / p.scale.max(1.0);
+            let x = rx + rw * i as f32 / (AURORA_SAMPLES - 1) as f32;
+            let qx = x / scale;
             let mut s = 0.0;
             let mut a = 0.5;
             let (mut px, mut py) = (qx * 0.55 + tt * (0.25 + 0.12 * fk), fk * 3.1 + tt * 0.07);
@@ -264,8 +311,8 @@ pub(crate) fn mesh_points(p: &MeshGradientParams, t: f32, seed: u32) -> [[f32; 2
     for (k, q) in out.iter_mut().enumerate() {
         let s = seed.wrapping_add(k as u32 * 31);
         let x = tt + k as f32 * 13.1;
-        q[0] += drift * 1.4 * gnoise(x, 0.5, 0, s);
-        q[1] += drift * 1.4 * gnoise(x, 7.5, 0, s.wrapping_add(97));
+        q[0] = fin(fin(q[0], 0.0) + drift * 1.4 * gnoise(x, 0.5, 0, s), 0.0);
+        q[1] = fin(fin(q[1], 0.0) + drift * 1.4 * gnoise(x, 7.5, 0, s.wrapping_add(97)), 0.0);
     }
     out
 }
@@ -273,9 +320,11 @@ pub(crate) fn mesh_points(p: &MeshGradientParams, t: f32, seed: u32) -> [[f32; 2
 /// Metaball centres (pt), radii (pt) and colour index: one vec4 per ball.
 pub(crate) fn metaballs(p: &MetaballParams, rect: Rect, t: f32, seed: u32, data: &mut Vec<[f32; 4]>) {
     let n = p.count.clamp(1, 8);
-    let short = rect.w.min(rect.h).max(0.0);
+    let (rx, ry) = (fin(rect.x, 0.0), fin(rect.y, 0.0));
+    let (rw, rh) = (fin(rect.w, 0.0).max(0.0), fin(rect.h, 0.0).max(0.0));
+    let short = rw.min(rh);
     let tt = fold_t(t * p.speed * 0.5);
-    let size = if p.size.is_finite() { p.size.max(0.0) } else { 0.0 };
+    let size = fin(p.size, 0.0).max(0.0);
     let colors = p.colors.len() as u32;
     for k in 0..n {
         let h = hu(seed, k + 1);
@@ -285,8 +334,8 @@ pub(crate) fn metaballs(p: &MetaballParams, rect: Rect, t: f32, seed: u32, data:
         let x = tt + k as f32 * 7.3;
         let wx = gnoise(x, 1.5, 0, h) * 0.5;
         let wy = gnoise(x, 4.5, 0, h.wrapping_add(5)) * 0.5;
-        let r = size * short * (0.7 + 0.6 * u01(h + 2));
-        data.push([rect.x + rect.w * (base[0] + wx), rect.y + rect.h * (base[1] + wy), r, (k % colors) as f32]);
+        let r = fin(size * short * (0.7 + 0.6 * u01(h + 2)), 0.0);
+        data.push([fin(rx + rw * (base[0] + wx), 0.0), fin(ry + rh * (base[1] + wy), 0.0), r, (k % colors) as f32]);
     }
 }
 

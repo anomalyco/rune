@@ -401,12 +401,21 @@ pub struct MotionSamples {
     pub travel_px: f32,
 }
 
+const IDENTITY_AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
 pub(crate) fn invert(m: [f32; 6]) -> [f32; 6] {
+    if !m.into_iter().all(f32::is_finite) {
+        return IDENTITY_AFFINE;
+    }
     let [a, b, c, d, tx, ty] = m;
     let det = a * d - b * c;
-    let id = 1.0 / if det.abs() < 1e-9 { 1e-9 } else { det };
+    if !det.is_finite() || det.abs() < 1e-9 {
+        return IDENTITY_AFFINE;
+    }
+    let id = 1.0 / det;
     let (ia, ib, ic, idd) = (d * id, -b * id, -c * id, a * id);
-    [ia, ib, ic, idd, -(ia * tx + ic * ty), -(ib * tx + idd * ty)]
+    let inv = [ia, ib, ic, idd, -(ia * tx + ic * ty), -(ib * tx + idd * ty)];
+    if inv.into_iter().all(f32::is_finite) { inv } else { IDENTITY_AFFINE }
 }
 
 pub(crate) fn corners(r: Rect) -> [[f32; 2]; 4] {
@@ -418,29 +427,19 @@ impl MotionSamples {
     /// The sample count scales with on-screen travel: 1 at rest, so a resting node costs nothing
     /// extra (`is_moving()` is false and the caller draws the node normally).
     pub fn from_track(p: &MotionBlurParams, rest: Rect, t: f32, scale: f32, track: impl Fn(f32) -> Pose) -> MotionSamples {
-        let open = p.frame_dt * p.shutter_angle / 360.0;
-        let (t0, t1) = (t - open * 0.5, t + open * 0.5);
-        let (pa, pb, pm) = (track(t0), track(t1), track(t));
-        // Travel: max corner displacement between open, middle and close (catches rotation arcs).
-        let mut travel = 0.0f32;
-        for c in corners(rest) {
-            let (a, m, b) = (pa.apply(rest, c), pm.apply(rest, c), pb.apply(rest, c));
-            let (dx1, dy1) = (m[0] - a[0], m[1] - a[1]);
-            let (dx2, dy2) = (b[0] - m[0], b[1] - m[1]);
-            let d1 = (dx1 * dx1 + dy1 * dy1).sqrt();
-            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
-            travel = travel.max(d1 + d2);
-        }
-        let travel_px = travel * scale;
         let mut s = MotionSamples {
             count: 1, mode: p.mode, xforms: [[0.0; 8]; MAX_MOTION_SAMPLES],
-            bounds: rest, blur: [0.0, 0.0], travel_px,
+            bounds: rest, blur: [0.0, 0.0], travel_px: 0.0,
         };
-        let max = (p.max_samples as usize).clamp(1, MAX_MOTION_SAMPLES);
-        let want = ((travel_px / p.px_per_sample.max(0.25)).ceil() as usize).clamp(1, max);
+        if !t.is_finite() {
+            let [ia, ib, ic, id, itx, ity] = IDENTITY_AFFINE;
+            s.xforms[0] = [ia, ib, ic, id, itx, ity, 1.0, 0.0];
+            return s;
+        }
         let put = |s: &mut MotionSamples, i: usize, pose: &Pose, w: f32| {
             let inv = invert(pose.affine(rest));
-            s.xforms[i] = [inv[0], inv[1], inv[2], inv[3], inv[4], inv[5], w * pose.opacity, 0.0];
+            let op = if pose.opacity.is_finite() { pose.opacity } else { 0.0 };
+            s.xforms[i] = [inv[0], inv[1], inv[2], inv[3], inv[4], inv[5], w * op, 0.0];
             let mut b: Option<Rect> = None;
             for c in corners(rest) {
                 let q = pose.apply(rest, c);
@@ -449,7 +448,42 @@ impl MotionSamples {
             }
             s.bounds = if i == 0 { b.unwrap() } else { s.bounds.union(b.unwrap()) };
         };
-        if want <= 1 || open <= 0.0 {
+        let open_raw = p.frame_dt * p.shutter_angle / 360.0;
+        let open = if p.frame_dt.is_finite() && p.shutter_angle.is_finite() && open_raw.is_finite() && open_raw > 0.0 {
+            open_raw
+        } else {
+            0.0
+        };
+        let (t0, t1) = (t - open * 0.5, t + open * 0.5);
+        let pm = track(t);
+        if open <= 0.0 || !t0.is_finite() || !t1.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            put(&mut s, 0, &pm, 1.0);
+            return s;
+        }
+        let (pa, pb) = (track(t0), track(t1));
+        // Travel: max corner displacement between open, middle and close (catches rotation arcs).
+        let mut travel = 0.0f32;
+        for c in corners(rest) {
+            let (a, m, b) = (pa.apply(rest, c), pm.apply(rest, c), pb.apply(rest, c));
+            let (dx1, dy1) = (m[0] - a[0], m[1] - a[1]);
+            let (dx2, dy2) = (b[0] - m[0], b[1] - m[1]);
+            let d1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+            let seg = d1 + d2;
+            if seg.is_finite() {
+                travel = travel.max(seg);
+            }
+        }
+        let travel_px = travel * scale;
+        s.travel_px = if travel_px.is_finite() { travel_px } else { 0.0 };
+        let px_per_sample = if p.px_per_sample.is_finite() { p.px_per_sample.max(0.25) } else { 1.25 };
+        let max = (p.max_samples as usize).clamp(1, MAX_MOTION_SAMPLES);
+        let want = if s.travel_px > 0.0 {
+            ((s.travel_px / px_per_sample).ceil() as usize).clamp(1, max)
+        } else {
+            1
+        };
+        if want <= 1 {
             put(&mut s, 0, &pm, 1.0);
             return s;
         }
@@ -462,15 +496,18 @@ impl MotionSamples {
                     *wi = if p.smooth_shutter { 0.5 - 0.5 * (std::f32::consts::TAU * u).cos() } else { 1.0 };
                     sum += *wi;
                 }
+                let dt = t1 - t0;
                 for (i, wi) in w.iter().enumerate().take(want) {
                     let u = (i as f32 + 0.5) / want as f32;
-                    put(&mut s, i, &track(t0 + (t1 - t0) * u), wi / sum);
+                    let ti = if dt.is_finite() { t0 + dt * u } else { t0 * (1.0 - u) + t1 * u };
+                    put(&mut s, i, &track(if ti.is_finite() { ti } else { t }), wi / sum);
                 }
                 s.count = want as u32;
             }
             BlurMode::Directional => {
                 put(&mut s, 0, &pm, 1.0);
-                s.blur = [pb.x - pa.x, pb.y - pa.y];
+                let (bx, by) = (pb.x - pa.x, pb.y - pa.y);
+                s.blur = if bx.is_finite() && by.is_finite() { [bx, by] } else { [0.0, 0.0] };
                 s.count = want.min(32) as u32;
                 // Bounds: current rect swept along the blur vector.
                 let (hx, hy) = (s.blur[0] * 0.5, s.blur[1] * 0.5);

@@ -4,10 +4,10 @@ use super::*;
 
 /// Linear sRGB to OKLab.
 pub(super) fn oklab(c: Rgb) -> [f32; 3] {
-    let [r, g, b] = c.0;
-    let l = 0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b;
-    let m = 0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b;
-    let s = 0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b;
+    let [r, g, b] = c.0.map(|v| fin(v, 0.0));
+    let l = fin(0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b, 0.0);
+    let m = fin(0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b, 0.0);
+    let s = fin(0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b, 0.0);
     let (l, m, s) = (l.max(0.0).cbrt(), m.max(0.0).cbrt(), s.max(0.0).cbrt());
     [
         0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
@@ -23,11 +23,10 @@ impl FillParams {
         if self.draws_nothing(r) {
             return None;
         }
-        let fin = |x: f32, d: f32| if x.is_finite() { x } else { d };
         // Looping styles settle on one pose under reduced motion, and fold large times to keep f32 precision.
         i.t[0] = if rm { CALM_T } else { cpu::fold_t(time) };
         i.t[2] = self.style.index() as f32;
-        i.aux = [self.border, self.intensity.min(1.0), 0.0, 0.0];
+        i.aux = [fin(self.border, 0.0).max(0.0), fin(self.intensity, 0.0).clamp(0.0, 1.0), 0.0, 0.0];
         match self.style {
             FillStyle::LiquidMetal(p) => {
                 i.c0 = p.tint.v4();
@@ -37,7 +36,7 @@ impl FillParams {
                 i.p2 = [(p.anchor == FillAnchor::Element) as u32 as f32, 0.0, 0.0, 0.0];
             }
             FillStyle::MeshGradient(p) => {
-                i.p0 = [p.drift, p.speed, p.sharpness.clamp(0.1, 8.0), p.warp];
+                i.p0 = [fin(p.drift, 0.0), fin(p.speed, 0.0), fin(p.sharpness, 1.6).clamp(0.1, 8.0), fin(p.warp, 0.0)];
             }
             FillStyle::Dither(p) => {
                 let pat = match p.pattern {
@@ -47,8 +46,8 @@ impl FillParams {
                     DitherPattern::BlueNoise => 4.0,
                     DitherPattern::White => 5.0,
                 };
-                i.p0 = [pat, p.input.code(), p.pixel.max(0.25), p.angle];
-                i.p1 = [p.scale.max(1.0), p.speed, p.bias, p.contrast];
+                i.p0 = [pat, p.input.code(), fin(p.pixel, 2.0).max(0.25), fin(p.angle, 0.0)];
+                i.p1 = [fin(p.scale, 90.0).max(1.0), fin(p.speed, 0.0), fin(p.bias, 0.0), fin(p.contrast, 1.0)];
             }
             FillStyle::GrainGradient(p) => {
                 let kind = match p.kind {
@@ -56,35 +55,35 @@ impl FillParams {
                     GradientKind::Radial => 1.0,
                     GradientKind::Conic => 2.0,
                 };
-                i.p0 = [kind, p.angle, p.center[0], p.center[1]];
-                i.p1 = [p.amount, p.size.max(0.25), p.mono as u32 as f32, if rm { 0.0 } else { p.fps }];
+                i.p0 = [kind, fin(p.angle, 0.0), fin(p.center[0], 0.5), fin(p.center[1], 0.5)];
+                i.p1 = [fin(p.amount, 0.0), fin(p.size, 0.5).max(0.25), p.mono as u32 as f32, if rm { 0.0 } else { fin(p.fps, 0.0) }];
             }
             FillStyle::FlutedGlass(p) => {
                 i.c0 = p.tint.v4();
-                i.p0 = [p.rib.max(1.0), p.angle, p.refraction, p.frost];
-                i.p1 = [p.dispersion, p.highlight, p.tint_amount, 0.0];
+                i.p0 = [fin(p.rib, 14.0).max(1.0), fin(p.angle, 0.0), fin(p.refraction, 0.0), fin(p.frost, 0.0)];
+                i.p1 = [fin(p.dispersion, 0.0), fin(p.highlight, 0.0), fin(p.tint_amount, 0.0), 0.0];
             }
             FillStyle::Metaballs(p) => {
                 i.c0 = p.base.v4();
-                i.p0 = [p.count.clamp(1, 8) as f32, p.size, p.speed, p.gloss];
+                i.p0 = [p.count.clamp(1, 8) as f32, fin(p.size, 0.2), fin(p.speed, 0.0), fin(p.gloss, 0.0)];
             }
             FillStyle::Swirl(p) => {
-                i.p0 = [p.scale.max(1.0), p.speed, p.twist, p.warp];
+                i.p0 = [fin(p.scale, 140.0).max(1.0), fin(p.speed, 0.0), fin(p.twist, 0.0), fin(p.warp, 0.0)];
             }
             FillStyle::Voronoi(p) => {
                 i.c0 = p.edge_color.v4();
-                i.p0 = [p.scale.max(2.0), p.speed, p.edge, p.depth];
+                i.p0 = [fin(p.scale, 36.0).max(2.0), fin(p.speed, 0.0), fin(p.edge, 0.0), fin(p.depth, 0.0)];
             }
             FillStyle::Waves(p) => {
-                i.p0 = [p.amplitude, p.frequency, p.speed, p.angle];
-                i.p1 = [p.softness, 0.0, 0.0, 0.0];
+                i.p0 = [fin(p.amplitude, 0.0), fin(p.frequency, 1.6), fin(p.speed, 0.0), fin(p.angle, 0.0)];
+                i.p1 = [fin(p.softness, 0.006), 0.0, 0.0, 0.0];
             }
             FillStyle::Halftone(p) => {
                 i.c0 = p.ink.v4();
                 i.c1 = p.base.v4();
-                i.p0 = [0.0, p.input.code(), p.cell.max(1.0), p.ramp_angle];
-                i.p1 = [p.scale.max(1.0), p.speed, p.bias, p.contrast];
-                i.p2 = [p.angle, 0.0, 0.0, 0.0];
+                i.p0 = [0.0, p.input.code(), fin(p.cell, 6.0).max(1.0), fin(p.ramp_angle, 0.0)];
+                i.p1 = [fin(p.scale, 90.0).max(1.0), fin(p.speed, 0.0), fin(p.bias, 0.0), fin(p.contrast, 1.0)];
+                i.p2 = [fin(p.angle, 0.0), 0.0, 0.0, 0.0];
             }
             FillStyle::Plastic(p) => {
                 i.c0 = p.color.v4();
@@ -110,9 +109,10 @@ impl FillParams {
             let colors = s.as_slice();
             data.reserve(2 * colors.len());
             for (k, c) in colors.iter().enumerate() {
-                let p = pts.map_or([0.0, 0.0], |v| v[k]);
+                let p = pts.map_or([0.0, 0.0], |v| [fin(v[k][0], 0.0), fin(v[k][1], 0.0)]);
+                let [r, g, b] = c.0.map(|v| fin(v, 0.0));
                 let l = oklab(*c);
-                data.push([c.0[0], c.0[1], c.0[2], p[0]]);
+                data.push([r, g, b, p[0]]);
                 data.push([l[0], l[1], l[2], p[1]]);
             }
             [first, s.len() as f32]

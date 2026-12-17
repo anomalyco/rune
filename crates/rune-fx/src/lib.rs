@@ -128,7 +128,7 @@ pub fn rgb(hex: u32) -> Rgb {
 
 impl Rgb {
     fn v4(self) -> [f32; 4] {
-        [self.0[0], self.0[1], self.0[2], 1.0]
+        [fin(self.0[0], 0.0), fin(self.0[1], 0.0), fin(self.0[2], 0.0), 1.0]
     }
 }
 
@@ -144,15 +144,25 @@ pub struct Phase {
 
 impl Phase {
     pub fn new(speed: f32) -> Phase {
-        Phase { speed, offset: 0.0 }
+        Phase { speed: fin(speed, 0.0), offset: 0.0 }
     }
     /// Effect time to pass as the layer's time (the shaders multiply by their own nominal rates).
     pub fn at(&self, t: f32) -> f32 {
-        t * self.speed + self.offset
+        let offset = fin(self.offset, 0.0);
+        if !t.is_finite() || !self.speed.is_finite() {
+            return offset;
+        }
+        fin(t * self.speed + offset, offset)
     }
     pub fn set_speed(&mut self, t: f32, speed: f32) {
-        self.offset += t * (self.speed - speed);
-        self.speed = speed;
+        if !t.is_finite() || !speed.is_finite() {
+            return;
+        }
+        let next_offset = fin(self.offset, 0.0) + t * (fin(self.speed, 0.0) - speed);
+        if next_offset.is_finite() {
+            self.offset = next_offset;
+            self.speed = speed;
+        }
     }
 }
 
@@ -176,36 +186,56 @@ enum Switch {
 
 impl Heat {
     pub fn new(attack: f32, cool: f32) -> Heat {
-        Heat { attack, cool, switch: Switch::Off { since: 0.0, from: 0.0 } }
+        Heat { attack: fin(attack, 1e-3), cool: fin(cool, 1e-3), switch: Switch::Off { since: 0.0, from: 0.0 } }
     }
     pub fn set(&mut self, t: f32, on: bool) {
+        if !t.is_finite() {
+            return;
+        }
+        let cur = self.at(t);
         self.switch = match (self.switch, on) {
-            (Switch::Off { .. }, true) => Switch::On { since: t, from: self.at(t) },
-            (Switch::On { .. }, false) => Switch::Off { since: t, from: self.at(t) },
+            (Switch::Off { .. }, true) => Switch::On { since: t, from: cur },
+            (Switch::On { .. }, false) => Switch::Off { since: t, from: cur },
             (unchanged, _) => unchanged,
         };
     }
     pub fn at(&self, t: f32) -> f32 {
         match self.switch {
             Switch::On { since, from } => {
-                let k = ((t - since) / self.attack()).clamp(0.0, 1.0);
+                let from = fin(from, 0.0).clamp(0.0, 1.0);
+                if !t.is_finite() || !since.is_finite() {
+                    return from;
+                }
+                let k = if t >= since { ((t - since) / self.attack()).clamp(0.0, 1.0) } else { 0.0 };
                 let inv = 1.0 - k;
                 let e = 1.0 - inv * inv * inv;
                 from + (1.0 - from) * e
             }
-            Switch::Off { since, from } => from * (-(t - since).max(0.0) / self.cool.max(1e-3)).exp(),
+            Switch::Off { since, from } => {
+                let from = fin(from, 0.0).clamp(0.0, 1.0);
+                if !t.is_finite() || !since.is_finite() {
+                    return from;
+                }
+                from * (-(t - since).max(0.0) / self.cool()).exp()
+            }
         }
     }
     /// Still changing, so worth ticking frames for: warming up, or not yet cooled to nothing.
     /// A light that has finished warming holds still.
     pub fn is_active(&self, t: f32) -> bool {
+        if !t.is_finite() {
+            return false;
+        }
         match self.switch {
-            Switch::On { since, .. } => t < since + self.attack(),
+            Switch::On { since, .. } => since.is_finite() && t < since + self.attack(),
             Switch::Off { .. } => self.at(t) > 1.0 / 512.0,
         }
     }
     fn attack(&self) -> f32 {
-        self.attack.max(1e-3)
+        fin(self.attack, 1e-3).max(1e-3)
+    }
+    fn cool(&self) -> f32 {
+        fin(self.cool, 1e-3).max(1e-3)
     }
 }
 
@@ -241,6 +271,9 @@ impl<T: Copy> OneShots<T> {
     }
 
     pub fn trigger(&mut self, t: f32, data: T) {
+        if !t.is_finite() {
+            return;
+        }
         self.shots.retain(|s| s.retired.is_none_or(|r| t - r < Self::FADE));
         let active = self.shots.iter().filter(|s| s.retired.is_none()).count();
         if active >= self.cap
@@ -249,7 +282,8 @@ impl<T: Copy> OneShots<T> {
             old.retired = Some(t);
         }
         // Retired instances are fading; under a storm of triggers drop the most faded first.
-        while self.shots.len() >= self.cap * 2 {
+        let max_shots = self.cap.saturating_mul(2);
+        while self.shots.len() >= max_shots {
             let i = (0..self.shots.len()).min_by(|&a, &b| self.shots[a].retired.unwrap_or(f32::MAX).total_cmp(&self.shots[b].retired.unwrap_or(f32::MAX))).unwrap();
             self.shots.remove(i);
         }
