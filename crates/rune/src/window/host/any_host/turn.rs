@@ -518,7 +518,7 @@ pub(in crate::window) fn queued_input_needs_redraw(
 /// Runs a window's `App::on_quit`, flushes clipboard requests made there, and reports whether
 /// a still-shown window should request a redraw. Runs even when `life` is `Life::Finished`
 /// because the window whose close ended the app has already finished when the quit starts.
-pub(in crate::window) fn quit_hook_core(app: &mut dyn WindowApp, clipboard: &mut crate::clipboard::Client, life: Life) -> bool {
+pub(in crate::window) fn quit_hook_core(app: &mut dyn WindowApp, clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, life: Life) -> bool {
     if !app.run_on_quit() { return false; }
     // Before the loop ends or the session does: a lock or clear must reach the worker.
     clipboard.flush_core(app.rt_mut());

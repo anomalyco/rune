@@ -46,6 +46,12 @@ impl std::task::Wake for Wake {
 }
 
 impl Presenter {
+    /// Registers the desktop file-dialog hook table and `shell_presenters` factory.
+    #[inline]
+    pub(crate) fn register_host() {
+        register_file_dialog();
+    }
+
     pub(crate) fn new(wake: Waker) -> Self {
         Self {
             showing: None,
@@ -283,6 +289,25 @@ impl Drop for Presenter {
 
 impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Presenter {
     #[inline]
+    fn is_active(&self, rt: &crate::runtime::RuntimeCore) -> bool {
+        Self::is_active(self, rt)
+    }
+
+    #[inline]
+    fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::answer_core(self, rt)
+    }
+
+    #[inline]
+    fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        window: Option<&winit::window::Window>,
+    ) -> bool {
+        Self::open_core(self, rt, window)
+    }
+
+    #[inline]
     fn cancel_core(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
@@ -323,9 +348,17 @@ fn register_file_dialog() {
     register_file_dialog_cold();
 }
 
+fn new_presenter_impl(
+    wake: Waker,
+    virtual_dialogs: bool,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter> {
+    Box::new(Presenter::new(wake).with_virtual_dialogs(virtual_dialogs))
+}
+
 #[cold]
 #[inline(never)]
 fn register_file_dialog_cold() {
+    crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_host(new_presenter_impl);
     FILE_DIALOG_HOOK.register(FileDialogHooks {
         answer: Presenter::answer_core_impl,
         open: Presenter::open_core_impl,

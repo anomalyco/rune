@@ -1,6 +1,6 @@
-//! Lazy `OnceLock` hook tables and type-erased presenter traits decoupling `crate::window` and
-//! `crate::overlay` from Tier-B desktop-shell modules (`native_menu`, `file_dialog`,
-//! `popup_menu`, `clipboard`, and `drag_out`).
+//! Lazy `OnceLock` hook tables and type-erased presenter traits decoupling `crate::window`,
+//! `crate::overlay`, `crate::quit`, and `crate::app` from Tier-B desktop-shell modules
+//! (`native_menu`, `file_dialog`, `popup_menu`, `clipboard`, `share`, and `drag_out`).
 //!
 //! Each subsystem populates its own `OnceLock` slot inside its existing lazy `register_*_cold()`
 //! entrypoint rather than eagerly from `window` or `overlay`, keeping Thin LTO dead-stripping
@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(any(
@@ -24,20 +25,67 @@ use std::sync::{Arc, Mutex, OnceLock};
 ))]
 use rune_transfer::drag_out::{DragImage, DragItem};
 use rune_transfer::drag_out::{DragOutStart, DragOutcome};
+use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
+use crate::app::Shared;
+use crate::el::used;
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
+use crate::window::{AnyHost, WakeEvent};
+
+#[inline(always)]
+fn lazy_host<T: 'static>(
+    slot: &'static OnceLock<T>,
+    used: fn() -> bool,
+    register: fn(),
+) -> Option<&'static T> {
+    if let Some(h) = slot.get() {
+        return Some(h);
+    }
+    if used() {
+        register();
+        return slot.get();
+    }
+    None
+}
+
+/// Temporary bridge re-export while `Shared<S>::menus` stays `native_menu::Hub<S>` (matches `ShortcutsGuard`).
+pub(crate) use crate::native_menu::MenuGuard;
+
+/// `App::on_clipboard_change`'s UI-thread hook signature.
+pub(crate) type OnClipboardChange<S> = fn(&mut S, &mut crate::Tx);
+
+/// `App::on_share`'s incoming-content hook signature.
+pub(crate) type OnShare<S> = Box<dyn Fn(&mut S, crate::SharedContent, &mut crate::Tx)>;
+
+/// Type-erased per-window native-menu guard backed by `crate::native_menu::MenuGuard`.
+pub(crate) trait NativeMenuGuard {
+    fn drain(&mut self);
+    fn sync_app_menu_title(&mut self, runtime_core: &mut RuntimeCore) -> bool;
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    fn has_native_menubar(&self) -> bool;
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    fn fire(&self, selector: &str) -> Result<(), crate::MenuError>;
+}
 
 /// Type-erased per-window clipboard client backed by `crate::clipboard::Client`.
 pub(crate) trait ClipboardClient {
     fn flush_core(&self, rt: &mut RuntimeCore);
+    fn receive_core(&self, rt: &mut RuntimeCore) -> bool;
 }
 
 /// Type-erased per-window file-dialog presenter backed by `crate::file_dialog::Presenter`.
 pub(crate) trait FileDialogPresenter {
+    fn is_active(&self, rt: &RuntimeCore) -> bool;
+    fn answer_core(&mut self, rt: &mut RuntimeCore) -> bool;
+    fn open_core(&mut self, rt: &mut RuntimeCore, window: Option<&Window>) -> bool;
     fn cancel_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver);
-
     #[cfg(any(
         feature = "tooling",
         feature = "hot",
@@ -81,6 +129,10 @@ pub(crate) struct NativeMenuHostHooks {
     #[cfg(target_os = "macos")]
     pub(crate) bar_ready: fn() -> bool,
     #[cfg(target_os = "macos")]
+    pub(crate) list_window: fn(&Window),
+    #[cfg(target_os = "macos")]
+    pub(crate) install_standard_menus: fn(bool),
+    #[cfg(target_os = "macos")]
     pub(crate) settle_standard_menus: fn(),
     #[cfg(target_os = "macos")]
     pub(crate) adopt_standard_view: fn(),
@@ -104,11 +156,24 @@ pub(crate) fn register_native_menu_host(hooks: NativeMenuHostHooks) {
     NATIVE_MENU_HOST.set(hooks).ok();
 }
 
+/// Attaches a [`MenuGuard`] to `shared`, forwarding to `native_menu::hooks::attach`.
+#[inline]
+pub(crate) fn native_menu_attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> MenuGuard {
+    crate::native_menu::hooks::attach(shared, headless)
+}
+
+/// Activates native menus on macOS (e.g. `AppHandle::set_dock_icon(true)`).
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn native_menu_register() {
+    crate::native_menu::register_native_menu();
+}
+
 /// Activates native menus for regular macOS apps built with `macos-standard-menus`.
 #[cfg(all(target_os = "macos", feature = "macos-standard-menus"))]
 #[inline]
 pub(crate) fn native_menu_register_standard() {
-    crate::native_menu::register_native_menu();
+    native_menu_register();
 }
 
 /// Begins deferring macOS menu-bar creation until the first window's first frame when native menus
@@ -135,6 +200,30 @@ pub(crate) fn native_menu_bar_ready() {
     if let Some(h) = NATIVE_MENU_HOST.get() {
         (h.bar_ready)();
     }
+}
+
+/// Lists `window` in the macOS Window menu after deferred bar creation; no-op when unregistered.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn native_menu_list_window(window: &Window) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(h) = NATIVE_MENU_HOST.get() {
+        (h.list_window)(window);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = window;
+}
+
+/// Installs macOS standard Edit/Window menu items on startup; no-op when unregistered.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn native_menu_install_standard_menus(opt_in: bool) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(h) = NATIVE_MENU_HOST.get() {
+        (h.install_standard_menus)(opt_in);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = opt_in;
 }
 
 /// Reconciles macOS standard Edit menu items once AppKit finishes launching.
@@ -195,6 +284,113 @@ pub(crate) fn file_dialog_window_focus(window: &Window, focused: bool) {
     hook(window, focused);
 }
 
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+static FILE_DIALOG_WINDOW_HIDDEN: OnceLock<fn(&Window)> = OnceLock::new();
+
+/// Notifies the Linux file-dialog portal helper that `window` hid without registering `FILE_DIALOG_HOOK`.
+#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+#[inline]
+pub(crate) fn file_dialog_window_hidden(window: &Window) {
+    let hook = *FILE_DIALOG_WINDOW_HIDDEN.get_or_init(|| crate::file_dialog::window_hidden);
+    hook(window);
+}
+
+type FileDialogNewFn = fn(Waker, bool) -> Box<dyn FileDialogPresenter>;
+static FILE_DIALOG_HOST: OnceLock<FileDialogNewFn> = OnceLock::new();
+
+/// Registers the desktop file-dialog presenter factory (first wins).
+pub(crate) fn register_file_dialog_host(new_presenter: FileDialogNewFn) {
+    FILE_DIALOG_HOST.set(new_presenter).ok();
+}
+#[cold]
+#[inline(never)]
+fn register_file_dialog_default() {
+    crate::file_dialog::Presenter::register_host();
+}
+
+/// Lazy per-window file-dialog presenter slot owned by `Host`; stays unallocated until used.
+pub(crate) struct FileDialogSlot {
+    wake: Waker,
+    virtual_dialogs: bool,
+    inner: Option<Box<dyn FileDialogPresenter>>,
+}
+
+impl FileDialogSlot {
+    pub(crate) fn new(wake: Waker) -> Self {
+        Self {
+            wake,
+            virtual_dialogs: false,
+            inner: None,
+        }
+    }
+    pub(crate) fn with_virtual_dialogs(mut self, enabled: bool) -> Self {
+        self.virtual_dialogs = enabled;
+        self
+    }
+    #[inline]
+    pub(crate) const fn virtual_dialogs(&self) -> bool {
+        self.virtual_dialogs
+    }
+    #[inline]
+    fn get_mut(&mut self) -> Option<&mut dyn FileDialogPresenter> {
+        if self.inner.is_none() {
+            let &new_presenter = lazy_host(
+                &FILE_DIALOG_HOST,
+                used::file_dialog_used,
+                register_file_dialog_default,
+            )?;
+            self.inner = Some(new_presenter(self.wake.clone(), self.virtual_dialogs));
+        }
+        self.inner.as_deref_mut()
+    }
+    #[inline]
+    pub(crate) fn is_active(&self, rt: &RuntimeCore) -> bool {
+        self.inner.as_deref().is_some_and(|p| p.is_active(rt))
+            || (self.virtual_dialogs && rt.file_dialog().is_some())
+    }
+    #[inline]
+    pub(crate) fn answer_core(&mut self, rt: &mut RuntimeCore) -> bool {
+        self.inner.as_deref_mut().is_some_and(|p| p.answer_core(rt))
+    }
+    #[inline]
+    pub(crate) fn open_core(&mut self, rt: &mut RuntimeCore, window: Option<&Window>) -> bool {
+        if self.virtual_dialogs {
+            return false;
+        }
+        self.get_mut().is_some_and(|p| p.open_core(rt, window))
+    }
+}
+
+impl FileDialogPresenter for FileDialogSlot {
+    fn is_active(&self, rt: &RuntimeCore) -> bool {
+        Self::is_active(self, rt)
+    }
+    fn answer_core(&mut self, rt: &mut RuntimeCore) -> bool {
+        Self::answer_core(self, rt)
+    }
+    fn open_core(&mut self, rt: &mut RuntimeCore, window: Option<&Window>) -> bool {
+        Self::open_core(self, rt, window)
+    }
+    #[inline]
+    fn cancel_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver) {
+        if let Some(p) = self.get_mut() {
+            p.cancel_core(rt, app);
+        }
+    }
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        if let Some(p) = self.inner.as_deref_mut() {
+            p.dismiss();
+        }
+    }
+}
+
 /// Whether real-window native file dialogs stay virtual so requests remain pending in
 /// `RuntimeCore` for `tree.fileDialog` and synthetic `--inspect-socket` input events.
 #[inline]
@@ -205,16 +401,24 @@ pub(crate) const fn virtual_file_dialogs_for(
     dev_tooling && inspect_socket_active
 }
 
-static PENDING_POPUP_TURN: Mutex<Option<Waker>> = Mutex::new(None);
-static POPUP_MENU_HOST: OnceLock<fn(Waker)> = OnceLock::new();
+/// Pop-up menu callbacks registered lazily when `POPUP_MENU_HOOK` activates.
+pub(crate) struct PopupMenuHostHooks {
+    pub(crate) start: fn(Waker),
+    pub(crate) new_presenter: fn(Waker) -> Box<dyn PopupMenuPresenter>,
+}
 
-/// Registers the pop-up menu modal-turn callback and forwards any waker already saved by the event
+static PENDING_POPUP_TURN: Mutex<Option<Waker>> = Mutex::new(None);
+static POPUP_MENU_HOST: OnceLock<PopupMenuHostHooks> = OnceLock::new();
+
+/// Registers the pop-up menu host callbacks and forwards any waker already saved by the event
 /// loop. The first registration wins for the slot.
-pub(crate) fn register_popup_menu_host(start: fn(Waker)) {
-    POPUP_MENU_HOST.set(start).ok();
-    let pending_turn = crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN).clone();
-    if let Some(turn) = pending_turn {
-        start(turn);
+pub(crate) fn register_popup_menu_host(hooks: PopupMenuHostHooks) {
+    let start = hooks.start;
+    if POPUP_MENU_HOST.set(hooks).is_ok() {
+        let pending_turn = crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN).clone();
+        if let Some(turn) = pending_turn {
+            start(turn);
+        }
     }
 }
 
@@ -228,9 +432,9 @@ pub(crate) fn pending_popup_turn() -> Option<Waker> {
 /// Saves the event loop's modal-turn waker and forwards it to `popup_menu` once active.
 pub(crate) fn popup_menu_start(turn: Waker) {
     *crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN) = Some(turn.clone());
-    if let Some(&start) = POPUP_MENU_HOST.get() {
-        start(turn);
-    } else if crate::el::used::popup_menu_used() {
+    if let Some(h) = POPUP_MENU_HOST.get() {
+        (h.start)(turn);
+    } else if used::popup_menu_used() {
         register_popup_menu_default();
     }
 }
@@ -241,20 +445,204 @@ fn register_popup_menu_default() {
     crate::popup_menu::register_popup_menu();
 }
 
-static CLIPBOARD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
+/// Lazy per-window pop-up menu presenter slot owned by `Host`; stays unallocated until used.
+pub(crate) struct PopupMenuSlot {
+    wake: Waker,
+    inner: Option<Box<dyn PopupMenuPresenter>>,
+}
 
-/// Registers the desktop clipboard shutdown hook when `CLIPBOARD_HOOK` activates.
-/// The first registration wins.
-pub(crate) fn register_clipboard_host(shutdown: fn()) {
-    CLIPBOARD_SHUTDOWN.set(shutdown).ok();
+impl PopupMenuSlot {
+    pub(crate) fn new(wake: Waker) -> Self {
+        Self { wake, inner: None }
+    }
+    #[inline]
+    fn get_mut(&mut self) -> Option<&mut dyn PopupMenuPresenter> {
+        if self.inner.is_none() {
+            let new_presenter = lazy_host(
+                &POPUP_MENU_HOST,
+                used::popup_menu_used,
+                register_popup_menu_default,
+            )?
+            .new_presenter;
+            self.inner = Some(new_presenter(self.wake.clone()));
+        }
+        self.inner.as_deref_mut()
+    }
+}
+
+impl PopupMenuPresenter for PopupMenuSlot {
+    #[inline]
+    fn answer_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver) -> bool {
+        self.inner
+            .as_deref_mut()
+            .is_some_and(|p| p.answer_core(rt, app))
+    }
+    #[inline]
+    fn open_core(
+        &mut self,
+        rt: &mut RuntimeCore,
+        app: &mut dyn AppDriver,
+        window: Option<&Arc<Window>>,
+        paints: bool,
+    ) -> bool {
+        self.get_mut()
+            .is_some_and(|p| p.open_core(rt, app, window, paints))
+    }
+    #[inline]
+    fn cancel_core(&mut self, rt: &mut RuntimeCore, app: &mut dyn AppDriver) {
+        if let Some(p) = self.get_mut() {
+            p.cancel_core(rt, app);
+        }
+    }
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        if let Some(p) = self.inner.as_deref_mut() {
+            p.dismiss();
+        }
+    }
+}
+
+/// Desktop clipboard callbacks registered lazily when `CLIPBOARD_HOOK` activates.
+pub(crate) struct ClipboardHostHooks {
+    pub(crate) new_client: fn(Waker) -> Box<dyn ClipboardClient>,
+    pub(crate) shutdown: fn(),
+}
+
+static CLIPBOARD_HOST: OnceLock<ClipboardHostHooks> = OnceLock::new();
+
+/// Registers the desktop clipboard host hooks (first wins).
+pub(crate) fn register_clipboard_host(hooks: ClipboardHostHooks) {
+    CLIPBOARD_HOST.set(hooks).ok();
+}
+#[cold]
+#[inline(never)]
+fn register_clipboard_default() {
+    crate::clipboard::register_clipboard();
+}
+
+/// Whether desktop clipboard hooks are registered or latched by element/API usage.
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+#[inline(always)]
+pub(crate) fn clipboard_hook_registered() -> bool {
+    CLIPBOARD_HOST.get().is_some() || used::clipboard_used()
 }
 
 /// Tears down the shared desktop clipboard worker if clipboard hooks were ever registered.
 #[inline]
 pub(crate) fn clipboard_shutdown() {
-    if let Some(&shutdown) = CLIPBOARD_SHUTDOWN.get() {
-        shutdown();
+    if let Some(h) = CLIPBOARD_HOST.get() {
+        (h.shutdown)();
     }
+}
+
+/// Lazy per-window clipboard client slot owned by `Host`; stays unallocated until used.
+pub(crate) struct ClipboardSlot {
+    wake: Waker,
+    inner: OnceCell<Box<dyn ClipboardClient>>,
+}
+
+impl ClipboardSlot {
+    pub(crate) fn new(wake: Waker) -> Self {
+        Self {
+            wake,
+            inner: OnceCell::new(),
+        }
+    }
+    #[inline]
+    fn get(&self) -> Option<&dyn ClipboardClient> {
+        if let Some(inner) = self.inner.get() {
+            return Some(&**inner);
+        }
+        let new_client = lazy_host(
+            &CLIPBOARD_HOST,
+            used::clipboard_used,
+            register_clipboard_default,
+        )?
+        .new_client;
+        Some(&**self.inner.get_or_init(|| new_client(self.wake.clone())))
+    }
+    #[inline]
+    pub(crate) fn flush_core(&self, rt: &mut RuntimeCore) {
+        if let Some(client) = self.get() {
+            client.flush_core(rt);
+        }
+    }
+    #[inline]
+    pub(crate) fn receive_core(&self, rt: &mut RuntimeCore) -> bool {
+        self.get().is_some_and(|client| client.receive_core(rt))
+    }
+}
+
+impl ClipboardClient for ClipboardSlot {
+    fn flush_core(&self, rt: &mut RuntimeCore) {
+        Self::flush_core(self, rt);
+    }
+    fn receive_core(&self, rt: &mut RuntimeCore) -> bool {
+        Self::receive_core(self, rt)
+    }
+}
+
+type ClipboardWatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send>;
+
+static CLIPBOARD_WATCH_HOST: OnceLock<ClipboardWatchSubscribeFn> = OnceLock::new();
+
+/// Registers the desktop clipboard-change watcher callback (first wins).
+pub(crate) fn register_clipboard_watch_host(subscribe: ClipboardWatchSubscribeFn) {
+    CLIPBOARD_WATCH_HOST.set(subscribe).ok();
+}
+
+/// Event-loop owner of the shared `ClipboardSubscription` for `App::on_clipboard_change`.
+#[derive(Default)]
+pub(crate) struct ClipboardWatch {
+    subscription: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl ClipboardWatch {
+    /// Starts watching when any live host uses `App::on_clipboard_change`; drops otherwise.
+    pub(crate) fn sync(
+        &mut self,
+        hosts: &[Option<Box<dyn AnyHost>>],
+        proxy: &EventLoopProxy<WakeEvent>,
+    ) {
+        let Some(&subscribe) = CLIPBOARD_WATCH_HOST.get() else {
+            return;
+        };
+        if !hosts
+            .iter()
+            .flatten()
+            .any(|h| !h.finished() && h.has_clipboard_change_hook())
+        {
+            self.shutdown();
+        } else if self.subscription.is_none() {
+            let wake_proxy = proxy.clone();
+            self.subscription = Some(subscribe(Box::new(move || {
+                wake_proxy.send_event(WakeEvent::ClipboardChange).ok();
+            })));
+        }
+    }
+    /// Stops watching before the event loop closes.
+    pub(crate) fn shutdown(&mut self) {
+        self.subscription = None;
+    }
+}
+
+/// Dispatches a window's share sheet through `SHARE_HOOK`; returns `true` if answered immediately.
+#[inline]
+pub(crate) fn share_show_in_window(
+    rt: &mut RuntimeCore,
+    window: Option<&Window>,
+    wake: impl FnOnce() -> Waker,
+) -> bool {
+    crate::runtime::hooks::share_show_in_window(rt, window.map(|w| w as &dyn std::any::Any), wake)
 }
 
 /// Where a drag without its own image takes a picture of what it drags: the surface's last frame.
@@ -316,14 +704,11 @@ fn register_drag_out_default() {
 
 #[inline(always)]
 fn drag_out_hooks() -> Option<&'static DragOutHostHooks> {
-    if let Some(h) = DRAG_OUT_HOST.get() {
-        return Some(h);
-    }
-    if crate::el::used::drag_out_used() {
-        register_drag_out_default();
-        return DRAG_OUT_HOST.get();
-    }
-    None
+    lazy_host(
+        &DRAG_OUT_HOST,
+        used::drag_out_used,
+        register_drag_out_default,
+    )
 }
 
 /// Consumes a macOS Escape press/release belonging to an active OS drag-out session.

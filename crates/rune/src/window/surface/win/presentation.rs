@@ -163,8 +163,8 @@ impl Win {
     pub(in crate::window) fn hide(&self) {
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
         {
-            crate::file_dialog::window_focus(&self.window, false);
-            crate::file_dialog::window_hidden(&self.window);
+            crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_focus(&self.window, false);
+            crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_hidden(&self.window);
         }
         #[cfg(target_os = "macos")]
         self.native.attention.cancel();

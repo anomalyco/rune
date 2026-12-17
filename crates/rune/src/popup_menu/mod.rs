@@ -110,11 +110,23 @@ pub(crate) fn register_popup_menu() {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn new_presenter_impl(
+    wake: Waker,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::PopupMenuPresenter> {
+    Box::new(Presenter::new(wake))
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
     rune_render::layers::register_layer_isolation();
-    crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(host::start);
+    crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(
+        crate::overlay::runtime_hooks::shell_presenters::PopupMenuHostHooks {
+            start: host::start,
+            new_presenter: new_presenter_impl,
+        },
+    );
     POPUP_MENU_HOOK.register(PopupMenuHooks {
         answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
