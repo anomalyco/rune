@@ -7,7 +7,7 @@ use rune::{Family, TextStyle};
 use serde_json::json;
 use std::path::Path;
 
-// Experimental skrifa + rune-svg oracle, independent of the production atlas/cache. Used only when
+// Experimental rune-font + rune-svg oracle, independent of the production atlas/cache. Used only when
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
 #[allow(clippy::too_many_arguments)]
 fn experimental(
@@ -20,14 +20,15 @@ fn experimental(
     cursor: &mut [u32; 3],
     out: &mut Vec<rune::text::GlyphQuad>,
 ) {
-    use skrifa::MetadataProvider;
-    use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-    use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target};
+    use rune_font::{
+        F2Dot14, FontRef, GlyphId, GlyphScratch, HintInstance, HintMode, OutlineSink,
+        outline_glyph_hinted,
+    };
     use rune_svg::aaa::{Mask, Scratch, Style};
     use rune_svg::path_stroke::Stroke;
     use rune_svg::{Command, Format, Origin, Vector};
     struct Pen(Vec<Command>);
-    impl OutlinePen for Pen {
+    impl OutlineSink for Pen {
         fn move_to(&mut self, x: f32, y: f32) { self.0.push(Command::MoveTo([x, y].into())); }
         fn line_to(&mut self, x: f32, y: f32) { self.0.push(Command::LineTo([x, y].into())); }
         fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.0.push(Command::QuadTo([cx0, cy0].into(), [x, y].into())); }
@@ -36,6 +37,7 @@ fn experimental(
     }
     atlas.data.resize((ATLAS_SIZE * ATLAS_SIZE) as usize, 0);
     let mut scratch = Scratch::new();
+    let mut glyph_scratch = GlyphScratch::new();
     let do_hint = match hint {
         "on" => true,
         "off" => false,
@@ -48,29 +50,46 @@ fn experimental(
             };
             let run = gr.run();
             let font = run.font();
-            let font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
-            let outlines = font.outline_glyphs();
-            let hinter = do_hint.then(|| {
-                let opts = HintingOptions {
-                    engine: Engine::AutoFallback,
-                    target: Target::Smooth { mode: SmoothMode::Lcd, symmetric_rendering: true, preserve_linear_metrics: true },
-                };
-                HintingInstance::new(&outlines, Size::new(run.font_size()), LocationRef::new(&coords), opts).ok()
-            }).flatten();
+            let font = FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let Ok(head) = font.head() else {
+                continue;
+            };
+            let unhinted_scale = run.font_size() / f32::from(head.units_per_em);
+            let coords: Vec<F2Dot14> = run
+                .normalized_coords()
+                .iter()
+                .map(|&c| F2Dot14::from_raw(c))
+                .collect();
+            let hinter = do_hint
+                .then(|| {
+                    HintInstance::new(&font, run.font_size(), &coords, HintMode::AutoFallbackLcd)
+                        .ok()
+                })
+                .flatten();
             let mut rel = gr.offset();
             for g in gr.glyphs() {
                 let x = ((origin[0] + rel + g.x) * 4.0).round() / 4.0;
                 rel += g.advance;
-                let Some(og) = outlines.get(skrifa::GlyphId::new(g.id)) else {
+                let Ok(gid) = u16::try_from(g.id) else {
                     continue;
                 };
+                let gid = GlyphId::new(gid);
                 let mut pen = Pen(Vec::new());
-                let settings = match &hinter {
-                    Some(h) => DrawSettings::hinted(h, false),
-                    None => DrawSettings::unhinted(Size::new(run.font_size()), LocationRef::new(&coords)),
+                let ok = match &hinter {
+                    Some(h) => {
+                        outline_glyph_hinted(&font, h, gid, &mut glyph_scratch, &mut pen).is_ok()
+                    }
+                    None => font
+                        .outline_glyph_scaled(
+                            gid,
+                            &coords,
+                            unhinted_scale,
+                            &mut glyph_scratch,
+                            &mut pen,
+                        )
+                        .is_ok(),
                 };
-                if og.draw(settings, &mut pen).is_err() || pen.0.is_empty() {
+                if !ok || pen.0.is_empty() {
                     continue;
                 }
                 let offset = Vector::new(x.fract() - embolden, -embolden);

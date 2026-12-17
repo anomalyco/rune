@@ -9,12 +9,11 @@ description = "GPU-free text shaping, layout, font discovery, glyph rasterizatio
 
 [features]
 default = ["text-full", "embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
-# Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
+# Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery). Enabled by default so Rune
 # and downstream apps preserve existing rendering behaviour unchanged.
 text-full = [
     "dep:bytemuck",
-    "dep:harfrust",
     "dep:libc",
     "dep:procwatch",
     "dep:rune-core",
@@ -26,7 +25,6 @@ text-full = [
     "dep:rune-paint",
     "dep:rune-svg",
     "dep:rune-unicode",
-    "dep:skrifa",
     "dep:rune-win32",
     "rune-image/runtime",
 ]
@@ -46,8 +44,8 @@ text-system-core = [
     "dep:rune-win32",
 ]
 # Non-`text-full` `exports.rs` / `TextSystem` compatibility surface (`lite_api`) and
-# `rune_paint::atlas` bridge impls without `harfrust`, `skrifa`, `read-fonts`, `font-types`,
-# `rune-unicode`, `rune-svg`, or `rune-justify`. Enabled alongside `text-system-core` by
+# `rune_paint::atlas` bridge impls without `rune-font`, `rune-unicode`, `rune-svg`, or
+# `rune-justify`. Enabled alongside `text-system-core` by
 # `text-system`, and by `rune` / `rune-el` so non-`text-full` builds retain inert stubs; compiled
 # out whenever `text-full` is enabled.
 lite-api = [
@@ -58,8 +56,8 @@ lite-api = [
 ]
 # Opt-in lean OS-native text shaper (`text-system-core`) paired with the non-`text-full`
 # `TextSystem` / `Atlas` compatibility surface (`lite-api`). Intended for minimal builds using
-# `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
-# `font-types`/`bytemuck_derive`/`syn` dependencies.
+# `--no-default-features --features text-system` without `rune-font`, `rune-unicode`, or
+# `bytemuck` dependencies.
 text-system = ["text-system-core", "lite-api"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
@@ -99,15 +97,13 @@ svg = ["text-full", "rune-image/svg", "rune-svg/svg"]
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
 # enables WOFF2 decoding for fetched web fonts.
 woff2 = ["text-full", "dep:rune-brotli"]
-# Opt-in `skrifa` OpenType GSUB autohint shaping (`ShaperMode::BestEffort`) for FreeType-style
-# light autohinting. Off by default across all targets (`ShaperMode::Nominal`) so binaries omit
-# `skrifa`'s autohint GSUB shaping tables while preserving TrueType hinting (`Engine::Interpreter`),
-# DirectWrite/CoreText smoothing, and nominal light autohinting.
-autohint-shaping = ["text-full", "skrifa/autohint_shaping"]
+# No-op compatibility feature alias retained after migrating from `skrifa` to `rune-font` (DEP-6).
+# `text-full` provides TrueType v40 hinting (`SmoothLcd`/`Vertical`) and light vertical
+# autohinting (`AutoLight`) directly via `rune-font`.
+autohint-shaping = ["text-full"]
 
 [dependencies]
 bytemuck = { workspace = true, optional = true }
-harfrust = { workspace = true, optional = true }
 procwatch = { workspace = true, optional = true }
 rune-core = { workspace = true, optional = true }
 rune-font = { workspace = true, optional = true }
@@ -118,7 +114,6 @@ rune-paint = { workspace = true, optional = true }
 rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
-skrifa = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
