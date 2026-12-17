@@ -1,0 +1,1 @@
+- Map `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE` (`0x88982F8B`) returned by WIC `CreateDecoderFromStream` to `BackendError::Unavailable` in `rune-image` when Windows' built-in AVIF stub runs without the Microsoft Store AV1 Video Extension, keeping post-creation decode errors fatal.
