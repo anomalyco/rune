@@ -363,10 +363,10 @@ pub struct A11yIssue {
 #[derive(Clone, Debug, PartialEq)]
 pub struct A11yAuditOptions {
     rules: u8,
-    #[doc(hidden)] pub min_target_size: f32,
-    #[doc(hidden)] pub min_text_contrast: f32,
-    #[doc(hidden)] pub min_large_text_contrast: f32,
-    allowed_keys: Vec<String>,
+    #[cfg(any(feature = "a11y-tree", test))] #[doc(hidden)] pub min_target_size: f32,
+    #[cfg(any(feature = "a11y-tree", test))] pub(crate) min_text_contrast: f32,
+    #[cfg(any(feature = "a11y-tree", test))] pub(crate) min_large_text_contrast: f32,
+    #[cfg(any(feature = "a11y-tree", test))] allowed_keys: Vec<String>,
 }
 
 impl Default for A11yAuditOptions { #[inline] fn default() -> Self { Self::new() } }
@@ -375,11 +375,21 @@ impl A11yAuditOptions {
     /// Default options: structural rules 1–6 enabled, `LowTextContrast` disabled, `24.0` pt
     /// minimum target size, and WCAG AA `4.5:1` / `3.0:1` contrast thresholds.
     #[inline] pub fn new() -> Self {
-        Self { rules: DEFAULT_AUDIT_RULES, min_target_size: 24.0, min_text_contrast: 4.5, min_large_text_contrast: 3.0, allowed_keys: Vec::new() }
+        Self {
+            rules: DEFAULT_AUDIT_RULES,
+            #[cfg(any(feature = "a11y-tree", test))] min_target_size: 24.0,
+            #[cfg(any(feature = "a11y-tree", test))] min_text_contrast: 4.5,
+            #[cfg(any(feature = "a11y-tree", test))] min_large_text_contrast: 3.0,
+            #[cfg(any(feature = "a11y-tree", test))] allowed_keys: Vec::new(),
+        }
     }
 
     /// Enables every audit rule, including opt-in [`A11yAuditRule::LowTextContrast`].
+    #[cfg(any(feature = "a11y-tree", test))]
     #[inline] pub fn all() -> Self { Self { rules: ALL_AUDIT_RULES, ..Self::new() } }
+    /// Enables every audit rule, including opt-in [`A11yAuditRule::LowTextContrast`].
+    #[cfg(not(any(feature = "a11y-tree", test)))]
+    #[inline] pub fn all() -> Self { Self { rules: ALL_AUDIT_RULES } }
 
     /// Enables `rule`.
     #[inline] pub fn enable(mut self, rule: A11yAuditRule) -> Self { self.rules |= rule.bit(); self }
@@ -390,15 +400,24 @@ impl A11yAuditOptions {
     #[inline] pub const fn is_enabled(&self, rule: A11yAuditRule) -> bool { (self.rules & rule.bit()) != 0 }
 
     /// Suppresses issues reported on the element keyed `key`.
+    #[cfg(any(feature = "a11y-tree", test))]
     #[inline] pub fn allow_key(mut self, key: impl Into<String>) -> Self { self.allowed_keys.push(key.into()); self }
+    /// Suppresses issues reported on the element keyed `key` (no-op when `a11y-tree` is disabled).
+    #[cfg(not(any(feature = "a11y-tree", test)))]
+    #[inline] pub fn allow_key(self, _key: impl Into<String>) -> Self { self }
     /// Sets the minimum hit target width and height in logical points (default `24.0`).
+    #[cfg(any(feature = "a11y-tree", test))]
     #[inline] pub fn min_target_size(mut self, pt: f32) -> Self { if pt.is_finite() && pt >= 0.0 { self.min_target_size = pt; } self }
+    /// Sets the minimum hit target width and height in logical points (no-op when `a11y-tree` is disabled).
+    #[cfg(not(any(feature = "a11y-tree", test)))]
+    #[inline] pub fn min_target_size(self, _pt: f32) -> Self { self }
     /// Enables or disables [`A11yAuditRule::LowTextContrast`].
     #[inline] pub fn with_contrast(self, enabled: bool) -> Self {
         if enabled { self.enable(A11yAuditRule::LowTextContrast) } else { self.disable(A11yAuditRule::LowTextContrast) }
     }
 
-    #[inline] #[doc(hidden)] pub fn allows_key(&self, key: Option<&str>) -> bool { key.is_some_and(|k| self.allowed_keys.iter().any(|allowed| allowed == k)) }
+    #[cfg(any(feature = "a11y-tree", test))]
+    #[inline] pub(crate) fn allows_key(&self, key: Option<&str>) -> bool { key.is_some_and(|k| self.allowed_keys.iter().any(|allowed| allowed == k)) }
 }
 
 /// Covered-window screen-reader refresh pacing state machine (`#6935`).
