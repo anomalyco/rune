@@ -488,6 +488,7 @@ fn gid_of(font_bytes: &[u8], ch: char) -> u16 {
         .cmap()
         .unwrap()
         .map(ch)
+        .filter(|&g| g != rune_font::GlyphId::NOTDEF)
         .unwrap()
         .to_u16()
 }

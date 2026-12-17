@@ -41,7 +41,7 @@ impl RunState {
                 let raw_obs = observed_digits.get(ds_idx)?;
                 for d in 0..10usize {
                     let ch = (b'0' + d as u8) as char;
-                    let g = charmap.map(ch)?;
+                    let g = charmap.map(ch).filter(|&g| g != GlyphId::NOTDEF)?;
                     base[d] = g;
                     obs[d] = u32_to_gid16(raw_obs[d])?;
                     push_unique(&mut union, g);
@@ -52,7 +52,7 @@ impl RunState {
                 pos_glyphs.push(union);
                 ds_idx += 1;
             } else {
-                let base = charmap.map(b as char)?;
+                let base = charmap.map(b as char).filter(|&g| g != GlyphId::NOTDEF)?;
                 digit_slot.push(None);
                 pos_glyphs.push(vec![base]);
             }

@@ -1,6 +1,6 @@
 use crate::PositionedItem;
 use rune_core::tok::TextStyle;
-use rune_font::{F2Dot14, FontRef, GlyphScratch, tags};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, tags};
 
 use super::{glyph_bounds, run_mark_y_offsets};
 use crate::TextSystem;
@@ -101,10 +101,11 @@ fn box_drawing_characters_are_not_collision_guarded() {
 /// `PLEX`'s `a`/`U+0308`/`U+0304` glyphs for deterministic native RTL `[mark2, mark1, base]`).
 fn make_mkmk_free_arabic_plex() -> Vec<u8> {
     let cm = FontRef::from_data(PLEX).unwrap().cmap().unwrap();
+    let gid = |ch| u32::from(cm.map(ch).filter(|&g| g != GlyphId::NOTDEF).unwrap().to_u16());
     let entries = [
-        (0x0628u32, u32::from(cm.map('a').unwrap().to_u16())),
-        (0x064Eu32, u32::from(cm.map('\u{0308}').unwrap().to_u16())),
-        (0x0651u32, u32::from(cm.map('\u{0304}').unwrap().to_u16())),
+        (0x0628u32, gid('a')),
+        (0x064Eu32, gid('\u{0308}')),
+        (0x0651u32, gid('\u{0304}')),
     ];
     let num = u16::from_be_bytes([PLEX[4], PLEX[5]]) as usize;
     let mut tables: Vec<([u8; 4], Vec<u8>)> = PLEX[12..12 + num * 16]

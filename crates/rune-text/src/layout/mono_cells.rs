@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
-use rune_font::{FontRef, Tag};
+use rune_font::{FontRef, GlyphId, Tag};
 
 use crate::raster::synthetic_bold;
 use crate::{BrokenParagraph, Span, SpanFamily, SpanStyle, TextSystem};
@@ -193,7 +193,7 @@ impl TextSystem {
         let font = self.primary_font(family, weight, italic)?;
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
         let cmap = face.cmap().ok()?;
-        let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c))?;
+        let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
         let vars = font.synthesis.variation_settings();
         let adv = if vars.is_empty() {
             face.advance_width(gid, Some(font_px), &[])?
