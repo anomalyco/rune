@@ -494,8 +494,9 @@ fn validate_overlay_bounds(
 }
 
 /// Validates entry count, per-entry and total uncompressed sizes, Windows-safe relative path
-/// segments, and Unicode case-folded path/prefix collisions against `rune-update`'s `win_install`
-/// overlay extractor limits (`<= 32,768` entries, `<= 1 GiB` per entry, `<= 2 GiB` total).
+/// segments, and Windows 1-to-1 uppercase case-folded path/prefix collisions against
+/// `rune-update`'s `win_install` overlay extractor limits (`<= 32,768` entries, `<= 1 GiB` per
+/// entry, `<= 2 GiB` total).
 pub fn validate_setup_archive_limits<'a, I>(entries: I) -> Result<(), CliError>
 where
     I: IntoIterator<Item = (&'a str, u64)>,
@@ -550,10 +551,12 @@ fn validate_setup_entry_path(
         }
         if seg.is_ascii() {
             for b in seg.bytes() {
-                folded.push(b.to_ascii_lowercase() as char);
+                folded.push(b.to_ascii_uppercase() as char);
             }
         } else {
-            folded.push_str(&seg.to_lowercase());
+            for ch in seg.chars() {
+                folded.push(fold_windows_char(ch));
+            }
         }
     }
     if seen_dirs.contains(folded.as_str()) {
@@ -567,6 +570,16 @@ fn validate_setup_entry_path(
         )));
     }
     Ok(())
+}
+
+/// Applies 1-to-1 Unicode simple uppercase matching Windows ordinal (`$UpCase`) folding, leaving
+/// multi-char mappings intact so `İ` (`U+0130`) stays distinct from `i\u{0307}` and `ß` from `ss`.
+fn fold_windows_char(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
 }
 
 fn validate_setup_path_segment(path: &str, seg: &str) -> Result<(), CliError> {

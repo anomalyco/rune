@@ -394,14 +394,30 @@ mod symlink_tests {
     }
 
     #[cfg(windows)]
+    fn create_windows_junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("invoke cmd mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J {} -> {} failed ({}): {}{}",
+            link.display(),
+            target.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn rejects_self_referential_and_external_file_symlinks() {
-        use std::io::ErrorKind;
         use std::os::windows::fs::{symlink_dir, symlink_file};
-        use std::process::Command;
 
-        let is_unprivileged =
-            |err: &std::io::Error| err.raw_os_error() == Some(1314) || err.kind() == ErrorKind::PermissionDenied;
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
         let td = TempDir::new("win");
         let secret = td.path().join("outside-secret.txt");
@@ -421,26 +437,46 @@ mod symlink_tests {
                 assert_dir_rejected(&ext_dir, &td.path().join("dst-ext"));
                 fs::remove_file(&leak).ok();
             }
-            Err(err) if is_unprivileged(&err) => {}
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                // Fall back to an NTFS directory junction, which needs no symlink privilege.
+                let outside_dir = td.path().join("outside-dir");
+                fs::create_dir_all(&outside_dir).unwrap();
+                fs::write(outside_dir.join("secret.txt"), b"secret").unwrap();
+                let leak_dir = ext_dir.join("leak-dir");
+                create_windows_junction(&leak_dir, &outside_dir);
+                assert_symlink_err(
+                    non_symlink_metadata(&leak_dir).unwrap_err(),
+                    "non_symlink_metadata junction",
+                );
+                assert_symlink_err(
+                    copy_path_recursive(&leak_dir, &td.path().join("leak-dir-copy")).unwrap_err(),
+                    "copy_path_recursive junction leaf",
+                );
+                assert_dir_rejected(&ext_dir, &td.path().join("dst-ext"));
+                fs::remove_dir(&leak_dir).ok();
+            }
             Err(err) => panic!("unexpected symlink_file error: {err}"),
         }
 
         let cycle_dir = td.path().join("cycle");
         fs::create_dir_all(&cycle_dir).unwrap();
         let loop_link = cycle_dir.join("parent-loop");
-        let created = match symlink_dir(&cycle_dir, &loop_link) {
-            Ok(()) => true,
-            Err(err) if is_unprivileged(&err) => Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&loop_link)
-                .arg(&cycle_dir)
-                .output()
-                .is_ok_and(|out| out.status.success()),
+        match symlink_dir(&cycle_dir, &loop_link) {
+            Ok(()) => {}
+            Err(err) if err.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                create_windows_junction(&loop_link, &cycle_dir);
+            }
             Err(err) => panic!("unexpected symlink_dir error: {err}"),
-        };
-        if created {
-            assert_dir_rejected(&cycle_dir, &td.path().join("dst-cycle"));
-            fs::remove_dir(&loop_link).ok();
         }
+        assert_symlink_err(
+            non_symlink_metadata(&loop_link).unwrap_err(),
+            "non_symlink_metadata cycle",
+        );
+        assert_symlink_err(
+            copy_path_recursive(&loop_link, &td.path().join("loop-copy")).unwrap_err(),
+            "copy_path_recursive cycle leaf",
+        );
+        assert_dir_rejected(&cycle_dir, &td.path().join("dst-cycle"));
+        fs::remove_dir(&loop_link).ok();
     }
 }

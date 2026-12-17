@@ -935,7 +935,7 @@ fn pe_layout_counts_section_headers_and_rejects_overlap_and_truncation() {
 fn win_setup_rejects_invalid_windows_paths_and_case_folded_collisions() {
     let valid = [
         "app.exe", "Sub/a.txt", "SUB/b.txt", "sub2/a.txt", ".hidden", "com10.bin", "console.txt",
-        "caf\u{00e9}.txt",
+        "caf\u{00e9}.txt", "\u{0130}.txt", "i\u{0307}.txt", "\u{00df}.txt", "ss.txt",
     ];
     assert!(validate_setup_archive_limits(valid.into_iter().map(|p| (p, 1))).is_ok());
 
@@ -952,9 +952,9 @@ fn win_setup_rejects_invalid_windows_paths_and_case_folded_collisions() {
 
     let collisions = [
         ("a.txt", "a.txt"),
-        ("Readme.txt", "README.txt"),
-        ("caf\u{00e9}.txt", "CAF\u{00c9}.txt"),
-        ("dir/\u{00df}.bin", "DIR/\u{1e9e}.bin"),
+        ("Assets/Logo.png", "assets/logo.png"),
+        ("Caf\u{00e9}.dll", "CAF\u{00c9}.dll"),
+        ("dir/\u{00e4}.bin", "DIR/\u{00c4}.bin"),
         ("\u{03a9}.dat", "\u{03c9}.dat"),
         ("sub", "sub/a.txt"),
         ("sub/a.txt", "sub"),
