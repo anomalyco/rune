@@ -22,6 +22,131 @@ use super::{Keycode, Keysym, MOD_INVALID, XkbContext, xkbh};
 #[cfg(any(feature = "wayland", feature = "wayland-core"))]
 const MAX_KEYMAP_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[derive(Debug)]
+pub(crate) enum KeymapLoadError {
+    InvalidSize(usize),
+    Read(std::io::Error),
+    Compile,
+    State,
+}
+
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+impl std::fmt::Display for KeymapLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSize(size) => {
+                write!(f, "invalid keymap size {size} (max {MAX_KEYMAP_BYTES})")
+            }
+            Self::Read(err) => write!(f, "failed to read keymap fd: {err}"),
+            Self::Compile => f.write_str("xkb_keymap_new_from_buffer returned null"),
+            Self::State => f.write_str("xkb_state_new returned null"),
+        }
+    }
+}
+
+/// Returns whether a `pread` (`FileExt::read_exact_at`) error on a Wayland `wl_keyboard.keymap` fd
+/// indicates a non-readable or non-seekable fd (such as a `virtwl` / `dma-buf` fd on ChromeOS
+/// Sommelier) where `mmap(PROT_READ, MAP_PRIVATE)` should be tried instead.
+#[cfg(any(feature = "wayland", feature = "wayland-core", test))]
+#[inline]
+pub(crate) fn should_fallback_to_mmap(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ESPIPE
+                | libc::EINVAL
+                | libc::EOPNOTSUPP
+                | libc::ENOSYS
+                | libc::EACCES
+                | libc::EPERM
+        )
+    )
+}
+
+/// Reads `buf.len()` bytes from a Wayland `wl_keyboard.keymap` fd at `offset` without advancing
+/// the shared open file description offset (required for Hyprland/niri).
+///
+/// Tries `FileExt::read_exact_at` (`pread`) first to avoid `SIGBUS` on truncated regular files,
+/// then falls back to `libc::mmap(PROT_READ, MAP_PRIVATE)` (per the Wayland `wl_keyboard.keymap`
+/// v7+ contract) when `pread` fails on a non-readable or non-seekable fd (e.g. ChromeOS Sommelier
+/// `virtwl` / `dma-buf` fds).
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[doc(hidden)]
+pub fn read_keymap_fd_at(
+    file: &std::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let err = match file.read_exact_at(buf, offset) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if !should_fallback_to_mmap(&err) {
+        return Err(err);
+    }
+    let len = buf.len();
+    if len > MAX_KEYMAP_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "keymap size exceeds maximum",
+        ));
+    }
+    let off = libc::off_t::try_from(offset)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    if len > isize::MAX as usize {
+        return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+    }
+    // Guard regular files against `SIGBUS` if shorter than `offset + len`; non-regular fds
+    // (such as `virtwl` / `dma-buf`) may report `st_size == 0` while still backing `mmap`.
+    if let Ok(meta) = file.metadata()
+        && meta.file_type().is_file()
+        && meta.len().checked_sub(offset).is_none_or(|rem| rem < len as u64)
+    {
+        return Err(err);
+    }
+    // SAFETY: `file` is a live owned fd; `len > 0` and `off >= 0`; `PROT_READ | MAP_PRIVATE`
+    // maps a private read-only view without mutating the fd or its shared open file offset.
+    let raw = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            off,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct MunmapGuard {
+        ptr: *mut libc::c_void,
+        len: usize,
+    }
+    impl Drop for MunmapGuard {
+        fn drop(&mut self) {
+            // SAFETY: `(self.ptr, self.len)` was returned by `libc::mmap` above with `len > 0`
+            // and is unmapped exactly once when this guard drops.
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+    let _guard = MunmapGuard { ptr: raw, len };
+    // SAFETY: `raw` is a valid read-only mapping of `len` bytes (`<= isize::MAX`, disjoint from
+    // `buf`) that stays mapped until `_guard` drops.
+    let mapped = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) };
+    buf.copy_from_slice(mapped);
+    Ok(())
+}
+
 /// Owned `xkb_keymap` handle (`!Send + !Sync`: libxkbcommon refcounts are non-atomic).
 #[derive(Debug)]
 pub struct XkbKeymap {
@@ -52,17 +177,47 @@ impl XkbKeymap {
         })
     }
 
-    /// Reads a Wayland `wl_keyboard.keymap` fd from offset `0` via `FileExt::read_exact_at`
-    /// without advancing the shared open file description offset (required for Hyprland/niri).
+    /// Compiles the default RMLVO XKB keymap (`names = NULL`), used when a Wayland compositor
+    /// sends `KeymapFormat::NoKeymap` or fails to supply a usable keymap fd.
+    pub fn new_default(context: &XkbContext) -> Option<Self> {
+        // SAFETY: `context` is live; passing NULL `names` instructs libxkbcommon to compile its
+        // default RMLVO rules (honoring `XKB_DEFAULT_*` env vars).
+        let raw = unsafe {
+            (xkbh().xkb_keymap_new_from_names)(
+                context.as_ptr(),
+                ptr::null(),
+                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+            )
+        };
+        Some(Self {
+            keymap: NonNull::new(raw)?,
+            #[cfg(feature = "x11")]
+            core_keyboard_id: 0,
+        })
+    }
+
+    /// Reads a Wayland `wl_keyboard.keymap` fd from offset `0` via [`read_keymap_fd_at`]
+    /// (`pread` first, falling back to `mmap(PROT_READ, MAP_PRIVATE)` on non-readable or
+    /// non-seekable fds) without advancing the shared open file description offset.
     #[cfg(any(feature = "wayland", feature = "wayland-core"))]
     pub fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
-        use std::os::unix::fs::FileExt;
+        Self::from_fd_result(context, fd, size).ok()
+    }
+
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn from_fd_result(
+        context: &XkbContext,
+        fd: OwnedFd,
+        size: usize,
+    ) -> Result<Self, KeymapLoadError> {
         if size == 0 || size > MAX_KEYMAP_BYTES {
-            return None;
+            return Err(KeymapLoadError::InvalidSize(size));
         }
         let file = std::fs::File::from(fd);
-        let mut buf = vec![0u8; size];
-        file.read_exact_at(&mut buf, 0).ok()?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(size).map_err(|_| KeymapLoadError::InvalidSize(size))?;
+        buf.resize(size, 0);
+        read_keymap_fd_at(&file, &mut buf, 0).map_err(KeymapLoadError::Read)?;
         let len = buf.iter().position(|&b| b == 0).unwrap_or(size);
         // SAFETY: `context` is valid and `(buf, len)` is readable for the duration of this call.
         let raw = unsafe {
@@ -74,8 +229,8 @@ impl XkbKeymap {
                 xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
             )
         };
-        Some(Self {
-            keymap: NonNull::new(raw)?,
+        Ok(Self {
+            keymap: NonNull::new(raw).ok_or(KeymapLoadError::Compile)?,
             #[cfg(feature = "x11")]
             core_keyboard_id: 0,
         })

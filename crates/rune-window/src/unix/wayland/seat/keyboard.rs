@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use rune_wayland::backend::ObjectId;
@@ -50,7 +50,20 @@ pub(crate) struct KeyboardState {
 
 impl KeyboardState {
     pub(crate) fn new(keyboard: WlKeyboard) -> Option<Self> {
-        let xkb = xkb::KeyboardContext::new().ok()?;
+        let xkb = match xkb::KeyboardContext::new() {
+            Ok(xkb) => xkb,
+            Err(err) => {
+                crate::diag_log!(warn, "Wayland keyboard disabled: {err}");
+                static WARNED: Once = Once::new();
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "[rune-window warn] Wayland keyboard disabled: {err} \
+                         (install libxkbcommon.so.0 / Debian package libxkbcommon0)"
+                    );
+                });
+                return None;
+            }
+        };
         Some(Self {
             keyboard,
             xkb,
@@ -178,6 +191,13 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
         match event {
             wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::XkbV1), fd, size } => {
                 kb.xkb.set_keymap_from_fd(fd, size as usize);
+            }
+            wl_keyboard::Event::Keymap { format: WEnum::Value(KeymapFormat::NoKeymap), .. } => {
+                crate::diag_log!(
+                    warn,
+                    "Wayland compositor sent KeymapFormat::NoKeymap; loading default XKB keymap"
+                );
+                let _ = kb.xkb.set_default_keymap();
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_enter(seat_global, surface.id().protocol_id());

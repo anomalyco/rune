@@ -14,7 +14,7 @@ use crate::compose::XkbCommonCompose;
 use crate::types::{
     xkb_context, xkb_context_flags, xkb_keycode_t, xkb_keymap, xkb_keymap_compile_flags,
     xkb_keymap_format, xkb_keysym_t, xkb_layout_index_t, xkb_led_index_t, xkb_level_index_t,
-    xkb_mod_index_t, xkb_mod_mask_t, xkb_state, xkb_state_component,
+    xkb_mod_index_t, xkb_mod_mask_t, xkb_rule_names, xkb_state, xkb_state_component,
 };
 
 const XKBCOMMON_SONAMES: &[&CStr] = &[c"libxkbcommon.so.0", c"libxkbcommon.so"];
@@ -35,6 +35,11 @@ pub struct XkbCommon {
         *const c_char,
         usize,
         xkb_keymap_format,
+        xkb_keymap_compile_flags,
+    ) -> *mut xkb_keymap,
+    pub xkb_keymap_new_from_names: unsafe extern "C" fn(
+        *mut xkb_context,
+        *const xkb_rule_names,
         xkb_keymap_compile_flags,
     ) -> *mut xkb_keymap,
     pub xkb_keymap_ref: unsafe extern "C" fn(*mut xkb_keymap) -> *mut xkb_keymap,
@@ -152,6 +157,7 @@ unsafe fn resolve_xkbcommon(handle: *mut c_void) -> Option<XkbCommon> {
             xkb_context_new: dlsym(handle, c"xkb_context_new")?,
             xkb_context_unref: dlsym(handle, c"xkb_context_unref")?,
             xkb_keymap_new_from_buffer: dlsym(handle, c"xkb_keymap_new_from_buffer")?,
+            xkb_keymap_new_from_names: dlsym(handle, c"xkb_keymap_new_from_names")?,
             xkb_keymap_ref: dlsym(handle, c"xkb_keymap_ref")?,
             xkb_keymap_unref: dlsym(handle, c"xkb_keymap_unref")?,
             xkb_keymap_key_get_syms_by_level: dlsym(handle, c"xkb_keymap_key_get_syms_by_level")?,

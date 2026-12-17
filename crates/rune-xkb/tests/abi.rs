@@ -390,6 +390,18 @@ fn dlopen_cache_and_live_smoke_if_present() {
         // SAFETY: `xkb_context_new` takes only flags and returns a new reference or null.
         let ctx = unsafe { (a.xkb_context_new)(xkb_context_flags::XKB_CONTEXT_NO_FLAGS) };
         if !ctx.is_null() {
+            // SAFETY: `ctx` is live; NULL rules request libxkbcommon's default keymap (may be null).
+            let km = unsafe {
+                (a.xkb_keymap_new_from_names)(
+                    ctx,
+                    core::ptr::null(),
+                    rune_xkb::xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+                )
+            };
+            if !km.is_null() {
+                // SAFETY: `km` was returned non-null above and is unreffed once.
+                unsafe { (a.xkb_keymap_unref)(km) };
+            }
             // SAFETY: `ctx` was returned non-null by `xkb_context_new` above and is unreffed once.
             unsafe { (a.xkb_context_unref)(ctx) };
         }

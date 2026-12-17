@@ -33,6 +33,9 @@ use crate::keyboard::{Key, KeyEvent, KeyLocation, SmolStr, scancode};
 use self::compose::{ComposeStatus, XkbComposeState, XkbComposeTable};
 pub use self::keymap::XkbKeymap;
 pub use self::keymap::XkbKeymap as Keymap;
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[doc(hidden)]
+pub use self::keymap::read_keymap_fd_at;
 pub use self::state::XkbState;
 pub use self::state::XkbState as State;
 
@@ -278,14 +281,50 @@ impl KeyboardContext {
     }
 
     #[cfg(any(feature = "wayland", feature = "wayland-core"))]
-    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
-        let keymap = XkbKeymap::from_fd(&self.context, fd, size);
+    pub(crate) fn set_default_keymap(&mut self) -> bool {
+        let keymap = XkbKeymap::new_default(&self.context);
         let state = keymap.as_ref().and_then(XkbState::new_wayland);
-        if keymap.is_none() || state.is_none() {
-            crate::diag_log!(warn, "failed to update Wayland XKB keymap");
+        if let (Some(keymap), Some(state)) = (keymap, state) {
+            self.state = Some(state);
+            self.keymap = Some(keymap);
+            true
+        } else {
+            crate::diag_log!(warn, "failed to compile default Wayland XKB keymap");
+            false
         }
-        self.state = state;
-        self.keymap = keymap;
+    }
+
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn set_keymap_from_fd(&mut self, fd: OwnedFd, size: usize) {
+        let err = match XkbKeymap::from_fd_result(&self.context, fd, size) {
+            Ok(keymap) => {
+                if let Some(state) = XkbState::new_wayland(&keymap) {
+                    self.state = Some(state);
+                    self.keymap = Some(keymap);
+                    return;
+                }
+                keymap::KeymapLoadError::State
+            }
+            Err(err) => err,
+        };
+        let had_keymap = self.keymap.is_some() && self.state.is_some();
+        let action = if had_keymap {
+            "keeping previous keymap"
+        } else if self.set_default_keymap() {
+            "fell back to default XKB keymap"
+        } else {
+            "keyboard input may be unavailable"
+        };
+        crate::diag_log!(
+            warn,
+            "failed to update Wayland XKB keymap (size={size}): {err}; {action}"
+        );
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "[rune-window warn] failed to load Wayland XKB keymap (size={size}): {err}; {action}"
+            );
+        });
     }
 
     #[cfg(feature = "x11")]
