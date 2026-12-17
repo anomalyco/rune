@@ -49,6 +49,7 @@ pub(crate) struct GlyphInfo {
     pub indic_pos: u8,
     pub allow_rtlm: bool,
     pub substituted: bool,
+    pub hidden_ignorable: bool,
     pub attach_type: u8,
     pub attach_chain: i32,
 }
@@ -636,7 +637,7 @@ pub(crate) fn next_glyph(
     let end = limit.min(glyphs.len());
     let mut i = index.checked_add(1)?;
     while i < end {
-        if !header.should_skip(gdef, glyphs[i].gid) {
+        if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
             return Some(i);
         }
         i += 1;
@@ -655,7 +656,7 @@ pub(crate) fn prev_glyph(
     let mut i = index;
     while i > 0 {
         i -= 1;
-        if !header.should_skip(gdef, glyphs[i].gid) {
+        if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
             return Some(i);
         }
     }
