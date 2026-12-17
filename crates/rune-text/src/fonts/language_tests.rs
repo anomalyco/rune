@@ -127,8 +127,7 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
     use crate::PositionedItem;
     use crate::fonts::blob::FontBlob as Blob;
     use rune_core::tok::TextStyle;
-    use skrifa::MetadataProvider;
-    use skrifa::string::StringId;
+    use rune_font::name_id;
 
     let shared = ['日', '本', '語', 'の', '直', '骨', '角'];
     let jp_bytes = crate::fonts::system_fonts::tests::make_test_font("Hiragino Sans", &shared, false);
@@ -158,9 +157,10 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
             let run = gr.run();
             let slice = &text[run.text_range()];
             let font = run.font();
-            let fam = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
+            let fam = rune_font::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
-                .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
+                .and_then(|f| f.name().ok())
+                .and_then(|n| n.localized_strings(name_id::FAMILY).english_or_first())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
             if slice.contains('日') {

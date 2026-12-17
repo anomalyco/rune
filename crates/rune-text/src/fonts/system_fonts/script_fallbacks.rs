@@ -90,6 +90,164 @@ pub(super) fn shared_primary_family_ids(
     shared
 }
 
+/// Sorted, disjoint Unicode scalar ranges matching [`is_cjk`] (contains no surrogates).
+const CJK_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x11FF),
+    (0x2E80, 0x2FDF),
+    (0x2FF0, 0x303F),
+    (0x3040, 0x31FF),
+    (0x3200, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xA960, 0xA97F),
+    (0xAC00, 0xD7FF),
+    (0xF900, 0xFAFF),
+    (0xFE30, 0xFE4F),
+    (0xFF00, 0xFFEF),
+    (0x20000, 0x3FFFF),
+];
+
+fn u16_be(data: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(data.get(off..off.checked_add(2)?)?.try_into().ok()?))
+}
+
+fn u32_be(data: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(off..off.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn cjk_overlap_any(start: u32, end: u32, mut pred: impl FnMut(u32, u32) -> bool) -> bool {
+    if start > end || end < CJK_RANGES[0].0 {
+        return false;
+    }
+    for &(lo, hi) in CJK_RANGES {
+        if hi < start {
+            continue;
+        }
+        if lo > end {
+            break;
+        }
+        if pred(start.max(lo), end.min(hi)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns whether a primary `cmap` subtable maps any [`is_cjk`] codepoint to a non-zero glyph ID,
+/// inspecting only segments/groups that overlap [`CJK_RANGES`] instead of enumerating all scalars.
+fn cmap_subtable_covers_cjk(sub: &[u8]) -> Option<bool> {
+    let format = u16_be(sub, 0)?;
+    match format {
+        // Format 0 only maps 0x00..=0xFF, which cannot intersect CJK_RANGES.
+        0 => Some(false),
+        4 => {
+            let len = usize::from(u16_be(sub, 2)?);
+            let sub = sub.get(..len)?;
+            let seg_count_x2 = usize::from(u16_be(sub, 6)?);
+            if seg_count_x2 < 2 || !seg_count_x2.is_multiple_of(2) {
+                return None;
+            }
+            let seg_count = seg_count_x2 / 2;
+            let end_off = 14usize;
+            let start_off = end_off.checked_add(seg_count_x2)?.checked_add(2)?;
+            let delta_off = start_off.checked_add(seg_count_x2)?;
+            let range_off = delta_off.checked_add(seg_count_x2)?;
+            if range_off.checked_add(seg_count_x2)? > sub.len() {
+                return None;
+            }
+            for i in 0..seg_count {
+                let seg_end = u32::from(u16_be(sub, end_off + i * 2)?);
+                let seg_start = u32::from(u16_be(sub, start_off + i * 2)?);
+                let delta = u16_be(sub, delta_off + i * 2)?;
+                let ro_pos = range_off + i * 2;
+                let ro = usize::from(u16_be(sub, ro_pos)?);
+                let hit = cjk_overlap_any(seg_start, seg_end, |ov_s, ov_e| {
+                    if ro == 0 {
+                        ov_e > ov_s || (ov_s as u16).wrapping_add(delta) != 0
+                    } else {
+                        (ov_s..=ov_e).any(|cp| {
+                            let Some(pos) = ro_pos
+                                .checked_add(ro)
+                                .and_then(|p| p.checked_add((cp - seg_start) as usize * 2))
+                            else {
+                                return false;
+                            };
+                            u16_be(sub, pos).is_some_and(|raw| raw != 0 && raw.wrapping_add(delta) != 0)
+                        })
+                    }
+                });
+                if hit {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        6 => {
+            let len = usize::from(u16_be(sub, 2)?);
+            let sub = sub.get(..len)?;
+            let first = u32::from(u16_be(sub, 6)?);
+            let count = u32::from(u16_be(sub, 8)?);
+            if count == 0 {
+                return Some(false);
+            }
+            Some(cjk_overlap_any(first, first + count - 1, |ov_s, ov_e| {
+                (ov_s..=ov_e).any(|cp| u16_be(sub, 10 + (cp - first) as usize * 2).is_some_and(|g| g != 0))
+            }))
+        }
+        10 => {
+            let len = usize::try_from(u32_be(sub, 4)?).ok()?;
+            let sub = sub.get(..len)?;
+            let first = u32_be(sub, 12)?;
+            let count = u32_be(sub, 16)?;
+            if count == 0 {
+                return Some(false);
+            }
+            Some(cjk_overlap_any(first, first.checked_add(count - 1)?, |ov_s, ov_e| {
+                (ov_s..=ov_e).any(|cp| {
+                    let Some(off) = (cp - first)
+                        .checked_mul(2)
+                        .and_then(|d| 20usize.checked_add(d as usize))
+                    else {
+                        return false;
+                    };
+                    u16_be(sub, off).is_some_and(|g| g != 0)
+                })
+            }))
+        }
+        12 | 13 => {
+            let len = usize::try_from(u32_be(sub, 4)?).ok()?;
+            let sub = sub.get(..len)?;
+            let num_groups = usize::try_from(u32_be(sub, 12)?).ok()?;
+            if 16usize.checked_add(num_groups.checked_mul(12)?)? > sub.len() {
+                return None;
+            }
+            let constant = format == 13;
+            for i in 0..num_groups {
+                let base = 16 + i * 12;
+                let g_start = u32_be(sub, base)?;
+                let g_end = u32_be(sub, base + 4)?;
+                let start_gid = u32_be(sub, base + 8)?;
+                let hit = cjk_overlap_any(g_start, g_end, |ov_s, ov_e| {
+                    if constant {
+                        start_gid != 0 && u16::try_from(start_gid).is_ok()
+                    } else {
+                        let first_gid = start_gid.checked_add(ov_s - g_start);
+                        let second_gid = (ov_e > ov_s)
+                            .then(|| start_gid.checked_add(ov_s - g_start + 1))
+                            .flatten();
+                        first_gid.is_some_and(|g| g != 0 && u16::try_from(g).is_ok())
+                            || second_gid.is_some_and(|g| g != 0 && u16::try_from(g).is_ok())
+                    }
+                });
+                if hit {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        }
+        _ => Some(false),
+    }
+}
+
 /// Whether family `id`'s default (or first) face maps any CJK codepoint (`is_cjk`) to a non-zero
 /// glyph ID. Used to share CJK-capable `sans` families with `mono` via `cjk_families` without
 /// adding Latin-only primary fonts to CJK fallback stacks.
@@ -100,19 +258,31 @@ fn family_covers_cjk(collection: &Collection, id: FamilyId) -> bool {
     else {
         return false;
     };
-    let Ok(face) = skrifa::FontRef::from_index(font.blob().as_ref(), font.index()) else {
+    let data: &[u8] = font.blob().as_ref();
+    let Ok(face) = rune_font::FontRef::from_index(data, font.index()) else {
         return false;
     };
-    use skrifa::MetadataProvider;
-    let cmap = face.charmap();
+    let Ok(cmap) = face.cmap() else {
+        return false;
+    };
     if ['一', '的', 'あ', '가', 'ㄅ']
         .into_iter()
-        .any(|ch| cmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+        .any(|ch| cmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF))
     {
         return true;
     }
-    cmap.mappings()
-        .any(|(cp, gid)| gid.to_u32() != 0 && char::from_u32(cp).is_some_and(is_cjk))
+    let Some(cmap_offset) = face.table_record(rune_font::tags::CMAP).map(|r| r.offset) else {
+        return false;
+    };
+    let Some((sub_offset, encoding)) = cmap.primary_subtable_index(cmap_offset) else {
+        return false;
+    };
+    if encoding.is_mac_roman() {
+        return false;
+    }
+    data.get(sub_offset as usize..)
+        .and_then(cmap_subtable_covers_cjk)
+        .unwrap_or(false)
 }
 
 /// The CJK fonts in `files` as fallbacks after the app's, memory-mapped, so a 20 MB CJK

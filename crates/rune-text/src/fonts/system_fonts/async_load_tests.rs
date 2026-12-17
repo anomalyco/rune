@@ -469,15 +469,20 @@ fn sync_cjk_fallback_registration_advances_text_epoch_and_invalidates_notdef_lay
 }
 
 fn preloaded_covers_chars(entries: &[super::PreloadedFont], text: &str) -> bool {
-    use skrifa::MetadataProvider;
     text.chars().all(|ch| {
         entries.iter().any(|(_, blob)| {
-            let Ok(file) = skrifa::raw::FileRef::new(blob.as_ref()) else {
+            let data: &[u8] = blob.as_ref();
+            let Ok(count) = rune_font::face_count(data) else {
                 return false;
             };
-            file.fonts()
-                .flatten()
-                .any(|face| face.charmap().map(ch).is_some_and(|gid| gid.to_u32() != 0))
+            (0..count).any(|i| {
+                rune_font::FontRef::from_index(data, i)
+                    .ok()
+                    .and_then(|face| face.cmap().ok())
+                    .is_some_and(|cmap| {
+                        cmap.map(ch).is_some_and(|gid| gid != rune_font::GlyphId::NOTDEF)
+                    })
+            })
         })
     })
 }

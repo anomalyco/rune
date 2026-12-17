@@ -155,13 +155,15 @@ fn shaped_families(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextS
         for item in line.items() {
             let PositionedItem::GlyphRun(gr) = item else { continue };
             let font = gr.run().font();
-            let family = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
+            let family = rune_font::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
-                .and_then(|f| {
-                    use skrifa::MetadataProvider;
-                    f.localized_strings(skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME)
+                .and_then(|f| f.name().ok())
+                .and_then(|names| {
+                    use rune_font::name_id;
+                    names
+                        .localized_strings(name_id::TYPO_FAMILY)
                         .english_or_first()
-                        .or_else(|| f.localized_strings(skrifa::string::StringId::FAMILY_NAME).english_or_first())
+                        .or_else(|| names.localized_strings(name_id::FAMILY).english_or_first())
                         .map(|n| n.to_string())
                 })
                 .unwrap_or_default();

@@ -20,9 +20,7 @@ use super::collection::FontCollection;
 #[cfg(any(windows, test))]
 use rune_core::fx::FxHashMap;
 #[cfg(any(windows, test))]
-use skrifa::MetadataProvider;
-#[cfg(any(windows, test))]
-use skrifa::string::StringId;
+use rune_font::{FontRef, name_id};
 
 
 /// Lower and upper bounds applied to platform fallback scale factors.
@@ -149,10 +147,11 @@ fn font_scale_and_family(blob: &(impl BlobBytes + ?Sized), index: u32) -> Option
 
 #[cfg(any(windows, test))]
 fn resolve_blob_scale(blob: &(impl BlobBytes + ?Sized), index: u32) -> Option<(f32, Box<str>)> {
-    let face = skrifa::FontRef::from_index(blob.blob_bytes(), index).ok()?;
+    let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
+    let names = face.name().ok()?;
     let map = family_scales().read().unwrap_or_else(|e| e.into_inner());
-    for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME] {
-        if let Some(name) = face.localized_strings(id).english_or_first() {
+    for id in [name_id::TYPO_FAMILY, name_id::FAMILY] {
+        if let Some(name) = names.localized_strings(id).english_or_first() {
             let key = name.to_string().trim().to_ascii_lowercase();
             if let Some(&factor) = map.get(&key) {
                 return Some((factor, key.into_boxed_str()));

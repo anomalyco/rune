@@ -5,9 +5,36 @@
 
 use std::rc::Rc;
 
+use rune_font::{FontRef, Tag, tags};
+
 use super::blob::BlobBytes;
-use skrifa::raw::TableProvider;
-use skrifa::{FontRef, Tag};
+
+/// Temporary Wave 2 bridge allowing [`Trak::of`] to accept both [`rune_font::FontRef`] and
+/// `skrifa::FontRef` (still passed by `layout` tests ported in parallel PR 8). Remove the
+/// `#[cfg(test)]` `skrifa` impl and take `&FontRef<'_>` directly in PR 10.
+pub(crate) trait TrakFont {
+    fn parse_trak(&self) -> Option<Trak>;
+}
+
+impl TrakFont for FontRef<'_> {
+    fn parse_trak(&self) -> Option<Trak> {
+        self.table_data(tags::STAT)?;
+        let trak = self.table_data(Tag::new(*b"trak"))?;
+        let upem = self.head().ok()?.units_per_em;
+        Trak::parse(trak, upem)
+    }
+}
+
+#[cfg(test)]
+impl TrakFont for skrifa::FontRef<'_> {
+    fn parse_trak(&self) -> Option<Trak> {
+        use skrifa::raw::TableProvider as _;
+        self.table_data(skrifa::Tag::new(b"STAT"))?;
+        let trak = self.table_data(skrifa::Tag::new(b"trak"))?;
+        let upem = self.head().ok()?.units_per_em();
+        Trak::parse(trak.as_bytes(), upem)
+    }
+}
 
 /// A font's horizontal track-0 tracking, in font units, at each point size its table lists.
 pub(crate) struct Trak {
@@ -17,11 +44,8 @@ pub(crate) struct Trak {
 
 impl Trak {
     /// The table of a font HarfRust tracks: one with both `trak` and `STAT`.
-    pub(crate) fn of(font: &FontRef<'_>) -> Option<Trak> {
-        font.table_data(Tag::new(b"STAT"))?;
-        let trak = font.table_data(Tag::new(b"trak"))?;
-        let upem = font.head().ok()?.units_per_em();
-        Trak::parse(trak.as_bytes(), upem)
+    pub(crate) fn of(font: &impl TrakFont) -> Option<Trak> {
+        font.parse_trak()
     }
 
     /// Track 0 of a `trak` table, or the interpolation between the tracks around it, read the way

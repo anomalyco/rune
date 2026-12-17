@@ -1,24 +1,17 @@
-//! Zero-copy SFNT and TrueType Collection (`.ttc`) face scanner over `skrifa::raw::FileRef`.
+//! Zero-copy SFNT and TrueType Collection (`.ttc`) face scanner over `rune_font`.
 
 use std::sync::Arc;
 
-use skrifa::raw::{
-    FileRef, FontData as RawFontData, FontRead, FontRef, TableProvider as _, TopLevelTable as _,
-    tables::{
-        cmap::{Cmap, CmapSubtable},
-        head::{Head, MacStyle},
-        name::Name,
-        os2::SelectionFlags,
-    },
-    types::{GlyphId, NameId, Tag},
-};
+use rune_font::{Cmap, FontRef, GlyphId, Head, Name, Tag, face_count, name_id, tags};
 
 use super::{AxisInfo, FaceInfo, FontInfoOverride, SourceId};
 use crate::fonts::blob::FontBlob;
 use crate::fonts::locale::{FontStyle, FontWeight, FontWidth};
 
-const COLOR_TAGS: [Tag; 3] = [Tag::new(b"COLR"), Tag::new(b"CBDT"), Tag::new(b"sbix")];
-const HVGL_TAG: Tag = Tag::new(b"hvgl");
+const COLOR_TAGS: [Tag; 3] = [tags::COLR, tags::CBDT, tags::SBIX];
+const HVGL_TAG: Tag = Tag::new(*b"hvgl");
+const MAC_STYLE_BOLD: u16 = 1 << 0;
+const MAC_STYLE_ITALIC: u16 = 1 << 1;
 
 /// Precomputed `cmap` subtable offset and encoding flags for fast codepoint-to-glyph lookups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,27 +25,32 @@ impl CharmapIndex {
     /// Locates the best Unicode/symbol/MacRoman `cmap` subtable inside `font`.
     pub(crate) fn new(font: &FontRef<'_>) -> Option<Self> {
         let cmap = font.cmap().ok()?;
-        let cmap_offset = font
-            .table_directory()
-            .table_records()
-            .iter()
-            .find(|rec| rec.tag() == Cmap::TAG)
-            .map(|rec| rec.offset())?;
-        let (_, rec, _) = cmap.best_subtable()?;
-        let subtable_offset = cmap_offset.checked_add(rec.subtable_offset().to_u32())?;
+        let cmap_offset = font.table_record(tags::CMAP)?.offset;
+        let (subtable_offset, encoding) = cmap.primary_subtable_index(cmap_offset)?;
         Some(Self {
             subtable_offset,
-            is_symbol: rec.is_symbol(),
-            is_mac_roman: rec.is_mac_roman(),
+            is_symbol: encoding.is_symbol(),
+            is_mac_roman: encoding.is_mac_roman(),
         })
     }
 
     /// Borrows a [`Charmap`] view into `font_data` at this subtable's precomputed offset.
     pub fn charmap<'a>(self, font_data: &'a [u8]) -> Option<Charmap<'a>> {
-        let subtable_data = font_data.get(self.subtable_offset as usize..)?;
-        let subtable = CmapSubtable::read(RawFontData::new(subtable_data)).ok()?;
+        let subtable = font_data.get(self.subtable_offset as usize..)?;
+        let format = u16::from_be_bytes([*subtable.first()?, *subtable.get(1)?]);
+        let (declared_len, min_len) = match format {
+            0 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 262),
+            4 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 16),
+            6 => (usize::from(u16::from_be_bytes([*subtable.get(2)?, *subtable.get(3)?])), 10),
+            10 => (u32::from_be_bytes(subtable.get(4..8)?.try_into().ok()?) as usize, 20),
+            12 | 13 => (u32::from_be_bytes(subtable.get(4..8)?.try_into().ok()?) as usize, 16),
+            _ => return None,
+        };
+        if declared_len < min_len || declared_len > subtable.len() {
+            return None;
+        }
         Some(Charmap {
-            subtable,
+            subtable: &subtable[..declared_len],
             is_symbol: self.is_symbol,
             is_mac_roman: self.is_mac_roman,
         })
@@ -62,7 +60,7 @@ impl CharmapIndex {
 /// Zero-copy `cmap` subtable reader mapping Unicode codepoints to nominal glyph IDs.
 #[derive(Clone)]
 pub struct Charmap<'a> {
-    subtable: CmapSubtable<'a>,
+    subtable: &'a [u8],
     is_symbol: bool,
     is_mac_roman: bool,
 }
@@ -74,22 +72,13 @@ impl Charmap<'_> {
         if self.is_mac_roman && c > 0x7F {
             c = unicode_to_mac_roman(c);
         }
-        let result = match &self.subtable {
-            CmapSubtable::Format0(table) => table.map_codepoint(c),
-            CmapSubtable::Format4(table) => table.map_codepoint(c),
-            CmapSubtable::Format6(table) => table.map_codepoint(c),
-            CmapSubtable::Format10(table) => c
-                .checked_sub(table.start_char_code())
-                .and_then(|idx| table.glyph_id_array().get(idx as usize))
-                .map(|gid| GlyphId::from(gid.get())),
-            CmapSubtable::Format12(table) => table.map_codepoint(c),
-            CmapSubtable::Format13(table) => table.map_codepoint(c),
-            _ => None,
-        };
-        if result.is_none() && self.is_symbol && c <= 0x00FF {
-            return self.map(0xF000 + c);
+        let result = Cmap::map_subtable(self.subtable, c);
+        if result.is_none_or(|gid| gid == GlyphId::NOTDEF) && self.is_symbol && c <= 0x00FF {
+            return Cmap::map_subtable(self.subtable, 0xF000 + c)
+                .or(result)
+                .map(|gid| u32::from(gid.to_u16()));
         }
-        result.map(|gid| gid.to_u32())
+        result.map(|gid| u32::from(gid.to_u16()))
     }
 }
 
@@ -132,11 +121,11 @@ enum NameLookup {
 /// Picks the best English (`0x0409`), language-0, or first matching record string for `id`,
 /// filtering to `id` before indexing so a non-English, nonzero-language `NameId(16)` record that
 /// decodes empty still rejects the face without falling back to `NameId(1)`.
-fn pick_english_or_first(names: &Name<'_>, id: NameId) -> NameLookup {
+fn pick_english_or_first(names: &Name<'_>, id: u16) -> NameLookup {
     let mut best_rank = -1i8;
     let mut best_record = None;
-    for (i, record) in names.name_record().iter().filter(|r| r.name_id() == id).enumerate() {
-        let rank = match (i, record.language_id()) {
+    for (i, record) in names.records().filter(|r| r.name_id == id).enumerate() {
+        let rank = match (i, record.language_id) {
             (_, 0x0409) => {
                 best_record = Some(record);
                 break;
@@ -153,10 +142,9 @@ fn pick_english_or_first(names: &Name<'_>, id: NameId) -> NameLookup {
     let Some(record) = best_record else {
         return NameLookup::Absent;
     };
-    let Ok(name_str) = record.string(names.string_data()) else {
+    let Some(s) = names.decode_record(&record) else {
         return NameLookup::EmptyOrInvalid;
     };
-    let s: String = name_str.chars().collect();
     if s.is_empty() {
         NameLookup::EmptyOrInvalid
     } else {
@@ -178,22 +166,21 @@ fn width_from_width_class(width_class: u16) -> FontWidth {
     })
 }
 
-fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
+pub(crate) fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
     if let Ok(os2) = font.os2() {
-        let width = width_from_width_class(os2.us_width_class());
-        let fs_selection = os2.fs_selection();
-        let style = if fs_selection.contains(SelectionFlags::ITALIC) {
+        let width = width_from_width_class(os2.width_class);
+        let style = if os2.is_italic() {
             FontStyle::Italic
-        } else if fs_selection.contains(SelectionFlags::OBLIQUE) {
+        } else if os2.is_oblique() {
             let angle = font.post().ok().map(|p| {
-                let raw = -(p.italic_angle().to_f64() as f32);
+                let raw = -((p.italic_angle.to_raw() as f64 / 65536.0) as f32);
                 if raw == 0.0 { 0.0 } else { raw }
             });
             FontStyle::Oblique(angle)
         } else {
             FontStyle::Normal
         };
-        let weight = FontWeight::new(f32::from(os2.us_weight_class()));
+        let weight = FontWeight::new(f32::from(os2.weight_class));
         (width, style, weight)
     } else if let Ok(head) = font.head() {
         read_head_attributes(&head)
@@ -202,14 +189,13 @@ fn read_attributes(font: &FontRef<'_>) -> (FontWidth, FontStyle, FontWeight) {
     }
 }
 
-fn read_head_attributes(head: &Head<'_>) -> (FontWidth, FontStyle, FontWeight) {
-    let mac = head.mac_style();
-    let style = if mac.contains(MacStyle::ITALIC) {
+fn read_head_attributes(head: &Head) -> (FontWidth, FontStyle, FontWeight) {
+    let style = if (head.mac_style & MAC_STYLE_ITALIC) != 0 {
         FontStyle::Italic
     } else {
         FontStyle::Normal
     };
-    let weight = if mac.contains(MacStyle::BOLD) {
+    let weight = if (head.mac_style & MAC_STYLE_BOLD) != 0 {
         FontWeight::BOLD
     } else {
         FontWeight::NORMAL
@@ -218,20 +204,22 @@ fn read_head_attributes(head: &Head<'_>) -> (FontWidth, FontStyle, FontWeight) {
 }
 
 fn read_axes(font: &FontRef<'_>) -> Option<Arc<[AxisInfo]>> {
-    let fvar = font.fvar().ok()?;
-    let axes = fvar.axes().ok()?;
-    if axes.is_empty() {
+    let fvar = font.fvar().ok()??;
+    if fvar.axis_count() == 0 {
         return None;
     }
-    let out: Vec<AxisInfo> = axes
-        .iter()
+    let out: Vec<AxisInfo> = fvar
+        .axes()
         .map(|a| AxisInfo {
-            tag: a.axis_tag().to_be_bytes(),
-            min: a.min_value().to_f64() as f32,
-            default: a.default_value().to_f64() as f32,
-            max: a.max_value().to_f64() as f32,
+            tag: a.tag.to_bytes(),
+            min: (a.min_value.to_raw() as f64 / 65536.0) as f32,
+            default: (a.default_value.to_raw() as f64 / 65536.0) as f32,
+            max: (a.max_value.to_raw() as f64 / 65536.0) as f32,
         })
         .collect();
+    if out.is_empty() {
+        return None;
+    }
     Some(Arc::from(out))
 }
 
@@ -244,10 +232,10 @@ fn resolve_family_name(font: &FontRef<'_>, override_name: Option<&str>) -> Optio
         return (!name.is_empty()).then(|| name.to_owned());
     }
     let name_table = font.name().ok()?;
-    match pick_english_or_first(&name_table, NameId::TYPOGRAPHIC_FAMILY_NAME) {
+    match pick_english_or_first(&name_table, name_id::TYPO_FAMILY) {
         NameLookup::Found(s) => Some(s),
         NameLookup::EmptyOrInvalid => None,
-        NameLookup::Absent => match pick_english_or_first(&name_table, NameId::FAMILY_NAME) {
+        NameLookup::Absent => match pick_english_or_first(&name_table, name_id::FAMILY) {
             NameLookup::Found(s) => Some(s),
             NameLookup::Absent | NameLookup::EmptyOrInvalid => None,
         },
@@ -309,24 +297,16 @@ pub(crate) fn scan_blob(
     source_id: SourceId,
     override_info: Option<&FontInfoOverride>,
 ) -> Vec<ScannedFace> {
-    let Ok(file) = FileRef::new(blob.data()) else {
+    let data = blob.data();
+    let Ok(count) = face_count(data) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    match file {
-        FileRef::Font(font) => {
-            if let Some(scanned) = scan_single_face(&font, blob, 0, source_id, override_info) {
-                out.push(scanned);
-            }
-        }
-        FileRef::Collection(col) => {
-            for i in 0..col.len() {
-                if let Ok(font) = col.get(i)
-                    && let Some(scanned) = scan_single_face(&font, blob, i, source_id, override_info)
-                {
-                    out.push(scanned);
-                }
-            }
+    for i in 0..count {
+        if let Ok(font) = FontRef::from_index(data, i)
+            && let Some(scanned) = scan_single_face(&font, blob, i, source_id, override_info)
+        {
+            out.push(scanned);
         }
     }
     out
@@ -334,9 +314,12 @@ pub(crate) fn scan_blob(
 
 /// Probes `(family_name, width, style, native_weight)` for every registerable face in `data`.
 pub(crate) fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, FontStyle, FontWeight)>> {
-    let file = FileRef::new(data).ok()?;
+    let count = face_count(data).ok()?;
     let mut out = Vec::new();
-    for face in file.fonts().flatten() {
+    for i in 0..count {
+        let Ok(face) = FontRef::from_index(data, i) else {
+            continue;
+        };
         if face.table_data(HVGL_TAG).is_some() {
             continue;
         }
@@ -356,9 +339,12 @@ pub(crate) fn probe_faces_meta(data: &[u8]) -> Option<Vec<(String, FontWidth, Fo
 /// Returns `None` if zero valid faces exist, `Some(Some((family, weight)))` for a single valid
 /// face, or `Some(None)` for multi-face collections.
 pub(crate) fn probe_single_face_meta(data: &[u8]) -> Option<Option<(String, FontWeight)>> {
-    let file = FileRef::new(data).ok()?;
+    let count = face_count(data).ok()?;
     let mut first: Option<(String, FontWeight)> = None;
-    for face in file.fonts().flatten() {
+    for i in 0..count {
+        let Ok(face) = FontRef::from_index(data, i) else {
+            continue;
+        };
         if face.table_data(HVGL_TAG).is_some() {
             continue;
         }

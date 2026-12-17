@@ -19,8 +19,7 @@ use std::sync::{Arc, RwLock};
 use crate::fonts::css::FontFamilyName;
 
 use super::collection::{FaceInfo as FontInfo, FamilyId, FontCollection as Collection};
-use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
+use rune_font::{FontRef, name_id};
 
 /// Runs `f` with the Unicode-lowercased form of `s`, using zero heap allocations for ASCII
 /// strings up to 128 bytes (borrowing `s` directly when already lowercase, or folding into a
@@ -190,8 +189,11 @@ impl FamilyAliases {
         let Ok(face) = FontRef::from_index(data, index) else {
             return;
         };
+        let Ok(names) = face.name() else {
+            return;
+        };
         let mut has_typographic = false;
-        for s in face.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME) {
+        for s in names.localized_strings(name_id::TYPO_FAMILY) {
             scratch.clear();
             scratch.extend(s.chars());
             if !scratch.trim().is_empty() {
@@ -199,7 +201,7 @@ impl FamilyAliases {
                 self.insert(scratch, canonical, canonical_lower);
             }
         }
-        for s in face.localized_strings(StringId::WWS_FAMILY_NAME) {
+        for s in names.localized_strings(name_id::WWS_FAMILY) {
             scratch.clear();
             scratch.extend(s.chars());
             if !scratch.trim().is_empty() {
@@ -210,14 +212,14 @@ impl FamilyAliases {
         // and also on base faces whose ID 1 carries the canonical family name without a subfamily
         // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
         let include_id1 = !has_typographic
-            || face.localized_strings(StringId::FAMILY_NAME).any(|s| {
+            || names.localized_strings(name_id::FAMILY).any(|s| {
                 scratch.clear();
                 scratch.extend(s.chars());
                 !scratch.trim().is_empty()
                     && with_lowercase(scratch, |lower| lower == canonical_lower)
             });
         if include_id1 {
-            for s in face.localized_strings(StringId::FAMILY_NAME) {
+            for s in names.localized_strings(name_id::FAMILY) {
                 scratch.clear();
                 scratch.extend(s.chars());
                 if !scratch.trim().is_empty() {

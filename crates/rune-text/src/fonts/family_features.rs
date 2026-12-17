@@ -18,8 +18,7 @@ use super::blob::BlobBytes;
 use super::collection::FontCollection as Collection;
 use crate::engine::Feature as FontFeature;
 use rune_core::tok::Family;
-use skrifa::string::StringId;
-use skrifa::{FontRef, MetadataProvider};
+use rune_font::{FontRef, name_id};
 
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
 use crate::layout::hash::KeyHasher;
@@ -319,9 +318,10 @@ fn resolve_face_family_features(
         return None;
     }
     let face = FontRef::from_index(blob.blob_bytes(), index).ok()?;
-    let ids = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::WWS_FAMILY_NAME, StringId::FAMILY_NAME];
+    let names = face.name().ok()?;
+    let ids = [name_id::TYPO_FAMILY, name_id::WWS_FAMILY, name_id::FAMILY];
     for id in ids {
-        if let Some(name) = face.localized_strings(id).english_or_first() {
+        if let Some(name) = names.localized_strings(id).english_or_first() {
             let s = name.to_string();
             let trimmed = s.trim();
             if !trimmed.is_empty()
@@ -332,7 +332,7 @@ fn resolve_face_family_features(
         }
     }
     for id in ids {
-        for name in face.localized_strings(id) {
+        for name in names.localized_strings(id) {
             let s = name.to_string();
             let trimmed = s.trim();
             if !trimmed.is_empty()
@@ -347,7 +347,7 @@ fn resolve_face_family_features(
         if resolved.as_ref() != reg_key.as_str() {
             let canon = to_lowercase_owned(resolved.as_ref().trim());
             for id in ids {
-                if let Some(name) = face.localized_strings(id).english_or_first()
+                if let Some(name) = names.localized_strings(id).english_or_first()
                     && to_lowercase_owned(name.to_string().trim()) == canon
                 {
                     return Some(Rc::from(feats.as_slice()));

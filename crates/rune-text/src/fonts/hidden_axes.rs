@@ -1,6 +1,6 @@
 //! A variable font's hidden axes at a weight, as its named instances set them.
 
-use skrifa::{FontRef, MetadataProvider, Tag};
+use rune_font::{FontRef, tags};
 
 /// The coordinates a font's named instances give its hidden axes at `weight` (SF Mono's and SF
 /// Italic's `YAXS`), interpolated along `wght` between the nearest instances and held at the
@@ -10,13 +10,18 @@ use skrifa::{FontRef, MetadataProvider, Tag};
 /// of a visible axis (a width or optical size) only count when no instance is at the defaults;
 /// of several at one weight (SF's grades), the one nearest the hidden defaults counts.
 pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine::Variation> {
-    let axes: Vec<_> = font.axes().iter().map(|a| (a.tag(), a.default_value(), a.is_hidden())).collect();
-    let Some(wght) = axes.iter().position(|a| a.0 == Tag::new(b"wght")) else { return Vec::new() };
+    let Ok(Some(fvar)) = font.fvar() else { return Vec::new() };
+    let axes: Vec<_> = fvar.axes().map(|a| (a.tag, a.default_value.to_f32(), a.is_hidden())).collect();
+    let Some(wght) = axes.iter().position(|a| a.0 == tags::WGHT) else { return Vec::new() };
     let hidden: Vec<usize> = (0..axes.len()).filter(|&i| i != wght && axes[i].2).collect();
     if hidden.is_empty() {
         return Vec::new();
     }
-    let instances: Vec<Vec<f32>> = font.named_instances().iter().map(|i| i.user_coords().collect::<Vec<f32>>()).filter(|v| v.len() == axes.len()).collect();
+    let instances: Vec<Vec<f32>> = fvar
+        .instances()
+        .map(|inst| (0..inst.axis_count()).filter_map(|i| inst.coordinate(i).map(|c| c.to_f32())).collect::<Vec<f32>>())
+        .filter(|v| v.len() == axes.len())
+        .collect();
     let at_defaults = |v: &&Vec<f32>| (0..axes.len()).all(|i| i == wght || axes[i].2 || (v[i] - axes[i].1).abs() < 1e-3);
     let mut points: Vec<(f32, Vec<f32>)> = instances.iter().filter(at_defaults).map(|v| (v[wght], hidden.iter().map(|&i| v[i]).collect())).collect();
     if points.is_empty() {
@@ -44,6 +49,6 @@ pub(crate) fn hidden_axes(font: &FontRef<'_>, weight: f32) -> Vec<crate::engine:
         .iter()
         .zip(values)
         .filter(|&(&i, v)| (v - axes[i].1).abs() >= 1e-3)
-        .map(|(&i, v)| crate::engine::Variation::new(axes[i].0.to_be_bytes(), v))
+        .map(|(&i, v)| crate::engine::Variation::new(axes[i].0.to_bytes(), v))
         .collect()
 }
