@@ -1,7 +1,7 @@
 //! Native menu builders on [`App`](super::App) and runtime menu controls on
 //! [`AppHandle`](super::AppHandle).
 
-use self::{erased::ErasedMenuItem, items::MenuItem};
+// Public menu types are re-exported at EOF so builder line numbers stay stable.
 
 use super::{App, AppHandle, shell_hooks::MenuError};
 
@@ -95,10 +95,10 @@ mod edit_actions;
 mod erased;
 mod items;
 
-pub(crate) use edit_actions::StandardEditAction;
-pub(crate) use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
+pub use edit_actions::StandardEditAction;
+pub use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
+pub use items::{MenuItem, MenuItemAction, MenuLocation};
 pub(crate) use items::{
     Description, EntryKind, ItemMeta, MenuAction, MenuActions, MenuDispatch, MenuDispatchHooks,
-    MenuItem, MenuItemAction, MenuLocation, normalize_access_key, register_dispatch_bootstrap,
-    register_dispatch_hooks,
+    normalize_access_key, register_dispatch_bootstrap, register_dispatch_hooks,
 };
