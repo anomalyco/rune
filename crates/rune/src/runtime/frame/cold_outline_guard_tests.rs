@@ -34,31 +34,31 @@ fn assert_not_inline_always(file_label: &str, src: &str, fn_needle: &str) {
 
 #[test]
 fn paint_build_and_stage_boundaries_stay_outlined() {
-    let build = include_str!("../paint/build.rs");
-    let frame = include_str!("../paint/build/finish/frame.rs");
-    let finish = include_str!("../paint/build/finish.rs");
-    let finish_cold = include_str!("../paint/build/finish/cold.rs");
-    let build_cold = include_str!("../paint/build/cold.rs");
-    let layers_cold = include_str!("../paint/build/layers/cold.rs");
-    let prim_cold = include_str!("../paint/build/primitives/cold.rs");
-    let scroll_pose = include_str!("../paint/build/scroll_pose.rs");
-    let snapshot = include_str!("../paint/build/snapshot.rs");
-    let snap_node = include_str!("../paint/build/snapshot/node.rs");
-    let snap_headless = include_str!("../paint/build/snapshot/headless_step.rs");
-    let snap_text = include_str!("../paint/build/snapshot/text.rs");
-    let keep_copy = include_str!("../paint/keep/copy.rs");
-    let offscreen = include_str!("../paint/keep/layout_shift/offscreen.rs");
-    let growth_rows = include_str!("../motion/growth_rows.rs");
-    let cache_layer = include_str!("../paint/cache_layer.rs");
-    let retained_fb = include_str!("../paint/retained/fallback/fresh_paint.rs");
-    let retained_latch = include_str!("../paint/retained/latch.rs");
-    let retained_cov = include_str!("../paint/retained/coverage.rs");
-    let shadow = include_str!("../paint/shadow.rs");
-    let slots = include_str!("../paint/slots.rs");
-    let rotate_box = include_str!("../paint/shape/rotate_box.rs");
-    let content_shape = include_str!("../paint/content/shape.rs");
-    let text_fill = include_str!("../text_fill.rs");
-    let hit_reg = include_str!("../input/hit/register.rs");
+    let build = include_str!("../../../../rune-runtime/src/runtime/paint/build.rs");
+    let frame = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish/frame.rs");
+    let finish = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish.rs");
+    let finish_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/finish/cold.rs");
+    let build_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/cold.rs");
+    let layers_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/layers/cold.rs");
+    let prim_cold = include_str!("../../../../rune-runtime/src/runtime/paint/build/primitives/cold.rs");
+    let scroll_pose = include_str!("../../../../rune-runtime/src/runtime/paint/build/scroll_pose.rs");
+    let snapshot = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot.rs");
+    let snap_node = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/node.rs");
+    let snap_headless = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/headless_step.rs");
+    let snap_text = include_str!("../../../../rune-runtime/src/runtime/paint/build/snapshot/text.rs");
+    let keep_copy = include_str!("../../../../rune-runtime/src/runtime/paint/keep/copy.rs");
+    let offscreen = include_str!("../../../../rune-runtime/src/runtime/paint/keep/layout_shift/offscreen.rs");
+    let growth_rows = include_str!("../../../../rune-runtime/src/runtime/motion/growth_rows.rs");
+    let cache_layer = include_str!("../../../../rune-runtime/src/runtime/paint/cache_layer.rs");
+    let retained_fb = include_str!("../../../../rune-runtime/src/runtime/paint/retained/fallback/fresh_paint.rs");
+    let retained_latch = include_str!("../../../../rune-runtime/src/runtime/paint/retained/latch.rs");
+    let retained_cov = include_str!("../../../../rune-runtime/src/runtime/paint/retained/coverage.rs");
+    let shadow = include_str!("../../../../rune-runtime/src/runtime/paint/shadow.rs");
+    let slots = include_str!("../../../../rune-runtime/src/runtime/paint/slots.rs");
+    let rotate_box = include_str!("../../../../rune-runtime/src/runtime/paint/shape/rotate_box.rs");
+    let content_shape = include_str!("../../../../rune-runtime/src/runtime/paint/content/shape.rs");
+    let text_fill = include_str!("../../../../rune-runtime/src/runtime/text_fill.rs");
+    let hit_reg = include_str!("../../../../rune-runtime/src/runtime/input/hit/register.rs");
 
     assert!(
         build.contains("if row_h >= 0.0 && snaps"),
@@ -192,31 +192,31 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
 
 #[test]
 fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
-    let frame_rs = include_str!("../frame.rs");
-    let motion_rs = include_str!("motion.rs");
-    let motion_cold = include_str!("motion/cold.rs");
-    let step_cold = include_str!("step/cold.rs");
-    let drain = include_str!("drain.rs");
-    let mount = include_str!("mount.rs");
-    let idle_paint = include_str!("idle_paint.rs");
-    let host_bridge = include_str!("host_bridge.rs");
-    let growth = include_str!("../motion/tracks/growth.rs");
-    let loops = include_str!("../motion/tracks/loops.rs");
-    let props = include_str!("../motion/props.rs");
-    let completion = include_str!("../motion/completion.rs");
-    let flights = include_str!("../motion/flights.rs");
-    let tracks = include_str!("../motion/tracks.rs");
-    let rewind = include_str!("../motion/rewind.rs");
-    let latch = include_str!("../motion/live_latch/latch.rs");
-    let exit_mask = include_str!("../paint/exit_mask.rs");
-    let text_flights = include_str!("../paint/text_flights.rs");
-    let layout_reports = include_str!("../layout_read/reports.rs");
-    let visible = include_str!("../visible.rs");
-    let bottom_reports = include_str!("../scroll/bottom/reports.rs");
-    let snap_settle = include_str!("../scroll/snap/settle.rs");
-    let popup_fb = include_str!("../input/popup_fallback.rs");
-    let highlight_reads = include_str!("../selection/highlight_reads.rs");
-    let subtree_cap = include_str!("../subtree_capture.rs");
+    let frame_rs = include_str!("../../../../rune-runtime/src/runtime/frame.rs");
+    let motion_rs = include_str!("../../../../rune-runtime/src/runtime/frame/motion.rs");
+    let motion_cold = include_str!("../../../../rune-runtime/src/runtime/frame/motion/cold.rs");
+    let step_cold = include_str!("../../../../rune-runtime/src/runtime/frame/step/cold.rs");
+    let drain = include_str!("../../../../rune-runtime/src/runtime/frame/drain.rs");
+    let mount = include_str!("../../../../rune-runtime/src/runtime/frame/mount.rs");
+    let idle_paint = include_str!("../../../../rune-runtime/src/runtime/frame/idle_paint.rs");
+    let host_bridge = include_str!("../../../../rune-runtime/src/runtime/frame/host_bridge.rs");
+    let growth = include_str!("../../../../rune-runtime/src/runtime/motion/tracks/growth.rs");
+    let loops = include_str!("../../../../rune-runtime/src/runtime/motion/tracks/loops.rs");
+    let props = include_str!("../../../../rune-runtime/src/runtime/motion/props.rs");
+    let completion = include_str!("../../../../rune-runtime/src/runtime/motion/completion.rs");
+    let flights = include_str!("../../../../rune-runtime/src/runtime/motion/flights.rs");
+    let tracks = include_str!("../../../../rune-runtime/src/runtime/motion/tracks.rs");
+    let rewind = include_str!("../../../../rune-runtime/src/runtime/motion/rewind.rs");
+    let latch = include_str!("../../../../rune-runtime/src/runtime/motion/live_latch/latch.rs");
+    let exit_mask = include_str!("../../../../rune-runtime/src/runtime/paint/exit_mask.rs");
+    let text_flights = include_str!("../../../../rune-runtime/src/runtime/paint/text_flights.rs");
+    let layout_reports = include_str!("../../../../rune-runtime/src/runtime/layout_read/reports.rs");
+    let visible = include_str!("../../../../rune-runtime/src/runtime/visible.rs");
+    let bottom_reports = include_str!("../../../../rune-runtime/src/runtime/scroll/bottom/reports.rs");
+    let snap_settle = include_str!("../../../../rune-runtime/src/runtime/scroll/snap/settle.rs");
+    let popup_fb = include_str!("../../../../rune-runtime/src/runtime/input/popup_fallback.rs");
+    let highlight_reads = include_str!("../../../../rune-runtime/src/runtime/selection/highlight_reads.rs");
+    let subtree_cap = include_str!("../../../../rune-runtime/src/runtime/subtree_capture.rs");
 
     for (label, src, fns) in [
         (

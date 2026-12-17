@@ -725,6 +725,5 @@ impl<S: 'static> crate::runtime::driver::PlaygroundLive<S> for Live<S> {
     fn require_trigger(&self, key: char) -> Request { self.core.require_trigger(key) }
     fn stage_state(&self) -> Option<&dyn Any> { Live::stage_state(self) }
     fn stage_env(&self, app: &S, env: crate::Env) -> Option<crate::Env> { Live::stage_env(self, app, env) }
-    #[cfg(test)]
     fn as_any(&self) -> &dyn Any { self }
 }

@@ -106,7 +106,8 @@ jobs:
         run: >-
           cargo nextest run --profile ci --no-fail-fast
           --config 'profile.test.package.rune.opt-level="s"'
-          -p rune
+          --config 'profile.test.package.rune-runtime.opt-level="s"'
+          -p rune-runtime -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   macos-kit-and-web-apps:
@@ -155,11 +156,11 @@ jobs:
           cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
       - name: Run doc tests
         run: |
-          # Cargo's explicit `--doc` overrides `[lib] doctest = false` in `crates/rune-el/Cargo.toml`.
-          # `rune-el`'s moved `rune` doc examples reference the top-level `rune` facade crate (which
+          # Cargo's explicit `--doc` overrides `[lib] doctest = false` in `crates/rune-{el,runtime}/Cargo.toml`.
+          # Their moved `rune` doc examples reference the top-level `rune` facade crate (which
           # cannot be added as a dependency without a cycle); exclude it until a follow-up converts them.
           args=()
           while IFS= read -r pkg; do
             args+=(-p "$pkg")
-          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] != "rune-el")))')
+          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] not in ("rune-el", "rune-runtime")))')
           cargo test --doc --no-fail-fast "${args[@]}"

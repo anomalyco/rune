@@ -1,0 +1,544 @@
+//! The few nodes each frame's scans visit, listed once per tree: scroll viewports, the elements
+//! watching their layout, drawn rect, visibility, rows or scroll offset, and live bindings. A
+//! frame at 120 Hz would otherwise walk every node once per scan to find them. The lists answer
+//! only while the commit, `TreeState::nodes_gen`, node count and buffer they were made from
+//! hold, as the key index does (`key_index.rs`), and `TreeState::nodes_replaced` forgets them.
+//!
+//! Also here: finding the node at a path through `path_ids` and `node_index` rather than a scan.
+
+use super::*;
+
+/// Indices into `TreeState::nodes`, in tree order, of the nodes each scan visits.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[doc(hidden)] pub struct NodeLists {
+    /// Scroll viewports (`El::scroll`).
+    #[doc(hidden)] pub scrolls: Vec<usize>,
+    #[doc(hidden)] pub on_layout: Vec<usize>,
+    #[doc(hidden)] pub on_screen_layout: Vec<usize>,
+    #[doc(hidden)] pub on_drawn_layout: Vec<usize>,
+    /// Elements with `El::drawn_rect_into`: what `write_drawn_rects` updates.
+    #[doc(hidden)] pub drawn_rect: Vec<usize>,
+    /// Elements with `El::reveal_caret_into`: what `write_drawn_rects` updates.
+    #[doc(hidden)] pub reveal_caret: Vec<usize>,
+    #[doc(hidden)] pub on_visible: Vec<usize>,
+    #[doc(hidden)] pub on_visible_rows: Vec<usize>,
+    #[doc(hidden)] pub on_scroll_offset: Vec<usize>,
+    /// `El::on_at_bottom` or `El::on_far_from_bottom`.
+    #[doc(hidden)] pub at_bottom: Vec<usize>,
+    /// Live text or live bindings: what `latch_live` reads.
+    #[doc(hidden)] pub live: Vec<usize>,
+    /// Scroll viewports with active `El::scroll_snap_type` or `El::on_scroll_snap`.
+    #[doc(hidden)] pub scroll_snaps: Vec<usize>,
+    /// Nodes with `El::group_motion`, `El::hover_group_shared`, or `El::group_scale`: what
+    /// `fill_candidates` inspects offscreen instead of scanning `0..nodes.len()`.
+    #[doc(hidden)] pub hover_group_members: Vec<usize>,
+    /// All nodes with any live wake source (`live`, `Pixels`, shader textures, live shapes, or
+    /// image pills): what `subscribe_live` visits instead of scanning `0..nodes.len()`.
+    #[doc(hidden)] pub live_sources: Vec<usize>,
+    /// Keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`): what
+    /// `record_rewind` visits instead of scanning `0..nodes.len()`.
+    #[doc(hidden)] pub rewind_targets: Vec<usize>,
+}
+
+impl NodeLists {
+    #[doc(hidden)] pub fn of(nodes: &[Node]) -> Self {
+        let mut lists = Self::default();
+        lists.fill(nodes);
+        lists
+    }
+
+    #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 15] {
+        let Self {
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            drawn_rect,
+            reveal_caret,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            hover_group_members,
+            live_sources,
+            rewind_targets,
+        } = self;
+        [
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            drawn_rect,
+            reveal_caret,
+            hover_group_members,
+            live_sources,
+            rewind_targets,
+        ]
+    }
+
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 15] {
+        let Self {
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            drawn_rect,
+            reveal_caret,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            hover_group_members,
+            live_sources,
+            rewind_targets,
+        } = self;
+        [
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            drawn_rect,
+            reveal_caret,
+            hover_group_members,
+            live_sources,
+            rewind_targets,
+        ]
+    }
+
+    /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
+    #[inline]
+    fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
+        let mut has_live = false;
+        let mut has_scroll_chrome = false;
+        let mut has_trace_name = false;
+        if let Some(c) = n.cold.get() {
+            if c.scroll.is_some() {
+                put(0, i);
+                if c.rare
+                    .get()
+                    .and_then(|r| r.scroll_snap.as_deref())
+                    .is_some_and(|s| s.snap_type.is_active())
+                    || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
+                {
+                    put(9, i);
+                }
+            }
+            if let Some(r) = c.rare.get() {
+                has_live = !r.live.is_empty();
+                has_scroll_chrome = r.scroll_chrome.is_some();
+                has_trace_name = r.trace_name.is_some();
+            }
+        }
+        if n.key.is_some() || has_trace_name {
+            put(14, i);
+        }
+        let mut put_scroll_offset = false;
+        if let Some(h) = n.handlers.get() {
+            if h.on_layout.is_some() {
+                put(1, i);
+            }
+            if h.on_screen_layout.is_some() {
+                put(2, i);
+            }
+            if h.on_drawn_layout.is_some() {
+                put(3, i);
+            }
+            if h.drawn_rect.is_some() {
+                put(10, i);
+            }
+            if h.reveal_caret.is_some() {
+                put(11, i);
+            }
+            if h.on_visible.is_some() || h.on_intersection.is_some() {
+                put(4, i);
+            }
+            if h.on_visible_rows.is_some()
+                || h.on_fully_visible_rows.is_some()
+                || h.on_visible_rows_detail.is_some()
+            {
+                put(5, i);
+            }
+            if h.on_scroll_offset.is_some() {
+                put(6, i);
+                put_scroll_offset = true;
+            }
+            if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()
+            {
+                put(7, i);
+            }
+        }
+        if has_scroll_chrome && !put_scroll_offset {
+            put(6, i);
+        }
+        let mut has_live_source = has_live;
+        if let Some(v) = n.vis.cold.get() {
+            let shader_live = v.shader.as_ref().is_some_and(|s| s.has_live());
+            let shape_live = v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some());
+            if shader_live || shape_live {
+                has_live = true;
+                has_live_source = true;
+            }
+            if v.pixels.is_some()
+                || v.shader.as_ref().is_some_and(|s| s.has_textures())
+            {
+                has_live_source = true;
+            }
+            if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
+                put(12, i);
+            }
+        }
+        let tc = n.text_spec().and_then(|t| t.cold.get());
+        if has_live || tc.is_some_and(|c| c.live.is_some()) {
+            put(8, i);
+            has_live_source = true;
+        }
+        if has_live_source
+            || tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image))
+        {
+            put(13, i);
+        }
+    }
+
+    /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
+    fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
+        for (i, n) in nodes.iter().enumerate() {
+            Self::sort_node(i, n, &mut put);
+        }
+    }
+
+    #[doc(hidden)] pub fn clear(&mut self) {
+        for list in self.lists_mut() {
+            list.clear();
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_node(&mut self, i: usize, n: &Node) {
+        let mut lists = self.lists_mut();
+        Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+    }
+
+    /// Carries every sparse list's indices within `old_start..old_end` from `prev` into `self`,
+    /// shifted to `new_start..new_start + (old_end - old_start)`.
+    #[inline]
+    #[doc(hidden)] pub fn carry_range(
+        &mut self,
+        prev: &Self,
+        old_start: usize,
+        old_end: usize,
+        new_start: usize,
+    ) {
+        for (src, dst) in prev.lists().into_iter().zip(self.lists_mut()) {
+            if src.is_empty() {
+                continue;
+            }
+            let lo = src.partition_point(|&i| i < old_start);
+            for &oi in &src[lo..] {
+                if oi >= old_end {
+                    break;
+                }
+                dst.push(new_start + (oi - old_start));
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn copy_from(&mut self, src: &Self) {
+        for (s, d) in src.lists().into_iter().zip(self.lists_mut()) {
+            d.clear();
+            d.extend_from_slice(s);
+        }
+    }
+
+    #[doc(hidden)] pub fn rest(&mut self) {
+        for list in self.lists_mut() {
+            crate::runtime::rest::shrink_vec(list, 16);
+        }
+    }
+
+    #[doc(hidden)] pub fn rest_clear(&mut self) {
+        for list in self.lists_mut() {
+            crate::runtime::rest::shrink_clear(list, 16);
+        }
+    }
+
+    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
+        self.lists()
+            .into_iter()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum()
+    }
+
+    fn fill(&mut self, nodes: &[Node]) {
+        self.clear();
+        let mut lists = self.lists_mut();
+        Self::sort(nodes, |k, i| lists[k].push(i));
+    }
+
+    /// Whether these are the lists of `nodes`, found without allocating (a test counting a
+    /// frame's allocations runs this check too).
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn describe(&self, nodes: &[Node]) -> bool {
+        let lists = self.lists();
+        let mut next = [0usize; 15];
+        let mut same = true;
+        Self::sort(nodes, |k, i| {
+            same &= lists[k].get(next[k]) == Some(&i);
+            next[k] += 1;
+        });
+        same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
+    }
+}
+
+/// The nodes a list was made from: commit, nodes generation, count and buffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MadeFrom {
+    #[doc(hidden)] pub commit: u64,
+    nodes_gen: u64,
+    #[doc(hidden)] pub len: usize,
+    at: *const Node,
+}
+
+struct FreshEntry {
+    at: *const Node,
+    #[doc(hidden)] pub len: usize,
+    nodes_gen: u64,
+    #[doc(hidden)] pub lists: std::rc::Weak<NodeLists>,
+}
+
+thread_local! {
+    static FRESH_NODE_LISTS: std::cell::RefCell<Vec<FreshEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn unregister_fresh(old: Option<MadeFrom>) {
+    let Some(old) = old else { return };
+    let Ok(()) = FRESH_NODE_LISTS.try_with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|e| {
+            !(e.at == old.at && e.len == old.len && e.nodes_gen == old.nodes_gen)
+                && e.lists.strong_count() > 0
+        });
+        if entries.is_empty() && entries.capacity() > 32 {
+            entries.shrink_to(16);
+        }
+    }) else {
+        return;
+    };
+}
+
+fn register_fresh(made: MadeFrom, lists: &Rc<NodeLists>) {
+    if made.len == 0 {
+        return;
+    }
+    let Ok(()) = FRESH_NODE_LISTS.try_with(|cell| {
+        let mut entries = cell.borrow_mut();
+        entries.retain(|e| !(e.at == made.at && e.len == made.len) && e.lists.strong_count() > 0);
+        entries.push(FreshEntry {
+            at: made.at,
+            len: made.len,
+            nodes_gen: made.nodes_gen,
+            lists: Rc::downgrade(lists),
+        });
+    }) else {
+        return;
+    };
+}
+
+/// Looks up the active thread's fresh `NodeLists` and `nodes_gen` for `nodes` in O(1) when
+/// `TreeState::node_lists` or `TreeState::install_node_lists` already populated them for this
+/// exact buffer and length.
+#[inline]
+#[doc(hidden)] pub fn lookup_fresh_node_lists(nodes: &[Node]) -> Option<(Rc<NodeLists>, u64)> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let at = nodes.as_ptr();
+    let len = nodes.len();
+    FRESH_NODE_LISTS
+        .try_with(|cell| {
+            let entries = cell.borrow();
+            for e in entries.iter().rev() {
+                if e.at == at
+                    && e.len == len
+                    && let Some(rc) = e.lists.upgrade()
+                {
+                    return Some((rc, e.nodes_gen));
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+}
+
+/// The lists of the current nodes, while they hold.
+#[derive(Default)]
+#[doc(hidden)] pub struct KeptLists {
+    /// None until a commit installs them or a frame asks for them, and after `rest`: a runtime
+    /// keeping none allocates nothing. Some whenever `made` is.
+    #[doc(hidden)] pub lists: Option<Rc<NodeLists>>,
+    made: Option<MadeFrom>,
+}
+
+impl Drop for KeptLists {
+    fn drop(&mut self) {
+        unregister_fresh(self.made.take());
+    }
+}
+
+impl KeptLists {
+    /// The nodes changed under the same commit.
+    #[doc(hidden)] pub fn forget(&mut self) {
+        unregister_fresh(self.made.take());
+    }
+
+    /// Lets the lists go. Allocates nothing, however often it runs.
+    #[doc(hidden)] pub fn rest(&mut self) {
+        unregister_fresh(self.made.take());
+        self.lists = None;
+    }
+}
+
+impl types::TreeState {
+    /// Returns the cached `NodeLists` in O(1) when they already match `self.nodes` as of `commit`.
+    #[inline]
+    #[doc(hidden)] pub fn fresh_node_lists(&self, commit: u64) -> Option<&NodeLists> {
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
+        (self.lists.made == Some(made))
+            .then_some(self.lists.lists.as_deref())
+            .flatten()
+    }
+
+    /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.
+    #[doc(hidden)] pub fn node_lists(&mut self, commit: u64) -> Rc<NodeLists> {
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
+        let kept = &mut self.lists;
+        let fresh = kept.made == Some(made);
+        if !fresh {
+            // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
+            unregister_fresh(kept.made.take());
+            let lists = kept.lists.get_or_insert_with(Rc::default);
+            match Rc::get_mut(lists) {
+                Some(lists) => lists.fill(&self.nodes),
+                None => *lists = Rc::new(NodeLists::of(&self.nodes)),
+            }
+            kept.made = Some(made);
+            register_fresh(made, lists);
+        }
+        let lists = kept.lists.get_or_insert_with(Rc::default);
+        #[cfg(any(test, feature = "test-helpers"))]
+        assert!(
+            lists.describe(&self.nodes),
+            "the kept node lists are out of step with the nodes"
+        );
+        Rc::clone(lists)
+    }
+
+    /// Installs `NodeLists` for `self.nodes` as of `commit` from a pre-scanned `present` summary
+    /// covering `0..present_len`, scanning only any exiting tail nodes in `present_len..nodes.len()`
+    /// and stamping the cache so `node_lists(commit)` hits in O(1).
+    #[doc(hidden)] pub fn install_node_lists(
+        &mut self,
+        commit: u64,
+        present: &NodeLists,
+        present_len: usize,
+    ) {
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
+        // Drop any Weak handle before `Rc::get_mut` so unique lists reuse capacity in place.
+        unregister_fresh(self.lists.made.take());
+        let lists = self.lists.lists.get_or_insert_with(Rc::default);
+        let tail = &self.nodes[present_len..];
+        let populate = |out: &mut NodeLists| {
+            out.copy_from(present);
+            for (offset, n) in tail.iter().enumerate() {
+                out.push_node(present_len + offset, n);
+            }
+        };
+        match Rc::get_mut(lists) {
+            Some(out) => populate(out),
+            None => {
+                let mut out = NodeLists::default();
+                populate(&mut out);
+                *lists = Rc::new(out);
+            }
+        }
+        self.lists.made = Some(made);
+        register_fresh(made, lists);
+        #[cfg(any(test, feature = "test-helpers"))]
+        assert!(
+            lists.describe(&self.nodes),
+            "the incrementally installed node lists are out of step with the nodes"
+        );
+    }
+
+    /// The first node at `path` that `keep` takes, as a scan from the first node finds it, but
+    /// through `path_ids` and `node_index` when they name a node at `path`. A path `path_ids`
+    /// doesn't hold has no node: every node's id comes from it, and it forgets a path only once
+    /// no node has its id. An index that misses (mid-commit, when it already describes the next
+    /// tree) falls back to the scan.
+    #[doc(hidden)] pub fn find_path(
+        &self,
+        path: &str,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let scan = || {
+            self.nodes
+                .iter()
+                .enumerate()
+                .position(|(i, n)| n.path == path && keep(i))
+        };
+        let found = self.path_ids.get(path).and_then(|id| {
+            self.node_index
+                .get(id)
+                .copied()
+                .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path) && keep(i))
+                .or_else(scan)
+        });
+        #[cfg(any(test, feature = "test-helpers"))]
+        assert_eq!(
+            found,
+            scan(),
+            "finding {path:?} through its id differs from a scan"
+        );
+        found
+    }
+}
+
+impl RuntimeCore {
+    /// The lists of the current nodes (see the module docs).
+    #[inline]
+    #[doc(hidden)] pub fn node_lists(&mut self) -> Rc<NodeLists> {
+        self.tree.node_lists(self.commit.commit_gen())
+    }
+}

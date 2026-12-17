@@ -1,0 +1,793 @@
+//! Cheap `O(1)` / watched-node stamp hashing used by `tree::update_core` and `tree::urgent` to
+//! short-circuit unchanged accessibility turns with zero heap allocations.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
+use std::ops::Range;
+
+use super::super::text;
+use super::{A11yTree, hash_str, mix, scroll};
+use crate::runtime::Node;
+use crate::runtime::semantic::{SemanticHost, SemanticView};
+
+/// What a tree update read last time: when none of it moved, nothing it builds can have.
+#[derive(Clone, Debug, PartialEq, Default)]
+#[doc(hidden)] pub struct Stamp {
+    #[doc(hidden)] pub commits: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    #[doc(hidden)] pub exiting_len: usize,
+    #[doc(hidden)] pub live_texts: u64,
+    #[doc(hidden)] pub live_layout: u64,
+    #[doc(hidden)] pub scrolls: u64,
+    #[doc(hidden)] pub clip_geometry: Option<u64>,
+    #[doc(hidden)] pub text_fills: u64,
+    #[doc(hidden)] pub text_settled: u64,
+    #[doc(hidden)] pub focus: u64,
+    #[doc(hidden)] pub modal: u64,
+    #[doc(hidden)] pub caret_sel: u64,
+    #[doc(hidden)] pub input_edit: u64,
+    #[doc(hidden)] pub urgent_props: u64,
+    #[doc(hidden)] pub semantic_content: u64,
+    #[doc(hidden)] pub animating: bool,
+    #[doc(hidden)] pub viewport: (u32, u32, u32),
+    #[doc(hidden)] pub name: u64,
+    #[doc(hidden)] pub tooltip: u64,
+    #[doc(hidden)] pub announced: u32,
+    #[doc(hidden)] pub spell_rev: u64,
+    #[doc(hidden)] pub spell_pause: u64,
+}
+
+impl Stamp {
+    /// True when every accessibility-visible stamp field matches except `animating`.
+    #[inline]
+    #[doc(hidden)] pub fn matches_ignoring_animating(&self, other: &Self) -> bool {
+        Self { animating: other.animating, ..self.clone() } == *other
+    }
+}
+
+/// Reference full-tree signature of every node's drawn bounds, scale, zero-opacity visibility, and
+/// exiting state (replaced in production by O(1) `PaintState::drawn_gen` + `Stamp::{nodes_gen, exiting_len}`).
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn drawn_geometry_sig(view: SemanticView<'_>) -> u64 {
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let has_exiting = view.has_exiting();
+    let mut h = mix(drawn.len() as u64, u64::from(has_exiting));
+    for (i, (d, n)) in drawn.iter().zip(nodes.iter()).enumerate() {
+        let xy = u64::from(d[0].to_bits()) | (u64::from(d[1].to_bits()) << 32);
+        let wh = u64::from(d[2].to_bits()) | (u64::from(d[3].to_bits()) << 32);
+        let scale_bits = drawn_scale.get(i).copied().unwrap_or(1.0).to_bits();
+        let flags = u64::from(n.vis.opacity <= 0.01)
+            | (u64::from(has_exiting && view.is_exiting(n.id)) << 1);
+        h = mix(mix(mix(h, xy), wh), u64::from(scale_bits) ^ (flags << 32));
+    }
+    h
+}
+
+/// Identifies the node slice `A11yTree::stamp_nodes` and cached `El::a11y_clip` ranges were
+/// collected from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StampKeyId {
+    #[doc(hidden)] pub commits: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    live_texts: u64,
+    live_layout: u64,
+    #[doc(hidden)] pub len: usize,
+    at: usize,
+}
+
+/// Identifies the commit/text/node-slice state urgent/semantic hashing depends on, decoupled
+/// from `live_layout` so layout-only `Live` ticks reuse cached `urgent_props` without re-hashing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)] pub struct UrgentPropsKey {
+    #[doc(hidden)] pub commits: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    live_texts: u64,
+    #[doc(hidden)] pub len: usize,
+    at: usize,
+}
+
+/// Cached node-slice identity and top-level `El::a11y_clip` preorder subtree ranges for
+/// [`compute`].
+#[doc(hidden)] pub struct StampKey {
+    id: StampKeyId,
+    /// Disjoint, strictly ascending preorder index ranges `root..end` for top-level
+    /// `El::a11y_clip` subtrees. Nested `El::a11y_clip` viewports lie inside their enclosing
+    /// top-level range and are visited once as part of it.
+    #[doc(hidden)] pub clip_ranges: Vec<Range<usize>>,
+    /// Decoupled cache key for `urgent_props`.
+    urgent_key: UrgentPropsKey,
+    /// Cached urgent-props hash for `urgent_key`, refreshed only on commit/live-text/slice changes.
+    #[doc(hidden)] pub urgent_props: u64,
+    /// Cached semantic-content hash for `urgent_key`, refreshed alongside `urgent_props`.
+    #[doc(hidden)] pub semantic_content: u64,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StampStats {
+    #[doc(hidden)] pub cache_hit: bool,
+    #[doc(hidden)] pub stamp_scan_nodes: usize,
+    #[doc(hidden)] pub clip_scan_nodes: usize,
+    #[doc(hidden)] pub clip_ranges_count: usize,
+    #[doc(hidden)] pub urgent_recomputed: bool,
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static LAST_STAMP_STATS: std::cell::Cell<StampStats> = const {
+        std::cell::Cell::new(StampStats {
+            cache_hit: false,
+            stamp_scan_nodes: 0,
+            clip_scan_nodes: 0,
+            clip_ranges_count: 0,
+            urgent_recomputed: false,
+        })
+    };
+    static LAST_CLIP_SCAN_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn last_stamp_stats() -> StampStats {
+    LAST_STAMP_STATS.get()
+}
+
+/// Compact signature of node-authored urgent accessibility states (`El::a11y_focused`,
+/// `El::a11y_modal`, active live regions from `El::live_region` or implicit live roles such as
+/// `alert`/`status`/`log`, and interactive control state/value properties: `expanded`, `checked`,
+/// `selected`/`a11y_selected`, `disabled`, `a11y_value`, slider/numeric `range`,
+/// `active_descendant`, `aria-current`, `busy`, `invalid`, `required`, `multiselectable`) so
+/// commits updating interactive controls or live regions flush immediately (0 ms) even during
+/// active motion or background poll bursts.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
+    let nodes = view.nodes();
+    let mut h = 0u64;
+    for (idx, n) in nodes.iter().enumerate() {
+        fold_urgent_a11y_prop(nodes, idx, n, &mut h, |j| super::own_content_print(&nodes[j]));
+    }
+    h
+}
+
+/// Compact signature of node topology, roles, visibility, and accessible labels/text (deliberately
+/// excluding layout bounds and non-zero visual styles) so discrete `CommitWhy::INPUT` semantic
+/// changes flush at 0 ms while geometry-only drag/hover commits stay deferred during active motion.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn semantic_content_hash(view: SemanticView<'_>) -> u64 {
+    let mut h = 0u64;
+    for n in view.nodes() {
+        fold_semantic_content(n, super::own_content_print(n), &mut h);
+    }
+    h
+}
+
+/// Computes `(urgent_props, semantic_content)` in one pass, reusing `A11yTree::urgent_cache`,
+/// `A11yTree::stamp_key`, and cached `WalkCache::cached_own_content` across `A11yReusedSpan`s so
+/// `dirty_state_for_turn` and `stamp::compute` never scan or hash the tree twice on the same turn.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub fn urgent_and_semantic_hashes(view: SemanticView<'_>) -> (u64, u64) {
+    let nodes = view.nodes();
+    let key = UrgentPropsKey {
+        commits: view.commits(),
+        nodes_gen: view.nodes_gen(),
+        live_texts: view.live_text_gen(),
+        len: nodes.len(),
+        at: nodes.as_ptr() as usize,
+    };
+    if let Some(tree) = view.a11y() {
+        if let Some((cached_key, u, s)) = tree.urgent_cache.get()
+            && cached_key == key
+        {
+            return (u, s);
+        }
+        if let Some(sk) = tree.stamp_key.as_ref()
+            && sk.urgent_key == key
+        {
+            tree.urgent_cache
+                .set(Some((key, sk.urgent_props, sk.semantic_content)));
+            return (sk.urgent_props, sk.semantic_content);
+        }
+        let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
+        let mut span_idx = 0usize;
+        let (mut urgent_h, mut semantic_h) = (0u64, 0u64);
+        for (idx, n) in nodes.iter().enumerate() {
+            let own = tree
+                .cache
+                .cached_own_content(idx, n, reused, &mut span_idx)
+                .unwrap_or_else(|| super::own_content_print(n));
+            let mut live_span = span_idx;
+            fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, |j| {
+                if j == idx {
+                    own
+                } else {
+                    tree.cache
+                        .cached_own_content(j, &nodes[j], reused, &mut live_span)
+                        .unwrap_or_else(|| super::own_content_print(&nodes[j]))
+                }
+            });
+            fold_semantic_content(n, own, &mut semantic_h);
+        }
+        tree.urgent_cache.set(Some((key, urgent_h, semantic_h)));
+        return (urgent_h, semantic_h);
+    }
+    let (mut urgent_h, mut semantic_h) = (0u64, 0u64);
+    for (idx, n) in nodes.iter().enumerate() {
+        let own = super::own_content_print(n);
+        fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, |j| {
+            if j == idx { own } else { super::own_content_print(&nodes[j]) }
+        });
+        fold_semantic_content(n, own, &mut semantic_h);
+    }
+    (urgent_h, semantic_h)
+}
+
+#[inline]
+fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
+    let vis_flags = u64::from(n.hidden())
+        | (u64::from(n.a11y.hidden) << 1)
+        | (u64::from(n.vis.opacity <= 0.01) << 2);
+    let role_h = hash_str(n.role());
+    *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 61)), own);
+}
+
+#[inline]
+fn fold_urgent_a11y_prop(
+    nodes: &[Node],
+    idx: usize,
+    n: &Node,
+    h: &mut u64,
+    mut own_at: impl FnMut(usize) -> u64,
+) {
+        let more = n.a11y.more.as_deref();
+        let (
+            proxy_focused,
+            proxy_modal,
+            proxy_selected,
+            has_value,
+            has_range,
+            has_active,
+            has_current,
+            busy,
+            invalid,
+            required,
+            multiselectable,
+            disabled_pressable,
+        ) = more.map_or(
+            (false, false, None, false, false, false, false, false, false, false, false, false),
+            |m| {
+                (
+                    m.proxy.focused,
+                    m.proxy.modal,
+                    m.proxy.selected,
+                    m.value.is_some(),
+                    m.range.is_some(),
+                    m.active.is_some(),
+                    m.current.is_some(),
+                    m.busy(),
+                    m.invalid(),
+                    m.required(),
+                    m.multiselectable(),
+                    m.disabled_pressable(),
+                )
+            },
+        );
+        let live = n
+            .a11y
+            .live
+            .or_else(|| super::super::roles::default_live(n.role()))
+            .filter(|&l| l != crate::LiveRegion::Off);
+        let has_interactive_state = n.a11y.expanded.is_some()
+            || n.a11y.checked.is_some()
+            || n.focus.selected
+            || n.a11y.disabled
+            || proxy_selected.is_some()
+            || has_value
+            || has_range
+            || has_active
+            || has_current
+            || busy
+            || invalid
+            || required
+            || multiselectable
+            || disabled_pressable;
+        if !proxy_focused && !proxy_modal && live.is_none() && !has_interactive_state {
+            return;
+        }
+        let live_bits = match live {
+            None | Some(crate::LiveRegion::Off) => 0u64,
+            Some(crate::LiveRegion::Polite) => 1 << 2,
+            Some(crate::LiveRegion::Assertive) => 2 << 2,
+        };
+        let exp_bits = match n.a11y.expanded {
+            None => 0u64,
+            Some(false) => 1 << 4,
+            Some(true) => 2 << 4,
+        };
+        let chk_bits = match n.a11y.checked {
+            None => 0u64,
+            Some(crate::el::Checked::False) => 1 << 6,
+            Some(crate::el::Checked::True) => 2 << 6,
+            Some(crate::el::Checked::Mixed) => 3 << 6,
+        };
+        let psel_bits = match proxy_selected {
+            None => 0u64,
+            Some(false) => 1 << 8,
+            Some(true) => 2 << 8,
+        };
+        let flags = u64::from(proxy_focused)
+            | (u64::from(proxy_modal) << 1)
+            | live_bits
+            | exp_bits
+            | chk_bits
+            | psel_bits
+            | (u64::from(n.focus.selected) << 10)
+            | (u64::from(n.a11y.disabled) << 11)
+            | (u64::from(busy) << 12)
+            | (u64::from(invalid) << 13)
+            | (u64::from(required) << 14)
+            | (u64::from(multiselectable) << 15)
+            | (u64::from(disabled_pressable) << 16);
+        *h = mix(mix(*h, n.id.0), flags);
+        if let Some(m) = more {
+            if let Some(v) = m.value.as_deref() {
+                *h = mix(*h, hash_str(v));
+            }
+            if let Some(r) = m.range {
+                *h = mix(
+                    mix(mix(*h, r.value.to_bits()), r.min.to_bits()),
+                    r.max.to_bits(),
+                );
+            }
+            if let Some(a) = m.active.as_deref() {
+                *h = mix(*h, hash_str(a));
+            }
+            if let Some(c) = m.current {
+                let c_tag = match c {
+                    crate::Current::Page => 1u64,
+                    crate::Current::Step => 2,
+                    crate::Current::Location => 3,
+                    crate::Current::Date => 4,
+                    crate::Current::Time => 5,
+                    crate::Current::True => 6,
+                };
+                *h = mix(*h, c_tag);
+            }
+        }
+        if live.is_some() {
+            let mut j = idx;
+            while j < nodes.len() {
+                if j > idx && nodes[j].parent().is_none_or(|p| p < idx) {
+                    break;
+                }
+                let own = own_at(j);
+                if own != 0 {
+                    *h = mix(*h, own);
+                }
+                j += 1;
+            }
+        }
+}
+
+#[inline]
+#[doc(hidden)] pub fn focus_hash(view: SemanticView<'_>) -> u64 {
+    view.focus_path().map_or(0, hash_str) ^ view.link_focus().map_or(0, |k| k as u64 + 1) << 48
+}
+
+/// Compact O(1) hash of the focused editable input's text, caret, selection, affinity, and
+/// IME preedit so typing or moving the caret/selection inside a `TextInput` / `TextArea`
+/// flushes immediately (0 ms) even while layout or spring animations run.
+#[inline]
+#[doc(hidden)] pub fn focused_input_hash(view: SemanticView<'_>) -> u64 {
+    crate::runtime::hooks::a11y_focused_input_hash(view)
+}
+
+#[doc(hidden)] pub fn focused_input_hash_impl(view: SemanticView<'_>) -> u64 {
+    let Some(i) = view.focused_index() else {
+        return 0;
+    };
+    let n = &view.nodes()[i];
+    let Some(input) = n.input.as_deref() else {
+        return 0;
+    };
+    let e = &input.edit;
+    let mut h = mix(mix(n.id.0, n.text_epoch()), e.anchor as u64);
+    h = mix(h, e.focus as u64);
+    h = mix(h, u64::from(e.affinity == rune_core::Affinity::Upstream));
+    h = mix(h, e.text.len() as u64);
+    if !e.is_secure() && e.text.len() <= 4096 {
+        h = mix(h, hash_str(&e.text));
+    }
+    if let Some((pre, cursor)) = e.preedit() {
+        h = mix(h, hash_str(pre));
+        if let Some((a, b)) = cursor {
+            h = mix(mix(h, a as u64), b as u64);
+        }
+    }
+    if let Some(tl) = n.text_layout() {
+        h = mix(h, tl.address() as u64);
+    }
+    h
+}
+
+#[inline]
+#[doc(hidden)] pub fn caret_sel_hash(view: SemanticView<'_>) -> u64 {
+    let nodes = view.nodes();
+    view.caret_browse_endpoints()
+        .map_or(0, |(h, ai, a, fi, f)| {
+            let row = text::caret_active_descendant(view, h).map_or(0, |r| nodes[r].id.0);
+            mix(
+                mix(
+                    mix(
+                        mix(mix(nodes[h].id.0, nodes[ai].id.0), a as u64),
+                        nodes[fi].id.0,
+                    ),
+                    f as u64,
+                ),
+                row,
+            )
+        })
+}
+
+/// Drawn boxes and ancestor scroll shifts inside cached top-level `El::a11y_clip` subtree ranges,
+/// so paint-only movement (e.g. `Live<[f32; 2]>`) refreshes clipped bounds without scanning
+/// unrelated nodes. `None` without a viewport.
+#[doc(hidden)] pub fn clip_geometry_ranges(view: SemanticView<'_>, ranges: &[Range<usize>]) -> Option<u64> {
+    #[cfg(any(test, feature = "test-helpers"))]
+    let mut scanned = 0usize;
+    if ranges.is_empty() {
+        #[cfg(any(test, feature = "test-helpers"))]
+        LAST_CLIP_SCAN_NODES.set(0);
+        return None;
+    }
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let mut geom = None;
+    for range in ranges {
+        let root = range.start;
+        for i in root..range.end {
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                scanned += 1;
+            }
+            let h = geom.get_or_insert(0);
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+                *h = mix(*h, u64::from(v.to_bits()));
+            }
+            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+            let ancestors = std::iter::successors(Some(i), |&p| {
+                if i == root {
+                    nodes[p].parent()
+                } else {
+                    None
+                }
+            });
+            for v in ancestors
+                .filter_map(|p| scroll::scroll_shift(view, p))
+                .flatten()
+            {
+                *h = mix(*h, v.to_bits());
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    LAST_CLIP_SCAN_NODES.set(scanned);
+    geom
+}
+
+/// Reference full-tree `clip_geometry` scan used in tests to verify bit-exact parity of the
+/// cached `El::a11y_clip` range scan.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
+    let nodes = view.nodes();
+    let drawn = view.drawn();
+    let drawn_scale = view.drawn_scale();
+    let mut clip_root = None;
+    let mut geom = None;
+    for (i, n) in nodes.iter().enumerate() {
+        // In preorder, the first parent before the viewport ends its subtree.
+        if clip_root.is_some_and(|root| n.parent().is_none_or(|p| p < root)) {
+            clip_root = None;
+        }
+        if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
+            clip_root = Some(i);
+        }
+        if let Some(root) = clip_root {
+            let h = geom.get_or_insert(0);
+            for v in drawn[i].into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+                *h = mix(*h, u64::from(v.to_bits()));
+            }
+            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+            let ancestors =
+                std::iter::successors(Some(i), |&p| if i == root { nodes[p].parent() } else { None });
+            for v in ancestors
+                .filter_map(|p| scroll::scroll_shift(view, p))
+                .flatten()
+            {
+                *h = mix(*h, v.to_bits());
+            }
+        }
+    }
+    geom
+}
+
+/// Computes the current frame's accessibility stamp while reusing `A11yTree::stamp_nodes` and
+/// cached top-level `El::a11y_clip` subtree ranges across steady-state turns (zero heap
+/// allocations when `stamp_key` holds).
+#[doc(hidden)] pub fn compute(host: &mut SemanticHost<'_>) -> Stamp {
+    let (scrolls, key_id) = {
+        let view = host.view();
+        let mut scrolls = 0u64;
+        for (id, s) in view.scrolls() {
+            scrolls = scrolls.wrapping_add(
+                id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (s.drawn_x.to_bits() as u64).rotate_left(32)
+                    ^ s.drawn.y().to_bits(),
+            );
+        }
+        let nodes = view.nodes();
+        let key_id = StampKeyId {
+            commits: view.commits(),
+            nodes_gen: view.nodes_gen(),
+            live_texts: view.live_text_gen(),
+            live_layout: view.live_layout_gen(),
+            len: nodes.len(),
+            at: nodes.as_ptr() as usize,
+        };
+        (scrolls, key_id)
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    let mut stats = StampStats::default();
+    let (text_fills, text_settled, has_clip, urgent_props, semantic_content) = host
+        .with_stamp_slices(|nodes, drawn, drawn_scale, reused, tree: &mut A11yTree| {
+            let (mut fills, mut settled) = (0u64, 0u64);
+            let (urgent_props, semantic_content) = if let Some(k) = tree.stamp_key.as_ref().filter(|k| k.id == key_id) {
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    stats.cache_hit = true;
+                    stats.stamp_scan_nodes = tree.stamp_nodes.len();
+                }
+                for &idx in &tree.stamp_nodes {
+                    fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut fills, &mut settled);
+                }
+                (k.urgent_props, k.semantic_content)
+            } else {
+                #[cfg(any(test, feature = "test-helpers"))]
+                {
+                    stats.stamp_scan_nodes = nodes.len();
+                }
+                tree.stamp_nodes.clear();
+                let urgent_key = UrgentPropsKey {
+                    commits: key_id.commits,
+                    nodes_gen: key_id.nodes_gen,
+                    live_texts: key_id.live_texts,
+                    len: key_id.len,
+                    at: key_id.at,
+                };
+                let (mut cached, recompute_urgent) = match tree.stamp_key.take() {
+                    Some(c) => {
+                        let recompute = c.urgent_key != urgent_key;
+                        (c, recompute)
+                    }
+                    None => (
+                        StampKey {
+                            id: key_id,
+                            clip_ranges: Vec::new(),
+                            urgent_key,
+                            urgent_props: 0,
+                            semantic_content: 0,
+                        },
+                        true,
+                    ),
+                };
+                cached.id = key_id;
+                cached.clip_ranges.clear();
+                let cached_turn = recompute_urgent
+                    .then(|| tree.urgent_cache.get().filter(|&(k, _, _)| k == urgent_key))
+                    .flatten();
+                let fold_urgent = recompute_urgent && cached_turn.is_none();
+                let mut clip_root: Option<usize> = None;
+                let mut span_idx = 0usize;
+                let mut urgent_h = 0u64;
+                let mut semantic_h = 0u64;
+                for (idx, n) in nodes.iter().enumerate() {
+                    // In preorder, the first parent before the viewport ends its subtree.
+                    if let Some(root) = clip_root
+                        && n.parent().is_none_or(|p| p < root)
+                    {
+                        cached.clip_ranges.push(root..idx);
+                        clip_root = None;
+                    }
+                    if clip_root.is_none()
+                        && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip)
+                    {
+                        clip_root = Some(idx);
+                    }
+                    if is_stamp_watched(n) {
+                        tree.stamp_nodes.push(idx);
+                        fold_stamp_node(nodes, drawn, drawn_scale, idx, &mut fills, &mut settled);
+                    }
+                    if fold_urgent {
+                        let own = tree
+                            .cache
+                            .cached_own_content(idx, n, reused, &mut span_idx)
+                            .unwrap_or_else(|| super::own_content_print(n));
+                        let mut live_span = span_idx;
+                        fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, |j| {
+                            if j == idx {
+                                own
+                            } else {
+                                tree.cache
+                                    .cached_own_content(j, &nodes[j], reused, &mut live_span)
+                                    .unwrap_or_else(|| super::own_content_print(&nodes[j]))
+                            }
+                        });
+                        fold_semantic_content(n, own, &mut semantic_h);
+                    }
+                }
+                if let Some(root) = clip_root {
+                    cached.clip_ranges.push(root..nodes.len());
+                }
+                let cap = (cached.clip_ranges.len().saturating_mul(2)).max(16);
+                if cached.clip_ranges.capacity() > cap {
+                    cached.clip_ranges.shrink_to(cap);
+                }
+                let (urgent_props, semantic_content) = if let Some((_, u, s)) = cached_turn {
+                    cached.urgent_key = urgent_key;
+                    cached.urgent_props = u;
+                    cached.semantic_content = s;
+                    (u, s)
+                } else if recompute_urgent {
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    {
+                        stats.urgent_recomputed = true;
+                    }
+                    cached.urgent_key = urgent_key;
+                    cached.urgent_props = urgent_h;
+                    cached.semantic_content = semantic_h;
+                    tree.urgent_cache.set(Some((urgent_key, urgent_h, semantic_h)));
+                    (urgent_h, semantic_h)
+                } else {
+                    (cached.urgent_props, cached.semantic_content)
+                };
+                tree.has_a11y_clip = !cached.clip_ranges.is_empty();
+                tree.stamp_key = Some(cached);
+                (urgent_props, semantic_content)
+            };
+            (fills, settled, tree.has_a11y_clip, urgent_props, semantic_content)
+        })
+        .unwrap_or((0, 0, false, 0, 0));
+    let view = host.view();
+    let focus = focus_hash(view);
+    let caret_sel = caret_sel_hash(view);
+    let input_edit = focused_input_hash(view);
+    let clip_geom = if has_clip {
+        let ranges = view
+            .a11y()
+            .and_then(|t| t.stamp_key.as_ref())
+            .map_or(&[][..], |k| k.clip_ranges.as_slice());
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            stats.clip_ranges_count = ranges.len();
+        }
+        clip_geometry_ranges(view, ranges)
+    } else {
+        #[cfg(any(test, feature = "test-helpers"))]
+        LAST_CLIP_SCAN_NODES.set(0);
+        None
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    {
+        stats.clip_scan_nodes = LAST_CLIP_SCAN_NODES.get();
+        LAST_STAMP_STATS.set(stats);
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    if super::CHECK_SENT.get() && view.a11y().is_some() {
+        let (mut ref_fills, mut ref_settled) = (0u64, 0u64);
+        let nodes = view.nodes();
+        let drawn = view.drawn();
+        let drawn_scale = view.drawn_scale();
+        for idx in 0..nodes.len() {
+            fold_stamp_node(
+                nodes,
+                drawn,
+                drawn_scale,
+                idx,
+                &mut ref_fills,
+                &mut ref_settled,
+            );
+        }
+        assert_eq!(
+            (text_fills, text_settled),
+            (ref_fills, ref_settled),
+            "cached stamp_nodes diverged from full node scan",
+        );
+        assert_eq!(
+            clip_geom,
+            clip_geometry_full(view),
+            "cached a11y_clip ranges diverged from full clip_geometry scan",
+        );
+        assert_eq!(
+            urgent_props,
+            urgent_a11y_props_hash(view),
+            "cached urgent_props diverged from full urgent_a11y_props_hash scan",
+        );
+        assert_eq!(
+            semantic_content,
+            semantic_content_hash(view),
+            "cached semantic_content diverged from full semantic_content_hash scan",
+        );
+    }
+    let vp = view.viewport();
+    Stamp {
+        commits: view.commits(),
+        nodes_gen: view.nodes_gen(),
+        exiting_len: view.exiting_len(),
+        live_texts: view.live_text_gen(),
+        live_layout: view.live_layout_gen(),
+        scrolls,
+        clip_geometry: clip_geom,
+        text_fills,
+        text_settled,
+        focus,
+        modal: view.modal_signature(),
+        caret_sel,
+        input_edit,
+        urgent_props,
+        semantic_content,
+        animating: view.animating(),
+        viewport: (vp.0.to_bits(), vp.1.to_bits(), view.scale().to_bits()),
+        name: view.window_title().map_or(0, hash_str),
+        tooltip: view.help_tooltip().map_or(0, |(t, r)| {
+            mix(
+                hash_str(t),
+                r[0].to_bits() as u64 ^ (r[1].to_bits() as u64) << 32,
+            )
+        }),
+        announced: view.announcement().said(),
+        spell_rev: crate::runtime::hooks::spell_revision(),
+        spell_pause: view.spell_pause_sig(),
+    }
+}
+
+#[inline]
+fn is_stamp_watched(n: &Node) -> bool {
+    !n.is_secure()
+        && (n.input.is_some()
+            || matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)))
+            || n.text_spec().is_some_and(|t| t.positioned().is_some()))
+}
+
+#[inline]
+fn fold_stamp_node(
+    nodes: &[Node],
+    drawn: &[[f32; 4]],
+    drawn_scale: &[f32],
+    idx: usize,
+    text_fills: &mut u64,
+    text_settled: &mut u64,
+) {
+    let n = &nodes[idx];
+    if n.is_secure() {
+        return;
+    }
+    if let Some(tl) = &n.text_layout() {
+        if n.input.is_some() {
+            *text_fills = mix(*text_fills, tl.address() as u64);
+        }
+        if let crate::text::TextLayout::Paragraphs(p) = tl {
+            *text_settled = mix(mix(*text_settled, n.id.0), u64::from(p.waiting()));
+        }
+    } else if n.text_spec().is_some_and(|t| t.positioned().is_some()) {
+        let d = drawn[idx];
+        let z = drawn_scale.get(idx).copied().unwrap_or(1.0);
+        *text_settled = mix(
+            mix(*text_settled, n.id.0),
+            mix(
+                u64::from(z.to_bits()),
+                u64::from(d[2].to_bits()) ^ (u64::from(d[3].to_bits()) << 32),
+            ),
+        );
+    }
+}

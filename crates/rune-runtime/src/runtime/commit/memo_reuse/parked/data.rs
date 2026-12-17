@@ -1,0 +1,195 @@
+//! Detached parked-subtree payload types and target budgets for [`super::ParkedSubtrees`].
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+/// Maximum number of parked flattened subtrees retained across inactive tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub const MAX_PARKED_SUBTREES: usize = 1_024;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[doc(hidden)] pub const MAX_PARKED_SUBTREES: usize = 16;
+
+/// Upper bound on total nodes held across all parked flattened subtrees.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub const MAX_PARKED_NODES: usize = 65_536;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[doc(hidden)] pub const MAX_PARKED_NODES: usize = 16_384;
+
+/// Upper bound on approximate Rust-heap backing bytes held across all parked flattened subtrees.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub const MAX_PARKED_BYTES: usize = 12 << 20;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[doc(hidden)] pub const MAX_PARKED_BYTES: usize = 2 << 20;
+
+/// Minimum subtree node count worth parking (allows compact 4–9 node code/diff row memos to park).
+#[doc(hidden)] pub const MIN_PARK_LEN: usize = 4;
+
+/// Sentinel Taffy slot written into parked nodes while detached from `CommitState::layout`.
+#[doc(hidden)] pub const PARKED_TAFFY_SENTINEL: SlotId = SlotId(u32::MAX);
+
+/// Clock stamp of a parked flattened subtree for native `TrimUnused` age expiry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)] pub enum ParkedAt {
+    Pending,
+    At(f64),
+    Unstamped,
+}
+
+impl ParkedAt {
+    #[inline]
+    #[doc(hidden)] pub fn from_clock(now_s: f64) -> Self {
+        if now_s.is_finite() { Self::At(now_s) } else { Self::Unstamped }
+    }
+}
+
+/// Cache key identifying a parked memo subtree, virtual list, or retained-sibling range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[doc(hidden)] pub enum ParkedKey {
+    Memo(u64),
+    List(u64),
+    Sibling(SiblingSpanKey),
+}
+
+impl ParkedKey {
+    #[inline]
+    #[doc(hidden)] pub const fn built_id(self) -> Option<u64> {
+        match self {
+            Self::Memo(id) => Some(id),
+            Self::List(_) => None,
+            Self::Sibling(key) => Some(key.built_id),
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn flat_target(self) -> FlatTarget {
+        match self {
+            Self::Memo(id) => FlatTarget::Memo(id),
+            Self::List(id) => FlatTarget::List(id),
+            Self::Sibling(key) => FlatTarget::Sibling(key),
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn from_flat_target(target: FlatTarget) -> Self {
+        match target {
+            FlatTarget::Memo(id) => Self::Memo(id),
+            FlatTarget::List(id) => Self::List(id),
+            FlatTarget::Sibling(key) => Self::Sibling(key),
+        }
+    }
+}
+
+/// Nested memo, virtual list, or sibling span contained strictly inside a parked outer subtree.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct NestedFlat {
+    #[doc(hidden)] pub target: FlatTarget,
+    #[doc(hidden)] pub offset: u32,
+    #[doc(hidden)] pub len: u32,
+    #[doc(hidden)] pub inherited: InheritedFlatten,
+    #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
+}
+
+/// Snapshot of one `virtual_rows` list inside a parked subtree, validated fail-closed on warm
+/// return (env, reads, scroll/selection state, mounted geometry, and exact mounted row keys).
+#[doc(hidden)] pub struct ParkedVirtualMeta {
+    #[doc(hidden)] pub path: Box<str>,
+    #[doc(hidden)] pub mounted: crate::el::virtual_list::Mounted,
+    #[doc(hidden)] pub mounted_keys: Box<[Box<str>]>,
+    #[doc(hidden)] pub row_reads: crate::memo::Reads,
+    #[doc(hidden)] pub group_path: Option<Box<str>>,
+    #[doc(hidden)] pub scroll_path: Box<str>,
+    #[doc(hidden)] pub horizontal: bool,
+    #[doc(hidden)] pub grid_cols: usize,
+    #[doc(hidden)] pub measured_env: crate::el::virtual_list::VirtualParkEnv,
+    #[doc(hidden)] pub selection_scope: crate::runtime::selectable::virtual_selection::Scope,
+}
+
+impl ParkedVirtualMeta {
+    #[inline]
+    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
+        let keys_bytes: usize = self
+            .mounted_keys
+            .len()
+            .saturating_mul(size_of::<Box<str>>())
+            .saturating_add(self.mounted_keys.iter().map(|k| k.len()).sum::<usize>());
+        size_of::<Self>()
+            .saturating_add(self.path.len())
+            .saturating_add(self.scroll_path.len())
+            .saturating_add(self.group_path.as_ref().map_or(0, |g| g.len()))
+            .saturating_add(
+                self.selection_scope
+                    .group_path
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )
+            .saturating_add(keys_bytes)
+            .saturating_add(crate::memo::reads_heap_bytes(&self.row_reads))
+    }
+}
+
+/// Warm Taffy layout snapshot captured alongside a [`ParkedFlatCore`].
+/// Holds zero `Rc<BrokenParagraph>` references and zero Taffy overflow slab handles so
+/// `TextSystem::trim_unused` and `LayoutStore::finish_flatten` are never pinned.
+#[doc(hidden)] pub struct ParkedLayoutSnap {
+    #[doc(hidden)] pub slots: Box<[rune_layout::ParkedSlotLayout]>,
+    #[doc(hidden)] pub locals: Box<[MRect]>,
+}
+
+impl ParkedLayoutSnap {
+    #[inline]
+    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
+        self.slots
+            .len()
+            .saturating_mul(size_of::<rune_layout::ParkedSlotLayout>())
+            .saturating_add(self.locals.len().saturating_mul(size_of::<MRect>()))
+    }
+}
+
+/// Immutable detached payload of a parked flattened subtree, shared via `Arc` across clean
+/// mount/unmount cycles so repeat tab departures avoid re-cloning nodes and re-estimating bytes.
+#[doc(hidden)] pub struct ParkedFlatCore {
+    #[doc(hidden)] pub key: ParkedKey,
+    #[doc(hidden)] pub root_id: NodeId,
+    #[doc(hidden)] pub inherited: InheritedFlatten,
+    #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
+    #[doc(hidden)] pub text_epoch: u64,
+    #[doc(hidden)] pub scale_bits: u32,
+    #[doc(hidden)] pub has_pixel_aspect: bool,
+    #[doc(hidden)] pub has_pixels: bool,
+    #[doc(hidden)] pub nodes: Box<[Node]>,
+    #[doc(hidden)] pub styles: Box<[CompactStyle]>,
+    #[doc(hidden)] pub layout_snap: Option<ParkedLayoutSnap>,
+    #[doc(hidden)] pub measures: Box<[(u32, u64)]>,
+    #[doc(hidden)] pub child_ends: Box<[u32]>,
+    #[doc(hidden)] pub children: Box<[u32]>,
+    #[doc(hidden)] pub motions: Box<[(u32, Spring)]>,
+    #[doc(hidden)] pub hover_withins: Box<[(u32, (Anim, Anim))]>,
+    #[doc(hidden)] pub langs: Box<[(u32, crate::text::Language)]>,
+    #[doc(hidden)] pub nested_flats: Box<[NestedFlat]>,
+    #[doc(hidden)] pub virtuals: Arc<[ParkedVirtualMeta]>,
+    #[doc(hidden)] pub estimated_bytes: usize,
+}
+
+/// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoReuseCache::park_staging`),
+/// sharing its immutable payload via [`Arc<ParkedFlatCore>`].
+#[derive(Clone)]
+#[doc(hidden)] pub struct ParkedFlatSubtree {
+    #[doc(hidden)] pub root_id: NodeId,
+    #[doc(hidden)] pub core: Arc<ParkedFlatCore>,
+    #[doc(hidden)] pub parked_at: ParkedAt,
+    #[doc(hidden)] pub path_ids_resident: bool,
+}
+
+impl ParkedFlatSubtree {
+    #[inline]
+    #[doc(hidden)] pub fn new_pending(core: Arc<ParkedFlatCore>) -> Self {
+        let root_id = core.root_id;
+        Self { root_id, core, parked_at: ParkedAt::Pending, path_ids_resident: true }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn built_id(&self) -> Option<u64> {
+        self.core.key.built_id()
+    }
+}

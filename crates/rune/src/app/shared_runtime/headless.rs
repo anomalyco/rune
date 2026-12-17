@@ -88,7 +88,6 @@ impl<S: 'static> HeadlessSharedDriver<S> for HeadlessSharedState<S> {
         rt.drain_headless_handle_updates_cold();
     }
 
-    #[cfg(test)]
     fn handle_woken(&self) -> bool {
         match self {
             Self::Host(host) => host.woken.load(Ordering::Acquire),

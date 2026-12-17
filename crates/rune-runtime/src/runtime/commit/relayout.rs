@@ -1,0 +1,799 @@
+//! Laying a flattened tree out: Taffy, then each node's place and text.
+//!
+//! A commit that only resized the window lays the last commit's nodes out again at the new
+//! size, without running the view or flattening what it returns: with the state, scale and
+//! everything else a view can read unchanged, the view would build the same tree. A view that
+//! reads `Cx::window_size`, layout or the caret still runs when what it read moved. A virtual list
+//! keeps its mounted rows, which lay out again like the rest; the view runs only when the list's
+//! window has to move to rows it hasn't built.
+
+use super::*;
+
+#[doc(hidden)] pub mod measure;
+#[doc(hidden)] pub mod spans;
+#[doc(hidden)] pub use spans::pixel_aspects_unchanged;
+
+#[inline]
+#[doc(hidden)] pub fn reset_taffy_visits(taffy: &mut LayoutEngine) {
+    taffy.reset_computed_nodes();
+}
+
+#[inline]
+#[doc(hidden)] pub fn taffy_visits(taffy: &LayoutEngine) -> usize {
+    taffy.total_computed_nodes()
+}
+
+/// Cached tree-wide layout scan presence bits for consecutive `CommitKind::Relayout` passes,
+/// promoted only when a `Relayout` commit applies and stamped with private
+/// `(commit, nodes_gen, node_count)` so any rebuild, remount, retained splice, or mid-commit
+/// fallback invalidates it automatically without consulting publicly mutable `FrameStats`.
+#[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)] pub struct RelayoutScanCache {
+    #[doc(hidden)] pub commit: u64,
+    #[doc(hidden)] pub nodes_gen: u64,
+    #[doc(hidden)] pub node_count: usize,
+    #[doc(hidden)] pub has_aspect_fit: bool,
+    #[doc(hidden)] pub has_trailing: bool,
+    #[doc(hidden)] pub has_auto_line_widgets: bool,
+}
+
+/// What tells a resize whether the last commit's tree still holds.
+#[derive(Default)]
+#[doc(hidden)] pub struct Reuse {
+    /// The scale the last commit built its view at.
+    #[doc(hidden)] pub scale: f32,
+    /// The `Cx::window_size` the last commit built its view at.
+    #[doc(hidden)] pub window_size: (f32, f32),
+    /// Which axes of `Cx::window_size` the last committed view (or a reused memo inside it) read.
+    #[doc(hidden)] pub window_size_read: cx::WindowSizeRead,
+    /// Native accessibility activity as last seen by a view that read `Cx::a11y_active`.
+    #[doc(hidden)] pub a11y_view: Option<bool>,
+    /// A layout read moved this frame, so the view runs to see it.
+    #[doc(hidden)] pub read_moved: bool,
+    /// The blend mode the last commit built its view in; theme colours resolve per mode.
+    #[doc(hidden)] pub srgb: Option<bool>,
+    /// Authored unclamped styles of `anchored_fit` overlays clamped on the last commit, keyed by
+    /// node index; empty when no overlay was clamped.
+    #[doc(hidden)] pub above_fit_styles: Vec<(usize, CompactStyle)>,
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport,
+    /// preserved for static web export and subsequent `Relayout` passes.
+    #[doc(hidden)] pub root_authored_height: Option<Dimension>,
+    /// Cached presence of `aspect_fit`, `trailing_last_line`, and auto `line_widgets` across
+    /// consecutive `Relayout` commits on the same tree.
+    #[doc(hidden)] pub layout_scan: Option<RelayoutScanCache>,
+    /// In-flight `Relayout` scan staged in `measure_commit` and promoted by `Reuse::built`.
+    pending_relayout_scan: Option<RelayoutScanCache>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub force_full_remount_solve: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub inject_mid_pass_epoch_bump: bool,
+}
+
+impl CommitState {
+    /// Native accessibility activity last observed by a view that called `Cx::a11y_active`.
+    #[inline]
+    #[doc(hidden)] pub fn a11y_view(&self) -> Option<bool> { self.reuse.a11y_view }
+
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport.
+    #[inline]
+    #[doc(hidden)] pub fn root_authored_height(&self) -> Option<Dimension> { self.reuse.root_authored_height }
+}
+
+impl Reuse {
+    /// Records what the commit just applied was built with.
+    #[doc(hidden)] pub fn built(
+        &mut self,
+        scale: f32,
+        window_size: (f32, f32),
+        srgb: bool,
+        above_fit_styles: Vec<(usize, CompactStyle)>,
+        root_authored_height: Option<Dimension>,
+    ) {
+        self.scale = scale;
+        self.window_size = window_size;
+        self.srgb = Some(srgb);
+        self.read_moved = false;
+        self.above_fit_styles = above_fit_styles;
+        if root_authored_height.is_some() {
+            self.root_authored_height = root_authored_height;
+        }
+        self.layout_scan = self.pending_relayout_scan.take();
+    }
+}
+
+/// Applies fixed viewport dimensions or content-sizing `auto()` + `(min, max)` bounds to the
+/// root node's Taffy style. Fitted axes preserve explicit pixel lengths on the root while
+/// turning `Auto` / `Percent` (e.g. `.w_full()`) into `auto()`, and apply `max_size` so
+/// wrapping text wraps at `max_w` instead of laying out on one unbounded line.
+#[doc(hidden)] pub fn apply_root_sizing(
+    style: &mut CompactStyle,
+    viewport: (f32, f32),
+    sizing: crate::ContentSizing,
+    limits: crate::overlay::sizing::SizeLimits,
+) {
+    let fit_dim = |d: Dimension| {
+        if d.is_auto() || d.maybe_resolve(None).is_none() { auto() } else { d }
+    };
+    let width = if sizing.fits_width() { fit_dim(style.size().width) } else { length(viewport.0) };
+    let height = if sizing.fits_height() { fit_dim(style.size().height) } else { length(viewport.1) };
+    style.set_size(Size { width, height });
+    let clamp = |fit: bool, bound: f32, cur: LengthPercentageAuto, is_min: bool| -> Option<LengthPercentageAuto> {
+        (fit && bound.is_finite() && bound > 0.0).then(|| {
+            let v = cur.maybe_resolve(None).map_or(bound, |c| if is_min { c.max(bound) } else { c.min(bound) });
+            LengthPercentageAuto::length(v)
+        })
+    };
+    if let Some((min_w, min_h)) = limits.0 {
+        if let Some(v) = clamp(sizing.fits_width(), min_w, style.min_size().width, true) { style.set_min_width(v); }
+        if let Some(v) = clamp(sizing.fits_height(), min_h, style.min_size().height, true) { style.set_min_height(v); }
+    }
+    if let Some((max_w, max_h)) = limits.1 {
+        if let Some(v) = clamp(sizing.fits_width(), max_w, style.max_size().width, false) { style.set_max_width(v); }
+        if let Some(v) = clamp(sizing.fits_height(), max_h, style.max_size().height, false) { style.set_max_height(v); }
+    }
+}
+
+/// Whether a commit can lay `n` out again as it is. Layout rewrites the styles of
+/// `aspect_fit` elements and fitted anchored overlays; pictures with unchanged decoded aspects
+/// are checked separately via [`pixel_aspects_unchanged`].
+/// Live bindings only own scene properties: moving the node retains their sources, sampled
+/// values and exact fill, while `apply` leaves their scene tracks alone.
+#[doc(hidden)] pub fn reusable(n: &Node) -> bool {
+    n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+        r.aspect_fit.is_none() && r.above.as_ref().is_none_or(|a| !a.fit)
+    })
+}
+
+/// How a commit measures, decided once before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum CommitKind {
+    /// Run the view and flatten what it returns.
+    Rebuild,
+    /// Only the window resized: lay the last commit's nodes out again at the new size.
+    Relayout,
+    /// Only virtual windows moved: keep mounted subtrees and build the rows that enter.
+    Remount,
+    /// Only fixed-footprint `RetainedRegion` subtrees were invalidated: splice them without calling `view`.
+    Retained,
+}
+
+impl RuntimeCore {
+    /// Whether any window axis read by the last committed view changed since that view built.
+    #[inline]
+    #[doc(hidden)] pub fn window_size_moved(&self) -> bool {
+        self.commit.window_size_read().moved(self.commit.reuse.window_size, self.cx_window_size())
+    }
+
+    /// Which way this commit measures, together with the blocking virtual list (if a scroll-only
+    /// commit fell back to `Rebuild` because a wanted list was ineligible for remounting).
+    fn commit_kind_with_blocker(&self, tx: &Tx) -> (CommitKind, Option<(String, commit::remount::eligibility::RemountBlocker)>) {
+        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
+            if self.commit.state_unchanged
+                && !self.commit.relayout
+                && (self.commit.watch.cause & CommitWhy::VIRTUAL == 0
+                    || !self.has_exterior_virtual_demand())
+                && self.retained_global_blocker(tx).is_none()
+            {
+                return (CommitKind::Retained, None);
+            }
+            return (CommitKind::Rebuild, None);
+        }
+        let unchanged = self.commit.state_unchanged && !tx.commit.lands() && !self.commit.reuse.read_moved && self.kbd.focus_request.is_none() && self.kbd.focus_owed.is_none()
+            && self.commit.reuse.scale == self.env.scale
+            && !self.window_size_moved()
+            && self.commit.reuse.srgb == Some(self.paint.srgb_blend())
+            && !self.a11y_view_changed() && !self.tree.has_playground && !self.patch_pending() && !self.commit.panic.caught_in_frame()
+            // Exiting nodes left the layout tree.
+            && self.commit.layout.live_count() == self.tree.nodes.len();
+        if !unchanged { return (CommitKind::Rebuild, None); }
+        if self.commit.relayout {
+            // `aspect_fit` elements and clamped `anchored_fit` overlays restore their authored
+            // styles before `solve`; only a picture whose decoded aspect changed needs a rebuild.
+            return if pixel_aspects_unchanged(&self.tree) { (CommitKind::Relayout, None) } else { (CommitKind::Rebuild, None) };
+        }
+        use commit::remount::eligibility::RemountCheck;
+        match self.remount_check() {
+            RemountCheck::Ready => (CommitKind::Remount, None),
+            RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
+            RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
+        }
+    }
+
+    /// Whether any virtual list or `virtual_items` container outside the pending dirty
+    /// `RetainedRegion`s currently wants a window update.
+    fn has_exterior_virtual_demand(&self) -> bool {
+        let focused = self.kbd.focus.path();
+        self.commit.virtuals.iter().any(|(path, v)| {
+            !self.commit.retained.path_under_pending_live(path) && self.wants_window(path, v)
+        }) || self.commit.virtual_items.iter().any(|(path, c)| {
+            !self.commit.retained.path_under_pending_live(path)
+                && !self
+                    .tree
+                    .id_of_path(path)
+                    .and_then(|id| self.tree.index_of_id(id))
+                    .is_some_and(|i| self.tree.nodes[i].hidden() || self.subtree_exiting(i))
+                && c.wants_window(path, focused)
+        })
+    }
+
+    /// Which way this commit measures. Both shortcuts need everything the view reads to be as
+    /// the last commit built it, checked here once for both.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn commit_kind(&self, tx: &Tx) -> CommitKind {
+        self.commit_kind_with_blocker(tx).0
+    }
+
+    /// Scrollports whose ancestor spine currently runs a **layout-coupled** motion (`P_LIVE_W`,
+    /// `P_LIVE_H`, or an active `growth` spring). Pure exterior visual `Scene` springs
+    /// (`prop::FRAME`, `prop::OFFSET`, `prop::OPACITY`, colours, etc.) interpolate presentation
+    /// without altering committed target layout boxes, so `LayoutBoundary` stays bit-exact while
+    /// `apply` preserves their running tracks on `ReusedSpan` nodes.
+    fn remount_spine_motion_scrolls(&self) -> Vec<NodeId> {
+        let store = self.scene.store();
+        if store.active_len() == 0 && self.motion.grows.is_empty() {
+            return Vec::new();
+        }
+        let mut animating = Vec::new();
+        let mut check_scroll_spine = |scroll_id: NodeId, scroll_idx: usize| {
+            let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
+            while let Some(idx) = cur {
+                let Some(n) = self.tree.nodes.get(idx) else {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                };
+                let layout_coupled = store.is_animating(n.id, P_LIVE_W)
+                    || store.is_animating(n.id, P_LIVE_H)
+                    || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
+                if layout_coupled {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                steps += 1;
+                if steps > self.tree.nodes.len() {
+                    if !animating.contains(&scroll_id) {
+                        animating.push(scroll_id);
+                    }
+                    break;
+                }
+                cur = n.parent();
+            }
+        };
+        for v in self.commit.virtuals.values() {
+            let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
+            let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else { continue };
+            check_scroll_spine(scroll_id, scroll_idx);
+        }
+        for path in self.commit.virtual_items.keys() {
+            let Some(&item_id) = self.tree.path_ids.get(path.as_str()) else { continue };
+            let Some(&item_idx) = self.tree.node_index.get(&item_id) else { continue };
+            let mut cur = self.tree.nodes.get(item_idx).and_then(Node::parent);
+            let mut steps = 0usize;
+            while let Some(p) = cur {
+                let Some(pn) = self.tree.nodes.get(p) else { break };
+                if pn.scroll.is_some() {
+                    check_scroll_spine(pn.id, p);
+                    break;
+                }
+                steps += 1;
+                if steps > self.tree.nodes.len() {
+                    break;
+                }
+                cur = pn.parent();
+            }
+        }
+        animating
+    }
+
+    /// Node and virtual-list paths currently referenced by an active, armed, dragging, or
+    /// collapsed caret-browsing text selection so `LayoutBoundary` only blocks when selection
+    /// touches or spans the remounting scrollport.
+    fn remount_selection_paths(&self, selection: &[layout_read::SelectedRange]) -> Vec<String> {
+        fn push_unique(paths: &mut Vec<String>, p: &str) {
+            if !p.is_empty() && !paths.iter().any(|existing| existing == p) {
+                paths.push(p.to_owned());
+            }
+        }
+        fn push_sel(paths: &mut Vec<String>, sel: &selectable::phase::Selection) {
+            push_unique(paths, &sel.path);
+            if let Some(end) = &sel.anchor_end {
+                push_unique(paths, &end.list_path);
+            }
+            if let Some(far) = &sel.far {
+                push_unique(paths, &far.path);
+                if let Some(end) = &far.end {
+                    push_unique(paths, &end.list_path);
+                }
+            }
+        }
+        let mut paths = Vec::new();
+        for (path, _, _) in selection {
+            push_unique(&mut paths, path);
+        }
+        match &self.edit.selectable.phase {
+            selectable::phase::Phase::Empty => {}
+            selectable::phase::Phase::Placed(s)
+            | selectable::phase::Phase::Keyboard(s)
+            | selectable::phase::Phase::Dragging { selection: s, .. } => push_sel(&mut paths, s),
+            selectable::phase::Phase::Armed { selection: s, prior, .. } => {
+                push_sel(&mut paths, s);
+                if let Some(p) = prior {
+                    push_sel(&mut paths, p);
+                }
+            }
+        }
+        paths
+    }
+
+
+
+    fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let _blend = crate::theme::scope(self.paint.srgb_blend());
+        let _bars = crate::runtime::host_hooks::scroll_bars_scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+        f(self)
+    }
+
+    fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
+        let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
+        let (window_size_read, window_focused_read, edr_headroom_read, network_status_read, shortcuts_inhibit_status_read, clock_generation_read) = (self.commit.reuse.window_size_read, self.host.window_focused_read, self.host.edr_headroom_read, self.host.network_status_read, self.host.shortcuts_inhibit_status_read, self.host.clock_generation_read);
+        let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
+        let view_wall_wake = self.host.base_view_wall_wake;
+        let (mut m, text) = self.measurement(app, true);
+        m.layout_reads = reads;
+        m.caret_read = caret_read;
+        if view_reads {
+            m.window_size_read = window_size_read; m.window_focused_read = window_focused_read;
+            m.edr_headroom_read = edr_headroom_read;
+            m.shader_status_reads = shader_status_reads;
+            m.network_status_read = network_status_read; m.shortcuts_inhibit_status_read = shortcuts_inhibit_status_read;
+            m.clock_generation_read = clock_generation_read;
+            m.view_wall_wake = view_wall_wake;
+        }
+        (m, text)
+    }
+
+    /// Measures a commit: lays the last tree out again when only the viewport changed since it
+    /// was built, remounts virtual rows alone when only their window moved, else runs the view.
+    #[doc(hidden)] pub fn measure_commit(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
+        self.stats.reset_layout_pass();
+        // Flush cold `LayoutSeen` entries before choosing `Relayout` vs `measure()` so a
+        // resize-only relayout that triggers Pass 2 never hands pre-resize cold coordinates to a
+        // newly-conditional layout read.
+        self.commit
+            .layout_seen
+            .flush_cold_if_env_changed(self.viewport, self.env.scale);
+        let (kind, blocker) = self.commit_kind_with_blocker(tx);
+        if kind == CommitKind::Rebuild && let Some((path, blocker)) = blocker {
+            blocker.warn_virtual_fallback(self.commit.watch.cause, &path);
+        }
+        if kind == CommitKind::Relayout {
+            // The view keeps what it last read; `settle_layout_reads` and the caret check run it
+            // when the new layout moves them.
+            let selection = self.selection_by_path();
+            let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
+            let prev_root_height = self.commit.reuse.root_authored_height;
+            let committed_text_epoch = self.commit.text_epoch;
+            let has_secure_nodes = self.tree.has_secure_nodes;
+            let (commit, nodes_gen_before, node_count) =
+                (self.commit.commits, self.tree.nodes_gen(), self.tree.nodes.len());
+            let prev_scan = self.commit.reuse.layout_scan.filter(|c| {
+                c.commit == commit && c.nodes_gen == nodes_gen_before && c.node_count == node_count
+            });
+            let (m, text) = self.reused_measurement(app, false);
+            let relayout_out = m.relayout(
+                text,
+                &prev_above_fit,
+                prev_root_height,
+                committed_text_epoch,
+                has_secure_nodes,
+                prev_scan,
+                tx,
+            );
+            let nodes_gen_after_measure = self.tree.nodes_gen();
+            return match relayout_out {
+                Some((measured, scan)) => {
+                    self.commit.reuse.pending_relayout_scan = Some(RelayoutScanCache {
+                        commit: commit.wrapping_add(1),
+                        nodes_gen: nodes_gen_after_measure.wrapping_add(1),
+                        node_count,
+                        ..scan
+                    });
+                    Measured { selection, ..measured }
+                }
+                None => {
+                    self.commit.reuse.pending_relayout_scan = None;
+                    self.commit.reuse.layout_scan = None;
+                    self.refresh_layout_seen();
+                    self.measure(app, tx)
+                }
+            };
+        }
+        self.commit.reuse.pending_relayout_scan = None;
+        self.commit.reuse.layout_scan = None;
+        if kind == CommitKind::Remount {
+            return self.with_view_scopes(|this| {
+                let selection = this.selection_by_path();
+                let build_boundary_env = |this: &mut RuntimeCore, inject_bump: bool| {
+                    let _ = inject_bump;
+                    commit::remount::RemountBoundaryEnv {
+                        selection_paths: this.remount_selection_paths(&selection),
+                        has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                            || this.kbd.pending_virtual_focus.is_some()
+                            || this.edit.caret_follow
+                            || this.edit.caret_follow_check.is_some()
+                            || this.edit.app_ime_owner.is_some(),
+                        has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+                        above_fit_styles: this.commit.reuse.above_fit_styles.clone(),
+                        has_active_live_sizes: this.frame.live_size_springs
+                            || !this.frame.live_size_patches.is_empty(),
+                        spine_motion_scrolls: this.remount_spine_motion_scrolls(),
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        force_full_solve: this.commit.reuse.force_full_remount_solve,
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        inject_mid_pass_epoch_bump: if inject_bump {
+                            std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump)
+                        } else {
+                            false
+                        },
+                    }
+                };
+                let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
+                let can_retry = !full_virtual_window;
+                let boundary_env = build_boundary_env(this, true);
+                let (m, text) = this.reused_measurement(app, true);
+                let outcome = match m.remount_virtuals_pass(
+                    text,
+                    boundary_env,
+                    full_virtual_window,
+                    can_retry,
+                    false,
+                ) {
+                    commit::remount::RemountOutcome::Retry if can_retry => {
+                        let retry_env = build_boundary_env(this, false);
+                        let (m, text) = this.reused_measurement(app, true);
+                        m.remount_virtuals_pass(text, retry_env, true, false, true)
+                    }
+                    other => other,
+                };
+                match outcome {
+                    commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
+                    commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
+                    commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
+                    commit::remount::RemountOutcome::FallbackBlocked(path, blocker) => {
+                        blocker.warn_virtual_fallback(this.commit.watch.cause, &path);
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
+                }
+            });
+        }
+        if commit::retained::retained_region_active() && kind == CommitKind::Retained {
+            return self.with_view_scopes(|this| {
+                let selection = this.selection_by_path();
+                let (m, text) = this.reused_measurement(app, true);
+                match m.splice_retained(text, tx) {
+                    commit::retained::SpliceOutcome::Measured(measured) => {
+                        this.stats.layout_total_nodes = measured.nodes.len();
+                        this.stats.layout_commit_kind = Some("retained");
+                        if this.stats.layout_solver_visits == 0 {
+                            this.stats.layout_solver_visits = this.stats.layout_nodes;
+                        }
+                        Measured { selection, ..measured }
+                    }
+                    commit::retained::SpliceOutcome::Fallback => {
+                        this.commit.set_state_unchanged(false);
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
+                }
+            });
+        }
+        if commit::retained::retained_region_active() && self.commit.retained.has_pending_live() {
+            use crate::memo::retained::RetainedFallbackReason as Reason;
+            if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
+                let env_changed = self.commit.relayout
+                    || !self.commit.retained.env_matches(self.retained_env_stamp())
+                    || self.commit.reuse.scale != self.env.scale
+                    || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
+                    || self.a11y_view_changed();
+                if env_changed {
+                    self.commit.retained.note_fallback(Reason::EnvironmentChanged);
+                } else if self.commit.state_unchanged {
+                    let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0
+                        && self.has_exterior_virtual_demand()
+                    {
+                        Reason::LayoutBoundsChanged
+                    } else {
+                        self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
+                    };
+                    self.commit.retained.note_fallback(reason);
+                }
+            }
+            self.commit.set_state_unchanged(false);
+        }
+        // A full view rebuild resets any stalled virtual_items fill so fresh app state can fill.
+        self.commit.virtual_items.reset_fill();
+        // A first commit has no layout to refresh from: its view is given the last launch's
+        // rects when the app kept them (`layout_seed`).
+        if !self.seed_layout_reads() { self.refresh_layout_seen(); }
+        self.measure(app, tx)
+    }
+}
+
+fn finish_text_layout(n: &mut Node, layout: Option<TextLayout>, elided: Option<text_layout::Elision>, epoch: u64) {
+    n.set_text_layout(layout);
+    n.set_elided(elided);
+    n.set_text_epoch(epoch);
+}
+
+/// Lays `n`'s text out again at the width it was laid out at.
+#[doc(hidden)] pub fn lay_out_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
+    let ins = tables.node_inset(n);
+    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, w, scale, false);
+}
+
+impl RuntimeCore {
+    /// Re-break only moving labels, without displacing siblings or filling the
+    /// shared layout cache with intermediate widths. Restore the canonical break
+    /// on the final sample, including when width converged a tick before `prop::FRAME`.
+    #[inline]
+    #[doc(hidden)] pub fn wrap_presented_text(&mut self) -> bool {
+        if self.motion.reflow_widths.is_empty() && self.motion.wrap_glides.is_empty() { return false; }
+        self.wrap_presented_text_cold()
+    }
+    #[cold]
+    #[inline(never)]
+    fn wrap_presented_text_cold(&mut self) -> bool {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let scale = self.env.scale;
+        let mut wrapped = false;
+        let mut inline_placed = false;
+        // A selection, caret or mark needs the same line boxes as hit testing.
+        // Rejoin normal live wrapping even if it appeared between commits.
+        if !self.motion.wrap_glides.is_empty() {
+            let mut marks = paint_state::PooledRanges::take();
+            self.mark_ranges_into(marks.as_mut_vec());
+            for i in self.selection_holder().into_iter()
+                .chain(self.selection_ranges().into_iter().map(|r| r.0))
+                .chain(marks.iter().map(|r| r.0))
+            {
+                let id = self.tree.nodes[i].id;
+                if self.motion.wrap_glides.remove(&id).is_some() {
+                    self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
+                    self.tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    self.paint.record_moved([id]);
+                    wrapped = true;
+                }
+            }
+        }
+        let Self { motion, tree, scene, text, commit, paint, .. } = self;
+        // Only the glyph origins move. The canonical lines can include
+        // freshly appended words that never had a departing position.
+        motion.wrap_glides.retain(|&id, glide| {
+            let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else { return false };
+            let moving = scene.store().is_animating(id, prop::FRAME);
+            if moving && let Some(f) = scene.get(id, prop::FRAME) {
+                let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
+                glide.sample(f, pad);
+            }
+            tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            paint.record_moved([id]);
+            wrapped = true;
+            moving
+        });
+        motion.reflow_widths.retain(|&id, last| {
+            if motion.wrap_glides.contains_key(&id) { return true; }
+            let Some(&i) = tree.node_index.get(&id).filter(|&&i| i < present_len) else {
+                return false;
+            };
+            if !tree.nodes[i].text().is_some_and(|t| t.wrap) {
+                return false;
+            }
+            let moving = scene.store().is_animating(id, prop::FRAME);
+            let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
+            let w = frame.map_or(tree.nodes[i].local.w, |f| f.w);
+            if w != last.width || (!moving && last.live) {
+                let n = &mut tree.nodes[i];
+                if !moving && n.text_spec().is_some_and(|s| s.cold.live.is_none()) {
+                    text_layout::release_non_paragraph_layout(n);
+                }
+                let ins = tree.tables.node_inset(n);
+                let width = (w - ins[0] - ins[2]).max(0.0);
+                lay_out_text_inner(text, n, &tree.tables, width, scale, moving);
+                n.epoch = crate::runtime::paint_keep::next_epoch();
+                paint.record_moved([id]);
+                if tree.nodes[i].text_spec().is_some_and(text_layout::needs_inline_placement)
+                    && commit.layout.mounted_node_index(id.0) == Some(i)
+                {
+                    let saved_local = tree.nodes[i].local;
+                    if let Some(f) = frame {
+                        tree.nodes[i].local.w = f.w;
+                        tree.nodes[i].local.h = f.h;
+                    }
+                    inline::place_inline_children_live(
+                        &mut commit.layout,
+                        text,
+                        &mut tree.nodes[..present_len],
+                        &mut tree.tables,
+                        scene,
+                        i,
+                        scale,
+                    );
+                    tree.nodes[i].local = saved_local;
+                    inline_placed = true;
+                }
+                *last = tracks::ReflowState { width: w, live: moving };
+                wrapped = true;
+            }
+            moving
+        });
+        if inline_placed {
+            self.scene.present();
+        }
+        wrapped
+    }
+}
+
+/// Lays a wrapped, truncated, or line-clamped `live_text` node out at its existing content
+/// width without inserting per-tick layouts or elisions into the shared commit caches.
+#[doc(hidden)] pub fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, scale: f32) {
+    let ins = tables.node_inset(n);
+    let w = (n.local.w - ins[0] - ins[2]).max(0.0);
+    lay_out_text_inner(text, n, tables, w, scale, true);
+}
+
+/// Lays `n`'s live text out at content width `w` without shared cache insertion.
+#[doc(hidden)] pub fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, w, scale, true);
+}
+
+/// Lays `n`'s text out at its content width `w`.
+#[doc(hidden)] pub fn lay_out_text(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32) {
+    lay_out_text_inner(text, n, tables, w, scale, false);
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+thread_local! {
+    static LAY_OUT_TEXT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn take_lay_out_text_calls() -> usize {
+    LAY_OUT_TEXT_CALLS.with(|c| c.replace(0))
+}
+
+fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeTables, w: f32, scale: f32, live: bool) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    LAY_OUT_TEXT_CALLS.with(|c| c.set(c.get() + 1));
+    n.clear_tabular_layout();
+    let Some(spec) = &n.text() else { return };
+    if spec.positioned().is_some() {
+        return finish_text_layout(n, None, None, text.text_epoch());
+    }
+    if spec.has_text_path() {
+        let layout = text.layout_for_spec(
+            &spec.as_text_input(scale, false),
+            scale,
+            None,
+            crate::text::Alignment::Start,
+        );
+        return finish_text_layout(n, Some(TextLayout::Single(layout)), None, text.text_epoch());
+    }
+    // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
+    let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
+    if let Some((r, _)) = run.filter(|(r, at)| r.x(*at).is_some()) {
+        n.set_text_layout(Some(TextLayout::Single(r.layout.clone())));
+        n.cold_mut().rare_mut().run_layout = Some(r);
+        n.set_text_epoch(text.text_epoch());
+        return;
+    }
+    let is_input = n.input.is_some();
+    let clamped_wrap = !is_input && spec.max_lines > 0 && spec.wrap && !spec.truncate && !spec.truncate_fade;
+    if !is_input && !live && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
+        let cols = spec.cold.text_columns;
+        let break_w = Some(if w == 0.0 { 0.0 } else { w * scale + super::text_layout::FIT_SLACK * cols.count() as f32 });
+        let col_w_px = crate::text::ColumnLayout::column_width_for(break_w, cols, scale);
+        let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
+        let (layout, elided) = if spec.max_lines > 0 {
+            super::text_layout::layout_clamped_final(
+                text,
+                spec,
+                spec.content_str(),
+                scale,
+                col_w_unslacked,
+                col_w_px,
+                line_alignment(spec),
+                false,
+            )
+        } else {
+            (text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec)), None)
+        };
+        let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
+            .then(|| { let ins = tables.node_inset(n); (n.local.h - ins[1] - ins[3]).max(0.0) * scale });
+        let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
+        return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
+    }
+    if !live && text.has_measurer() && spec.spans.is_empty() && !n.has_unmasked_secret() {
+        let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
+        let pw = super::text_layout::plain_wrap(spec);
+        if clamped_wrap {
+            let content = spec.content_str();
+            if let Some((custom, probe_end)) = super::text_layout::try_layout_custom_clamped_probe(text, spec, content, tw, pw, line_alignment(spec), scale) {
+                let (custom, elided) = match super::text_layout::clamped_custom_with_limit(text, spec, content, w, scale, &custom, probe_end) {
+                    Some((cut, e)) => (cut, Some(e)),
+                    None => (custom, None),
+                };
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
+        } else {
+            let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+            if n.is_secure() || n.in_secure() {
+                input.redacted = true;
+                input.by_paragraph = false;
+            }
+            if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
+                let content = spec.display_str(n.input.as_deref());
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
+        }
+    }
+    let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
+    if clamped_wrap {
+        let (layout, elided) = super::text_layout::layout_clamped_final(
+            text,
+            spec,
+            spec.content_str(),
+            scale,
+            w * scale,
+            wrap,
+            line_alignment(spec),
+            live,
+        );
+        return finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
+    }
+    // A by-paragraph field keeps what its last layout (still on it) shares with this one.
+    let prev_layout = (!live).then(|| n.take_text_layout()).flatten();
+    let Some(spec) = n.text() else { n.set_text_layout(prev_layout); return; };
+    let mut layout = if live {
+        text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
+    } else {
+        let mut input = spec.as_text_input_with(n.input.as_deref(), scale);
+        if n.is_secure() || n.in_secure() {
+            input.redacted = true;
+            input.by_paragraph = false;
+        }
+        match text.layout_text_owned(&input, is_input, scale, wrap, line_alignment(spec), prev_layout) {
+            TextLayout::Single(l) => l,
+            TextLayout::Custom(custom) => {
+                let content = spec.display_str(n.input.as_deref());
+                let (custom, elided) = super::text_layout::elide_custom_layout(text, spec, content, w, scale, custom);
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
+            other @ TextLayout::Columns(_) => return finish_text_layout(n, Some(other), None, text.text_epoch()),
+            TextLayout::Paragraphs(mut p) => {
+                text.prepare_highlights(&mut p, &spec.cold.highlights);
+                if let Some(inp) = n.input.as_deref() && !inp.edit.is_secure() {
+                    text.prepare_byte(&mut p, super::text_layout::caret_index(&inp.edit, spec.display_str(Some(inp))));
+                }
+                return finish_text_layout(n, Some(TextLayout::Paragraphs(p)), None, text.text_epoch());
+            }
+        }
+    };
+    let mut elided = None;
+    let trunc_w = layout.get(0).map_or(layout.full_width(), |l| l.metrics().indent + l.metrics().advance);
+    let content = spec.display_str(n.input.as_deref());
+    if spec.truncate && trunc_w > w * scale + 0.5 {
+        if let Some((cut, e)) = truncated(text, spec, content, scale, w * scale) {
+            (layout, elided) = (cut, Some(e));
+        }
+    } else if let Some((cut, e)) = clamped(text, spec, content, scale, w * scale, &layout) {
+        (layout, elided) = (cut, Some(e));
+    }
+    finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
+}

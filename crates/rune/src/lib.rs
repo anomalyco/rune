@@ -88,11 +88,6 @@ mod web_image;
 mod window;
 
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(any(feature = "a11y-tree", test))]
-pub mod a11y;
-#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(not(any(feature = "a11y-tree", test)))]
-#[path = "a11y_stub.rs"]
 pub mod a11y;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub(crate) mod a11y_host;
@@ -1070,6 +1065,7 @@ pub fn ensure_el_hooks() {
 #[cold]
 #[inline(never)]
 fn init_rune_el_hooks_cold() {
+    runtime::host_hooks_bootstrap::register_bootstraps();
     rune_el::hooks::register_platform(rune_el::hooks::PlatformHooks {
         cached_languages: platform::languages::cached,
         cached_hour_cycle: platform::hour_cycle::cached,

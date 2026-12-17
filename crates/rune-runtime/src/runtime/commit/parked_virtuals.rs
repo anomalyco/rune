@@ -1,0 +1,362 @@
+//! Bounded LRU retention of recently-unmounted [`VirtualList`] tables (`keys`, `places`,
+//! `measured`, `known`, `row_heights`, prefix sums) so warm tab switches skip full key
+//! re-collection (`0..rows.count`), deduplication and height re-measurement.
+//!
+//! Parked tables live outside `CommitState::virtuals` so mounted-only invariants in `apply`,
+//! selection, accessibility, remount eligibility and prune tests stay unchanged. Each table
+//! remembers the exact [`VirtualParkEnv`] under which its `measured` heights were laid out
+//! (stored inside `VirtualList::heights_cache`) rather than the unmount commit's environment.
+//! On native targets, periodic active `CommitState::trim_unused(now_s)` sweeps also expire parked
+//! tables aged `>= MemoCache::COLD_MAX_AGE_SECS` and shrink slack buffer capacity while
+//! leaving mounted `CommitState::virtuals` intact. All parked tables are flushed immediately on
+//! `CommitState::rest()` and `CommitState::clear_memo()`.
+
+use std::collections::VecDeque;
+
+use crate::el::virtual_list::{VirtualList, VirtualParkEnv};
+use crate::runtime::HashMap;
+
+/// Maximum number of recently-unmounted virtual tables retained across tabs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub const RECENT_VIRTUALS_CAP: usize = 64;
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+#[doc(hidden)] pub const RECENT_VIRTUALS_CAP: usize = 16;
+
+/// Upper bound on total row keys held across all parked virtual tables.
+#[doc(hidden)] pub const RECENT_VIRTUALS_MAX_KEYS: usize = 65_536;
+
+/// Clock stamp of a parked [`VirtualList`] for native `TrimUnused` age expiry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ParkedAt {
+    /// Parked during `apply` or `prune_exited` before `commit` stamps it with `now_clock()`.
+    Pending,
+    /// Stamped with a finite `RuntimeCore::now_clock()` reading (seconds).
+    At(f64),
+    /// Explicitly stamped with a non-finite reading (`NaN`/`±inf`): never age-expires
+    /// (still bounded by LRU cap, key cap, and `rest()`/`clear()`).
+    Unstamped,
+}
+
+impl ParkedAt {
+    #[inline]
+    fn from_clock(now_s: f64) -> Self {
+        if now_s.is_finite() { Self::At(now_s) } else { Self::Unstamped }
+    }
+}
+
+#[derive(Clone)]
+struct ParkedVirtual {
+    path: Box<str>,
+    #[doc(hidden)] pub list: VirtualList,
+    parked_at: ParkedAt,
+}
+
+/// Small oldest-first LRU cache of recently-unmounted [`VirtualList`] tables (newest at back),
+/// plus temporary non-committing probe paths rolled back in `CommitState::discard_measured`.
+#[derive(Clone, Default)]
+#[doc(hidden)] pub struct RecentVirtuals {
+    entries: VecDeque<ParkedVirtual>,
+    #[doc(hidden)] pub total_keys: usize,
+    probe_paths: Vec<Box<str>>,
+}
+
+impl RecentVirtuals {
+    /// Scrubs all mounted/closure/resource state from `list` and parks its reusable key/height
+    /// tables under `path`. If `list` has no uniform `measured_env` (never laid out, or mixed
+    /// across environments while live), stale `measured` heights are invalidated immediately so
+    /// only `keys`/`places`/`known` are retained.
+    #[doc(hidden)] pub fn park(&mut self, path: String, mut list: VirtualList) {
+        self.remove_path(&path);
+        let keys_len = list.keys.len();
+        if keys_len == 0 || keys_len > RECENT_VIRTUALS_MAX_KEYS {
+            return;
+        }
+        if list.measured_env().is_none() {
+            list.invalidate_measured(false);
+        }
+        list.prepare_for_park();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= RECENT_VIRTUALS_CAP
+                || self.total_keys.saturating_add(keys_len) > RECENT_VIRTUALS_MAX_KEYS)
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_keys = self.total_keys.saturating_sub(evicted.list.keys.len());
+            }
+        }
+        self.total_keys += keys_len;
+        self.entries.push_back(ParkedVirtual {
+            path: path.into_boxed_str(),
+            list,
+            parked_at: ParkedAt::Pending,
+        });
+    }
+
+    /// Stamps any newly-parked entries (`ParkedAt::Pending`) with one `RuntimeCore::now_clock()`
+    /// sample at the end of a commit, matching `MemoCache::keep_since`'s first-cold stamp.
+    /// Already-stamped entries keep their original timestamp so subsequent commits never extend
+    /// their expiry. No-op on `wasm32`, which has no periodic `TrimUnused` sweep.
+    #[inline]
+    #[doc(hidden)] pub fn stamp_pending(&mut self, now_s: f64) {
+        if !self.entries.is_empty() {
+            let stamp = ParkedAt::from_clock(now_s);
+            for entry in &mut self.entries {
+                if entry.parked_at == ParkedAt::Pending {
+                    entry.parked_at = stamp;
+                }
+            }
+        }
+    }
+
+    /// Evicts parked virtual tables aged `>= MemoCache::COLD_MAX_AGE_SECS` at `now_s`
+    /// during sustained active drawing (`RestEffect::TrimUnused`) and shrinks `VecDeque` and
+    /// `probe_paths` slack capacity (releasing backing storage completely when empty).
+    ///
+    /// Non-finite `now_s` readings evict nothing. Any `Pending` entry parked outside `commit()`
+    /// (for example `prune_exited` finishing an exit transition during loop-only frames) is
+    /// stamped with `now_s` on its first sweep so it stays warm for that grace window and expires
+    /// on the next.
+    #[doc(hidden)] pub fn trim_unused(&mut self, now_s: f64) {
+        if now_s.is_finite() && !self.entries.is_empty() {
+            let mut kept_keys = 0usize;
+            self.entries.retain_mut(|entry| match entry.parked_at {
+                ParkedAt::Pending => {
+                    entry.parked_at = ParkedAt::At(now_s);
+                    kept_keys += entry.list.keys.len();
+                    true
+                }
+                ParkedAt::Unstamped => {
+                    kept_keys += entry.list.keys.len();
+                    true
+                }
+                ParkedAt::At(parked_at_s) => {
+                    if crate::memo::MemoCache::cold_aged(
+                        parked_at_s,
+                        now_s,
+                        crate::memo::MemoCache::COLD_MAX_AGE_SECS,
+                    ) {
+                        false
+                    } else {
+                        kept_keys += entry.list.keys.len();
+                        true
+                    }
+                }
+            });
+            self.total_keys = kept_keys;
+        }
+        self.shrink_slack();
+    }
+
+    fn shrink_slack(&mut self) {
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+        } else {
+            let cap = self.entries.len().saturating_mul(2);
+            if self.entries.capacity() > cap {
+                self.entries.shrink_to(cap);
+            }
+        }
+        if self.probe_paths.is_empty() {
+            if self.probe_paths.capacity() > 0 {
+                self.probe_paths.shrink_to_fit();
+            }
+        } else {
+            let cap = self.probe_paths.len().saturating_mul(2);
+            if self.probe_paths.capacity() > cap {
+                self.probe_paths.shrink_to(cap);
+            }
+        }
+    }
+
+    /// Pops a parked table for `path` and marks it `restored_pending` for the active commit,
+    /// invalidating stale `measured` heights if orientation or display/cross-axis metrics changed
+    /// since the table's recorded `measured_env` (keeping `keys`/`places` intact).
+    #[doc(hidden)] pub fn take(
+        &mut self,
+        path: &str,
+        horizontal: bool,
+        env: VirtualParkEnv,
+    ) -> Option<VirtualList> {
+        let idx = self.entries.iter().position(|e| &*e.path == path)?;
+        let mut entry = self.entries.remove(idx)?;
+        self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
+        entry.list.mark_restored(horizontal, env);
+        Some(entry.list)
+    }
+
+    /// Snapshots all parked entries if at least one matches `matches`, so an isolated
+    /// `RetainedRegion` splice that restores a parked list can roll back atomically on fallback.
+    #[doc(hidden)] pub fn snapshot_if_any_under(
+        &self,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Option<Self> {
+        if self.entries.iter().any(|e| matches(&e.path)) {
+            Some(self.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Records a temporary `VirtualList` inserted into `CommitState::virtuals` by a
+    /// non-committing `measure_pass(..., false)` probe (`content_height` / `measure_content`) so
+    /// `rollback_probes` removes it in `discard_measured` without shadowing any parked entry.
+    #[doc(hidden)] pub fn note_probe(&mut self, path: &str) {
+        self.probe_paths.push(path.into());
+    }
+
+    /// Removes any temporary non-committing probe entries added to `virtuals`.
+    #[doc(hidden)] pub fn rollback_probes(&mut self, virtuals: &mut HashMap<String, VirtualList>) {
+        for path in self.probe_paths.drain(..) {
+            virtuals.remove(&*path);
+        }
+    }
+
+    /// Drops any parked table whose path satisfies `drop_if` (e.g. reused by a non-virtual node).
+    #[doc(hidden)] pub fn drop_matching(&mut self, mut drop_if: impl FnMut(&str) -> bool) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut kept_keys = 0usize;
+        self.entries.retain(|e| {
+            let keep = !drop_if(&e.path);
+            if keep {
+                kept_keys += e.list.keys.len();
+            }
+            keep
+        });
+        self.total_keys = kept_keys;
+    }
+
+    /// Drops all parked tables and releases vector capacity.
+    #[doc(hidden)] pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_keys = 0;
+        self.probe_paths.clear();
+        self.probe_paths.shrink_to_fit();
+    }
+
+    /// Estimates heap bytes retained by parked virtual tables and probe tracking.
+    #[doc(hidden)] pub fn estimated_bytes(&self) -> usize {
+        let entries_bytes = self.entries.iter().fold(
+            self.entries.capacity().saturating_mul(size_of::<ParkedVirtual>()),
+            |acc, e| acc.saturating_add(e.path.len()).saturating_add(e.list.estimated_bytes()),
+        );
+        let probes_bytes = self.probe_paths.iter().fold(
+            self.probe_paths.capacity().saturating_mul(size_of::<Box<str>>()),
+            |acc, p| acc.saturating_add(p.len()),
+        );
+        entries_bytes.saturating_add(probes_bytes)
+    }
+
+    fn remove_path(&mut self, path: &str) {
+        if let Some(idx) = self.entries.iter().position(|e| &*e.path == path)
+            && let Some(old) = self.entries.remove(idx)
+        {
+            self.total_keys = self.total_keys.saturating_sub(old.list.keys.len());
+        }
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn contains_key(&self, path: &str) -> bool {
+        self.entries.iter().any(|e| &*e.path == path)
+    }
+
+    #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
+    #[doc(hidden)] pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
+    #[doc(hidden)] pub fn total_keys(&self) -> usize {
+        self.total_keys
+    }
+
+    #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
+    #[doc(hidden)] pub fn parked_at_s(&self, path: &str) -> Option<f64> {
+        self.entries.iter().find(|e| &*e.path == path).map(|e| match e.parked_at {
+            ParkedAt::At(t) => t,
+            ParkedAt::Pending | ParkedAt::Unstamped => f64::NAN,
+        })
+    }
+}
+
+/// Per-`CommitState` `procwatch::Gauge::heap` leases for layout, virtual lists, and motion scene.
+#[doc(hidden)] pub struct CommitGauges {
+    layout: procwatch::Lease,
+    #[doc(hidden)] pub virtuals: procwatch::Lease,
+    #[doc(hidden)] pub scene: procwatch::Lease,
+}
+
+impl CommitGauges {
+    #[inline]
+    #[doc(hidden)] pub fn new() -> Self {
+        static LAYOUT_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.layout");
+        static VIRTUALS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.virtuals");
+        static SCENE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.scene");
+        Self {
+            layout: procwatch::Lease::empty(&LAYOUT_GAUGE),
+            virtuals: procwatch::Lease::empty(&VIRTUALS_GAUGE),
+            scene: procwatch::Lease::empty(&SCENE_GAUGE),
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_layout(&mut self, bytes: usize) {
+        self.layout.set(bytes);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_virtuals(&mut self, bytes: usize) {
+        self.virtuals.set(bytes);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_scene(&mut self, bytes: usize) {
+        self.scene.set(bytes);
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn virtuals_bytes(&self) -> usize {
+        self.virtuals.bytes()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn scene_bytes(&self) -> usize {
+        self.scene.bytes()
+    }
+}
+
+/// Estimates total heap bytes held by `CommitState`'s live and parked virtual-list tables.
+#[doc(hidden)] pub fn virtuals_estimated_bytes(
+    virtuals: &HashMap<String, VirtualList>,
+    recent_virtuals: &RecentVirtuals,
+    virtual_culled: &crate::runtime::HashSet<String>,
+    virtual_inputs: &HashMap<String, Box<crate::el::InputSpec>>,
+) -> usize {
+    let live = virtuals.iter().fold(
+        virtuals.capacity().saturating_mul(size_of::<(String, VirtualList)>() + 1),
+        |acc, (k, v)| acc.saturating_add(k.capacity()).saturating_add(v.estimated_bytes()),
+    );
+    let culled = virtual_culled.iter().fold(
+        virtual_culled.capacity().saturating_mul(size_of::<String>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()),
+    );
+    let inputs = virtual_inputs.keys().fold(
+        virtual_inputs
+            .capacity()
+            .saturating_mul(size_of::<(String, Box<crate::el::InputSpec>)>() + 1),
+        |acc, k| acc.saturating_add(k.capacity()).saturating_add(size_of::<crate::el::InputSpec>()),
+    );
+    live.saturating_add(recent_virtuals.estimated_bytes())
+        .saturating_add(culled)
+        .saturating_add(inputs)
+}
