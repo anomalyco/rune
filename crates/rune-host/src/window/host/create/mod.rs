@@ -415,28 +415,37 @@ impl Host {
                 return Err(err);
             }
         };
+        #[cfg(all(target_os = "macos", feature = "cpu-boot"))]
+        let had_gpu = self.gpu.is_some() || self.initial_gpu.is_some();
         #[cfg(target_os = "macos")]
         let gpu_parts = match self.create_gpu(event_loop, &window, &mut a11y, gpu::CreateStage { built, visible, launcher }, srgb_blend) {
             Ok(parts) => parts,
             Err(err) => {
-                if cfg!(feature = "cpu-boot")
-                    && !self.is_terminal_gpu_policy()
+                #[cfg(feature = "cpu-boot")]
+                if !self.is_terminal_gpu_policy()
                     && self.effective_cpu_first().macos_opens_on_cpu(
                         crate::gpu::pick::env_policy(),
-                        self.gpu.is_some() || self.initial_gpu.is_some(),
+                        had_gpu,
                         false,
                     )
-                {
-                    crate::gpu::backend::mark_metal_unavailable(err.as_str());
-                    if self.open_on_cpu(
+                    && self.open_on_cpu(
                         event_loop,
                         window,
                         a11y,
                         panel,
                         crate::window::macos::OpenStage { built, visible, launcher, focus, a11y_start },
-                    ).is_ok() {
-                        return Ok(());
-                    }
+                    ).is_ok()
+                {
+                    let msg = format!("GPU setup failed for this window ({err}); using the CPU renderer");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                        Some(self.native_handle.key()),
+                        &msg,
+                    );
+                    return Ok(());
                 }
                 return Err(err);
             }

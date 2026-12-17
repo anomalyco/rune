@@ -170,6 +170,31 @@ impl Gpu {
             )
     }
 
+    /// Whether exhausting the adapter fallback chain on Apple should latch Rune's native Metal
+    /// backend unavailable process-wide.
+    ///
+    /// Returns `true` only when every enumerated adapter on a native Metal instance failed
+    /// `request_device` under an automatic (unpinned, non-terminal) policy. Adapter-selection
+    /// failures (such as a missing `WGPU_ADAPTER_NAME` or `GpuLossPolicy::Terminal`), pinned
+    /// adapters, and post-device or transient failures never latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub const fn should_latch_metal_unavailable(
+        is_apple: bool,
+        is_native_metal: bool,
+        policy: crate::gpu::fallback::Policy,
+        exhausted_adapters: bool,
+        all_device_create_failed: bool,
+        kind: crate::gpu::fallback::Failure,
+    ) -> bool {
+        use crate::gpu::fallback::{Failure, Policy};
+        is_apple
+            && is_native_metal
+            && matches!(policy, Policy::Automatic)
+            && exhausted_adapters
+            && all_device_create_failed
+            && matches!(kind, Failure::DeviceCreate)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn next_instance_fallback(
         can_switch_backend: bool,
@@ -182,9 +207,7 @@ impl Gpu {
             return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
         }
         #[cfg(target_vendor = "apple")]
-        if can_switch_backend && matches!(kind, crate::gpu::fallback::Failure::DeviceCreate) {
-            crate::gpu::backend::mark_metal_unavailable(reason);
-        }
+        let _ = (can_switch_backend, kind);
         if can_widen {
             return Some(InstanceFallback::Widen(Self::widen_to_unlimited_instance(reason)));
         }

@@ -439,7 +439,7 @@ fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &
 fn report_metal_feature_missing() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
-        "GpuBackend::Metal needs Rune's `metal-backend` feature; drawing with wgpu",
+        "GpuBackend::Metal needs Rune's `metal-backend` feature; no fallback GPU backend available",
     );
 }
 
@@ -468,7 +468,7 @@ fn report_metal_os_unsupported() {
 fn report_metal_feature_fallback(missing: crate::Features) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,
-        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; drawing with wgpu"),
+        &format!("the compositor wants {missing}, which Rune's Metal backend lacks; no fallback GPU backend available"),
     );
 }
 

@@ -132,7 +132,54 @@ fn apple_never_requests_retired_wgpu_backend_switch() {
     assert!(Gpu::allows_native_metal_backend_switch(false, true, Failure::DeviceCreate));
     assert!(!Gpu::allows_native_metal_backend_switch(false, true, Failure::OutOfMemory));
     #[cfg(target_vendor = "apple")]
-    assert!(Gpu::next_instance_fallback(true, false, Failure::SurfaceUnsupported, "unsupported").is_none());
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(Gpu::next_instance_fallback(true, false, kind, "unsupported").is_none(), "{kind:?}");
+    }
+}
+
+#[test]
+fn apple_latches_metal_unavailable_only_after_all_adapters_fail_device_create() {
+    assert!(Gpu::should_latch_metal_unavailable(
+        true,
+        true,
+        Policy::Automatic,
+        true,
+        true,
+        Failure::DeviceCreate,
+    ));
+    // Non-Apple or non-native-Metal instances never latch Metal unavailable.
+    assert!(!Gpu::should_latch_metal_unavailable(false, true, Policy::Automatic, true, true, Failure::DeviceCreate));
+    assert!(!Gpu::should_latch_metal_unavailable(true, false, Policy::Automatic, true, true, Failure::DeviceCreate));
+    // Pinned adapter (WGPU_ADAPTER_NAME) or terminal GPU policy must never latch globally.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Pinned, true, true, Failure::DeviceCreate));
+    // Adapter-selection failures, skipped surface-unsupported adapters, or early stops must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, false, true, Failure::DeviceCreate));
+    // Partial failure where at least one adapter succeeded request_device must not latch.
+    assert!(!Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, false, Failure::DeviceCreate));
+    // Surface/shader/transient failure kinds must not latch Metal unavailable globally.
+    for kind in [
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+        Failure::RepeatedDeviceLost,
+        Failure::SurfaceCreate,
+    ] {
+        assert!(
+            !Gpu::should_latch_metal_unavailable(true, true, Policy::Automatic, true, true, kind),
+            "{kind:?} must not latch Metal unavailable",
+        );
+    }
 }
 
 /// When the initial instance exposes no adapters (e.g. empty Metal device list), `SwitchBackend`
