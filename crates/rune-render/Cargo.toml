@@ -56,7 +56,7 @@ test-gpu-counters = ["rune-gpu/test-gpu-counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
 test-gpu-noop = ["rune-gpu/test-gpu-noop"]
 # Exposes internal renderer modules and counters to `rune`'s unit test suite (`[dev-dependencies]` only).
-test-hooks = ["layer-effects", "partial-damage", "rune-image/test-hooks", "uber-shaders", "wgsl-compiler"]
+test-hooks = ["layer-effects", "partial-damage", "rune-image/test-hooks", "rune-paint/test-hooks", "uber-shaders", "wgsl-compiler"]
 # Deprecated no-op alias (wasm32 uses direct WebGPU).
 webgl = []
 # Deprecated no-op alias (Apple uses direct Metal).
