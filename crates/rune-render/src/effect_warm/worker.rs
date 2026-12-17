@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::layers::LayersFxSlotExt as _;
 
 /// Whether `maybe_drop_startup_shader_modules` may fall back to the caller-supplied `device` to
 /// drain Windows DX12's `shader_cache` after `drop_shader_modules()` ran.
@@ -428,15 +430,21 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// calls are an O(1) no-op until a `Classic -> Windfoil` shader swap resets the state machine.
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     fn has_active_effect_warm_worker(&self) -> bool {
-        matches!(self.effect_warm.state, State::Warming { .. })
+        self.effect_warm
+            .state_ref()
+            .is_some_and(|ew| matches!(ew.state, State::Warming { .. }))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn warm_effects_spawn_impl(&mut self, device: &rune_gpu::Device) {
-        let wanted = self.effect_warm.wanted;
+        let wanted = self.effect_warm.effective_wanted();
         let plan = wanted.without(self.built_effects());
-        let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
-        if !self.effect_warm.apply_effects(effects) {
+        let spawn = {
+            let ew = self.effect_warm.state_or_init();
+            let effects = step(&mut ew.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
+            ew.apply_effects(effects)
+        };
+        if !spawn {
             self.take_pinned();
             self.maybe_drop_startup_shader_modules(device);
             return;
@@ -444,6 +452,11 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
         let cancel = Arc::new(AtomicBool::new(false));
         let link = Arc::new(pace::Link::default());
         let (sender, receiver) = mpsc::channel();
+        let layer_format = self.layer_format();
+        let ew = self
+            .effect_warm
+            .state_ref()
+            .expect("effect_warm initialized above");
         let job = WarmJob {
             device: device.clone(),
             layout: self.layout.clone(),
@@ -451,21 +464,21 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             shader: plan.needs_uber_shader().then(|| self.shader.clone()).flatten(),
             uber_key: self.uber_key,
             format: self.format,
-            layer_format: self.layer_format(),
+            layer_format,
             vertex_entry: self.vertex_entry,
             plan,
             cancel: cancel.clone(),
             link: link.clone(),
-            rest: self.effect_warm.rest,
+            rest: ew.rest,
             sender,
-            timing: self.effect_warm.timing.clone(),
+            timing: ew.timing.clone(),
             observer_id: crate::build_obs::current_observer_id(),
             #[cfg(any(test, feature = "test-hooks"))]
             refuse: self.breakers.refuse,
             #[cfg(any(test, feature = "test-hooks"))]
-            on_step: self.effect_warm.on_step.clone(),
+            on_step: ew.on_step.clone(),
             #[cfg(any(test, feature = "test-hooks"))]
-            on_build: self.effect_warm.on_build.clone(),
+            on_build: ew.on_build.clone(),
         };
         let prefer_backdrop_blit = self.prefer_backdrop_blit;
         let spawned = std::thread::Builder::new()
@@ -480,11 +493,21 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             Ok(thread) => Event::WorkerSpawned { cancel, receiver, thread },
             Err(_) => Event::SpawnFailed,
         };
-        let effects = step(&mut self.effect_warm.state, next);
-        self.effect_warm.apply_effects(effects);
-        if matches!(self.effect_warm.state, State::Warming { .. }) {
-            self.effect_warm.link = Some(link);
-        } else {
+        let warming = {
+            let ew = self
+                .effect_warm
+                .state_mut()
+                .expect("effect_warm initialized above");
+            let effects = step(&mut ew.state, next);
+            ew.apply_effects(effects);
+            if matches!(ew.state, State::Warming { .. }) {
+                ew.link = Some(link);
+                true
+            } else {
+                false
+            }
+        };
+        if !warming {
             self.take_pinned();
             self.maybe_drop_startup_shader_modules(device);
         }
@@ -501,9 +524,11 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
         }
         if self.backdrop_blur.is_some() { built = built.with(PrewarmEffects::BACKDROP_BLUR); }
-        if self.layers.affine.is_some() { built = built.with(PrewarmEffects::AFFINE); }
-        if self.layers.mask.is_some() { built = built.with(PrewarmEffects::MASK); }
-        if self.layers.scroll_fade_blur.pipelines.is_some() { built = built.with(PrewarmEffects::SCROLL_FADE_BLUR); }
+        if let Some(fx) = self.layers.fx.layers_ref() {
+            if fx.affine.is_some() { built = built.with(PrewarmEffects::AFFINE); }
+            if fx.mask.is_some() { built = built.with(PrewarmEffects::MASK); }
+            if fx.scroll_fade_blur.pipelines.is_some() { built = built.with(PrewarmEffects::SCROLL_FADE_BLUR); }
+        }
         built
     }
 
@@ -512,16 +537,22 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// was already compiled synchronously, and reaps finished worker handles.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_effect_warm_impl(&mut self) {
-        if let Some(link) = &self.effect_warm.link { link.frame(); }
-        self.effect_warm.poll();
+        let Some(ew) = self.effect_warm.state_mut() else {
+            return;
+        };
+        if let Some(link) = &ew.link { link.frame(); }
+        ew.poll();
         let built = self.built_effects();
-        let ba = self.layers.blur_atlas.pipelines.is_some();
-        match &mut self.effect_warm.state {
-            State::Warming { .. } => self.effect_warm.partial.prune(built, ba),
+        let ba = self.layers.fx.layers_ref().is_some_and(|fx| fx.blur_atlas.pipelines.is_some());
+        let Some(ew) = self.effect_warm.state_mut() else {
+            return;
+        };
+        match &mut ew.state {
+            State::Warming { .. } => ew.partial.prune(built, ba),
             State::Ready(warmed) => warmed.prune(built, ba),
             State::Idle | State::Consumed => {}
         }
-        self.effect_warm.finish_if_empty();
+        ew.finish_if_empty();
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -535,15 +566,20 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// recompile the uber shader from WGSL.
     #[cfg(not(target_arch = "wasm32"))]
     fn maybe_drop_startup_shader_modules(&mut self, device: &rune_gpu::Device) {
-        if self.pinned.is_none()
-            || self.pinned_building.is_building()
-            || !matches!(self.effect_warm.state, State::Ready(_) | State::Consumed)
-        {
+        if self.pinned.is_none() || self.pinned_building.is_building() {
             return;
         }
-        if self.effect_warm.step_startup_shader_drop(StartupShaderDropEvent::Settled)
-            == StartupShaderDropEffect::DropShaderModules
-        {
+        let should_drop = if let Some(ew) = self.effect_warm.state_mut() {
+            matches!(ew.state, State::Ready(_) | State::Consumed)
+                && ew.step_startup_shader_drop(StartupShaderDropEvent::Settled)
+                    == StartupShaderDropEffect::DropShaderModules
+        } else if self.effect_warm.consumed && !self.effect_warm.startup_dropped {
+            self.effect_warm.startup_dropped = true;
+            true
+        } else {
+            false
+        };
+        if should_drop {
             self.drop_shader_modules();
             #[cfg(target_os = "windows")]
             if should_fallback_clear_dx12_shader_cache(
@@ -568,7 +604,8 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     ) -> Option<breaker::Verdict> {
         #[cfg(any(test, feature = "test-hooks"))]
         let refuse = self.breakers.refuse;
-        let warmed = self.effect_warm.warmed_for(effect_of(feature))?;
+        let ew = self.effect_warm.state_mut()?;
+        let warmed = ew.warmed_for(effect_of(feature))?;
         // If a test enabled refusal for this feature after the worker already built a valid
         // pipeline, drop the stale warmed entry so synchronous build exercises refusal.
         #[cfg(any(test, feature = "test-hooks"))]
@@ -578,7 +615,7 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
                 breaker::Feature::PlusLighter => { warmed.plus_lighter = None; }
                 breaker::Feature::LayerBlur => { warmed.layer_blur = None; }
             }
-            self.effect_warm.finish_if_empty();
+            ew.finish_if_empty();
             return None;
         }
         let verdict = match feature {
@@ -592,16 +629,19 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
                         if layer_fmt != self.format && !self.extra.iter().any(|(f, _)| *f == layer_fmt) {
                             self.extra.push((layer_fmt, iso.target));
                         }
-                        for (fmt, pipe) in iso.composites {
-                            if !self.layers.pipelines.iter().any(|(f, _)| *f == fmt) {
-                                self.layers.pipelines.push((fmt, pipe));
+                        {
+                            let fx = self.layers.fx.layers_or_init();
+                            for (fmt, pipe) in iso.composites {
+                                if !fx.pipelines.iter().any(|(f, _)| *f == fmt) {
+                                    fx.pipelines.push((fmt, pipe));
+                                }
                             }
-                        }
-                        if self.layers.affine.is_none() {
-                            self.layers.affine = affine;
-                        }
-                        if self.layers.mask.is_none() {
-                            self.layers.mask = mask;
+                            if fx.affine.is_none() {
+                                fx.affine = affine;
+                            }
+                            if fx.mask.is_none() {
+                                fx.mask = mask;
+                            }
                         }
                         let formats: Vec<_> = [self.format]
                             .into_iter()
@@ -630,9 +670,10 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
                 let scroll_fade_blur = warmed.scroll_fade_blur.take();
                 match result {
                     Ok(pipe) => {
-                        self.layers.blur = Some(pipe);
-                        if self.layers.scroll_fade_blur.pipelines.is_none() {
-                            self.layers.scroll_fade_blur.pipelines = scroll_fade_blur;
+                        let fx = self.layers.fx.layers_or_init();
+                        fx.blur = Some(pipe);
+                        if fx.scroll_fade_blur.pipelines.is_none() {
+                            fx.scroll_fade_blur.pipelines = scroll_fade_blur;
                         }
                         breaker::Verdict::Now(None)
                     }
@@ -640,7 +681,9 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
                 }
             }
         };
-        self.effect_warm.finish_if_empty();
+        if let Some(ew) = self.effect_warm.state_mut() {
+            ew.finish_if_empty();
+        }
         Some(verdict)
     }
 
@@ -657,15 +700,17 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// (or waiting for an in-flight `AFFINE` build) so the UI thread and worker never compile it twice.
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_affine_impl(&mut self) -> Option<layers::affine::AffinePipelines> {
-        let affine = self.effect_warm.warmed_for(PrewarmEffects::AFFINE)?.affine.take();
-        self.effect_warm.finish_if_empty();
+        let ew = self.effect_warm.state_mut()?;
+        let affine = ew.warmed_for(PrewarmEffects::AFFINE)?.affine.take();
+        ew.finish_if_empty();
         affine
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_mask_impl(&mut self) -> Option<layers::mask::MaskPipelines> {
-        let mask = self.effect_warm.warmed_for(PrewarmEffects::MASK)?.mask.take();
-        self.effect_warm.finish_if_empty();
+        let ew = self.effect_warm.state_mut()?;
+        let mask = ew.warmed_for(PrewarmEffects::MASK)?.mask.take();
+        ew.finish_if_empty();
         mask
     }
 
@@ -673,27 +718,30 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     fn harvest_warmed_scroll_fade_blur_impl(
         &mut self,
     ) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines> {
-        let sfb = self
-            .effect_warm
+        let ew = self.effect_warm.state_mut()?;
+        let sfb = ew
             .warmed_for(PrewarmEffects::SCROLL_FADE_BLUR)?
             .scroll_fade_blur
             .take();
-        self.effect_warm.finish_if_empty();
+        ew.finish_if_empty();
         sfb
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn try_harvest_warmed_blur_atlas_impl(&mut self, device: &rune_gpu::Device) -> bool {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if self.breakers.refuse_blur_atlas {
-            if let Some(w) = self.effect_warm.peek_warmed() { w.blur_atlas = None; }
-            self.effect_warm.finish_if_empty();
-            return false;
-        }
-        let Some(ba) = self.effect_warm.peek_warmed().and_then(|w| w.blur_atlas.take()) else {
+        let Some(ew) = self.effect_warm.state_mut() else {
             return false;
         };
-        self.effect_warm.finish_if_empty();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.breakers.refuse_blur_atlas {
+            if let Some(w) = ew.peek_warmed() { w.blur_atlas = None; }
+            ew.finish_if_empty();
+            return false;
+        }
+        let Some(ba) = ew.peek_warmed().and_then(|w| w.blur_atlas.take()) else {
+            return false;
+        };
+        ew.finish_if_empty();
         let extra_fmts: Vec<_> = self.layers.explicit_formats.iter().copied()
             .chain(self.extra.iter().map(|&(f, _)| f)).collect();
         let mut ba = ba;
@@ -701,15 +749,16 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
             for fmt in &extra_fmts { ba.ensure_for_format(device, *fmt); }
         }).is_ok();
         if !ok { return false; }
-        self.layers.blur_atlas.pipelines = Some(ba);
+        self.layers.fx.layers_or_init().blur_atlas.pipelines = Some(ba);
         true
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn harvest_warmed_backdrop_blur_impl(&mut self) -> Option<backdrop_blur::WarmedBackdropBlur> {
-        let warmed = self.effect_warm.warmed_for(PrewarmEffects::BACKDROP_BLUR)?;
+        let ew = self.effect_warm.state_mut()?;
+        let warmed = ew.warmed_for(PrewarmEffects::BACKDROP_BLUR)?;
         let blur = warmed.backdrop_blur.take();
-        self.effect_warm.finish_if_empty();
+        ew.finish_if_empty();
         blur
     }
 
@@ -720,7 +769,9 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
 
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
     fn wait_effect_warm(&mut self) {
-        self.effect_warm.wait();
+        if let Some(ew) = self.effect_warm.state_mut() {
+            ew.wait();
+        }
     }
 
     /// Names the optional effect GPU pipelines this renderer compiles in the background before
@@ -761,7 +812,7 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// The effects this renderer compiles ahead of their first use
     /// ([`Self::set_prewarm_effects`]); none by default.
     fn prewarm_effects(&self) -> PrewarmEffects {
-        self.effect_warm.wanted
+        self.effect_warm.effective_wanted()
     }
 
 
@@ -769,7 +820,9 @@ impl EffectWarmWorkerFxExt for crate::Renderer {
     /// Hidden benchmark hook: waits for any in-flight effect warming worker to finish.
     #[cfg(not(target_arch = "wasm32"))]
     fn bench_wait_effect_warm(&mut self) {
-        self.effect_warm.wait();
+        if let Some(ew) = self.effect_warm.state_mut() {
+            ew.wait();
+        }
     }
 
     /// Hidden benchmark hook: waits for any in-flight pinned-pipeline worker to finish.

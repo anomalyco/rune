@@ -334,8 +334,8 @@ impl Renderer {
             compact_glyphs_enabled: true,
             count: 0,
             span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
-            layers: super::layers::Layers::with_spare_policy(
-                super::layers::SparePolicy::for_adapter_info(&adapter_info),
+            layers: super::layers_core::LayersCore::with_spare_policy(
+                super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info),
             ),
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
@@ -513,7 +513,7 @@ impl Renderer {
         {
             self.ensure_backdrop(device, format, origin, size);
             if let Some(blur) = &mut self.backdrop_blur {
-                super::backdrop_blur::hooks::ensure_composite(blur, device, format);
+                blur.ensure_composite(device, format);
             }
         }
         #[cfg(feature = "media")]

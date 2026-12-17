@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::hash_bits;
+use crate::layers::LayersFxSlotExt as _;
 
 /// Canonicalizes `LoadOp::Clear` color channels (`-0.0 -> 0u64`, rejecting non-finite values),
 /// returning `None` for `LoadOp::Load` (`draw_over`).
@@ -67,7 +68,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> Option<BackdropPrefixSig> {
-        let blur = self.backdrop_blur.as_ref()?;
+        let blur = self.backdrop_blur.blur_ref()?;
         if blur.batches.len() != 1
             || blur.inputs.is_empty()
             || blur.records.len() != blur.inputs.len()
@@ -90,7 +91,8 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         {
             return None;
         }
-        if !self.layers.plan.is_empty() && self.layers.plan_guard.is_none() {
+        let layers_fx = self.layers.fx.layers_ref();
+        if !self.layers.plan.is_empty() && layers_fx.is_none_or(|fx| fx.plan_guard.is_none()) {
             return None;
         }
         if self
@@ -153,11 +155,13 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
             0
         };
 
-        for (index, l) in self.layers.plan.iter().enumerate() {
+        if let Some(fx) = layers_fx {
+        let pending = self.layers.pending_effect_slices();
+        for (index, l) in fx.plan.iter().enumerate() {
             if (l.begin as usize) >= last_at {
                 break;
             }
-            let disp = self.layers.planner.dispositions.get(index).copied()?;
+            let disp = fx.planner.dispositions.get(index).copied()?;
             if !l.opacity.is_finite()
                 || !l.blur.is_finite()
                 || !l.clip.iter().all(|v| v.is_finite())
@@ -221,7 +225,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                 layers::Disposition::Skip => 0,
                 layers::Disposition::Inline => 1,
                 layers::Disposition::InlineCutout(slot) => {
-                    let draw = self.layers.inline_cutouts.get(slot as usize)?;
+                    let draw = fx.inline_cutouts.get(slot as usize)?;
                     if !draw.layer_clip.iter().all(|v| v.is_finite()) {
                         return None;
                     }
@@ -264,7 +268,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                     if (l.end as usize) >= last_at || !rect.iter().all(|v| v.is_finite()) {
                         return None;
                     }
-                    let _target = self.layers.targets.get(index).and_then(Option::as_ref)?;
+                    let _target = fx.targets.get(index).and_then(Option::as_ref)?;
                     mix_opt_cache(&mut h1, &mut h2, cache);
                     if let Some(sh_idx) = l.shader {
                         let draw = self.layers.pending_shaders.get(sh_idx)?;
@@ -283,7 +287,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                     if (l.end as usize) >= last_at || !rect.iter().all(|v| v.is_finite()) {
                         return None;
                     }
-                    let t = self.layers.targets.get(index).and_then(Option::as_ref)?;
+                    let t = fx.targets.get(index).and_then(Option::as_ref)?;
                     if !t.encode_sync.is_confirmed()
                         || !t.content_size[0].is_finite()
                         || !t.content_size[1].is_finite()
@@ -307,7 +311,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                     if (l.end as usize) >= last_at || !rect.iter().all(|v| v.is_finite()) {
                         return None;
                     }
-                    let al = self.layers.tiled.get(index)?;
+                    let al = fx.tiled.get(index)?;
                     if al.tiles.is_empty() {
                         return None;
                     }
@@ -348,8 +352,8 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                     if (l.end as usize) >= last_at || !rect.iter().all(|v| v.is_finite()) {
                         return None;
                     }
-                    let (page_idx, slot) = self.layers.blur_atlas.lookup(index)?;
-                    let page = self.layers.blur_atlas.active_pages().get(page_idx)?;
+                    let (page_idx, slot) = fx.blur_atlas.lookup(index)?;
+                    let page = fx.blur_atlas.active_pages().get(page_idx)?;
                     if page.skip_blur && !page.encode_sync.is_confirmed() {
                         return None;
                     }
@@ -358,7 +362,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                 }
             };
             let is_sfb = matches!(disp, layers::Disposition::ScrollFadeBlur { .. });
-            let (ef1, ef2) = self.layers.layer_effect_sig(index, l, is_sfb)?;
+            let (ef1, ef2) = fx.layer_effect_sig(pending, &self.layers.page_bindings, self.layers.image_content_gen, index, l, is_sfb)?;
             let clip_bits = hash_bits::f32x4_bits(l.clip);
             let hole_bits = hash_bits::f32x4_bits(l.hole);
             let rect_bits = hash_bits::f32x4_bits(disp.rect());
@@ -401,6 +405,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
                     (ef2 >> 32) as u32,
                 ],
             );
+        }
         }
 
         #[cfg(feature = "media")]
@@ -487,7 +492,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         unscaled_viewport: bool,
     ) -> Option<u64> {
         let clear_bits = self.root_pass_clear_bits(view, load, raw_range, unscaled_viewport)?;
-        let blur = self.backdrop_blur.as_ref()?;
+        let blur = self.backdrop_blur.blur_ref()?;
         if blur.batches.len() != 1
             || blur.prev_unsubmitted_flush
             || blur.prepared_image_gen != self.layers.page_bindings.image_mutation_gen()
@@ -543,7 +548,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
     /// submission overwrites.
     #[inline]
     fn record_backdrop_blur_read(&self, encoder: &mut rune_gpu::CommandEncoder) {
-        if let Some(pyr) = self.backdrop_blur.as_ref().and_then(|b| b.pyramid.as_ref()) {
+        if let Some(pyr) = self.backdrop_blur.blur_ref().and_then(|b| b.pyramid.as_ref()) {
             self.layers
                 .encode_tracker
                 .record_reader(encoder, std::sync::Arc::clone(&pyr.encode_sync));

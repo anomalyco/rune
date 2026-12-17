@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::super::super::Target;
+use super::super::super::{LayersFxSlotExt as _, Target};
 use super::super::super::plan::Planned;
 use super::super::has_visible_in_range;
 use crate::{BatchBind, NO_CLIP};
@@ -37,9 +37,10 @@ impl LayersTilesGpuDrawFxExt for crate::Renderer {
             }
             None => None,
         };
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
         let mut cursor = range.start;
-        let plan_start = self.layers.plan.partition_point(|l| l.begin < range.start);
-        for l in &self.layers.plan[plan_start..] {
+        let plan_start = fx.plan.partition_point(|l| l.begin < range.start);
+        for l in &fx.plan[plan_start..] {
             if l.begin >= range.end {
                 break;
             }
@@ -183,10 +184,12 @@ impl LayersTilesGpuDrawPrivFxExt for crate::Renderer {
                         bound_group = Some(*bind_kind);
                     }
                     #[cfg(any(test, feature = "test-hooks"))]
-                    self.layers.tiled.drawn_instances.fetch_add(
+                    if let Some(fx) = self.layers.fx.layers_ref() {
+                        fx.tiled.drawn_instances.fetch_add(
                         u64::from(vis.end - vis.start),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    }
                     pass.draw(0..4, vis);
                 };
                 if cull_active {

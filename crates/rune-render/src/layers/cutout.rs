@@ -221,24 +221,29 @@ impl LayersCutoutFxExt for crate::Renderer {
         };
         #[cfg(not(feature = "media"))]
         let surface_positions: [u32; 0] = [];
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
         detect_inline_cutouts(
-            &mut self.layers.plan,
+            &mut fx.plan,
             instances,
             &surface_positions,
-            &mut self.layers.inline_cutouts,
+            &mut fx.inline_cutouts,
         );
     }
 
     /// Ensures the lazy inline cutout pipeline exists for every active target format when this
     /// frame contains at least one inline leaf cutout.
     fn ensure_inline_cutout_pipelines(&mut self, device: &rune_gpu::Device) {
-        if self.layers.inline_cutouts.is_empty() {
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.inline_cutouts.is_empty()) {
             return;
         }
         let main_fmt = self.format;
         let layer_fmt = self.layer_format();
         let cache = self
             .layers
+            .fx
+            .layers_or_init()
             .cutout
             .get_or_insert_with(|| InlineCutoutPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key)));
         cache.ensure(device, main_fmt);
@@ -256,16 +261,18 @@ impl LayersCutoutFxExt for crate::Renderer {
 
     /// Uploads uniform blocks for this frame's inline leaf cutouts.
     fn upload_inline_cutouts(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
-        if self.layers.cutout.is_some() && !self.layers.inline_cutouts.is_empty() {
+        if self.layers.fx.layers_ref().is_some_and(|fx| fx.cutout.is_some() && !fx.inline_cutouts.is_empty()) {
             let ctx = self.descriptor_ctx(staging);
-            let layers = &mut self.layers;
-            if let Some(cache) = layers.cutout.as_mut() {
+            let core = &mut self.layers;
+            if let Some(layers) = core.fx.layers_mut()
+                && let Some(cache) = layers.cutout.as_mut()
+            {
                 cache.upload(
                     device,
                     staging,
                     &layers.inline_cutouts,
                     ctx,
-                    &mut layers.descriptor_commit,
+                    &mut core.descriptor_commit,
                 );
             }
         }
@@ -279,7 +286,11 @@ impl LayersCutoutFxExt for crate::Renderer {
         slot: u32,
         target: Option<usize>,
     ) {
-        let Some(cache) = self.layers.cutout.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            debug_assert!(false, "prepared inline cutout pipeline cache");
+            return;
+        };
+        let Some(cache) = fx.cutout.as_ref() else {
             debug_assert!(false, "prepared inline cutout pipeline cache");
             return;
         };
@@ -287,13 +298,13 @@ impl LayersCutoutFxExt for crate::Renderer {
             debug_assert!(false, "prepared inline cutout pipeline for format");
             return;
         };
-        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+        let Some(draw) = fx.inline_cutouts.get(slot as usize) else {
             debug_assert!(false, "valid inline cutout slot");
             return;
         };
         let bind = match (draw.leaf_is_image, target) {
             (true, Some(index)) => {
-                let t = self.layers.targets[index].as_ref().unwrap();
+                let t = fx.targets[index].as_ref().unwrap();
                 t.images
                     .get(draw.image_page as usize)
                     .and_then(Option::as_ref)
@@ -304,7 +315,7 @@ impl LayersCutoutFxExt for crate::Renderer {
                 .get(draw.image_page as usize)
                 .and_then(Option::as_ref)
                 .map_or(&self.bind_group, |(_, b)| b),
-            (false, Some(index)) => &self.layers.targets[index].as_ref().unwrap().base,
+            (false, Some(index)) => &fx.targets[index].as_ref().unwrap().base,
             (false, None) => &self.bind_group,
         };
         pass.set_pipeline(pipeline);
@@ -322,13 +333,16 @@ impl LayersCutoutFxExt for crate::Renderer {
         slot: u32,
         target: &Target,
     ) {
-        let Some(cache) = self.layers.cutout.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        let Some(cache) = fx.cutout.as_ref() else {
             return;
         };
         let Some(pipeline) = cache.get(format) else {
             return;
         };
-        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+        let Some(draw) = fx.inline_cutouts.get(slot as usize) else {
             return;
         };
         let bind = if draw.leaf_is_image {
@@ -356,13 +370,16 @@ impl LayersCutoutFxExt for crate::Renderer {
         slot: u32,
         tile: &super::blur_atlas::TileCaptureSlot,
     ) {
-        let Some(cache) = self.layers.cutout.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        let Some(cache) = fx.cutout.as_ref() else {
             return;
         };
         let Some(pipeline) = cache.get(format) else {
             return;
         };
-        let Some(draw) = self.layers.inline_cutouts.get(slot as usize) else {
+        let Some(draw) = fx.inline_cutouts.get(slot as usize) else {
             return;
         };
         let bind = if draw.leaf_is_image {

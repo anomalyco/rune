@@ -69,17 +69,19 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
         let layer_fmt = self.layer_format();
         if plan.is_empty()
             || !self.breakers.blur_atlas.working()
-            || !self
-                .layers
-                .blur_atlas
-                .has_pipelines_for(layer_fmt, self.format, &self.extra)
+            || self.layers.fx.layers_ref().is_none_or(|fx| {
+                !fx.blur_atlas
+                    .has_pipelines_for(layer_fmt, self.format, &self.extra)
+            })
         {
-            if self.layers.blur_atlas.has_targets() {
-                self.layers.blur_atlas.release_targets();
-            } else {
-                self.layers.blur_atlas.scratch.clear_and_shrink();
+            if let Some(fx) = self.layers.fx.layers_mut() {
+                if fx.blur_atlas.has_targets() {
+                    fx.blur_atlas.release_targets();
+                } else {
+                    fx.blur_atlas.scratch.clear_and_shrink();
+                }
+                fx.blur_atlas.prev_pool_clobbered = has_own_target_blur;
             }
-            self.layers.blur_atlas.prev_pool_clobbered = has_own_target_blur;
             return;
         }
         let max_dim = self.max_texture_dim;
@@ -89,16 +91,20 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             .filter(|p| p.direct_extent.is_some() || p.reduced_extent.is_some())
             .count();
         let pool_exclusive = scratch_pages <= 1 && !has_own_target_blur;
-        let prev_pool_clobbered = self.layers.blur_atlas.prev_pool_clobbered;
+        let fx = self.layers.fx.layers_mut().unwrap();
+        let prev_pool_clobbered = fx.blur_atlas.prev_pool_clobbered;
 
-        let mut scratch = std::mem::take(&mut self.layers.blur_atlas.scratch);
-        self.layers.blur_atlas.pages.truncate(plan.pages.len());
+        let mut scratch = std::mem::take(&mut fx.blur_atlas.scratch);
+        fx.blur_atlas.pages.truncate(plan.pages.len());
         scratch.page_reused.clear();
         scratch.page_reused.resize(plan.pages.len(), false);
         for (page_idx, packed) in plan.pages.iter().enumerate() {
             let need = packed.size;
             let have = self
                 .layers
+                .fx
+                .layers_ref()
+                .unwrap()
                 .blur_atlas
                 .pages
                 .get(page_idx)
@@ -106,7 +112,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 .map(|p| [p.texture.width(), p.texture.height()]);
             let want = atlas_page_size(have, need, packed.reserved_padded_area, max_dim);
             if have == Some(want) {
-                let p = &mut self.layers.blur_atlas.pages[page_idx];
+                let p = &mut self.layers.fx.layers_mut().unwrap().blur_atlas.pages[page_idx];
                 p.depth = packed.depth;
                 p.active_size = need;
                 scratch.page_reused[page_idx] = true;
@@ -119,16 +125,18 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                     layer_fmt,
                     packed.tiles.len().max(packed.cohort_slots.len()),
                 );
-                if page_idx < self.layers.blur_atlas.pages.len() {
-                    self.layers.blur_atlas.pages[page_idx] = new_page;
+                let fx = self.layers.fx.layers_mut().unwrap();
+                if page_idx < fx.blur_atlas.pages.len() {
+                    fx.blur_atlas.pages[page_idx] = new_page;
                 } else {
-                    self.layers.blur_atlas.pages.push(new_page);
+                    fx.blur_atlas.pages.push(new_page);
                 }
             }
         }
-        self.layers.blur_atlas.active_pages = plan.pages.len();
-        self.layers.blur_atlas.layer_map.clear();
-        self.layers.blur_atlas.layer_map.resize(self.layers.plan.len(), None);
+        let fx = self.layers.fx.layers_mut().unwrap();
+        fx.blur_atlas.active_pages = plan.pages.len();
+        fx.blur_atlas.layer_map.clear();
+        fx.blur_atlas.layer_map.resize(fx.plan.len(), None);
 
         let ctx = self.descriptor_ctx(staging);
         self.layers.encode_tracker.prune_finished();
@@ -142,23 +150,26 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
         ];
 
         scratch.inner_sigs.clear();
-        scratch.inner_sigs.resize(self.layers.plan.len(), None);
+        scratch.inner_sigs.resize(self.layers.fx.layers_ref().unwrap().plan.len(), None);
 
         for (page_idx, packed) in plan.pages.iter().enumerate() {
             let page_w = packed.size[0] as f32;
             let page_h = packed.size[1] as f32;
-            let page_slab_idx = self.layers.blur_atlas.pages[page_idx]
-                .capture
-                .slab_slot
-                .index();
-            self.layers.slabs.write_projection_cached(
-                page_slab_idx,
-                [0.0, 0.0, page_w, page_h],
-                ctx,
-                &mut self.layers.descriptor_commit,
-            );
-            let proj_submitted = scratch.page_reused[page_idx]
-                && self.layers.slabs.projection_is_submitted(page_slab_idx, ctx);
+            let proj_submitted = {
+                let fx = self.layers.fx.layers_mut().unwrap();
+                let page_slab_idx = fx.blur_atlas.pages[page_idx]
+                    .capture
+                    .slab_slot
+                    .index();
+                fx.slabs.write_projection_cached(
+                    page_slab_idx,
+                    [0.0, 0.0, page_w, page_h],
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+                scratch.page_reused[page_idx]
+                    && fx.slabs.projection_is_submitted(page_slab_idx, ctx)
+            };
 
             // Step 1: Compute per-tile static capture sigs (page.texture is ALWAYS immutable).
             scratch.tile_sigs.clear();
@@ -175,20 +186,21 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 scratch.tile_sigs.push((csig, imask, needs_slot));
             }
 
+            let fx = self.layers.fx.layers_mut().unwrap();
             let base_sync_ok = scratch.page_reused[page_idx]
                 && proj_submitted
-                && self.layers.blur_atlas.pages[page_idx].capture_valid
-                && self.layers.blur_atlas.pages[page_idx].rendered_fade_stops == fade_stops
-                && self.layers.blur_atlas.pages[page_idx].encode_sync.is_confirmed()
+                && fx.blur_atlas.pages[page_idx].capture_valid
+                && fx.blur_atlas.pages[page_idx].rendered_fade_stops == fade_stops
+                && fx.blur_atlas.pages[page_idx].encode_sync.is_confirmed()
                 && !unsubmitted_flush
                 && !ctx.device_lost
-                && self.layers.blur_atlas.pages[page_idx].encoded_lost_gen == ctx.lost_gen
-                && self.layers.blur_atlas.pages[page_idx].encoded_error_gen == ctx.error_gen;
+                && fx.blur_atlas.pages[page_idx].encoded_lost_gen == ctx.lost_gen
+                && fx.blur_atlas.pages[page_idx].encoded_error_gen == ctx.error_gen;
 
             scratch.tile_dirty.clear();
             scratch.tile_dirty.resize(packed.tiles.len(), true);
             let capture_mode = if base_sync_ok {
-                let occupied = &self.layers.blur_atlas.pages[page_idx].occupied_tiles;
+                let occupied = &fx.blur_atlas.pages[page_idx].occupied_tiles;
                 let mut any_dirty = false;
                 let mut need_full = false;
                 for (si, tile) in packed.tiles.iter().enumerate() {
@@ -220,16 +232,17 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
 
             // Resize lazy `tile_slots` to match `packed.tiles.len()`, allocating a `SlabSlot` ONLY
             // for tiles hosting a `ChildLayer` or `InlineCutout`.
-            self.layers.blur_atlas.pages[page_idx]
+            fx.blur_atlas.pages[page_idx]
                 .tile_slots
                 .resize_with(packed.tiles.len(), || None);
             for (si, tile) in packed.tiles.iter().enumerate() {
                 if scratch.tile_sigs[si].2 {
-                    if self.layers.blur_atlas.pages[page_idx].tile_slots[si].is_none() {
+                    if self.layers.fx.layers_ref().unwrap().blur_atlas.pages[page_idx].tile_slots[si].is_none() {
                         let ts = self.make_tile_capture_slot(device);
-                        self.layers.blur_atlas.pages[page_idx].tile_slots[si] = Some(ts);
+                        self.layers.fx.layers_mut().unwrap().blur_atlas.pages[page_idx].tile_slots[si] = Some(ts);
                     }
-                    let slot_idx = self.layers.blur_atlas.pages[page_idx].tile_slots[si]
+                    let fx = self.layers.fx.layers_mut().unwrap();
+                    let slot_idx = fx.blur_atlas.pages[page_idx].tile_slots[si]
                         .as_ref()
                         .unwrap()
                         .slab_slot
@@ -240,14 +253,14 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         page_w,
                         page_h,
                     ];
-                    self.layers.slabs.write_projection_cached(
+                    fx.slabs.write_projection_cached(
                         slot_idx,
                         proj,
                         ctx,
                         &mut self.layers.descriptor_commit,
                     );
                 } else {
-                    self.layers.blur_atlas.pages[page_idx].tile_slots[si] = None;
+                    self.layers.fx.layers_mut().unwrap().blur_atlas.pages[page_idx].tile_slots[si] = None;
                 }
             }
 
@@ -276,8 +289,9 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
 
             let mut cur_bind = BatchBind::Image(0);
             for (slot_idx, tile) in packed.tiles.iter().enumerate() {
-                let l = self.layers.plan[tile.layer_index];
-                let resting_rect = match self.layers.planner.dispositions[tile.layer_index] {
+                let fx = self.layers.fx.layers_ref().unwrap();
+                let l = fx.plan[tile.layer_index];
+                let resting_rect = match fx.planner.dispositions[tile.layer_index] {
                     Disposition::BlurAtlas { rect } => rect,
                     _ => rect_of(l.edges),
                 };
@@ -393,13 +407,14 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 } else {
                     self.mark_skipped_tile_descendants(tile.layer_index);
                 }
-                self.layers.blur_atlas.layer_map[tile.layer_index] =
+                self.layers.fx.layers_mut().unwrap().blur_atlas.layer_map[tile.layer_index] =
                     Some((page_idx as u16, slot_idx as u32));
             }
 
+            let fx = self.layers.fx.layers_mut().unwrap();
             for &(tile_slot, red_pos, red_size) in &packed.reduced_tiles {
                 let tile = packed.tiles[tile_slot];
-                let l = self.layers.plan[tile.layer_index];
+                let l = fx.plan[tile.layer_index];
                 let sub_src_rect = [
                     (tile.atlas_pos[0] + tile.sub_offset[0]) as f32,
                     (tile.atlas_pos[1] + tile.sub_offset[1]) as f32,
@@ -423,8 +438,8 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 scratch.red_v.push(v);
             }
 
-            let pool_primary_gen = self.layers.blur_pool.primary_gen();
-            let pool_work_gen = self.layers.blur_pool.work_gen();
+            let pool_primary_gen = fx.blur_pool.primary_gen();
+            let pool_work_gen = fx.blur_pool.work_gen();
             let new_direct_extent = packed.direct_extent.unwrap_or([0, 0]);
             let new_reduced_extent = packed.reduced_extent.unwrap_or([0, 0]);
             let tier_mask = u8::from(!scratch.direct_scratch.is_empty())
@@ -434,7 +449,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             // stays 100% immutable without multi-page `ScratchPool` clobbering.
             let mut scratch_reallocated = false;
             if !pool_exclusive && !scratch.direct_scratch.is_empty() {
-                let fits = self.layers.blur_atlas.pages[page_idx]
+                let fits = fx.blur_atlas.pages[page_idx]
                     .direct_scratch
                     .as_ref()
                     .is_some_and(|(t, _)| {
@@ -448,22 +463,22 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         new_direct_extent,
                         layer_fmt,
                     );
-                    let sgen = self.layers.blur_atlas.alloc_scratch_gen();
-                    let page = &mut self.layers.blur_atlas.pages[page_idx];
+                    let sgen = fx.blur_atlas.alloc_scratch_gen();
+                    let page = &mut fx.blur_atlas.pages[page_idx];
                     page.direct_scratch = Some(tex);
                     page.direct_scratch_gen = sgen;
-                    self.layers.allocations += 1;
+                    fx.allocations += 1;
                     scratch_reallocated = true;
                 }
             } else {
-                let page = &mut self.layers.blur_atlas.pages[page_idx];
+                let page = &mut fx.blur_atlas.pages[page_idx];
                 if page.direct_scratch.take().is_some() {
                     page.direct_scratch_gen = 0;
                     scratch_reallocated = true;
                 }
             }
             if !pool_exclusive && !scratch.red_pre.is_empty() {
-                let fits = self.layers.blur_atlas.pages[page_idx]
+                let fits = fx.blur_atlas.pages[page_idx]
                     .reduced_scratch
                     .as_ref()
                     .is_some_and(|(t, _)| {
@@ -477,14 +492,12 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                         new_reduced_extent,
                         layer_fmt,
                     );
-                    let sgen = self.layers.blur_atlas.alloc_scratch_gen();
-                    let pipelines = self
-                        .layers
-                        .blur_atlas
+                    let sgen = fx.blur_atlas.alloc_scratch_gen();
+                    let pipelines = fx.blur_atlas
                         .pipelines
                         .as_ref()
                         .expect("breaker-validated blur atlas pipelines");
-                    let page = &mut self.layers.blur_atlas.pages[page_idx];
+                    let page = &mut fx.blur_atlas.pages[page_idx];
                     let bind = pipelines.bind_blur_input(
                         device,
                         "blur atlas red h dedicated",
@@ -494,11 +507,11 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                     page.reduced_scratch = Some(tex);
                     page.reduced_scratch_bind = Some(bind);
                     page.reduced_scratch_gen = sgen;
-                    self.layers.allocations += 1;
+                    fx.allocations += 1;
                     scratch_reallocated = true;
                 }
             } else {
-                let page = &mut self.layers.blur_atlas.pages[page_idx];
+                let page = &mut fx.blur_atlas.pages[page_idx];
                 if page.reduced_scratch.take().is_some() {
                     page.reduced_scratch_bind = None;
                     page.reduced_scratch_gen = 0;
@@ -506,7 +519,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 }
             }
 
-            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let page = &mut fx.blur_atlas.pages[page_idx];
             let switched_mode = page.pool_exclusive != pool_exclusive;
             let direct_same = quads_bytes_eq(&page.last_direct_quads, &scratch.direct_scratch)
                 && page.last_direct_extent == new_direct_extent
@@ -707,22 +720,18 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
 
             #[cfg(any(test, feature = "test-hooks"))]
             {
-                self.layers.blur_atlas.uniform_writes += added_writes;
+                fx.blur_atlas.uniform_writes += added_writes;
             }
             let _ = added_writes;
 
-            let pipelines = self
-                .layers
-                .blur_atlas
+            let pipelines = fx.blur_atlas
                 .pipelines
                 .as_ref()
                 .expect("breaker-validated blur atlas pipelines");
-            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let page = &mut fx.blur_atlas.pages[page_idx];
             if need_primary_v {
                 if page.primary_v_bind.is_none() || page.primary_gen != pool_primary_gen {
-                    let pv = self
-                        .layers
-                        .blur_pool
+                    let pv = fx.blur_pool
                         .primary_view()
                         .expect("blur scratch pool primary prepared for blur atlas");
                     page.primary_v_bind = Some(pipelines.bind_blur_input(
@@ -739,9 +748,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             }
             if need_work_h {
                 if page.work_h_bind.is_none() || page.work_gen != pool_work_gen {
-                    let wv = self
-                        .layers
-                        .blur_pool
+                    let wv = fx.blur_pool
                         .work_view()
                         .expect("blur scratch pool work prepared for blur atlas");
                     page.work_h_bind = Some(pipelines.bind_blur_input(
@@ -758,10 +765,11 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             }
         }
         scratch.recycle_plan(plan);
-        self.layers.blur_atlas.scratch = scratch;
-        self.layers.blur_atlas.prev_pool_clobbered = !pool_exclusive;
+        let fx = self.layers.fx.layers_mut().unwrap();
+        fx.blur_atlas.scratch = scratch;
+        fx.blur_atlas.prev_pool_clobbered = !pool_exclusive;
         #[cfg(any(test, feature = "test-hooks"))]
-        self.layers.watch_peak();
+        fx.watch_peak();
     }
 }
 

@@ -167,8 +167,8 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
 
     // 1. Append-only glyph upload (unseen glyphs landing inside existing page 0):
     //    `atlas_content_gen` advances, `atlas_structural_gen` stays unchanged, prefix proof PASSES.
-    let content_before = fast.layers_fx().atlas_content_gen;
-    let structural_before = fast.layers_fx().atlas_structural_gen;
+    let content_before = fast.layers.atlas_content_gen;
+    let structural_before = fast.layers.atlas_structural_gen;
     rt_fast.state.tail.set("v2 QXZJ");
     rt_ref.state.tail.set("v2 QXZJ");
     rt_fast.frame(dt);
@@ -176,11 +176,11 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     let append_stats = render_fast(&mut rt_fast, &mut fast);
     render_ref(&mut rt_ref, &mut ref_r);
     assert!(
-        fast.layers_fx().atlas_content_gen > content_before,
+        fast.layers.atlas_content_gen > content_before,
         "append-only glyph upload must advance atlas_content_gen",
     );
     assert_eq!(
-        fast.layers_fx().atlas_structural_gen, structural_before,
+        fast.layers.atlas_structural_gen, structural_before,
         "append-only glyph upload must preserve atlas_structural_gen",
     );
     assert_eq!(
@@ -201,7 +201,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     // 2. Genuine page-0 resize (ATLAS_PAGE0_START_ROWS -> *2) bumps `atlas_structural_gen` and
     //    rejects the stale prefix with `RejectReason::AtlasEpochChanged`.
     let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
-    let struct_before_grow = fast.layers_fx().atlas_structural_gen;
+    let struct_before_grow = fast.layers.atlas_structural_gen;
     rt_fast.state.tail.set("v3");
     rt_fast.frame(dt);
     assert!(rt_fast.text.icon_quad(&ICON, grow_icon, [0.0, 0.0]).is_some());
@@ -209,7 +209,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     let grow_stats = render_fast(&mut rt_fast, &mut fast);
     assert_eq!(fast.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
     assert!(
-        fast.layers_fx().atlas_structural_gen > struct_before_grow,
+        fast.layers.atlas_structural_gen > struct_before_grow,
         "page-0 resize must advance atlas_structural_gen",
     );
     assert_eq!(
@@ -249,7 +249,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     }
     assert_eq!(fast.atlas.height(), ATLAS_SIZE);
     assert_eq!(fast.atlas_pages.len(), 0);
-    let struct_before_overflow = fast.layers_fx().atlas_structural_gen;
+    let struct_before_overflow = fast.layers.atlas_structural_gen;
     rt_fast.state.tail.set("v4c");
     rt_ref.state.tail.set("v4c");
     rt_fast.frame(dt);
@@ -260,7 +260,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     render_ref(&mut rt_ref, &mut ref_r);
     assert_eq!(fast.atlas_pages.len(), 1, "renderer must append secondary page 1");
     assert_eq!(
-        fast.layers_fx().atlas_structural_gen, struct_before_overflow,
+        fast.layers.atlas_structural_gen, struct_before_overflow,
         "pure overflow page append must preserve atlas_structural_gen",
     );
     assert_eq!(
@@ -280,13 +280,13 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
 
     // 3. Atlas reset / eviction (`release_masks_keeping_backing`) bumps `atlas_structural_gen`
     //    and rejects with `RejectReason::AtlasEpochChanged`.
-    let struct_before_reset = fast.layers_fx().atlas_structural_gen;
+    let struct_before_reset = fast.layers.atlas_structural_gen;
     rt_fast.state.tail.set("v5");
     rt_fast.frame(dt);
     rt_fast.text.release_masks_keeping_backing();
     let reset_stats = render_fast(&mut rt_fast, &mut fast);
     assert!(
-        fast.layers_fx().atlas_structural_gen > struct_before_reset,
+        fast.layers.atlas_structural_gen > struct_before_reset,
         "atlas reset/eviction must advance atlas_structural_gen",
     );
     assert_eq!(
@@ -310,7 +310,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     // 4. External dirty-row overwrite (without bumping `atlas.clock()`) must still bump
     //    `atlas_structural_gen` and fail closed with `RejectReason::AtlasEpochChanged`.
     let clock_before_ext = rt_fast.text.atlas.clock();
-    let struct_before_ext = fast.layers_fx().atlas_structural_gen;
+    let struct_before_ext = fast.layers.atlas_structural_gen;
     rt_fast.state.tail.set("v8");
     rt_fast.frame(dt);
     rt_fast.text.atlas.data.resize((ATLAS_SIZE * 64) as usize, 0);
@@ -319,7 +319,7 @@ fn append_only_glyph_upload_keeps_prefix_proof_while_resize_reset_and_eviction_r
     assert_eq!(rt_fast.text.atlas.clock(), clock_before_ext);
     let ext_stats = render_fast(&mut rt_fast, &mut fast);
     assert!(
-        fast.layers_fx().atlas_structural_gen > struct_before_ext,
+        fast.layers.atlas_structural_gen > struct_before_ext,
         "external dirty-row overwrite must advance atlas_structural_gen",
     );
     assert_eq!(
@@ -869,8 +869,8 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
 
     // 1. Append-only fresh shelf sprite write on existing page 0 advances `image_content_gen`
     //    without bumping `image_structural_gen`, so UploadPrefixProof HITS cleanly.
-    let content_before = fast.layers_fx().image_content_gen;
-    let struct_before = fast.layers_fx().image_structural_gen;
+    let content_before = fast.layers.image_content_gen;
+    let struct_before = fast.layers.image_structural_gen;
     let sprite2 = crate::pixels::Pixels::from_rgba(32, 32, [90u8, 220, 110, 255].repeat(32 * 32));
     rt_fast.state.tail.set("v2");
     rt_ref.state.tail.set("v2");
@@ -882,11 +882,11 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     let append_stats = render_fast(&mut rt_fast, &mut fast);
     render_ref(&mut rt_ref, &mut ref_r);
     assert!(
-        fast.layers_fx().image_content_gen > content_before,
+        fast.layers.image_content_gen > content_before,
         "append-only shelf write must advance image_content_gen for cached layers"
     );
     assert_eq!(
-        fast.layers_fx().image_structural_gen, struct_before,
+        fast.layers.image_structural_gen, struct_before,
         "append-only shelf write must preserve image_structural_gen"
     );
     assert_eq!(
@@ -907,7 +907,7 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     // 2. Append-only shelf page-0 height growth (> page0_height rows) preserves existing `0..old_h`
     //    texel UVs: `image_structural_gen` stays unchanged, `UploadPrefix` hits, and output matches
     //    the reference render bit-for-bit.
-    let struct_before_grow = fast.layers_fx().image_structural_gen;
+    let struct_before_grow = fast.layers.image_structural_gen;
     let tall_h = page0_height + 40;
     let big_sprite =
         crate::pixels::Pixels::from_rgba(64, tall_h, [200u8, 80, 220, 255].repeat((64 * tall_h) as usize));
@@ -923,7 +923,7 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     let grow_stats = render_fast(&mut rt_fast, &mut fast);
     render_ref(&mut rt_ref, &mut ref_r);
     assert_eq!(
-        fast.layers_fx().image_structural_gen, struct_before_grow,
+        fast.layers.image_structural_gen, struct_before_grow,
         "append-only shelf page height growth must preserve image_structural_gen"
     );
     assert_eq!(
@@ -949,7 +949,7 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     rt_fast.state.tail.set("v41");
     rt_fast.frame(dt);
     assert_eq!(render_fast(&mut rt_fast, &mut fast).prefix_hits, 1);
-    let struct_before_prune = fast.layers_fx().image_structural_gen;
+    let struct_before_prune = fast.layers.image_structural_gen;
     rt_fast.images.rest();
     assert_eq!(
         rt_fast.images.pages[0].height, page0_height,
@@ -957,7 +957,7 @@ fn append_only_image_shelf_write_hits_prefix_while_resize_and_eviction_reject() 
     );
     assert!(fast.prune_images(&rt_fast.images));
     assert!(
-        fast.layers_fx().image_structural_gen > struct_before_prune,
+        fast.layers.image_structural_gen > struct_before_prune,
         "prune_images eviction must advance image_structural_gen"
     );
     rt_fast.state.tail.set("v5");

@@ -886,26 +886,29 @@ fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
         let is_warp = rune_gpu::present_policy::is_dx12_warp(&device.adapter_info());
         let mut r = Renderer::new(&device, OFFSCREEN_FORMAT);
         r.check_features(&device, |f| matches!(f, Feature::Isolation | Feature::LayerBlur));
-        assert!(r.layers.blur.is_some() && r.breakers.blur_atlas.working());
+        assert!(r.layers_fx().blur.is_some() && r.breakers.blur_atlas.working());
         let fmt = r.layer_format();
         for (layouts, coh, max_scans) in [(&ov_in[..], &ov_cohort[..], 0), (std::slice::from_ref(&u_ov), &u_coh[..], 2 * (MAX_ACTIVE_SLOT_SCAN + 1))] {
-            r.layers.blur_atlas.pages.clear();
+            r.layers_fx_mut().blur_atlas.pages.clear();
             for layout in layouts {
                 let mut pg = r.make_atlas_page(&device, 0, [64, 64], [64, 64], fmt, layout.len());
                 (pg.capture_valid, pg.cohort_layout) = (true, layout.clone());
-                r.layers.blur_atlas.pages.push(pg);
+                r.layers_fx_mut().blur_atlas.pages.push(pg);
             }
-            r.layers.blur_atlas.active_pages = layouts.len();
-            r.layers.plan = (0..256u32).map(|i| { let mut l = make_layer(Planned::Inline, 1.0); (l.begin, l.end, l.edges) = (i * 2, i * 2 + 2, [4.0, 4.0, 64.0, 64.0]); l }).collect();
+            {
+                let fx = r.layers_fx_mut();
+                fx.blur_atlas.active_pages = layouts.len();
+                fx.plan = (0..256u32).map(|i| { let mut l = make_layer(Planned::Inline, 1.0); (l.begin, l.end, l.edges) = (i * 2, i * 2 + 2, [4.0, 4.0, 64.0, 64.0]); l }).collect();
+            }
             r.set_presence_blur_cohort(coh);
             let _ = take_slot_tree_scans();
             let plan = r.plan_blur_atlas(true);
             assert!(take_slot_tree_scans() <= max_scans);
             if is_warp {
-                assert!(plan.pages.is_empty() && r.layers.plan.iter().all(|l| !l.blur_atlas));
+                assert!(plan.pages.is_empty() && r.layers_fx().plan.iter().all(|l| !l.blur_atlas));
             } else {
                 assert_all_packed(&plan.pages, 256, 0);
-                assert!(r.layers.plan.iter().all(|l| l.blur_atlas));
+                assert!(r.layers_fx().plan.iter().all(|l| l.blur_atlas));
             }
         }
     }

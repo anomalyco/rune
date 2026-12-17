@@ -109,8 +109,8 @@ pub fn backdrop_blur_registered() -> bool {
 pub(crate) fn from_warmed(
     device: &rune_gpu::Device,
     warmed: WarmedBackdropBlur,
-) -> Option<BackdropBlur> {
-    get().map(|h| (h.from_warmed)(device, warmed))
+) -> Option<Box<dyn crate::layers_core::BackdropBlurBackend>> {
+    get().map(|h| Box::new((h.from_warmed)(device, warmed)) as Box<dyn crate::layers_core::BackdropBlurBackend>)
 }
 
 #[inline]

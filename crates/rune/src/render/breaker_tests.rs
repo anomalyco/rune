@@ -99,7 +99,7 @@ fn a_refused_plus_lighter_pipeline_draws_source_over() {
     let Some((renderer, pixel)) = draw_refusing(Feature::PlusLighter, &group(LayerSpec { opacity: 0.5, blend: Blend::PlusLighter, ..Default::default() })) else { return };
     let want = [188, 188, 188, 128];
     assert!(pixel.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 1), "half white, isolated, source-over: {pixel:?}");
-    assert!(renderer.layers_fx().additive.is_none());
+    assert!(renderer.layers.additive.is_none());
 }
 
 #[test]

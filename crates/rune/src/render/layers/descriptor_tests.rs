@@ -257,9 +257,9 @@ mod gpu_tests {
             None,
             [1.0, 0.0, 0.0, 1.0],
         );
-        let w0 = renderer.layers_fx().descriptor_writes();
+        let w0 = renderer.layers.descriptor_writes();
         let px_a1 = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &frame_a1, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w0 + 2, "first acquisition must upload projection + quad");
+        assert!(renderer.layers.descriptor_writes() >= w0 + 2, "first acquisition must upload projection + quad");
         assert_eq!(px_a1, cold_reference(&gpu, &frame_a1, size));
 
         // 2. Child color mutates while layer rect/quad stay identical: `prepare_layers` + `!skip_render`
@@ -273,10 +273,10 @@ mod gpu_tests {
             None,
             [0.0, 1.0, 0.0, 1.0],
         );
-        let (w_before, s_before) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w_before, s_before) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         let px_a2 = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &frame_a2, size);
-        assert_eq!(renderer.layers_fx().descriptor_writes(), w_before, "stable layer must skip both projection and quad writes");
-        assert_eq!(renderer.layers_fx().descriptor_skips(), s_before + 2, "must record 2 descriptor skips (projection + quad)");
+        assert_eq!(renderer.layers.descriptor_writes(), w_before, "stable layer must skip both projection and quad writes");
+        assert_eq!(renderer.layers.descriptor_skips(), s_before + 2, "must record 2 descriptor skips (projection + quad)");
         assert_eq!(px_a2, cold_reference(&gpu, &frame_a2, size));
 
         // 3. A -> B -> A must always upload B and then re-upload A.
@@ -289,14 +289,14 @@ mod gpu_tests {
             None,
             [0.0, 0.5, 1.0, 1.0],
         );
-        let w_b = renderer.layers_fx().descriptor_writes();
+        let w_b = renderer.layers.descriptor_writes();
         let px_b = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &frame_b, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_b + 2, "A -> B must upload projection + quad");
+        assert!(renderer.layers.descriptor_writes() >= w_b + 2, "A -> B must upload projection + quad");
         assert_eq!(px_b, cold_reference(&gpu, &frame_b, size));
 
-        let w_back = renderer.layers_fx().descriptor_writes();
+        let w_back = renderer.layers.descriptor_writes();
         let px_back = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &frame_a1, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_back + 2, "B -> A must upload projection + quad");
+        assert!(renderer.layers.descriptor_writes() >= w_back + 2, "B -> A must upload projection + quad");
         assert_eq!(px_back, px_a1, "B -> A must restore exact A pixels");
 
         // 4. Every mutable descriptor field (transform, clip, fade, hole) must re-upload and match cold ref.
@@ -339,9 +339,9 @@ mod gpu_tests {
             ),
         ];
         for (i, scene) in mutations.iter().enumerate() {
-            let before = renderer.layers_fx().descriptor_writes();
+            let before = renderer.layers.descriptor_writes();
             let got = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, scene, size);
-            assert!(renderer.layers_fx().descriptor_writes() > before, "mutation {i} must upload updated descriptor");
+            assert!(renderer.layers.descriptor_writes() > before, "mutation {i} must upload updated descriptor");
             assert_eq!(got, cold_reference(&gpu, scene, size), "mutation {i} must match cold reference pixels");
         }
 
@@ -349,17 +349,17 @@ mod gpu_tests {
         let cache_a = cached_layer([8.0, 8.0, 24.0, 20.0], 77, 1, LayerSpec { opacity: 0.8, ..Default::default() }, [0.2, 0.7, 0.9, 1.0]);
         let px_cache_first = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &cache_a, size);
         assert_eq!(px_cache_first, cold_reference(&gpu, &cache_a, size));
-        let (w_c, s_c) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w_c, s_c) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         let px_cached = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &cache_a, size);
-        assert_eq!(renderer.layers_fx().descriptor_writes(), w_c, "stable cached hit must skip quad upload");
-        assert!(renderer.layers_fx().descriptor_skips() > s_c, "stable cached hit must record skip");
+        assert_eq!(renderer.layers.descriptor_writes(), w_c, "stable cached hit must skip quad upload");
+        assert!(renderer.layers.descriptor_skips() > s_c, "stable cached hit must record skip");
         assert_eq!(px_cached, cold_reference(&gpu, &cache_a, size));
 
         let mut cache_uv = cached_layer([8.0, 8.0, 40.0, 20.0], 77, 1, LayerSpec { opacity: 0.8, ..Default::default() }, [0.2, 0.7, 0.9, 1.0]);
         cache_uv.remove(1);
-        let w_uv = renderer.layers_fx().descriptor_writes();
+        let w_uv = renderer.layers.descriptor_writes();
         let px_uv = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &cache_uv, size);
-        assert!(renderer.layers_fx().descriptor_writes() > w_uv, "cached layer UV/rect change must re-upload quad");
+        assert!(renderer.layers.descriptor_writes() > w_uv, "cached layer UV/rect change must re-upload quad");
         assert_ne!(px_uv, px_cached, "UV-stretched cached layer must visibly change pixels");
     }
 
@@ -398,36 +398,36 @@ mod gpu_tests {
             ]
         };
         let tiled_0 = make_tiled(0.0);
-        let w_tile0 = renderer.layers_fx().descriptor_writes();
+        let w_tile0 = renderer.layers.descriptor_writes();
         let px_tile0 = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &tiled_0, size);
         assert_eq!(renderer.layer_stats().allocations, allocs_before_tile, "tiled cache must reuse parked 512x512 spare");
-        assert!(renderer.layers_fx().descriptor_writes() >= w_tile0 + 2, "reused spare -> tile must upload fresh projection + quad");
+        assert!(renderer.layers.descriptor_writes() >= w_tile0 + 2, "reused spare -> tile must upload fresh projection + quad");
         assert_eq!(px_tile0, cold_reference(&gpu, &tiled_0, size), "reused spare -> tile pixels must match cold ref");
 
         // 3. Steady tiled frame: tile hits must skip redundant tile quad uploads!
         let mut tiled_steady = tiled_0.clone();
         tiled_steady.push(rect([490.0, 490.0, 4.0, 4.0], [1.0, 1.0, 1.0, 1.0]));
-        let (w_ts, s_ts) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w_ts, s_ts) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         let px_ts = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &tiled_steady, size);
-        assert_eq!(renderer.layers_fx().descriptor_writes(), w_ts, "steady tiled hits must skip quad upload");
-        assert!(renderer.layers_fx().descriptor_skips() > s_ts, "steady tiled hits must record skip");
+        assert_eq!(renderer.layers.descriptor_writes(), w_ts, "steady tiled hits must skip quad upload");
+        assert!(renderer.layers.descriptor_skips() > s_ts, "steady tiled hits must record skip");
         assert_eq!(px_ts, cold_reference(&gpu, &tiled_steady, size));
 
         // 4. Scrolling tiled layer shifts tile rect -> must upload updated quad and render scrolled pixels.
         let tiled_scrolled = make_tiled(120.0);
-        let w_scroll = renderer.layers_fx().descriptor_writes();
+        let w_scroll = renderer.layers.descriptor_writes();
         let px_scrolled = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &tiled_scrolled, size);
-        assert!(renderer.layers_fx().descriptor_writes() > w_scroll, "scrolled tile must upload new quad");
+        assert!(renderer.layers.descriptor_writes() > w_scroll, "scrolled tile must upload new quad");
         assert_eq!(px_scrolled, cold_reference(&gpu, &tiled_scrolled, size));
 
         // 5. Clear tiled cache tags (parks tile targets back into `spare`), then reopen monolithic layer.
         renderer.clear_layer_cache_tags();
         assert!(!renderer.layers_fx().spare.is_empty(), "cleared tile targets must park in spare");
         let allocs_before_mono = renderer.layer_stats().allocations;
-        let w_mono2 = renderer.layers_fx().descriptor_writes();
+        let w_mono2 = renderer.layers.descriptor_writes();
         let px_mono2 = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &mono, size);
         assert_eq!(renderer.layer_stats().allocations, allocs_before_mono, "monolithic layer must reuse parked tile target");
-        assert!(renderer.layers_fx().descriptor_writes() >= w_mono2 + 2, "tile -> spare -> monolithic must upload projection + quad");
+        assert!(renderer.layers.descriptor_writes() >= w_mono2 + 2, "tile -> spare -> monolithic must upload projection + quad");
         assert_eq!(px_mono2, px_mono, "tile -> spare -> monolithic pixels must match original monolithic render");
     }
 
@@ -460,9 +460,9 @@ mod gpu_tests {
 
         // Sub-case A: Canceled frame (prepared, never flushed/encoded).
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &scene_a_red, size);
-        let w_after_cancel = renderer.layers_fx().descriptor_writes();
+        let w_after_cancel = renderer.layers.descriptor_writes();
         let px_green = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_a_green, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_after_cancel + 2, "canceled unflushed frame must not suppress next frame's upload");
+        assert!(renderer.layers.descriptor_writes() >= w_after_cancel + 2, "canceled unflushed frame must not suppress next frame's upload");
         assert_eq!(px_green, expected_a_green);
 
         // Sub-case B: Dropped unsubmitted encoder (`Staging::lost()` increments on staged uploads;
@@ -485,9 +485,9 @@ mod gpu_tests {
                 "direct upload path must advance staging.stats().direct"
             );
         }
-        let w_after_drop = renderer.layers_fx().descriptor_writes();
+        let w_after_drop = renderer.layers.descriptor_writes();
         let px_b = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_after_drop + 2, "dropped encoder must force descriptor resend");
+        assert!(renderer.layers.descriptor_writes() >= w_after_drop + 2, "dropped encoder must force descriptor resend");
         assert_eq!(px_b, expected_b, "recovered pixels must show scene B, never stale scene A");
 
         // Sub-case C: Held-unsubmitted encoder with ALREADY-RESIDENT child instances and UNCHANGED
@@ -511,10 +511,10 @@ mod gpu_tests {
 
         // Frame 2 keeps child color UNCHANGED (`scene_a_red`) and submits BEFORE `enc_held` drops.
         // Even on the kept-plan unchanged-frame path, unconfirmed slots MUST upload & re-render!
-        let w_held = fresh.layers_fx().descriptor_writes();
+        let w_held = fresh.layers.descriptor_writes();
         let px_live = render_and_poll(&gpu, &mut fresh, &mut fresh_atlas, &target, &scene_a_red, size);
         assert!(
-            fresh.layers_fx().descriptor_writes() >= w_held + 2,
+            fresh.layers.descriptor_writes() >= w_held + 2,
             "held unsubmitted encoder must force projection + quad upload even on unchanged-frame bypass"
         );
         assert_eq!(px_live, expected_a_red, "Frame 2 must render exact red pixels, never uninitialized black");
@@ -523,13 +523,13 @@ mod gpu_tests {
         // descriptors; on UMA direct-write (`lost` unchanged), confirmed descriptors stay valid.
         let lost_before_c = fresh.uploads.staging(&gpu.device, &gpu.queue).lost();
         drop(enc_held);
-        let w_post_held = fresh.layers_fx().descriptor_writes();
+        let w_post_held = fresh.layers.descriptor_writes();
         let px_post = render_and_poll(&gpu, &mut fresh, &mut fresh_atlas, &target, &scene_a_red, size);
         if fresh.uploads.staging(&gpu.device, &gpu.queue).lost() > lost_before_c {
-            assert!(fresh.layers_fx().descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
+            assert!(fresh.layers.descriptor_writes() >= w_post_held + 2, "late drop of held encoder must invalidate");
         } else {
             assert_eq!(
-                fresh.layers_fx().descriptor_writes(),
+                fresh.layers.descriptor_writes(),
                 w_post_held,
                 "UMA direct-write keeps confirmed descriptors when dropping an unsubmitted encoder"
             );
@@ -576,10 +576,10 @@ mod gpu_tests {
         assert_eq!(late.layer_stats().allocations, allocs_late, "A and B must share the same physical target");
         assert_eq!(px_a1, expected_late_a);
 
-        let w_while_b_held = late.layers_fx().descriptor_writes();
+        let w_while_b_held = late.layers.descriptor_writes();
         let px_a2 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size);
         assert!(
-            late.layers_fx().descriptor_writes() >= w_while_b_held + 2,
+            late.layers.descriptor_writes() >= w_while_b_held + 2,
             "outstanding held conflicting B must block A from skipping descriptor upload"
         );
         assert_eq!(px_a2, expected_late_a);
@@ -589,18 +589,18 @@ mod gpu_tests {
             .expect("poll GPU after late submit");
         assert_eq!(late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0, "submitted late encoder must not bump lost()");
 
-        let w_after_late_b = late.layers_fx().descriptor_writes();
+        let w_after_late_b = late.layers.descriptor_writes();
         let px_a3 = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a, size);
         assert!(
-            late.layers_fx().descriptor_writes() >= w_after_late_b + 2,
+            late.layers.descriptor_writes() >= w_after_late_b + 2,
             "late-submitted B must invalidate cached A descriptors and force re-upload"
         );
         assert_eq!(px_a3, expected_late_a, "next A after late-submitted B must render A, never stale B");
 
-        let (w_reconv, s_reconv) = (late.layers_fx().descriptor_writes(), late.layers_fx().descriptor_skips());
+        let (w_reconv, s_reconv) = (late.layers.descriptor_writes(), late.layers.descriptor_skips());
         let px_a_green = render_and_poll(&gpu, &mut late, &mut late_atlas, &target, &scene_late_a_green, size);
-        assert_eq!(late.layers_fx().descriptor_writes(), w_reconv, "reconverged A must skip descriptor uploads");
-        assert_eq!(late.layers_fx().descriptor_skips(), s_reconv + 2, "reconverged A must record 2 skips");
+        assert_eq!(late.layers.descriptor_writes(), w_reconv, "reconverged A must skip descriptor uploads");
+        assert_eq!(late.layers.descriptor_skips(), s_reconv + 2, "reconverged A must record 2 skips");
         assert_eq!(px_a_green, expected_late_a_green);
 
         // Sub-case E: Trim before flush (`stage B -> trim_unused -> encode & hold B -> complete A ->
@@ -620,10 +620,10 @@ mod gpu_tests {
             .expect("poll GPU after trim+late B submit");
         assert_eq!(trim_late.uploads.staging(&gpu.device, &gpu.queue).lost(), 0);
 
-        let w_after_trim_b = trim_late.layers_fx().descriptor_writes();
+        let w_after_trim_b = trim_late.layers.descriptor_writes();
         let px_ta2 = render_and_poll(&gpu, &mut trim_late, &mut trim_atlas, &target, &scene_late_a, size);
         assert!(
-            trim_late.layers_fx().descriptor_writes() >= w_after_trim_b + 2,
+            trim_late.layers.descriptor_writes() >= w_after_trim_b + 2,
             "trim before flush must not lose B's writer record; next A must re-upload"
         );
         assert_eq!(px_ta2, expected_late_a, "next A after trim+late B must render A, never stale B");
@@ -650,56 +650,56 @@ mod gpu_tests {
         let expected_a = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_a, size);
 
         // Steady hit before invalidation.
-        let (w_steady, s_steady) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w_steady, s_steady) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         let expected_b = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
-        assert_eq!(renderer.layers_fx().descriptor_writes(), w_steady, "steady frame must skip descriptor uploads");
-        assert_eq!(renderer.layers_fx().descriptor_skips(), s_steady + 2, "steady frame must skip projection + quad");
+        assert_eq!(renderer.layers.descriptor_writes(), w_steady, "steady frame must skip descriptor uploads");
+        assert_eq!(renderer.layers.descriptor_skips(), s_steady + 2, "steady frame must skip projection + quad");
         assert_eq!(expected_b, cold_reference(&gpu, &scene_b, size));
 
         // 1. Rebind invalidates cached descriptors and next prepare uploads unconditionally.
         renderer.rebind_layers(&gpu.device);
-        let w_rebind = renderer.layers_fx().descriptor_writes();
+        let w_rebind = renderer.layers.descriptor_writes();
         let px_rebind = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_a, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_rebind + 2, "rebind_layers must force descriptor upload");
+        assert!(renderer.layers.descriptor_writes() >= w_rebind + 2, "rebind_layers must force descriptor upload");
         assert_eq!(px_rebind, expected_a);
 
         // 2. `trim_unused` invalidates cached descriptors.
         renderer.trim_unused(&mut atlas.resident_caches, &images);
-        let w_trim = renderer.layers_fx().descriptor_writes();
+        let w_trim = renderer.layers.descriptor_writes();
         let px_trim = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_trim + 2, "trim_unused must force descriptor upload");
+        assert!(renderer.layers.descriptor_writes() >= w_trim + 2, "trim_unused must force descriptor upload");
         assert_eq!(px_trim, expected_b);
 
         // 3. `give_back(false)` invalidates cached descriptors.
         renderer.give_back(false, &mut atlas.resident_caches, &images);
-        let w_gb = renderer.layers_fx().descriptor_writes();
+        let w_gb = renderer.layers.descriptor_writes();
         let px_gb = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_a, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_gb + 2, "give_back must force descriptor upload");
+        assert!(renderer.layers.descriptor_writes() >= w_gb + 2, "give_back must force descriptor upload");
         assert_eq!(px_gb, expected_a);
 
         // 4. Uncaptured GPU error generation (`error_gen`) invalidates cached descriptors.
         gpu.bump_error_gen();
-        let w_err = renderer.layers_fx().descriptor_writes();
+        let w_err = renderer.layers.descriptor_writes();
         let px_err = render_and_poll(&gpu, &mut renderer, &mut atlas, &target, &scene_b, size);
-        assert!(renderer.layers_fx().descriptor_writes() >= w_err + 2, "error_gen change must force descriptor upload");
+        assert!(renderer.layers.descriptor_writes() >= w_err + 2, "error_gen change must force descriptor upload");
         assert_eq!(px_err, expected_b);
 
         // 5. Detached renderer without `attach_gpu` fails closed and never skips descriptor uploads.
         let mut detached = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         let mut det_atlas = crate::text::TextSystem::default().atlas;
         assert_eq!(render_and_poll(&gpu, &mut detached, &mut det_atlas, &target, &scene_a, size), expected_a);
-        let (w_det, s_det) = (detached.layers_fx().descriptor_writes(), detached.layers_fx().descriptor_skips());
+        let (w_det, s_det) = (detached.layers.descriptor_writes(), detached.layers.descriptor_skips());
         assert_eq!(render_and_poll(&gpu, &mut detached, &mut det_atlas, &target, &scene_b, size), expected_b);
-        assert!(detached.layers_fx().descriptor_writes() >= w_det + 2, "detached renderer without GpuHost must fail closed");
-        assert_eq!(detached.layers_fx().descriptor_skips(), s_det, "detached renderer must never skip");
+        assert!(detached.layers.descriptor_writes() >= w_det + 2, "detached renderer without GpuHost must fail closed");
+        assert_eq!(detached.layers.descriptor_skips(), s_det, "detached renderer must never skip");
 
         // 6. Lost device never suppresses descriptor uploads and invalidates cached slots.
         gpu.mark_lost();
         assert!(renderer.device_lost(), "marked-lost GPU must report device_lost()");
-        let (w_lost, s_lost) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w_lost, s_lost) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         renderer.prepare_layers(&gpu.device, &gpu.queue, &scene_a, size);
-        assert!(renderer.layers_fx().descriptor_writes() > w_lost, "device_lost must force descriptor upload");
-        assert_eq!(renderer.layers_fx().descriptor_skips(), s_lost, "device_lost must never skip descriptor uploads");
+        assert!(renderer.layers.descriptor_writes() > w_lost, "device_lost must force descriptor upload");
+        assert_eq!(renderer.layers.descriptor_skips(), s_lost, "device_lost must never skip descriptor uploads");
     }
 
     #[test]
@@ -732,26 +732,26 @@ mod gpu_tests {
         let target = Offscreen::new(&gpu.device, W, H);
 
         // Frame 1: first acquisition uploads projection, pass1, pass2, and quad descriptors.
-        let w1 = renderer.layers_fx().descriptor_writes();
+        let w1 = renderer.layers.descriptor_writes();
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         let px1 = target.read(&gpu.device);
-        assert!(renderer.layers_fx().descriptor_writes() >= w1 + 4, "first scroll-fade-blur strip must upload all 4 descriptors");
+        assert!(renderer.layers.descriptor_writes() >= w1 + 4, "first scroll-fade-blur strip must upload all 4 descriptors");
 
         // Frame 2: identical resting strip skips pass2_uniform + quad uploads (skip_render skips pass0/1 too!).
-        let (w2, s2) = (renderer.layers_fx().descriptor_writes(), renderer.layers_fx().descriptor_skips());
+        let (w2, s2) = (renderer.layers.descriptor_writes(), renderer.layers.descriptor_skips());
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         let px2 = target.read(&gpu.device);
-        assert_eq!(renderer.layers_fx().descriptor_writes(), w2, "resting scroll-fade-blur strip must upload 0 descriptors");
-        assert!(renderer.layers_fx().descriptor_skips() >= s2 + 2, "resting strip must skip pass2_uniform and quad");
+        assert_eq!(renderer.layers.descriptor_writes(), w2, "resting scroll-fade-blur strip must upload 0 descriptors");
+        assert!(renderer.layers.descriptor_skips() >= s2 + 2, "resting strip must skip pass2_uniform and quad");
         assert_eq!(px2, px1, "resting strip must render identical pixels");
 
         // Frame 3: changing blur sigma mutates pass1 + pass2 uniforms and must re-upload!
         rt.update(|s, _| *s = 12.0);
         rt.frame(2.0 / 60.0);
-        let w3 = renderer.layers_fx().descriptor_writes();
+        let w3 = renderer.layers.descriptor_writes();
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         let px3 = target.read(&gpu.device);
-        assert!(renderer.layers_fx().descriptor_writes() > w3, "changed blur sigma must re-upload strip uniforms");
+        assert!(renderer.layers.descriptor_writes() > w3, "changed blur sigma must re-upload strip uniforms");
         let mut ref_renderer = attached_renderer(&gpu);
         ref_renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         assert_eq!(px3, target.read(&gpu.device), "changed blur sigma must match cold reference pixels");

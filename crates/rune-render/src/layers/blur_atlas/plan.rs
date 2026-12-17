@@ -171,40 +171,44 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
     /// real tiles with non-plain descendants, axis-aligned positive scale turns, nested blurred
     /// layers, and Frame-1 delayed cohort reservations) and packs them depth-by-depth (inner first).
     fn plan_blur_atlas(&mut self, isolate: bool) -> BlurAtlasPlan {
-        let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
+        let has_cohort = !self.layers.blur_cohort.is_empty();
+        let layer_fmt = self.layer_format();
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return BlurAtlasPlan::default();
+        };
         if !isolate
-            || self.layers.blur.is_none()
+            || fx.blur.is_none()
             || !self.breakers.blur_atlas.working()
             // `Renderer` retains no `Device` handle; `is_dx12_warp` is cached from
             // `rune_gpu::present_policy::is_dx12_warp(&device.adapter_info())` on
             // `BlurAtlasPipelines` so `Backend::Noop` (`DeviceType::Cpu`) still plans normally.
-            || self
-                .layers
+            || fx
                 .blur_atlas
                 .pipelines
                 .as_ref()
                 .is_some_and(super::BlurAtlasPipelines::is_dx12_warp)
-            || !self.layers.blur_atlas.has_pipelines_for(
-                self.layer_format(),
+            || !fx.blur_atlas.has_pipelines_for(
+                layer_fmt,
                 self.format,
                 &self.extra,
             )
-            || (self.layers.plan.is_empty() && !has_cohort)
+            || (fx.plan.is_empty() && !has_cohort)
         {
             return BlurAtlasPlan::default();
         }
         let atlas_max_dim = self.effective_atlas_max_dim();
-        if atlas_max_dim == 0 || !has_blur_atlas_candidate(&self.layers.plan, has_cohort) {
+        let fx = self.layers.fx.layers_mut().unwrap();
+        if atlas_max_dim == 0 || !has_blur_atlas_candidate(&fx.plan, has_cohort) {
             return BlurAtlasPlan::default();
         }
-        let n = self.layers.plan.len();
+        let n = fx.plan.len();
         let has_additive = self.layers.additive.is_some();
-        let mut scratch = std::mem::take(&mut self.layers.blur_atlas.scratch);
+        let mut scratch = std::mem::take(&mut fx.blur_atlas.scratch);
         scratch.eligible.clear();
         scratch.eligible.resize(n, false);
         scratch.rects.clear();
         scratch.rects.resize(n, [0i32; 4]);
-        let plan = &self.layers.plan;
+        let plan = &fx.plan;
 
         for index in (0..n).rev() {
             let l = plan[index];
@@ -291,12 +295,12 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
                 continue;
             }
             let mut depth = 0usize;
-            let mut p = self.layers.plan[index].parent;
+            let mut p = self.layers.fx.layers_ref().unwrap().plan[index].parent;
             while let Some(pi) = p {
                 if scratch.eligible[pi] || self.isolates(pi) {
                     depth += 1;
                 }
-                p = self.layers.plan[pi].parent;
+                p = self.layers.fx.layers_ref().unwrap().plan[pi].parent;
             }
             if scratch.by_depth.len() <= depth {
                 scratch.by_depth.resize_with(depth + 1, Vec::new);
@@ -329,7 +333,7 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
                     self.pack_depth0_with_cohort(&active, atlas_max_dim, &mut scratch, &mut pages);
                 }
                 scratch.by_depth[0] = active;
-                finalize_packed_range(&mut self.layers.plan, &mut pages, base, atlas_max_dim, &mut scratch);
+                finalize_packed_range(&mut self.layers.fx.layers_mut().unwrap().plan, &mut pages, base, atlas_max_dim, &mut scratch);
                 continue;
             }
             if scratch.by_depth[depth].is_empty() {
@@ -361,16 +365,16 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
                     tile.sub_size = [r[2] as u32, r[3] as u32];
                 }
             }
-            finalize_packed_range(&mut self.layers.plan, &mut pages, base, atlas_max_dim, &mut scratch);
+            finalize_packed_range(&mut self.layers.fx.layers_mut().unwrap().plan, &mut pages, base, atlas_max_dim, &mut scratch);
         }
-        self.layers.blur_atlas.scratch = scratch;
+        self.layers.fx.layers_mut().unwrap().blur_atlas.scratch = scratch;
         BlurAtlasPlan { pages }
     }
 
     /// Validates that `Disposition::BlurAtlas` layer `index` has valid, format/fade-matched atlas,
     /// scratch-pool, composite, and pipeline state on the `can_keep_unchanged_layers` fast path.
     fn can_keep_blur_atlas_layer(&self, index: usize) -> bool {
-        let layers = &self.layers;
+        let Some(layers) = self.layers.fx.layers_ref() else { return false };
         let layer_fmt = self.layer_format();
         if !self.breakers.blur_atlas.working()
             || !layers.blur_atlas.has_pipelines_for(layer_fmt, self.format, &self.extra)
@@ -390,7 +394,7 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         if page.format != layer_fmt
             || !page.capture_valid
             || page.rendered_fade_stops != fade_stops
-            || page.composite_binding != layers.bindings
+            || page.composite_binding != self.layers.bindings
         {
             return false;
         }
@@ -445,7 +449,7 @@ impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {
     #[inline]
     fn effective_atlas_max_dim(&self) -> u32 {
         #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ov) = self.layers.blur_atlas.max_atlas_dim_override {
+        if let Some(ov) = self.layers.fx.layers_ref().and_then(|fx| fx.blur_atlas.max_atlas_dim_override) {
             return ov.min(self.max_texture_dim);
         }
         self.max_texture_dim.min(MAX_ATLAS_DIM)

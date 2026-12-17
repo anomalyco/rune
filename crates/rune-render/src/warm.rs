@@ -1,8 +1,8 @@
 //! The `Send` state of a [`Renderer`] (`WarmRenderer`) and its attachment/detachment conversions.
 
 use crate::{
-    BatchBind, DeviceKey, Instance, Renderer, RunKind, backdrop_blur, breaker, damaged, dxbc,
-    effect_warm, element_shader, fill, layers, pass::Backdrop, shader_check, upload, variant,
+    BatchBind, DeviceKey, Instance, Renderer, RunKind, breaker, damaged, dxbc, element_shader,
+    fill, layers_core, pass::Backdrop, shader_check, upload, variant,
 };
 
 /// The `Send` state of a [`Renderer`]: every field except `surfaces` / `surface_importer` (the
@@ -12,7 +12,7 @@ use crate::{
 /// [`Renderer::from_warm`].
 #[doc(hidden)]
 pub struct WarmRenderer {
-    pub(crate) effect_warm: effect_warm::EffectWarm,
+    pub(crate) effect_warm: layers_core::EffectWarmSlot,
     #[cfg(not(any(test, feature = "test-hooks")))]
     pub(crate) pinned_building: variant::PinnedState,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -57,12 +57,12 @@ pub struct WarmRenderer {
     pub(crate) compact_glyphs_enabled: bool,
     pub(crate) count: u32,
     pub(crate) span_run_policy: crate::draw::SpanRunPolicy,
-    pub(crate) layers: layers::Layers,
+    pub(crate) layers: layers_core::LayersCore,
     pub(crate) srgb_blend: bool,
     pub(crate) effects: Vec<(u32, Instance)>,
     pub(crate) backdrops: Vec<Backdrop>,
     pub(crate) backdrop_used: bool,
-    pub(crate) backdrop_blur: Option<backdrop_blur::BackdropBlur>,
+    pub(crate) backdrop_blur: Option<Box<dyn layers_core::BackdropBlurBackend>>,
     pub(crate) breakers: breaker::Breakers,
     pub(crate) uber_check: shader_check::UberCheck,
     pub(crate) uber_check_seq: rune_core::machine::Seq,
@@ -90,38 +90,44 @@ const _: fn() = || {
 impl WarmRenderer {
     #[doc(hidden)]
     #[inline]
-    pub fn layers_fx(&self) -> &layers::Layers {
-        &self.layers
+    pub fn layers_fx(&self) -> &crate::layers::Layers {
+        use crate::layers::LayersFxStateExt as _;
+        self.layers.fx_state_or_empty()
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn layers_fx_mut(&mut self) -> &mut layers::Layers {
-        &mut self.layers
+    pub fn layers_fx_mut(&mut self) -> &mut crate::layers::Layers {
+        use crate::layers::LayersFxStateExt as _;
+        self.layers.fx_state_or_init()
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn backdrop_blur_fx(&self) -> Option<&backdrop_blur::BackdropBlur> {
-        self.backdrop_blur.as_ref()
+    pub fn backdrop_blur_fx(&self) -> Option<&crate::backdrop_blur::BackdropBlur> {
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_ref()
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn backdrop_blur_fx_mut(&mut self) -> Option<&mut backdrop_blur::BackdropBlur> {
-        self.backdrop_blur.as_mut()
+    pub fn backdrop_blur_fx_mut(&mut self) -> Option<&mut crate::backdrop_blur::BackdropBlur> {
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_mut()
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn effect_warm_fx(&self) -> &effect_warm::EffectWarm {
-        &self.effect_warm
+    pub fn effect_warm_fx(&self) -> &crate::effect_warm::EffectWarm {
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm.state_or_empty()
     }
 
     #[doc(hidden)]
     #[inline]
-    pub fn effect_warm_fx_mut(&mut self) -> &mut effect_warm::EffectWarm {
-        &mut self.effect_warm
+    pub fn effect_warm_fx_mut(&mut self) -> &mut crate::effect_warm::EffectWarm {
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm.state_or_init()
     }
 }
 

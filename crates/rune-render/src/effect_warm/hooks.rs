@@ -8,7 +8,12 @@
 use std::sync::OnceLock;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
 use super::EffectWarm;
+#[cfg(not(target_arch = "wasm32"))]
+use super::EffectWarmSlotFxExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::layers::LayersFxSlotExt as _;
 use super::PrewarmEffects;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{Renderer, backdrop_blur, breaker, layers};
@@ -167,8 +172,13 @@ pub(crate) fn fx_windfoil_warm_hooks_table() -> crate::layers_core::fx_hooks::Fx
 
 #[cfg(not(target_arch = "wasm32"))]
 fn can_harvest_chained_effects(renderer: &Renderer) -> bool {
-    matches!(renderer.effect_warm.state, super::State::Idle)
-        && !renderer.effect_warm.wanted.is_empty()
+    let is_idle = renderer
+        .effect_warm
+        .state_ref()
+        .map_or(!renderer.effect_warm.consumed, |ew| {
+            matches!(ew.state, super::State::Idle)
+        });
+    is_idle && !renderer.effect_warm.effective_wanted().is_empty()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -196,8 +206,13 @@ fn install_retained_effects_for_renderer(
     warmed: Box<dyn crate::layers_core::fx_hooks::ErasedWarmedEffects>,
     built: PrewarmEffects,
 ) -> bool {
-    let has_blur_atlas = renderer.layers.blur_atlas.pipelines.is_some();
-    install_retained_effects(&mut renderer.effect_warm, warmed, built, has_blur_atlas)
+    let has_blur_atlas = renderer
+        .layers
+        .fx
+        .layers_ref()
+        .is_some_and(|fx| fx.blur_atlas.pipelines.is_some());
+    let ew = renderer.effect_warm.state_or_init();
+    install_retained_effects(ew, warmed, built, has_blur_atlas)
 }
 
 /// Harvests retained chained `WarmedEffects` matching `(format, layer_format)`, prunes any
@@ -363,10 +378,17 @@ impl EffectWarmHooks2FxExt for crate::Renderer {
             return;
         }
         self.warm_element_shaders(device);
-        if self.effect_warm.wanted.is_empty() {
-            if matches!(self.effect_warm.state, super::State::Idle) {
-                self.effect_warm.state = super::State::Consumed;
+        let mark_consumed = |slot: &mut crate::layers_core::EffectWarmSlot| {
+            if let Some(ew) = slot.state_mut() {
+                if matches!(ew.state, super::State::Idle) {
+                    ew.state = super::State::Consumed;
+                }
+            } else {
+                slot.consumed = true;
             }
+        };
+        if self.effect_warm.effective_wanted().is_empty() {
+            mark_consumed(&mut self.effect_warm);
             self.take_pinned();
             self.maybe_drop_startup_shader_modules(device);
             return;
@@ -374,9 +396,7 @@ impl EffectWarmHooks2FxExt for crate::Renderer {
         if let Some(h) = get() {
             (h.warm_effects_spawn)(self, device);
         } else {
-            if matches!(self.effect_warm.state, super::State::Idle) {
-                self.effect_warm.state = super::State::Consumed;
-            }
+            mark_consumed(&mut self.effect_warm);
             self.take_pinned();
             self.maybe_drop_startup_shader_modules(device);
         }
@@ -429,8 +449,9 @@ impl EffectWarmHooks2FxExt for crate::Renderer {
 
     /// Hidden benchmark hook: triggers post-first-frame effect warming explicitly.
     fn bench_trigger_effect_warm(&mut self, device: &rune_gpu::Device) {
-        if !self.effect_warm.wanted.is_empty() {
-            register_for_effects(self.effect_warm.wanted);
+        let wanted = self.effect_warm.effective_wanted();
+        if !wanted.is_empty() {
+            register_for_effects(wanted);
         }
         self.warm_effects(device);
     }

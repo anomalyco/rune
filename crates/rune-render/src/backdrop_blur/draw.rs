@@ -1,4 +1,5 @@
 use super::*;
+use crate::layers::LayersFxSlotExt as _;
 
 impl BackdropBlurDrawFxExt for crate::Renderer {
     fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
@@ -22,31 +23,31 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
     }
 
     fn has_backdrop_blur(&self) -> bool {
-        self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
+        self.backdrop_blur.blur_ref().is_some_and(|b| !b.records.is_empty())
     }
 
     fn has_backdrop_blur_at(&self, at: u32) -> bool {
-        self.backdrop_blur.as_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
+        self.backdrop_blur.blur_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
     }
 
     fn is_backdrop_blur_single_batch(&self) -> bool {
-        self.backdrop_blur.as_ref().is_some_and(|b| b.batches.len() == 1)
+        self.backdrop_blur.blur_ref().is_some_and(|b| b.batches.len() == 1)
     }
 
     fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
-        let pyr = self.backdrop_blur.as_ref()?.pyramid.as_ref()?;
+        let pyr = self.backdrop_blur.blur_ref()?.pyramid.as_ref()?;
         pyr.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
     }
 
     fn has_cached_backdrop_blur(&self, at: u32, format: rune_gpu::TextureFormat, expected_epoch: u64) -> bool {
-        let Some(blur) = &self.backdrop_blur else { return false };
+        let Some(blur) = self.backdrop_blur.blur_ref() else { return false };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
         blur.record_matches_pyramid(&blur.records[k], format, expected_epoch, self.partial_blur_residency_ctx())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     fn backdrop_blur_encoded_passes(&self) -> u64 {
-        self.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
+        self.backdrop_blur.blur_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Builds what this frame's backdrop blur records need, batches independent sibling blurs
@@ -94,7 +95,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         cull_root_blurs: bool,
     ) {
         self.layers.encode_tracker.prune_finished();
-        if let Some(b) = &mut self.backdrop_blur {
+        if let Some(b) = self.backdrop_blur.blur_mut() {
             b.records.clear();
             b.batches.clear();
             b.batch_members.clear();
@@ -112,7 +113,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
                     && plan_region(i, (vw, vh)).is_some()
             });
         if !any {
-            if let Some(blur) = &mut self.backdrop_blur {
+            if let Some(blur) = self.backdrop_blur.blur_mut() {
                 if unsubmitted_flush || blur_pyramid_in_flight(blur) {
                     blur.white_uploaded = false;
                 }
@@ -129,7 +130,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         }
         let mut inputs = self
             .backdrop_blur
-            .as_mut()
+            .blur_mut()
             .map_or_else(Vec::new, |b| std::mem::take(&mut b.inputs));
         inputs.clear();
         for (at, i) in &self.effects {
@@ -148,7 +149,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         }
         let mut surface_positions = self
             .backdrop_blur
-            .as_mut()
+            .blur_mut()
             .map_or_else(Vec::new, |b| std::mem::take(&mut b.surface_positions));
         surface_positions.clear();
         #[cfg(feature = "media")]
@@ -164,8 +165,8 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
                 _ => BackdropBlur::new(device, &self.bind_layout, self.uber_key, layer_fmt),
             };
             for bd in &self.backdrops { blur.bind_backdrop(device, bd.format, &bd.view); }
-            self.backdrop_blur = Some(blur);
-        } else if let Some(blur) = &mut self.backdrop_blur {
+            self.backdrop_blur = Some(Box::new(blur));
+        } else if let Some(blur) = self.backdrop_blur.blur_mut() {
             for bd in &self.backdrops {
                 if !blur.first.iter().any(|(f, _)| *f == bd.format) {
                     blur.bind_backdrop(device, bd.format, &bd.view);
@@ -188,7 +189,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
             .map_or(([0.0; 2], [vw as f32, vh as f32]), |b| {
                 ([b.origin[0] as f32, b.origin[1] as f32], [b.texture.width() as f32, b.texture.height() as f32])
             });
-        let Some(blur) = &mut self.backdrop_blur else { return };
+        let Some(blur) = self.backdrop_blur.blur_mut() else { return };
         blur.prev_unsubmitted_flush = unsubmitted_flush;
         blur.prepared_prefix_sig = None;
         let prev_pyramid_size = blur.pyramid.as_ref().map(|p| p.size);
@@ -200,7 +201,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         blur.ensure_composite(device, main_format);
         for (format, _) in extra { blur.ensure_composite(device, *format); }
         // `layers` is a shared borrow for the whole pass, so one scan serves both composite sets.
-        let any_layer_target = layers.targets.iter().any(Option::is_some);
+        let any_layer_target = layers.fx.layers_ref().is_some_and(|fx| fx.targets.iter().any(Option::is_some));
         if any_layer_target { blur.ensure_composite(device, layer_fmt); }
         let slots = if rotate_in_flight {
             recreate_uniforms_cold(blur, device, inputs.len(), &self.backdrops)
@@ -342,7 +343,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
         let prefix_sig = self.compute_backdrop_prefix_sig(instances, (vw, vh), byte_source);
         let image_gen = self.layers.page_bindings.image_mutation_gen();
-        if let Some(blur) = &mut self.backdrop_blur {
+        if let Some(blur) = self.backdrop_blur.blur_mut() {
             blur.prepared_prefix_sig = prefix_sig;
             blur.prepared_image_gen = image_gen;
             blur.sync_cpu_gauge();
@@ -390,7 +391,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         {
             return;
         }
-        let Some(blur) = &self.backdrop_blur else {
+        let Some(blur) = self.backdrop_blur.blur_ref() else {
             if crate::gpu_log_enabled()
                 && self.effect_target(at).is_some()
                 && plan_region(instance, self.layers.viewport).is_some()
@@ -530,7 +531,7 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
             pass.set_blur_batch(Some(record.batch));
         }
         let bind = match target {
-            Some(index) => &self.layers.targets[index].as_ref().unwrap().base,
+            Some(index) => &self.layers.fx.layers_ref().unwrap().targets[index].as_ref().unwrap().base,
             None => &self.bind_group,
         };
         let offset = [((record.slot * SLOTS) as u64 * SLOT) as u32];

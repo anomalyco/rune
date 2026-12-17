@@ -558,7 +558,7 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
     let mut r_hi = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r_hi.attach_gpu(&gpu);
     r_hi.images.resize_with(66, || None);
-    r_hi.layers_fx_mut().resize_image_versions(66);
+    r_hi.layers.resize_image_versions(66);
     let hi_scene = vec![
         rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.05, 0.05, 0.08, 1.0]),
         image_inst([40.0, 24.0, 40.0, 40.0], 64, [0, 0, 16, 16]),
@@ -567,10 +567,10 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
     ];
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     let passes_hi = r_hi.backdrop_blur_encoded_passes();
-    r_hi.layers_fx_mut().bump_image_page_content(65);
+    r_hi.layers.bump_image_page_content(65);
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     assert_eq!(r_hi.backdrop_blur_encoded_passes(), passes_hi, "page 65 (> blur.at) must not alias page 64");
-    r_hi.layers_fx_mut().bump_image_page_content(64);
+    r_hi.layers.bump_image_page_content(64);
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     assert!(r_hi.backdrop_blur_encoded_passes() > passes_hi, "page 64 (<= blur.at) must invalidate immediately");
 

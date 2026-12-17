@@ -283,7 +283,7 @@ mod gpu_tests {
         ];
         renderer.prepare(&device, &queue, &mut atlas, &layer_instances, (8, 8));
         assert!(
-            renderer.layers_fx().plan.iter().any(|l| l.begin == 0 && l.end == 3),
+            renderer.layers.plan.iter().any(|l| l.begin == 0 && l.end == 3),
             "expected planned layer scope covering 0..=3",
         );
 

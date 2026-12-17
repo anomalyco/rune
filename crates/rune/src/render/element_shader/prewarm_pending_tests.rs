@@ -332,7 +332,7 @@ fn gpu_pending_hidden_skips_layer_and_nested_children_while_unshaded_keeps_defau
     assert!(renderer.async_pipelines_pending());
     assert!(renderer.checking_gpu());
     assert!(
-        renderer.layers_fx().hazards.has_shader,
+        renderer.layers.hazards.has_shader,
         "pending element shader must mark hazards.has_shader so partial damage never caches it",
     );
     // Left box (outer + nested child) must be completely transparent — zero unshaded flash.
@@ -435,7 +435,7 @@ fn gpu_pending_hidden_broken_shader_falls_back_unshaded_once_settled() {
     // Frame 2: settled Broken falls back cleanly to unshaded blue (never stuck invisible).
     let rgba2 = render_live_frame(&mut renderer, &mut rt);
     assert!(!renderer.element_shaders_pending());
-    assert!(renderer.layers_fx().element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)));
+    assert!(renderer.layers.element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)));
     assert_rgba_near(
         pixel_at(&rgba2, 64, 24, 24),
         [0, 0, 255, 255],
@@ -641,7 +641,7 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
     assert!(!renderer.element_shaders_pending(), "element shader pipeline is already Ready");
     assert!(renderer.checking_gpu(), "isolation breaker is still Checking");
     assert!(
-        renderer.layers_fx().hazards.has_shader,
+        renderer.layers.hazards.has_shader,
         "ready hidden shader deferred by Checking isolation must keep hazards.has_shader true",
     );
     assert_eq!(renderer.layer_stats().extra_passes, 0, "hidden layer must skip passes while isolation checks");
@@ -658,7 +658,7 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
     assert!(renderer.breakers.health(BreakerFeature::Isolation).working());
 
     let rgba2 = render_live_frame(&mut renderer, &mut rt);
-    assert!(!renderer.layers_fx().hazards.has_shader && renderer.layers_fx().hazards.entries.len() == 1, "active ready shader must move from pending blocker to spatial hazard entry");
+    assert!(!renderer.layers.hazards.has_shader && renderer.layers.hazards.entries.len() == 1, "active ready shader must move from pending blocker to spatial hazard entry");
     assert_eq!(renderer.layer_stats().extra_passes, 2, "settled isolation must render isolated subtree + shader pass");
     assert_rgba_near(
         pixel_at(&rgba2, 64, 24, 24),
@@ -680,7 +680,7 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
 
     let rgba_checking = render_live_frame(&mut broken_renderer, &mut rt);
     assert!(!broken_renderer.element_shaders_pending());
-    assert!(broken_renderer.layers_fx().hazards.has_shader);
+    assert!(broken_renderer.layers.hazards.has_shader);
     assert_rgba_near(pixel_at(&rgba_checking, 64, 24, 24), [0, 0, 0, 0], 0, "hidden while isolation checks");
 
     *broken_answer.lock().unwrap() = Some(Some("isolation refused".into()));
@@ -689,7 +689,7 @@ fn gpu_ready_hidden_shader_keeps_hazard_while_isolation_checking_then_repaints_o
 
     let rgba_broken = render_live_frame(&mut broken_renderer, &mut rt);
     assert!(
-        !broken_renderer.layers_fx().hazards.has_shader && broken_renderer.layers_fx().hazards.entries.is_empty(),
+        !broken_renderer.layers.hazards.has_shader && broken_renderer.layers.hazards.entries.is_empty(),
         "settled Broken isolation must clear pending and spatial shader hazards once shader falls back unshaded",
     );
     assert_rgba_near(

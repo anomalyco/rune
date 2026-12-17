@@ -2,7 +2,7 @@
 //! uploads, and composition for motion-blurred layers.
 
 use super::{LayerMotionBlurDraw, MotionBlurPipelines, MotionBlurUniforms, source};
-use crate::layers::{Planned, Target};
+use crate::layers::{LayersFxSlotExt as _, Planned, Target};
 use crate::pass::ActivePass;
 use crate::{blend_mode_state, metallib, pipelines::cache};
 use rune_core::BlendMode;
@@ -333,7 +333,10 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 0;
         let mut has_mb = false;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden && l.motion_blur.is_some() {
                 has_mb = true;
                 if !modes[..len].contains(&l.blend_mode) {
@@ -355,7 +358,7 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
-        let cache = self.layers.motion_blur.get_or_insert_with(|| {
+        let cache = self.layers.fx.layers_or_init().motion_blur.get_or_insert_with(|| {
             MotionBlurPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key))
         });
         for &mode in &modes[..len] {
@@ -379,10 +382,12 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
     ) {
-        if let Some(cache) = self.layers.motion_blur.as_mut()
-            && self.layers.plan.iter().any(|l| l.motion_blur.is_some())
+        let core = &mut self.layers;
+        if let Some(fx) = core.fx.layers_mut()
+            && let Some(cache) = fx.motion_blur.as_mut()
+            && fx.plan.iter().any(|l| l.motion_blur.is_some())
         {
-            cache.upload(device, staging, &self.layers.pending_motion_blurs);
+            cache.upload(device, staging, &core.pending_motion_blurs);
         }
     }
 
@@ -406,7 +411,11 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
         target: &Target,
         mb_idx: usize,
     ) {
-        let Some(cache) = self.layers.motion_blur.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            debug_assert!(false, "prepared motion blur layer composite cache");
+            return;
+        };
+        let Some(cache) = fx.motion_blur.as_ref() else {
             debug_assert!(false, "prepared motion blur layer composite cache");
             return;
         };
@@ -414,7 +423,7 @@ impl LayersMotionBlurGpuFxExt for crate::Renderer {
             debug_assert!(false, "prepared motion blur layer composite pipeline");
             return;
         };
-        let Some(quad) = self.layers.slabs.quad_slice(target.slab_slot.index()) else {
+        let Some(quad) = fx.slabs.quad_slice(target.slab_slot.index()) else {
             return;
         };
         pass.set_pipeline(pipeline);

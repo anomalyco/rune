@@ -447,7 +447,7 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     renderer.prepare_ui(device, queue, &mut text.atlas, &scene, viewport);
     assert_eq!(renderer.kinds[0], RunKind::RectOpaqueFlat);
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlat);
-    assert_eq!(renderer.layers_fx().top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
+    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3)][..]));
 
     // Frame 2 (shadow diff): crossing LARGE_IMAGE_MIN_AREA (4096 px^2) inside a layer MUST
     // rebatch draw spans to RunKind::RectLarge while keeping the scoped layer scan.
@@ -503,5 +503,5 @@ fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invali
     assert_eq!(renderer.kinds[2], RunKind::RectOpaqueFlatLarge);
     assert_eq!(renderer.layers_fx().prepares, prepares_4 + 1, "structural layer change must re-plan layers");
     assert_eq!(renderer.layers_fx().scoped_scans, scoped_4, "structural layer change must force full scan");
-    assert_eq!(renderer.layers_fx().top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));
+    assert_eq!(renderer.layers.top_scopes_for(scene.len()), Some(&[(1, 3), (4, 6)][..]));
 }

@@ -3,7 +3,7 @@
 //! tracked-encoder registry live in `crate::layers_core::descriptor`.
 
 use super::super::{Instance, LayerSpec, LayerTransform};
-use super::{CompositeGlobalsState, Layers, Target};
+use super::{CompositeGlobalsState, Layers, LayersFxSlotExt as _, Target};
 
 pub use crate::layers_core::descriptor::{
     BatchGuard, DescriptorCommit, DescriptorCtx, DescriptorSlot, PROJECTION_BYTES, QUAD_BYTES,
@@ -58,23 +58,11 @@ impl Layers {
         }
     }
 
-    /// Resets all layer content, reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.
+    /// Resets all FX-side layer reuse, blur-uniform, and descriptor caches after `Staging::lost()` grows.
     pub fn on_upload_loss(&mut self) {
-        self.bump_atlas_structural_gen();
-        self.bump_image_structural_gen();
         self.invalidate_all_render_reuse();
         self.forget_blur_uniforms();
         self.forget_descriptors();
-    }
-
-    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn descriptor_writes(&self) -> u64 {
-        self.descriptor_commit.writes
-    }
-
-    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-    pub fn descriptor_skips(&self) -> u64 {
-        self.descriptor_commit.skips
     }
 }
 
@@ -88,7 +76,10 @@ impl LayersDescriptorFxExt for crate::Renderer {
         cached_uv: bool,
         ctx: DescriptorCtx,
     ) {
-        let layers = &mut self.layers;
+        let core = &mut self.layers;
+        let Some(layers) = core.fx.layers_mut() else {
+            return;
+        };
         let l = layers.plan[index];
         let Some(t) = layers.targets[index].as_ref() else {
             return;
@@ -122,7 +113,7 @@ impl LayersDescriptorFxExt for crate::Renderer {
             t.slab_slot.index(),
             &quad,
             ctx,
-            &mut layers.descriptor_commit,
+            &mut core.descriptor_commit,
         );
     }
 }

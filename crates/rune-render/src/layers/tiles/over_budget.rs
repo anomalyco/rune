@@ -1,7 +1,7 @@
 //! Routes `<= max_dim` `El::cache` layers that overflow the monolithic byte budget (or elided
 //! scopes with warm tiles) onto tiled backing.
 
-use super::super::MAX_RETAINED_TARGETS;
+use super::super::{LayersFxSlotExt as _, MAX_RETAINED_TARGETS};
 use super::super::plan::{Layer, Planned, bucket_of, rect_of};
 use super::gpu::{has_scroll_fade_blur_ancestor, layer_is_plain_tileable};
 use super::{
@@ -42,6 +42,9 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         let Some(tile_size) = TileGrid::effective_tile_size(max_dim) else {
             return 0;
         };
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return 0;
+        };
         let oversized_targets = if out.accepted.is_empty() {
             0
         } else {
@@ -50,9 +53,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         let reserved_oversized = if oversized_targets == 0 {
             0
         } else {
-            let mono_hits = self
-                .layers
-                .plan
+            let mono_hits = fx.plan
                 .iter()
                 .filter(|l| {
                     let r = rect_of(l.edges);
@@ -60,21 +61,21 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                         && r[3] > 0.0
                         && l.planned == Planned::Inline
                         && l.cache.is_some_and(|key| {
-                            self.layers.retained.iter().any(|t| t.cache == Some(key))
+                            fx.retained.iter().any(|t| t.cache == Some(key))
                         })
                 })
                 .count();
             oversized_targets.min(MAX_RETAINED_TARGETS.saturating_sub(mono_hits))
         };
         let budget = self.layers.cache_budget;
-        let has_retained_tiles = !self.layers.tiled.retained.is_empty();
+        let has_retained_tiles = !fx.tiled.retained.is_empty();
 
         // Fast zero-allocation precheck: skip full planning when every `<= max_dim` cached layer
         // fits inside `budget` alongside already-reserved oversized tiles and no elided scope needs
-        // warm tiles from `self.layers.tiled.retained`.
+        // warm tiles from `fx.tiled.retained`.
         let mut est_bytes = out.reserved_bytes;
         let mut needs_pass = false;
-        for l in &self.layers.plan {
+        for l in &fx.plan {
             if l.planned != Planned::Inline {
                 continue;
             }
@@ -83,9 +84,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
             if w == 0 || h == 0 || bucket[0] > max_dim || bucket[1] > max_dim {
                 continue;
             }
-            let hit_bytes = self
-                .layers
-                .retained
+            let hit_bytes = fx.retained
                 .iter()
                 .find(|t| t.cache == Some((node, sig)))
                 .map_or(0, Self::target_bytes);
@@ -100,9 +99,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                     continue;
                 }
                 if has_retained_tiles
-                    && self
-                        .layers
-                        .tiled
+                    && fx.tiled
                         .retained
                         .iter()
                         .any(|rt| rt.is_confirmed() && rt.key.node == node && rt.key.sig == sig)
@@ -123,9 +120,7 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
             return reserved_oversized;
         }
 
-        let retained_info: Vec<RetainedTileInfo> = self
-            .layers
-            .tiled
+        let retained_info: Vec<RetainedTileInfo> = fx.tiled
             .retained
             .iter()
             .filter(|rt| rt.is_confirmed())
@@ -149,9 +144,9 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         let mut mono_active_caches = 0usize;
         const LAYER_MONO_CLAIMED: u8 = 1 << 0;
         const LAYER_SKIPPED: u8 = 1 << 1;
-        let mut layer_flags = vec![0u8; self.layers.plan.len()];
-        let mut retained_taken = vec![false; self.layers.retained.len()];
-        for (index, l) in self.layers.plan.iter().enumerate() {
+        let mut layer_flags = vec![0u8; fx.plan.len()];
+        let mut retained_taken = vec![false; fx.retained.len()];
+        for (index, l) in fx.plan.iter().enumerate() {
             let r = rect_of(l.edges);
             if r[2] == 0.0 || r[3] == 0.0 || l.planned != Planned::Inline {
                 continue;
@@ -160,16 +155,14 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 continue;
             }
             let Some(key) = l.cache else { continue };
-            let Some(at) = self
-                .layers
-                .retained
+            let Some(at) = fx.retained
                 .iter()
                 .enumerate()
                 .position(|(ri, t)| !retained_taken[ri] && t.cache == Some(key))
             else {
                 continue;
             };
-            let tb = Self::target_bytes(&self.layers.retained[at]);
+            let tb = Self::target_bytes(&fx.retained[at]);
             let over = mono_active.saturating_add(tb) > mono_budget
                 || mono_active_caches >= mono_target_limit;
             // Match `Planner::decide_with_target_cap`: a hit with contents yields when over budget;
@@ -193,14 +186,14 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
         // Mirror `Planner::decide_with_target_cap` Pass 2: cold monolithic layers that fit keep
         // monolithic backing and reserve their bytes; `<= max_dim` layers that exceed the remaining
         // monolithic byte budget (or elided layers with resident tiles) route to tiling.
-        for (index, l) in self.layers.plan.iter().enumerate() {
+        for (index, l) in fx.plan.iter().enumerate() {
             if (layer_flags[index] & LAYER_MONO_CLAIMED) != 0
                 || out.accepted.iter().any(|c| c.layer_index == index)
             {
                 continue;
             }
             let r = rect_of(l.edges);
-            let parent_blocked = has_ancestor(l.parent, &self.layers.plan, |p| {
+            let parent_blocked = has_ancestor(l.parent, &fx.plan, |p| {
                 (layer_flags[p] & (LAYER_SKIPPED | LAYER_MONO_CLAIMED)) != 0
                     || out.accepted.iter().any(|c| c.layer_index == p)
             });
@@ -250,10 +243,10 @@ impl LayersTilesOverBudgetFxExt for crate::Renderer {
                 continue;
             }
             let grid = if layer_is_plain_tileable(l)
-                && !has_scroll_fade_blur_ancestor(l.parent, &self.layers.plan)
+                && !has_scroll_fade_blur_ancestor(l.parent, &fx.plan)
                 && scope_is_tileable(
                     index,
-                    &self.layers.plan,
+                    &fx.plan,
                     &self.effects,
                     {
                         #[cfg(feature = "media")]
@@ -333,13 +326,13 @@ impl LayersTilesOverBudgetPrivFxExt for crate::Renderer {
                         row: tp.row,
                     };
                     let want = [tp.rect[2], tp.rect[3]];
-                    if self.layers.tiled.retained.iter().any(|rt| {
+                    if self.layers.fx.layers_ref().is_some_and(|fx| fx.tiled.retained.iter().any(|rt| {
                         rt.is_confirmed()
                             && rt.key == key
                             && rt.tile_size == cand.grid.tile_size
                             && rt.layer_size == cand.grid.layer_size
                             && rt.target.content_size == want
-                    }) {
+                    })) {
                         total = total.saturating_add(1);
                     }
                 }

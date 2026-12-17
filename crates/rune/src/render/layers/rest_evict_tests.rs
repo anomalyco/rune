@@ -236,7 +236,7 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
     let before_hide = out.read(&gpu.device);
     let resets_before = rt.core().text.atlas.resets();
     let outline_gen_before = rt.core().text.atlas.outlines.generation();
-    let atlas_content_gen_before = renderer.layers_fx().atlas_content_gen;
+    let atlas_content_gen_before = renderer.layers.atlas_content_gen;
 
     // Exact web commit_hidden() sequence: rest + release_hidden before sync_outline_used_rows
     // and full GPU give_back + empty glyph atlas shrink.
@@ -271,15 +271,15 @@ fn release_hidden_then_gpu_give_back_shrinks_outlines_and_atlas_and_rebuilds_cle
     }
     assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
-    let atlas_content_gen_after_hide = renderer.layers_fx().atlas_content_gen;
+    let atlas_content_gen_after_hide = renderer.layers.atlas_content_gen;
 
     // Resume matches VisibilityAction::Show -> rt.frame(dt) with no manual build_for_show().
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().instances.is_empty());
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
     assert!(
-        renderer.layers_fx().atlas_content_gen > atlas_content_gen_before
-            && renderer.layers_fx().atlas_content_gen > atlas_content_gen_after_hide,
+        renderer.layers.atlas_content_gen > atlas_content_gen_before
+            && renderer.layers.atlas_content_gen > atlas_content_gen_after_hide,
         "resumed GPU upload must advance atlas_content_gen",
     );
     assert_eq!(
@@ -325,7 +325,7 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     renderer.submit_uploads();
     assert!(renderer.atlas.height() > ATLAS_START_ROWS);
     assert_eq!(renderer.atlas_pages.len(), 1);
-    let content_gen_before = renderer.layers_fx().atlas_content_gen;
+    let content_gen_before = renderer.layers.atlas_content_gen;
 
     // Non-empty atlas is left untouched.
     assert!(!renderer.core.shrink_empty_glyph_atlas(&text_sys.atlas));
@@ -352,7 +352,7 @@ fn shrink_empty_glyph_atlas_reclaims_grown_page0_and_overflow_pages_and_reupload
     assert!(renderer.uploads.atlas_external_rows.is_empty());
     assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
     assert!(renderer.atlas_pages.is_empty());
-    assert!(renderer.layers_fx().atlas_content_gen > content_gen_before);
+    assert!(renderer.layers.atlas_content_gen > content_gen_before);
     assert_ne!(renderer.uploads.atlas_resets, text_sys.atlas.resets());
 
     // Subsequent frame re-populates and uploads cleanly.

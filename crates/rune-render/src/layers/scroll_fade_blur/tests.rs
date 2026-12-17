@@ -241,7 +241,7 @@ fn make_top_sfb(clip: [f32; 4], strip_width_px: f32) -> (LayerScrollFadeBlurDraw
 
 #[cfg(not(target_arch = "wasm32"))]
 fn top_strip(r: &crate::Renderer) -> &gpu::StripTarget {
-    r.layers.scroll_fade_blur.get(0).expect("active sfb").strips[1].as_ref().expect("top strip")
+    r.layers_fx().scroll_fade_blur.get(0).expect("active sfb").strips[1].as_ref().expect("top strip")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +396,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
     let instances1 = build(4.0, [1.0, 0.0, 0.0, 1.0]);
     renderer.prepare_layers(&device, &queue, &instances1, vp);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 1);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 1);
     assert_eq!(top_strip(&renderer).child_composites.len(), 1);
     let bg1 = top_strip(&renderer).child_composites[0].bind_group.clone();
     let child_idx = top_strip(&renderer).child_composites[0].child_idx;
@@ -404,37 +404,37 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     // Re-preparing with changed child fill (same target/bindings/globals) hits the cache.
     let instances2 = build(4.0, [0.0, 1.0, 0.0, 1.0]);
     renderer.prepare_layers(&device, &queue, &instances2, vp);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 1);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 1);
     assert_eq!(top_strip(&renderer).child_composites.len(), 1);
     assert_eq!(top_strip(&renderer).child_composites[0].bind_group, bg1);
 
     // Redundant `rebind_scroll_fade_blur_composites` also hits the cache.
     renderer.rebind_scroll_fade_blur_composites(&device);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 1);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 1);
     assert_eq!(top_strip(&renderer).child_composites[0].bind_group, bg1);
 
     // Switching to a custom per-layer globals buffer invalidates and rebuilds.
-    renderer.layers.plan[child_idx].fade_stops = Some([0.0, 0.0]);
-    renderer.layers.targets[child_idx].as_mut().expect("child").composite_globals =
+    renderer.layers_fx_mut().plan[child_idx].fade_stops = Some([0.0, 0.0]);
+    renderer.layers_fx_mut().targets[child_idx].as_mut().expect("child").composite_globals =
         Some((make_globals_buf(), [0; 8]));
     renderer.rebind_scroll_fade_blur_composites(&device);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 2);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 2);
     let bg2 = top_strip(&renderer).child_composites[0].bind_group.clone();
     assert_ne!(bg2, bg1);
 
     // Replacing the custom globals buffer with a distinct allocation (same `identity`) invalidates.
-    renderer.layers.targets[child_idx].as_mut().expect("child").composite_globals =
+    renderer.layers_fx_mut().targets[child_idx].as_mut().expect("child").composite_globals =
         Some((make_globals_buf(), [0; 8]));
     renderer.rebind_scroll_fade_blur_composites(&device);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 3);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 3);
     let bg3 = top_strip(&renderer).child_composites[0].bind_group.clone();
     assert_ne!(bg3, bg2);
 
     // Replacing the underlying texture handle (same `identity`) invalidates immediately.
     let fmt = renderer.layer_format();
-    renderer.layers.targets[child_idx].as_mut().expect("child").texture = make_layer_tex(fmt);
+    renderer.layers_fx_mut().targets[child_idx].as_mut().expect("child").texture = make_layer_tex(fmt);
     renderer.rebind_scroll_fade_blur_composites(&device);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 4);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 4);
     let bg4 = top_strip(&renderer).child_composites[0].bind_group.clone();
     assert_ne!(bg4, bg3);
 
@@ -442,7 +442,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
     let comp_before = top_strip(&renderer).composite.clone();
     renderer.layers.bindings += 1;
     renderer.rebind_scroll_fade_blur_composites(&device);
-    assert_eq!(renderer.layers.scroll_fade_blur.child_bind_creates, 5);
+    assert_eq!(renderer.layers_fx().scroll_fade_blur.child_bind_creates, 5);
     assert_ne!(top_strip(&renderer).child_composites[0].bind_group, bg4);
     assert_ne!(top_strip(&renderer).composite, comp_before);
 
@@ -486,7 +486,7 @@ fn child_bind_group_cache_hits_and_invalidates_on_resource_change() {
 
     // Zero-size viewport downgrades active strips cleanly without allocating.
     renderer.prepare_layers(&device, &queue, &instances1, (0, 0));
-    assert!(!renderer.layers.scroll_fade_blur.has_targets());
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

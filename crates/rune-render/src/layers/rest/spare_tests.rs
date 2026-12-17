@@ -4,27 +4,29 @@ use super::*;
 fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
     assert_eq!(LAYERS_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
     assert_eq!(STAGING_CPU_GAUGE.kind(), procwatch::GaugeKind::Heap);
+    let mut core_a = crate::layers_core::LayersCore::default();
     let mut a = Layers::default();
     let mut b = Layers::default();
-    assert_eq!(a.cpu_heap_bytes(), 0);
+    assert_eq!(a.cpu_heap_bytes().saturating_add(core_a.core_cpu_heap_bytes()), 0);
     assert_eq!(a.expire_aged_spares(200, SPARE_TRIM_GRACE_FRAMES), 0);
 
     a.plan.reserve(32);
-    a.top_scopes.reserve(64);
-    a.hazards.scopes.reserve(16);
+    core_a.top_scopes.reserve(64);
+    core_a.hazards.scopes.reserve(16);
     b.plan.reserve(16);
     let min_a = a.plan.capacity() * std::mem::size_of::<Layer>()
-        + (a.top_scopes.capacity() + a.hazards.scopes.capacity())
+        + (core_a.top_scopes.capacity() + core_a.hazards.scopes.capacity())
             * std::mem::size_of::<(u32, u32)>();
-    assert!(a.cpu_heap_bytes() >= min_a);
+    let total_a = a.cpu_heap_bytes().saturating_add(core_a.core_cpu_heap_bytes());
+    assert!(total_a >= min_a);
 
     crate::layers::register_layer_effects();
-    a.sync_cpu_gauge();
-    b.sync_cpu_gauge();
+    a.sync_cpu_gauge(core_a.core_cpu_heap_bytes());
+    b.sync_cpu_gauge(0);
     if procwatch::gauges_enabled() {
         let leased_a = a.layers_cpu_gauge.bytes();
         let leased_b = b.layers_cpu_gauge.bytes();
-        assert_eq!(leased_a, a.cpu_heap_bytes());
+        assert_eq!(leased_a, total_a);
         assert_eq!(leased_b, b.cpu_heap_bytes());
         assert!(LAYERS_CPU_GAUGE.get() >= (leased_a + leased_b) as i64);
         drop(a);
@@ -95,16 +97,16 @@ fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
     renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
     renderer.prepare_layers(&device, &queue, &[], (128, 64));
     assert_eq!(renderer.spare_layers(), 1);
-    let parked_stamp = renderer.layers.spare[0].last_used;
+    let parked_stamp = renderer.layers_fx().spare[0].last_used;
     assert_eq!(parked_stamp, 1);
     assert_eq!(
-        renderer.layers.expire_aged_spares(
+        renderer.layers_fx_mut().expire_aged_spares(
             parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1,
             SPARE_TRIM_GRACE_FRAMES,
         ),
         0,
     );
-    while renderer.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1 {
+    while renderer.layers_fx().frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES - 1 {
         renderer.prepare_layers(&device, &queue, &[], (128, 64));
     }
     assert_eq!(renderer.spare_layers(), 1, "spare < 120 frames stays warm");
@@ -115,14 +117,14 @@ fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
         }
     }
     assert_eq!(renderer.spare_layers(), 0);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // 2. Kept-layer / pose-only tick cadence also expires spares without full prepare_layers.
     renderer.prepare_layers(&device, &queue, &isolated, (128, 64));
     renderer.prepare_layers(&device, &queue, &[], (128, 64));
     assert_eq!(renderer.spare_layers(), 1);
-    let parked2 = renderer.layers.spare[0].last_used;
-    while renderer.layers.frame_stamp < parked2 + SPARE_TRIM_GRACE_FRAMES - 1 {
+    let parked2 = renderer.layers_fx().spare[0].last_used;
+    while renderer.layers_fx().frame_stamp < parked2 + SPARE_TRIM_GRACE_FRAMES - 1 {
         renderer.tick_retained_age_and_expire_spares(&device);
     }
     assert_eq!(renderer.spare_layers(), 1);
@@ -137,7 +139,7 @@ fn expire_aged_spares_runs_on_prepare_and_kept_layer_cadence() {
         0,
         "kept/pose cadence must evict aged spares"
     );
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
     assert!(
         renderer
             .uploads
@@ -218,10 +220,10 @@ fn igpu_spare_pool_caps_targets_and_bytes_and_trims_excess_after_grace_frames() 
         IGPU_MAX_SPARE_TARGETS,
         "iGPU spare pool must cap 19 closed layers to 6 targets immediately",
     );
-    let parked_stamp = renderer.layers.spare[0].last_used;
+    let parked_stamp = renderer.layers_fx().spare[0].last_used;
 
     // 2. For the first 15 drawn frames (age < 16), all 6 spares remain warm.
-    while renderer.layers.frame_stamp < parked_stamp + IGPU_EXCESS_SPARE_GRACE_FRAMES - 1 {
+    while renderer.layers_fx().frame_stamp < parked_stamp + IGPU_EXCESS_SPARE_GRACE_FRAMES - 1 {
         renderer.prepare_layers(&device, &queue, &[], (600, 64));
     }
     assert_eq!(
@@ -242,8 +244,8 @@ fn igpu_spare_pool_caps_targets_and_bytes_and_trims_excess_after_grace_frames() 
     renderer.prepare_layers(&device, &queue, &burst, (600, 64));
     renderer.prepare_layers(&device, &queue, &[], (600, 64));
     assert_eq!(renderer.spare_layers(), IGPU_MAX_SPARE_TARGETS);
-    let parked2 = renderer.layers.spare[0].last_used;
-    while renderer.layers.frame_stamp < parked2 + IGPU_EXCESS_SPARE_GRACE_FRAMES - 1 {
+    let parked2 = renderer.layers_fx().spare[0].last_used;
+    while renderer.layers_fx().frame_stamp < parked2 + IGPU_EXCESS_SPARE_GRACE_FRAMES - 1 {
         renderer.tick_retained_age_and_expire_spares(&device);
     }
     assert_eq!(renderer.spare_layers(), IGPU_MAX_SPARE_TARGETS);
@@ -272,12 +274,12 @@ fn igpu_spare_pool_caps_targets_and_bytes_and_trims_excess_after_grace_frames() 
     renderer2.prepare_layers(&device, &queue, &[], (2048, 512));
     assert_eq!(renderer2.spare_layers(), 4);
     assert_eq!(
-        Renderer::target_bytes(&renderer2.layers.spare[0]),
+        Renderer::target_bytes(&renderer2.layers_fx().spare[0]),
         512 * 256 * 4,
         "500x240 rect + 1 px AA pad must land in the 512x256 (512 KiB) bucket",
     );
     let spare_bytes: u64 = renderer2
-        .layers
+        .layers_fx()
         .spare
         .iter()
         .map(Renderer::target_bytes)
@@ -367,7 +369,7 @@ fn trim_spare_to_warm_enforces_discrete_and_igpu_floors_immediately() {
     assert_eq!(igpu_bytes.spare_layers(), 4);
     igpu_bytes.trim_spare_to_warm();
     let bytes_after: u64 = igpu_bytes
-        .layers
+        .layers_fx()
         .spare
         .iter()
         .map(Renderer::target_bytes)
@@ -496,17 +498,17 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     }
     mobile.layers.spare_policy = SparePolicy::MOBILE_TBDR;
     mobile.prepare_layers(&device, &queue, &sheet, viewport);
-    let allocs_after_first_open = mobile.layers.allocations;
+    let allocs_after_first_open = mobile.layers_fx().allocations;
     assert_eq!(allocs_after_first_open, 1);
     mobile.prepare_layers(&device, &queue, &[], viewport);
     assert_eq!(mobile.spare_layers(), 1, "MOBILE_TBDR must retain 1220x2712 SDR sheet spare");
-    let spare_bytes = Renderer::target_bytes(&mobile.layers.spare[0]);
+    let spare_bytes = Renderer::target_bytes(&mobile.layers_fx().spare[0]);
     assert!(spare_bytes >= u64::from(viewport.0) * u64::from(viewport.1) * 4);
     assert!(spare_bytes <= SparePolicy::MOBILE_TBDR.max_bytes_for_bpp(4));
 
     // Stays warm past desktop's 120-frame grace while foregrounded.
-    let parked_stamp = mobile.layers.spare[0].last_used;
-    while mobile.layers.frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES + 32 {
+    let parked_stamp = mobile.layers_fx().spare[0].last_used;
+    while mobile.layers_fx().frame_stamp < parked_stamp + SPARE_TRIM_GRACE_FRAMES + 32 {
         mobile.tick_retained_age_and_expire_spares(&device);
     }
     assert_eq!(
@@ -519,7 +521,7 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     mobile.prepare_layers(&device, &queue, &sheet, viewport);
     assert_eq!(mobile.spare_layers(), 0);
     assert_eq!(
-        mobile.layers.allocations,
+        mobile.layers_fx().allocations,
         allocs_after_first_open,
         "reopening sheet must recycle spare without allocating a new texture",
     );
@@ -548,7 +550,7 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     mobile.prepare_layers(&device, &queue, &sheet, viewport);
     assert_eq!(mobile.spare_layers(), 0);
     assert_eq!(
-        mobile.layers.allocations,
+        mobile.layers_fx().allocations,
         allocs_after_first_open,
         "Offscreen -> Inline -> Offscreen must recycle parked sheet target with zero alloc",
     );

@@ -26,7 +26,8 @@ fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() 
         element_shader_render_registered(),
     );
 
-    let mut layers = Layers::with_spare_policy(SparePolicy::STANDARD);
+    let mut layers = crate::layers_core::LayersCore::with_spare_policy(SparePolicy::STANDARD);
+    layers.fx = Some(Box::new(Layers::default()));
     layers.trim_spare(0);
     layers.drop_effect_shader_modules();
     layers.prune_stale_glyph_bindings();
@@ -127,7 +128,8 @@ fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() 
     register_effect_warm();
     register_element_shader_render();
 
-    let mut layers = Layers::default();
+    let mut layers = crate::layers_core::LayersCore::default();
+    layers.fx = Some(Box::new(Layers::default()));
     layers.trim_spare(0);
     layers.drop_effect_shader_modules();
     layers.clear_images();
@@ -145,7 +147,8 @@ fn isolation_prewarm_keeps_shader_effects_hook_unregistered() {
             !layer_effects_registered() && !layer_shader_effects_registered(),
             "fresh child process must start with both layer hook tables unregistered"
         );
-        let mut layers = Layers::with_spare_policy(SparePolicy::STANDARD);
+        let mut layers = crate::layers_core::LayersCore::with_spare_policy(SparePolicy::STANDARD);
+        layers.fx = Some(Box::new(Layers::default()));
         layers.trim_spare(0);
         drop(layers);
         assert!(

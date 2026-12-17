@@ -669,8 +669,9 @@ impl Renderer {
         let is_classic = matches!(self.uber, Uber::Classic);
         let phase = match c.windfoil_warm_phase() {
             WindfoilWarmPhase::Idle if is_classic => {
-                let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
-                    wanted: self.effect_warm.wanted,
+                let wanted = self.effect_warm.effective_wanted();
+                let effect_plan = (!wanted.is_empty()).then(|| DeferredEffectPlan {
+                    wanted,
                     format: self.format,
                     layer_format: self.layer_format(),
                     prefer_backdrop_blit: self.prefer_backdrop_blit,

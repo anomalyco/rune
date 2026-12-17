@@ -198,8 +198,8 @@ fn builtin_passes_share_pipelines_and_shaders_on_same_device() {
     );
 
     // Ensure r1 and r2 share the additive and layer-blur pipelines.
-    assert_eq!(r1.layers_fx().additive, r2.layers_fx().additive);
-    assert!(r1.layers_fx().additive.is_some());
+    assert_eq!(r1.layers.additive, r2.layers.additive);
+    assert!(r1.layers.additive.is_some());
     assert!(r1.layers_fx().blur.is_some() && r2.layers_fx().blur.is_some());
     let _ = (lb1, lb2, alpha1, alpha2, bb1, bb2, blit1, blit2);
     #[cfg(not(target_arch = "wasm32"))]
