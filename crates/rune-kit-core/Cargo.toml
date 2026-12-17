@@ -7,7 +7,7 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 
 [dependencies]
 procwatch = { workspace = true }
-rune = { workspace = true }
+rune = { workspace = true, features = ["full-runtime"] }
 rune-deflate = { workspace = true, default-features = false, optional = true }
 rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }

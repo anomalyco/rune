@@ -220,7 +220,7 @@ rune-objc = { path = "crates/rune-objc" }
 rune-paint = { path = "crates/rune-paint" }
 rune-patch = { path = "crates/rune-patch" }
 rune-perf = { path = "crates/rune-perf" }
-rune-present = { path = "crates/rune-present" }
+rune-present = { path = "crates/rune-present", default-features = false }
 rune-perf-monitor = { path = "crates/rune-perf-monitor" }
 rune-preview = { path = "crates/rune-preview" }
 rune-rand = { path = "crates/rune-rand" }

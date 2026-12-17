@@ -50,7 +50,7 @@ rune-image = { workspace = true }
 rune-layout = { workspace = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
-rune-present = { workspace = true }
+rune-present = { workspace = true, default-features = false }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }

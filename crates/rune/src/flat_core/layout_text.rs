@@ -4,18 +4,18 @@
 use std::ops::Range;
 
 use rune_core::Color;
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use rune_core::tok::{Family, TextStyle};
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use rune_el::Align;
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use rune_el::el::TextSpec;
 use rune_layout::{AvailableSpace, LayoutStore, Size, SlotId, compute_leaf_layout};
 use rune_paint::{Instance, KIND_RECT, NO_CLIP};
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use rune_text::{ShapedLine, SystemFontFamily, SystemFontStyle, SystemTextEngine};
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 use super::scene::{FNV_OFFSET, fnv};
 use super::scene::{FlatScene, NO_NODE};
 
@@ -46,7 +46,7 @@ pub(crate) struct DrawList {
     pub(crate) glyphs: Vec<RawCompactGlyph>,
     pub(crate) styles: Vec<RawCompactStyle>,
     pub(crate) cmds: Vec<DrawCmd>,
-    #[cfg(feature = "text-system")]
+    #[cfg(any(feature = "text-system", feature = "text-system-core"))]
     block_len: usize,
 }
 
@@ -56,7 +56,7 @@ impl DrawList {
         self.glyphs.clear();
         self.styles.clear();
         self.cmds.clear();
-        #[cfg(feature = "text-system")]
+        #[cfg(any(feature = "text-system", feature = "text-system-core"))]
         {
             self.block_len = 0;
         }
@@ -74,7 +74,7 @@ impl DrawList {
         self.cmds.push(DrawCmd::RectRange(i..i + 1));
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(any(feature = "text-system", feature = "text-system-core"))]
     fn intern_style(&mut self, st: RawCompactStyle) -> (u32, u32) {
         let blks = self.styles.len() / STYLE_BLOCK_LEN;
         if blks > 0 {
@@ -97,7 +97,7 @@ impl DrawList {
         (blks as u32, 0)
     }
 
-    #[cfg(feature = "text-system")]
+    #[cfg(any(feature = "text-system", feature = "text-system-core"))]
     fn push_glyph(&mut self, g: RawCompactGlyph, style_block: u32) {
         let i = self.glyphs.len() as u32;
         self.glyphs.push(g);
@@ -190,9 +190,9 @@ pub(crate) struct FlatLayoutText {
     store: LayoutStore,
     slots: Vec<SlotId>,
     child_buf: Vec<SlotId>,
-    #[cfg(feature = "text-system")]
+    #[cfg(any(feature = "text-system", feature = "text-system-core"))]
     insets: Vec<[f32; 4]>,
-    #[cfg(feature = "text-system")]
+    #[cfg(any(feature = "text-system", feature = "text-system-core"))]
     text: TextState,
     pub(crate) atlas: ShelfAtlas,
 }
@@ -210,11 +210,11 @@ impl FlatLayoutText {
         let def = |v: f32| AvailableSpace::Definite(v.max(0.0));
         let avail = Size::new(def(vp[0]), def(vp[1]));
         let store = &mut self.store;
-        #[cfg(feature = "text-system")]
+        #[cfg(any(feature = "text-system", feature = "text-system-core"))]
         let text = &mut self.text;
         store.compute_layout_with_measure(root, avail, &mut |inp, ctx, st| {
             compute_leaf_layout(inp, st, |_, sp| {
-                #[cfg(feature = "text-system")]
+                #[cfg(any(feature = "text-system", feature = "text-system-core"))]
                 if let Some(i) = ctx {
                     if let Some(spec) = scene.text[i].as_deref() {
                         return text.measure(scene.key_hash[i], spec, sc, sp.width);
@@ -224,14 +224,14 @@ impl FlatLayoutText {
                 Size::ZERO
             })
         });
-        #[cfg(feature = "text-system")]
+        #[cfg(any(feature = "text-system", feature = "text-system-core"))]
         text.shaped.retain(|(k, _, _)| scene.key_hash.contains(k));
-        #[cfg(feature = "text-system")]
+        #[cfg(any(feature = "text-system", feature = "text-system-core"))]
         self.insets.resize(scene.len(), [0.0; 4]);
         for i in 0..scene.len() {
             let b = self.store.box_layout(self.slots[i]);
             scene.local_rect[i] = [b.x, b.y, b.w, b.h];
-            #[cfg(feature = "text-system")]
+            #[cfg(any(feature = "text-system", feature = "text-system-core"))]
             {
                 self.insets[i] = b.inset;
             }
@@ -253,11 +253,11 @@ impl FlatLayoutText {
             self.store.push_child(s);
         }
         self.child_buf.truncate(base);
-        #[cfg(feature = "text-system")]
+        #[cfg(any(feature = "text-system", feature = "text-system-core"))]
         let m = (scene.links[i][0] == NO_NODE)
             .then(|| scene.text[i].as_deref().map(|t| spec_hash(t, sc)))
             .flatten();
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(any(feature = "text-system", feature = "text-system-core")))]
         let m = {
             let _ = sc;
             None
@@ -280,7 +280,7 @@ impl FlatLayoutText {
         // are never invalidated in place; a second overflow skips further uncached glyphs.
         if !self.emit_pass(scene, sc, srgb, out, true) {
             self.atlas.clear();
-            #[cfg(feature = "text-system")]
+            #[cfg(any(feature = "text-system", feature = "text-system-core"))]
             self.text.glyphs.clear();
             self.emit_pass(scene, sc, srgb, out, false);
         }
@@ -295,7 +295,7 @@ impl FlatLayoutText {
         allow_retry: bool,
     ) -> bool {
         out.clear();
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(any(feature = "text-system", feature = "text-system-core")))]
         let _ = allow_retry;
         let pm = |c: Color, o: f32| if srgb { c.premul_srgb(o) } else { c.premul(o) };
         let sclip = |c: [f32; 4]| {
@@ -362,7 +362,7 @@ impl FlatLayoutText {
                     out.push_rect(inst);
                 }
             }
-            #[cfg(feature = "text-system")]
+            #[cfg(any(feature = "text-system", feature = "text-system-core"))]
             if let Some(spec) = scene.text[i].as_deref() {
                 let ic = sclip(scene.clip_rect[i]);
                 if ic[2] > ic[0] && ic[3] > ic[1] && spec.color.a * op > 0.0 {
@@ -408,7 +408,7 @@ fn rect_inst(rect: [f32; 4], radii: [f32; 4], fill: [f32; 4], clip: [f32; 4]) ->
     }
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 struct EmitBox {
     origin_px: [f32; 2],
     width_px: f32,
@@ -418,7 +418,7 @@ struct EmitBox {
     allow_overflow: bool,
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 fn line_height_and_baseline(sl: &ShapedLine, ts: TextStyle, size_px: f32, sc: f32) -> (f32, f32) {
     // Matches `crates/rune-text/src/lite_api/shaping.rs:64-78`.
     let fallback_lh = (ts.line_px() * sc).max(size_px);
@@ -443,14 +443,14 @@ fn line_height_and_baseline(sl: &ShapedLine, ts: TextStyle, size_px: f32, sc: f3
     (lh, leading * 0.5 + ascent)
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 struct TextState {
     engine: Option<SystemTextEngine>,
     shaped: Vec<(u64, u64, Vec<ShapedLine>)>,
     glyphs: Vec<((u32, u16, u32), [u16; 4], [i16; 2])>,
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 impl Default for TextState {
     fn default() -> Self {
         Self {
@@ -461,7 +461,7 @@ impl Default for TextState {
     }
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 fn spec_hash(spec: &TextSpec, sc: f32) -> u64 {
     let ts = spec.style;
     let mut h = fnv(FNV_OFFSET, spec.content.as_str().as_bytes());
@@ -479,7 +479,7 @@ fn spec_hash(spec: &TextSpec, sc: f32) -> u64 {
     }
 }
 
-#[cfg(feature = "text-system")]
+#[cfg(any(feature = "text-system", feature = "text-system-core"))]
 impl TextState {
     fn shape(&mut self, key: u64, spec: &TextSpec, sc: f32, mw: Option<f32>) -> usize {
         let tag = [u8::from(mw.is_some())];

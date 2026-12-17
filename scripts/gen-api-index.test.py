@@ -258,6 +258,40 @@ class GenApiIndexTests(unittest.TestCase):
             self.assertIn('`Tx::gated_el(&mut self)` `[cfg(feature = "extra")]` — Gated in rune-el. [crates/rune-el/src/sub.rs:3]', with_el)
             self.assertNotIn("ignored_test_el", with_el)
 
+    def test_collect_mod_cfgs_omits_full_runtime_gate_but_keeps_other_cfgs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rune_src = root / "crates" / "rune" / "src"
+            rune_src.mkdir(parents=True)
+            (rune_src / "lib.rs").write_text(
+                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                'mod app;\n'
+                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                '#[cfg(feature = "devtools")]\n'
+                'mod playground;\n'
+                '#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]\n'
+                'mod flat_core;\n',
+                encoding="utf-8",
+            )
+            (rune_src / "playground.rs").write_text(
+                "impl App {\n    /// Keeps devtools tag.\n    pub fn pg(self) {}\n}\n",
+                encoding="utf-8",
+            )
+            (rune_src / "flat_core.rs").write_text(
+                "pub struct AppSpec { pub title: &'static str }\n",
+                encoding="utf-8",
+            )
+            (rune_src / "app.rs").write_text(
+                "pub struct AppSpec { pub title: &'static str }\n"
+                "impl App {\n    /// Always indexed without full-runtime tag.\n    pub fn run(self) {}\n}\n",
+                encoding="utf-8",
+            )
+            rendered, _ = gen_api_index.generate_index(root)
+            self.assertIn("`App::run(self)` — Always indexed without full-runtime tag. [crates/rune/src/app.rs:4]", rendered)
+            self.assertIn('`App::pg(self)` `[cfg(feature = "devtools")]` — Keeps devtools tag. [crates/rune/src/playground.rs:3]', rendered)
+            self.assertIn("`AppSpec.title: &'static str` [crates/rune/src/app.rs:1]", rendered)
+            self.assertNotIn("flat-core", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

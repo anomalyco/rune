@@ -6,7 +6,7 @@ license.workspace = true
 description = "Live tuning values for Rune apps: knobs in groups, and the ⌃⌥⌘K panel that tunes them."
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["full-runtime"] }
 
 [features]
 # The panel and its live values. Dev builds only: without it, knobs read their defaults.

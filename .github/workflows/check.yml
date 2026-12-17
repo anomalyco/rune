@@ -48,6 +48,8 @@ jobs:
         run: >-
           cargo check --workspace --lib --bins --tests
           --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
+      - name: Check isolated flat-core hello-400k
+        run: cargo check --locked -p hello-400k --bins
 
   wasm-check:
     runs-on: ubuntu-latest
@@ -105,3 +107,5 @@ jobs:
           -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
           --lib --bins --tests
           --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
+      - name: Check isolated flat-core hello-400k
+        run: cargo check --locked -p hello-400k --bins
