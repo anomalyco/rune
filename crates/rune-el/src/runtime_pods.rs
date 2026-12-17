@@ -628,11 +628,12 @@ pub mod quit {
     }
 }
 
-/// Window-spec normalization re-exports, resize-edge policy POD, and pure key helpers.
+/// Window-spec and opacity helper re-exports, resize-edge policy POD, and pure key helpers.
 pub mod window {
     use rune_core::keys::Mods;
 
     pub use crate::window::limits::normalize_represented_file;
+    pub use crate::window::opacity::resolve_tx_opacity_spring;
 
     /// Controls whether Rune adds interior pointer resize bands inside a window's edges when the
     /// Wayland compositor draws server-side decorations (`DecorationMode::Server`).

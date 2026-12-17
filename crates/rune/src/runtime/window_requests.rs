@@ -749,7 +749,7 @@ impl HostState {
     }
 
     pub(in crate::runtime) fn set_app_menu_title(&mut self, title: Option<&str>) -> bool {
-        let clean = crate::native_menu::normalize_app_menu_title(title);
+        let clean = rune_el::runtime_pods::native_menu::normalize_app_menu_title(title);
         if self.app_menu_title.as_deref() == clean {
             return false;
         }
