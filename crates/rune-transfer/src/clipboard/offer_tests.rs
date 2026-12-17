@@ -640,4 +640,28 @@ fn assemble_offered_content_falls_back_across_offered_text_aliases() {
         vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
     );
     assert_eq!(read_matching_mime(&arboard, "application/x-other", |_| unreachable!()), None);
+
+    // 6. Explicit non-canonical text targets (STRING, UTF8_STRING, TEXT) stay exact-format only
+    //    and never fall back to differently encoded aliases on refusal or absence.
+    let mut explicit_offered = arboard.clone();
+    explicit_offered.extend(["STRING".into(), "TEXT".into()]);
+    for (req, serve) in [
+        ("STRING", "UTF8_STRING"),
+        ("UTF8_STRING", "STRING"),
+        ("TEXT", "UTF8_STRING"),
+    ] {
+        let mut seen = Vec::new();
+        let got = read_matching_mime(&explicit_offered, req, |matched| {
+            seen.push(matched.to_owned());
+            (matched == serve).then(|| b"other-encoding".to_vec())
+        });
+        assert_eq!(got, None, "explicit {req} must not fall back to {serve}");
+        assert_eq!(seen, vec![req]);
+    }
+    assert_eq!(read_matching_mime(&arboard, "STRING", |_| unreachable!()), None);
+    assert_eq!(
+        read_matching_mime(&arboard, MIME_TEXT_UTF8, |m| (m == "UTF8_STRING").then(|| b"ok".to_vec()))
+            .as_deref(),
+        Some(b"ok".as_slice()),
+    );
 }

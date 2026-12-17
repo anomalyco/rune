@@ -446,12 +446,22 @@ pub fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&'a str>
 /// Reads the first advertised MIME matching `requested` in [`match_mime`] preference order that
 /// returns `Some(bytes)`, preserving exact offered target casing (X11 atoms are case-sensitive)
 /// and deduplicating exact strings so each offered target is queried at most once.
+///
+/// Only canonical plain-text requests (`text/plain` or `text/plain;charset=utf-8`) fall back
+/// across multiple advertised aliases; explicit targets such as `STRING`, `TEXT`, or
+/// `UTF8_STRING` query only the exact requested target so callers never receive differently
+/// encoded raw bytes on refusal.
 #[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
 pub(super) fn read_matching_mime(
     offered: &[String],
     requested: &str,
     mut read: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
+    let canonical_plain = requested.eq_ignore_ascii_case(MIME_TEXT_UTF8)
+        || requested.eq_ignore_ascii_case(MIME_TEXT_PLAIN);
+    if !canonical_plain {
+        return offered.iter().any(|m| m == requested).then(|| read(requested)).flatten();
+    }
     let mut tried: Vec<&str> = Vec::new();
     while let Some(matched) = mime::match_offered(
         offered.iter().map(String::as_str).filter(|m| !tried.contains(m)),
