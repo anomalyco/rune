@@ -375,15 +375,7 @@ fn laid_content_width(old: &Node, tables: &types::NodeTables, reflow: Option<tra
 
 /// Whether a live text node moved from `old` can keep its preserved `text_layout`.
 #[inline]
-#[doc(hidden)] pub fn can_keep_live_text_layout(
-    node: &Node,
-    spec: &TextSpec,
-    old: &Node,
-    tables: &types::NodeTables,
-    w: f32,
-    epoch_stale: bool,
-    reflow: Option<tracks::ReflowState>,
-) -> bool {
+#[doc(hidden)] pub fn can_keep_live_text_layout(node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>) -> bool {
     node.text_layout().is_some()
         && !epoch_stale
         && !reflow.is_some_and(|r| r.live)
@@ -572,16 +564,27 @@ fn can_carry_single_line_across_rebuild(
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn can_keep_reused_text_layout(
-    node: &Node,
-    spec: &TextSpec,
-    old: &Node,
-    tables: &types::NodeTables,
-    w: f32,
-    scale: f32,
-    epoch_stale: bool,
-    reflow: Option<tracks::ReflowState>,
+    node: &Node, spec: &TextSpec, old: &Node, tables: &types::NodeTables, w: f32, scale: f32, epoch_stale: bool, reflow: Option<tracks::ReflowState>,
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
+    if node.input.is_some() {
+        // Cloned same-path inputs share `NodeCold` (`InputSpec`), `TextSpec`, and `Rc<ParagraphLayout>`.
+        // Permit `waiting()` here because viewport-bounded inputs already prepared caret/highlights on
+        // `old` (pinned against eviction), and `fill_text` drives incremental shaping; non-inputs reject it.
+        return !epoch_stale
+            && reflow.is_none()
+            && old.id == node.id
+            && types::NodeColdSlot::cold_ptr_eq(&old.cold, &node.cold)
+            && old.text_spec().is_some_and(|os| std::ptr::eq(os, spec))
+            && !spec.redacted && !node.is_secure() && !node.in_secure()
+            && spec.cold.advance_in.is_none()
+            && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits())
+            && laid_content_width(old, tables, None) == w
+            && matches!(layout, TextLayout::Paragraphs(p)
+                if p.max_width() == spec.wrap.then_some(w * scale + FIT_SLACK)
+                    && p.align() == line_alignment(spec)
+                    && matches!(old.text_layout(), Some(TextLayout::Paragraphs(op)) if std::rc::Rc::ptr_eq(op, p)));
+    }
     if epoch_stale
         || matches!(
             layout,
@@ -591,7 +594,6 @@ fn can_carry_single_line_across_rebuild(
                     || p.align() != line_alignment(spec)
         )
         || reflow.is_some_and(|r| r.live)
-        || node.input.is_some()
         || spec.redacted
         || node.is_secure()
         || node.in_secure()
@@ -629,13 +631,7 @@ fn can_carry_single_line_across_rebuild(
 /// (transferred across a non-memo `Rebuild` in `release_kept_layouts` or stored during Taffy
 /// leaf measurement) can skip `lay_out_text` at final content width `w`.
 #[inline]
-#[doc(hidden)] pub fn can_keep_carried_single_line_layout(
-    node: &Node,
-    spec: &TextSpec,
-    w: f32,
-    scale: f32,
-    epoch_stale: bool,
-) -> bool {
+#[doc(hidden)] pub fn can_keep_carried_single_line_layout(node: &Node, spec: &TextSpec, w: f32, scale: f32, epoch_stale: bool) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     !epoch_stale
         && !spec.wrap

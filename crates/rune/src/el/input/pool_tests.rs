@@ -743,6 +743,10 @@ fn drain_text_fill<S: 'static>(rt: &mut Runtime<S>) {
     while (rt.core().anim_sources() & crate::runtime::AnimSource::TEXT_FILL) != 0 {
         rt.frame(1.0 / 60.0);
     }
+    // Force one post-drain paint pass so both `PaintKeep` twin instance buffers are warmed
+    // before `peak_delta` measures steady-state sibling commits (without triggering a commit).
+    rt.core_mut().paint.fast.clear_idle_stamp();
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]
