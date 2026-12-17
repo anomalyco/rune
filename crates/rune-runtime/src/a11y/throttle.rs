@@ -28,9 +28,7 @@ use crate::time::Instant;
 /// platform dispatch are slow (8× backoff at >= 8 ms syncs, capped at 600 ms).
 #[doc(hidden)] pub const MAX_ADAPTIVE_INTERVAL: Duration = Duration::from_millis(600);
 
-/// Safety cap for deferring geometry-only accessibility syncs during genuinely perpetual motion
-/// (such as infinite loop animations or sustained drag/scroll) so screen readers never starve.
-#[doc(hidden)] pub const MOTION_MAX_DEFER: Duration = Duration::from_millis(1000);
+#[doc(hidden)] pub use crate::runtime::semantic::host_bridge::MOTION_MAX_DEFER;
 
 /// Effective non-urgent pacing interval adapted from the previous total sync duration
 /// (tree update + platform dispatch) so a slow sync backs off cleanly (8× once sync work reaches

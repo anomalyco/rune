@@ -104,7 +104,7 @@ impl AccessibilityLink {
 }
 
 #[doc(hidden)]
-#[inline(always)] pub const fn env_a11y_disabled() -> bool { true }
+pub use crate::runtime::semantic::host_bridge::env_a11y_disabled;
 
 /// No-op window-scoped announcement queue when `a11y-tree` is disabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -132,7 +132,7 @@ impl Announcement {
 }
 
 #[doc(hidden)] pub mod throttle {
-    #[doc(hidden)] pub const MOTION_MAX_DEFER: std::time::Duration = std::time::Duration::from_millis(1000);
+    #[doc(hidden)] pub use crate::runtime::semantic::host_bridge::MOTION_MAX_DEFER;
 }
 
 #[doc(hidden)] pub mod key_index {
@@ -269,7 +269,7 @@ pub mod tree {
     }
 
     #[doc(hidden)]
-    pub trait TreeCommitTarget {}
+    pub use crate::runtime::semantic::host_bridge::TreeCommitTarget;
 
     #[derive(Clone, Copy, Default)]
     #[doc(hidden)] pub struct Walk;

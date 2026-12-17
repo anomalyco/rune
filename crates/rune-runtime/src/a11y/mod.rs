@@ -53,162 +53,26 @@ pub use rune_a11y::{
 };
 pub use roles::intern_role;
 
-/// An action queued by an adapter handler: a standard AccessKit [`ActionRequest`] or a per-axis
-/// scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
-enum InboxAction {
-    Request(ActionRequest),
-    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    SetScrollOffset { target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64> },
-}
-
-/// An action request queued by an adapter handler paired with its runtime staleness fence.
-struct QueuedAction {
-    #[doc(hidden)] pub action: InboxAction,
-    fence: SemanticActionFence,
-}
-
-/// Pending inbox items drained by [`AccessibilityLink::take`], preserving `published_revision`.
-#[derive(Default)]
-struct PendingInbox {
-    asked: Asked,
-    #[doc(hidden)] pub actions: Vec<QueuedAction>,
-    #[doc(hidden)] pub settings: bool,
-}
-
-/// What the adapter's handlers heard since the host last looked.
+use crate::runtime::semantic::host_bridge::{Asked, InboxAction, PendingInbox};
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::runtime::semantic::host_bridge::QueuedAction;
+#[cfg(any(
+    test,
+    feature = "test-helpers",
+    all(
+        feature = "accessibility",
+        any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+        ),
+    ),
+))]
 #[doc(hidden)]
-#[derive(Default)]
-pub struct Inbox {
-    asked: Asked,
-    #[doc(hidden)] pub actions: Vec<QueuedAction>,
-    /// The system's accessibility settings or colours changed (reduced motion, a contrast
-    /// theme): the runtime reads them again.
-    #[doc(hidden)]
-    pub settings: bool,
-    /// Latest [`SemanticRevision`] emitted through this link, used to tag async adapter actions.
-    #[doc(hidden)] pub published_revision: SemanticRevision,
-}
-
-impl Inbox {
-    #[doc(hidden)]
-    pub fn activate(&mut self) {
-        self.asked = match self.asked {
-            Asked::Deactivate | Asked::Reactivate => Asked::Reactivate,
-            Asked::Nothing | Asked::Activate => Asked::Activate,
-        };
-    }
-
-    #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)]
-    pub fn deactivate(&mut self) {
-        self.asked = Asked::Deactivate;
-        self.actions.clear();
-        self.published_revision = SemanticRevision::NONE;
-    }
-
-    #[doc(hidden)]
-    pub fn push_action(&mut self, request: ActionRequest) {
-        let fence = SemanticActionFence::Generation(self.published_revision);
-        self.actions.push(QueuedAction { action: InboxAction::Request(request), fence });
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn published_revision_for_test(&self) -> SemanticRevision {
-        self.published_revision
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn push_action_for_test(&mut self, request: ActionRequest) {
-        self.push_action(request);
-    }
-
-    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)]
-    pub fn push_partial_scroll_offset(&mut self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
-        let fence = SemanticActionFence::Generation(self.published_revision);
-        self.actions.push(QueuedAction { action: InboxAction::SetScrollOffset { target_tree, target_node, x, y }, fence });
-    }
-
-    fn take_pending(&mut self) -> PendingInbox {
-        PendingInbox {
-            asked: std::mem::take(&mut self.asked),
-            actions: std::mem::take(&mut self.actions),
-            settings: std::mem::take(&mut self.settings),
-        }
-    }
-}
-
-/// What a client asked of the runtime's tree in this turn.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), any(test, feature = "test-helpers"))), allow(dead_code))]
-enum Asked {
-    #[default]
-    Nothing,
-    Activate,
-    Deactivate,
-    /// A new activation followed a deactivation. The old client's pending actions still expire.
-    Reactivate,
-}
-
-/// The queue between the adapter's handlers (any thread) and the host's thread.
+pub use crate::runtime::semantic::host_bridge::{Actions, Activation};
 #[doc(hidden)]
-pub struct Shared {
-    #[doc(hidden)]
-    pub inbox: Mutex<Inbox>,
-    #[doc(hidden)] pub wake: crate::Waker,
-}
-
-impl Shared {
-    #[doc(hidden)]
-    pub fn push(&self, f: impl FnOnce(&mut Inbox)) {
-        self.enqueue(f);
-        self.wake();
-    }
-
-    #[doc(hidden)]
-    pub fn enqueue(&self, f: impl FnOnce(&mut Inbox)) {
-        if let Ok(mut inbox) = self.inbox.lock() {
-            f(&mut inbox);
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn wake(&self) {
-        (self.wake)();
-    }
-}
-
-#[cfg(any(any(test, feature = "test-helpers"), all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-#[doc(hidden)]
-pub struct Activation(#[doc(hidden)] pub Arc<Shared>);
-#[cfg(any(any(test, feature = "test-helpers"), all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-impl ActivationHandler for Activation {
-    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        // The host's thread builds the tree on the wake; the adapter answers with a
-        // placeholder until then.
-        self.0.push(Inbox::activate);
-        None
-    }
-}
-
-#[cfg(any(any(test, feature = "test-helpers"), all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-#[doc(hidden)]
-pub struct Actions(#[doc(hidden)] pub Arc<Shared>);
-#[cfg(any(any(test, feature = "test-helpers"), all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-impl ActionHandler for Actions {
-    fn do_action(&mut self, request: ActionRequest) {
-        self.0.push(|i| i.push_action(request));
-    }
-}
-
-#[cfg_attr(not(all(feature = "accessibility", target_os = "linux")), allow(dead_code))]
-#[doc(hidden)]
-pub struct Deactivation(#[doc(hidden)] pub Arc<Shared>);
-impl DeactivationHandler for Deactivation {
-    fn deactivate_accessibility(&mut self) {
-        self.0.push(Inbox::deactivate);
-    }
-}
+pub use crate::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
 
 /// The platform-free half of a surface's adapter: what its handlers heard, and whether the
 /// runtime's tree has been sent through it. A runtime outlives its surfaces (a window closed and

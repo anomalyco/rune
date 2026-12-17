@@ -42,27 +42,8 @@ use crate::runtime::semantic::SemanticView;
     ForceFlush,
 }
 
-/// Platform-bridge commit target allowing [`sync_in_place`] to mutate the shared canonical
-/// [`CanonicalTree`] under the active adapter's change handler without allocating an intermediate
-/// [`TreeUpdate`] `Vec`.
 #[doc(hidden)]
-pub trait TreeCommitTarget {
-    /// Commits a full tree build: `apply_reset` populates a newly adopted tree with no diff
-    /// callbacks; `apply_diff` diffs against an already-active tree through `BridgeChangeHandler`.
-    fn commit_full(
-        &mut self,
-        shared: &mut SharedA11yTree,
-        apply_reset: &mut dyn FnMut(&mut CanonicalTree),
-        apply_diff: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
-    );
-
-    /// Commits an incremental, scroll-only, or focus-only transaction directly onto `shared`.
-    fn commit_delta(
-        &mut self,
-        shared: &mut SharedA11yTree,
-        apply: &mut dyn FnMut(&mut CanonicalTree, &mut dyn BridgeChangeHandler),
-    );
-}
+pub use crate::runtime::semantic::host_bridge::TreeCommitTarget;
 
 struct HeadlessCommitTarget;
 

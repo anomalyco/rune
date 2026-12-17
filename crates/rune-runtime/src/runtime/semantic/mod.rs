@@ -7,6 +7,7 @@ use crate::runtime::RuntimeCore;
 #[doc(hidden)] pub mod forward;
 #[doc(hidden)] pub mod hooks;
 #[doc(hidden)] pub mod host;
+#[doc(hidden)] pub mod host_bridge;
 #[doc(hidden)] pub mod view;
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -19,6 +20,8 @@ pub use hooks::{
     SelectTextAct, SemanticActionFence, SemanticActionRejection, SemanticRevision, TOOLTIP,
     covered, element_id, link_id, split_id,
 };
+#[doc(hidden)]
+pub use host_bridge::*;
 
 /// Order-sensitive non-zero hash over active modal `(node_id, optional_host_id)` pairs; returns
 /// `0` only when no modal layer is active.
