@@ -243,7 +243,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
-    fn resolve_selection_and_offset(&self) -> (Option<usize>, f64) {
+    pub(super) fn resolve_selection_and_offset(&self) -> (Option<usize>, f64) {
         let items = self.items.as_slice();
         let len = items.len();
         if len == 0 {
@@ -252,13 +252,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         let value_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
 
         if self.state.phase() != WheelPhase::Idle {
-            let offset = self.state.offset();
+            let raw = self.state.offset();
+            let offset = if raw.is_finite() { raw } else { 0.0 };
             let nearest = snap_nearest_index(offset, len, self.looping, |i| items[i].disabled);
             return (nearest, offset);
         }
 
         if self.state.is_initialized() {
-            let raw_offset = self.state.offset();
+            let raw = self.state.offset();
+            let raw_offset = if raw.is_finite() { raw } else { 0.0 };
             let is_mid_scroll = (raw_offset - raw_offset.round()).abs() > 1e-4;
             if is_mid_scroll {
                 let nearest = snap_nearest_index(raw_offset, len, self.looping, |i| items[i].disabled);

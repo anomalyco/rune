@@ -89,6 +89,13 @@ impl PaneState {
 
     /// An open pane `width` points wide, which double-clicking its edge also returns to.
     pub fn new(width: f32) -> PaneState {
+        let width = if width.is_finite() {
+            width
+        } else if width.is_sign_positive() && width.is_infinite() {
+            Self::MAX
+        } else {
+            Self::MIN
+        };
         let mut p = PaneState {
             width,
             dock: Dock::Open { from_peek: false, narrow_peek: ClosedPeek::Rest, narrow_dock: false },
@@ -104,8 +111,8 @@ impl PaneState {
     /// Its width range. The width and the default clamp into it, from the values given to
     /// [`Self::new`] and [`Self::with_width`], so `new(640.0).range(360.0, 960.0)` is 640.
     pub fn range(mut self, min: f32, max: f32) -> Self {
-        self.min = min.max(1.0);
-        self.max = max.max(self.min);
+        self.min = if min.is_finite() { min.max(1.0) } else { Self::MIN };
+        self.max = if max.is_nan() { Self::MAX.max(self.min) } else { max.max(self.min) };
         self.width = self.asked[0];
         self.clamp();
         self
@@ -402,6 +409,9 @@ impl PaneMotion {
     /// points, kept within `min..=max` seconds, so a narrow pane doesn't crawl and a wide one
     /// doesn't snap.
     pub fn scale_with_width(mut self, reference: f32, min: f32, max: f32) -> Self {
+        if !(reference.is_finite() && reference > 0.0 && min.is_finite() && min > 0.0 && max.is_finite() && max > 0.0) {
+            return self;
+        }
         let min = min.max(0.001);
         self.scale = Some([reference.max(1.0), min, max.max(min)]);
         self
@@ -409,20 +419,24 @@ impl PaneMotion {
     /// Fades contents only across the last `fraction` of the way to closed: solid through most
     /// of a close, and there almost at once in an open.
     pub fn fade_tail(mut self, fraction: f32) -> Self {
-        self.fade_tail = Some(fraction.clamp(0.001, 1.0));
+        if fraction.is_finite() { self.fade_tail = Some(fraction.clamp(0.001, 1.0)); }
         self
     }
     /// Under Reduce Motion the pane snaps; its contents fade over `seconds` (0 snaps them too).
     pub fn reduced_motion_fade(mut self, seconds: f32) -> Self {
-        self.reduced_fade = seconds.max(0.0);
+        if seconds.is_finite() { self.reduced_fade = seconds.max(0.0); }
         self
     }
 
     /// The spring a pane `width` points wide moves on.
     pub fn spring_for(&self, k: &Kit, width: f32) -> Spring {
         let base = self.spring.unwrap_or(k.motion.disclosure);
+        if !width.is_finite() || !base.duration.is_finite() { return base; }
         match self.scale {
-            Some([reference, min, max]) => base.with_duration((base.duration * (width.max(0.0) / reference).sqrt()).clamp(min, max)),
+            Some([reference, min, max]) => {
+                let scaled = (base.duration * (width.max(0.0) / reference).sqrt()).clamp(min, max);
+                Spring::try_new(scaled, base.bounce).unwrap_or(base)
+            }
             None => base,
         }
     }
@@ -715,5 +729,54 @@ mod tests {
         assert!(p.auto_collapse_enabled());
         p.drag_to(20.0);
         assert!(!p.is_open() && p.width() == 160.0, "re-enabling auto_collapse restores collapse");
+    }
+
+    #[test]
+    fn non_finite_pane_state_and_motion_inputs_are_guarded() {
+        assert_eq!(PaneState::new(f32::NAN).width(), PaneState::MIN);
+        assert_eq!(PaneState::new(f32::NEG_INFINITY).width(), PaneState::MIN);
+        assert_eq!(PaneState::new(f32::INFINITY).width(), PaneState::MAX);
+        assert_eq!(PaneState::new(f32::INFINITY).default_width(), PaneState::MAX);
+        for bad_min in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let p = PaneState::new(240.0).range(bad_min, 500.0);
+            assert_eq!((p.min_width(), p.max_width(), p.width()), (PaneState::MIN, 500.0, 240.0));
+        }
+        let nan_max = PaneState::new(240.0).range(200.0, f32::NAN);
+        assert_eq!((nan_max.min_width(), nan_max.max_width()), (200.0, PaneState::MAX));
+        let wide_min = PaneState::new(600.0).range(600.0, f32::NAN);
+        assert_eq!((wide_min.min_width(), wide_min.max_width(), wide_min.width()), (600.0, 600.0, 600.0));
+        let inf_max = PaneState::new(240.0).range(160.0, f32::INFINITY);
+        assert_eq!((inf_max.min_width(), inf_max.max_width(), inf_max.width()), (160.0, f32::INFINITY, 240.0));
+
+        let k = Kit::neutral(true);
+        let base = Spring::new(0.3, 0.0);
+        for (r, lo, hi) in [
+            (f32::NAN, 0.15, 0.3),
+            (0.0, 0.15, 0.3),
+            (-10.0, 0.15, 0.3),
+            (f32::INFINITY, 0.15, 0.3),
+            (480.0, 0.0, 0.3),
+            (480.0, f32::NAN, 0.3),
+            (480.0, 0.15, -0.3),
+            (480.0, 0.15, f32::INFINITY),
+        ] {
+            assert_eq!(PaneMotion::new().spring(base).scale_with_width(r, lo, hi).spring_for(&k, 120.0), base);
+        }
+        let scaled = PaneMotion::new().spring(base).scale_with_width(480.0, 0.15, 0.3);
+        for bad_w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(scaled.spring_for(&k, bad_w), base);
+        }
+        let nan_motion = PaneMotion::new().spring(Spring { duration: f32::NAN, bounce: 0.0 }).scale_with_width(480.0, 0.15, 0.3);
+        assert!(nan_motion.spring_for(&k, 240.0).duration.is_nan());
+        let huge = PaneMotion::new().spring(base).scale_with_width(1.0, 0.15, 1.0e5);
+        assert!(huge.spring_for(&k, 1.0e30).duration.is_finite());
+
+        let m = PaneMotion::new()
+            .fade_tail(f32::NAN)
+            .fade_tail(f32::INFINITY)
+            .reduced_motion_fade(f32::NAN)
+            .reduced_motion_fade(f32::NEG_INFINITY);
+        assert_eq!(m.fade_tail, None);
+        assert_eq!(m.fade(base, true, true), Anim::INSTANT);
     }
 }

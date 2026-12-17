@@ -174,11 +174,16 @@ pub(super) fn step(state: &mut BarState, event: Event) -> Effects<Effect> {
             if pressed || revealed {
                 return Effects::none();
             }
+            let now = if now.is_finite() { now } else { 0.0 };
             let fade_tail = if fade_tail.is_finite() { fade_tail.max(0.0) } else { 0.0 };
             let (phase, opacity) = if area_reveals {
                 match prev_phase {
                     Phase::HeldScrolled { hold_until } if now < hold_until => {
-                        let remaining = Duration::from_secs_f64((hold_until - now).max(0.0));
+                        let remaining = if hold_until.is_nan() {
+                            Duration::ZERO
+                        } else {
+                            Duration::try_from_secs_f64((hold_until - now).max(0.0)).unwrap_or(Duration::MAX)
+                        };
                         (
                             Phase::Pulsing { hold_until, until: hold_until + fade_tail },
                             Opacity::Pulse { hold: remaining },
@@ -215,7 +220,10 @@ fn hold(state: &mut BarState) -> Effects<Effect> {
     }
 }
 
-fn follow(state: &mut BarState, f: Follow) -> Effects<Effect> {
+fn follow(state: &mut BarState, mut f: Follow) -> Effects<Effect> {
+    if !f.now.is_finite() {
+        f.now = 0.0;
+    }
     let prev = *state;
     let gliding = prev.gliding(f.now);
     let gesture_active = f.scrolled

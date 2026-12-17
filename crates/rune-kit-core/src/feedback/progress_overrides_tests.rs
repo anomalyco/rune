@@ -482,3 +482,41 @@ fn progress_overrides_preserve_accessibility_role_label_and_value_text() {
     assert_eq!(sync["value"], "Step 2 of 4");
     assert!(sync["range"].is_null());
 }
+
+#[test]
+fn progress_build_normalizes_non_finite_and_out_of_range_values() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .w(200.0)
+            .gap(4.0)
+            .child(Progress::new(Some(f32::NAN)).show_value().build(&k).key("nan"))
+            .child(Progress::new(Some(f32::NEG_INFINITY)).show_value().build(&k).key("ninf"))
+            .child(Progress::new(Some(f32::INFINITY)).show_value().build(&k).key("pinf"))
+            .child(Progress::new(Some(-0.25)).show_value().build(&k).key("neg"))
+            .child(Progress::new(Some(-0.0)).show_value().build(&k).key("nzero"))
+            .child(Progress::new(Some(1.75)).show_value().build(&k).key("over"))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let tree = rt.accessibility_json();
+
+    for (key, expected_text, expected_val, expected_w) in [
+        ("nan", "0%", 0.0, 0.0),
+        ("ninf", "0%", 0.0, 0.0),
+        ("pinf", "100%", 1.0, 200.0),
+        ("neg", "0%", 0.0, 0.0),
+        ("nzero", "0%", 0.0, 0.0),
+        ("over", "100%", 1.0, 200.0),
+    ] {
+        assert_eq!(find_el(&els, &format!("/{key}/header/value")).text.as_deref(), Some(expected_text));
+        let fill = find_el(&els, &format!("/{key}/track/fill"));
+        assert!(fill.rect.iter().all(|x| x.is_finite()), "{key}: non-finite fill rect {:?}", fill.rect);
+        assert_near(fill.rect[2], expected_w, 0.5, &format!("{key} fill width"));
+        let node = find_a11y(&tree, key).unwrap_or_else(|| panic!("missing a11y node {key}"));
+        assert_eq!(node["value"], expected_text);
+        assert_eq!(node["range"], serde_json::json!([expected_val, 0.0, 1.0, null]));
+    }
+}

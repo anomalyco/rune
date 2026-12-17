@@ -676,3 +676,32 @@ fn wheel_picker_shared_reuses_rc_options_and_steps_selection() {
     send_key(&mut rt, Key::Down);
     assert_eq!(rt.state.selected, 20);
 }
+
+#[test]
+fn wheel_picker_math_and_picker_guard_extreme_deltas_and_non_finite_offsets() {
+    use super::math::apply_bounds;
+
+    assert_eq!(step_enabled_index(Some(0), i32::MIN, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(0), i32::MAX, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(2), i32::MIN, 5, false, |_| false), Some(0));
+    assert_eq!(step_enabled_index(Some(2), i32::MAX, 5, false, |_| false), Some(4));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for looping in [false, true] {
+            for rubber in [false, true] {
+                assert_eq!(apply_bounds(bad, 5, looping, rubber), 0.0);
+                assert_eq!(apply_bounds(bad, 0, looping, rubber), 0.0);
+            }
+        }
+    }
+
+    let items = [WheelOption::new(0, "Zero"), WheelOption::new(1, "One"), WheelOption::new(2, "Two")];
+    let mut st = WheelPickerState::new();
+    st.set_offset(1.0e308);
+    st.scroll_to_index(0, items.len(), false, true);
+    let _ = st.step_motion(0.0);
+    let _ = st.step_motion(1.0 / 60.0);
+    assert_eq!(st.phase(), WheelPhase::Settling);
+    assert!(!st.offset().is_finite());
+    assert_eq!(WheelPicker::new(&st, &items).resolve_selection_and_offset(), (Some(0), 0.0));
+}
