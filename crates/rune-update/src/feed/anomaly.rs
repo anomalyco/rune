@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Node;
 
 use crate::model::{
     BuildChannel, Checksum, DeliveryMode, Payload, TargetArch, TargetOs, TargetPlatform,
@@ -210,10 +210,11 @@ impl AnomalyFeed {
         manifest_url: &str,
         ctx: &CheckCtx<'_>,
     ) -> Result<FeedOutcome, UpdateError> {
-        let v: Value = serde_json::from_str(body)
+        let doc = rune_json::parse(body)
             .map_err(|e| UpdateError::format(format!("malformed unified API JSON: {e}")))?;
+        let v = doc.root();
 
-        let ch = req_str(&v, "channel")?;
+        let ch = req_str(v, "channel")?;
         let wire_channel = unified_wire_channel(&self.channel);
         if ch != self.channel && ch != wire_channel {
             return Err(UpdateError::verification(format!(
@@ -223,14 +224,14 @@ impl AnomalyFeed {
         }
         // Unified API wire schema: `name` is the artifact/product name (URL segment 3) and
         // `distribution` is the app/distribution slug (URL segment 4).
-        let name = req_str(&v, "name")?;
+        let name = req_str(v, "name")?;
         if name != self.artifact {
             return Err(UpdateError::verification(format!(
                 "wrong name in unified manifest: expected {}, got {name}",
                 self.artifact
             )));
         }
-        let dist = req_str(&v, "distribution")?;
+        let dist = req_str(v, "distribution")?;
         if dist != self.app {
             return Err(UpdateError::verification(format!(
                 "wrong distribution in unified manifest: expected {}, got {dist}",
@@ -238,15 +239,13 @@ impl AnomalyFeed {
             )));
         }
 
-        let version = req_str(&v, "version")?;
+        let version = req_str(v, "version")?;
         let minimum = match v.get("minimum") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            _ => {
-                return Err(UpdateError::format(
-                    "unified manifest minimum must be boolean",
-                ));
-            }
+            None => false,
+            Some(n) if n.is_null() => false,
+            Some(n) => n
+                .as_bool()
+                .ok_or_else(|| UpdateError::format("unified manifest minimum must be boolean"))?,
         };
         let meta = Some(
             v.get("metadata")
@@ -254,19 +253,17 @@ impl AnomalyFeed {
                 .ok_or_else(|| UpdateError::format("unified manifest missing metadata object"))?,
         );
         let meta_required = match meta.and_then(|m| m.get("required")) {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            _ => {
-                return Err(UpdateError::format(
-                    "unified manifest metadata.required must be boolean",
-                ));
-            }
+            None => false,
+            Some(n) if n.is_null() => false,
+            Some(n) => n.as_bool().ok_or_else(|| {
+                UpdateError::format("unified manifest metadata.required must be boolean")
+            })?,
         };
         let required = minimum || meta_required;
         let sequence = v
             .get("sequence")
             .or_else(|| meta.and_then(|m| m.get("sequence")))
-            .and_then(Value::as_u64);
+            .and_then(Node::as_u64);
 
         let rollout_val = meta
             .and_then(|m| m.get("rollout_percent"))
@@ -287,7 +284,7 @@ impl AnomalyFeed {
         let notes = meta
             .and_then(|m| m.get("notes").or_else(|| m.get("notes_url")))
             .or_else(|| v.get("notes").or_else(|| v.get("notes_url")))
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
@@ -299,7 +296,7 @@ impl AnomalyFeed {
         let targets_obj = meta
             .and_then(|m| m.get("targets"))
             .or_else(|| v.get("targets"))
-            .and_then(Value::as_object);
+            .filter(|t| t.is_object());
 
         if let Some(targets) = targets_obj {
             for &cand in &candidates {
@@ -316,7 +313,7 @@ impl AnomalyFeed {
                         alternate_sha256s.push(fb.checksum.to_hex());
                     }
                     fallback = Some((cand.to_owned(), fb));
-                } else if let Some(sha) = t.get("sha256").and_then(Value::as_str)
+                } else if let Some(sha) = t.get("sha256").and_then(Node::as_str)
                     && Checksum::from_hex_sha256(sha).is_ok()
                 {
                     alternate_sha256s.push(sha.to_ascii_lowercase());

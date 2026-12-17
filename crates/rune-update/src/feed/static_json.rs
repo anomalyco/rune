@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Node;
 
 use crate::model::{
     BuildChannel, Checksum, DeliveryMode, DeltaPatch, InstallKind, LinuxPkgKind, PatchFormat,
@@ -132,16 +132,17 @@ impl StaticJsonFeed {
         ctx: &CheckCtx<'_>,
         from_cache: bool,
     ) -> Result<FeedOutcome, UpdateError> {
-        let v: Value = serde_json::from_str(body)
+        let doc = rune_json::parse(body)
             .map_err(|e| UpdateError::format(format!("malformed JSON manifest: {e}")))?;
+        let v = doc.root();
         let outcome = if v.get("schema").is_some() {
-            self.parse_schema_v1(&v, ctx)?
+            self.parse_schema_v1(v, ctx)?
         } else if self.require_rollout_percent {
             return Err(UpdateError::format(
                 "manifest missing required schema: 1 field",
             ));
         } else {
-            self.parse_tauri_flat(&v, ctx)?
+            self.parse_tauri_flat(v, ctx)?
         };
         if from_cache && matches!(outcome, FeedOutcome::UpToDate) {
             return Ok(FeedOutcome::NotModified);
@@ -182,8 +183,8 @@ impl StaticJsonFeed {
         }
     }
 
-    fn parse_schema_v1(&self, v: &Value, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
-        if v.get("schema").and_then(Value::as_u64) != Some(1) {
+    fn parse_schema_v1(&self, v: Node<'_>, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+        if v.get("schema").and_then(Node::as_u64) != Some(1) {
             return Err(UpdateError::format("unsupported manifest schema version"));
         }
         let app = req_str(v, "app")?;
@@ -191,7 +192,7 @@ impl StaticJsonFeed {
         let channel = req_str(v, "channel")?;
         let sequence = v
             .get("sequence")
-            .and_then(Value::as_u64)
+            .and_then(Node::as_u64)
             .ok_or_else(|| UpdateError::format("manifest missing sequence"))?;
 
         if let Some(ref exp) = self.expected_app
@@ -235,17 +236,14 @@ impl StaticJsonFeed {
             .ok_or_else(|| UpdateError::format("manifest rollout_percent out of range"))?;
         let required = match rel.get("required") {
             None => false,
-            Some(Value::Bool(b)) => *b,
-            _ => {
-                return Err(UpdateError::format(
-                    "manifest release.required must be boolean",
-                ));
-            }
+            Some(val) => val
+                .as_bool()
+                .ok_or_else(|| UpdateError::format("manifest release.required must be boolean"))?,
         };
         let notes = rel
             .get("notes")
             .or_else(|| rel.get("notes_url"))
-            .and_then(Value::as_str)
+            .and_then(Node::as_str)
             .map(str::to_owned);
 
         let candidates = self.target_candidates(ctx);
@@ -253,7 +251,7 @@ impl StaticJsonFeed {
         let mut fallback: Option<(String, Payload)> = None;
         let mut alternate_sha256s = Vec::new();
 
-        if let Some(targets) = rel.get("targets").and_then(Value::as_object) {
+        if let Some(targets) = rel.get("targets").filter(|t| t.is_object()) {
             for &cand in &candidates {
                 let Some(t) = targets.get(cand) else {
                     continue;
@@ -268,7 +266,7 @@ impl StaticJsonFeed {
                         alternate_sha256s.push(fb.checksum.to_hex());
                     }
                     fallback = Some((cand.to_owned(), fb));
-                } else if let Some(sha) = t.get("sha256").and_then(Value::as_str)
+                } else if let Some(sha) = t.get("sha256").and_then(Node::as_str)
                     && Checksum::from_hex_sha256(sha).is_ok()
                 {
                     alternate_sha256s.push(sha.to_ascii_lowercase());
@@ -319,13 +317,13 @@ impl StaticJsonFeed {
         })))
     }
 
-    fn parse_tauri_flat(&self, v: &Value, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
+    fn parse_tauri_flat(&self, v: Node<'_>, ctx: &CheckCtx<'_>) -> Result<FeedOutcome, UpdateError> {
         let version = req_str(v, "version")?;
-        let notes = v.get("notes").and_then(Value::as_str).map(str::to_owned);
-        let sequence = v.get("sequence").and_then(Value::as_u64);
+        let notes = v.get("notes").and_then(Node::as_str).map(str::to_owned);
+        let sequence = v.get("sequence").and_then(Node::as_u64);
         let platforms = v
             .get("platforms")
-            .and_then(Value::as_object)
+            .filter(|p| p.is_object())
             .ok_or_else(|| UpdateError::format("flat JSON manifest missing platforms object"))?;
 
         let candidates = self.target_candidates(ctx);
@@ -373,7 +371,7 @@ impl StaticJsonFeed {
         })))
     }
 
-    fn parse_target_payload(&self, target_key: &str, t: &Value) -> Result<Payload, UpdateError> {
+    fn parse_target_payload(&self, target_key: &str, t: Node<'_>) -> Result<Payload, UpdateError> {
         parse_target_payload_with(
             &self.manifest_url,
             self.allow_origin_absolute,
@@ -407,36 +405,37 @@ impl StaticJsonFeed {
     /// `linux-x86_64-appimage`, `linux-arm64-appimage` <-> `linux-aarch64-appimage`,
     /// `linux-x64-deb` <-> `linux-x86_64-deb`, `linux-arm64-deb` <-> `linux-aarch64-deb`).
     pub fn external_artifact_url_from_body(&self, body: &str, target_slug: &str) -> Option<String> {
-        let v: Value = serde_json::from_str(body).ok()?;
+        let doc = rune_json::parse(body).ok()?;
+        let v = doc.root();
         let entries = if v.get("schema").is_some() {
-            if v.get("schema").and_then(Value::as_u64) != Some(1) {
+            if v.get("schema").and_then(Node::as_u64) != Some(1) {
                 return None;
             }
             if let Some(ref exp) = self.expected_app
-                && v.get("app").and_then(Value::as_str) != Some(exp.as_str())
+                && v.get("app").and_then(Node::as_str) != Some(exp.as_str())
             {
                 return None;
             }
             if let Some(ref exp) = self.expected_artifact
-                && v.get("artifact").and_then(Value::as_str) != Some(exp.as_str())
+                && v.get("artifact").and_then(Node::as_str) != Some(exp.as_str())
             {
                 return None;
             }
             if let Some(ref exp) = self.expected_channel
-                && v.get("channel").and_then(Value::as_str) != Some(exp.as_str())
+                && v.get("channel").and_then(Node::as_str) != Some(exp.as_str())
             {
                 return None;
             }
-            v.get("release")?.get("targets")?.as_object()?
+            v.get("release")?.get("targets").filter(|t| t.is_object())?
         } else {
-            v.get("platforms")?.as_object()?
+            v.get("platforms").filter(|p| p.is_object())?
         };
 
         for cand in external_target_slug_candidates(target_slug) {
             if let Some(raw_url) = entries
                 .get(cand)
                 .and_then(|t| t.get("url"))
-                .and_then(Value::as_str)
+                .and_then(Node::as_str)
             {
                 return resolve_asset_url(&self.manifest_url, raw_url, self.allow_origin_absolute)
                     .ok();
@@ -507,19 +506,19 @@ pub(super) fn parse_target_payload_with(
     manifest_url: &str,
     allow_origin_absolute: bool,
     target_key: &str,
-    t: &Value,
+    t: Node<'_>,
 ) -> Result<Payload, UpdateError> {
     let raw_url = req_str(t, "url")?;
     let url = resolve_asset_url(manifest_url, &raw_url, allow_origin_absolute)?;
     let size = t
         .get("size")
-        .and_then(Value::as_u64)
+        .and_then(Node::as_u64)
         .filter(|&s| s > 0)
         .ok_or_else(|| UpdateError::format("target missing non-zero size"))?;
     let checksum = parse_target_checksum(t)?;
     let signature = t
         .get("signature")
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let format = infer_payload_format(target_key, &url);
@@ -573,44 +572,42 @@ pub(super) fn is_up_to_date_for(
     }
 }
 
-pub(super) fn req_str(obj: &Value, key: &str) -> Result<String, UpdateError> {
+pub(super) fn req_str(obj: Node<'_>, key: &str) -> Result<String, UpdateError> {
     obj.get(key)
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| UpdateError::format(format!("manifest missing {key}")))
 }
 
-fn parse_target_checksum(obj: &Value) -> Result<Checksum, UpdateError> {
-    if let Some(tagged) = obj.get("checksum").and_then(Value::as_str) {
+fn parse_target_checksum(obj: Node<'_>) -> Result<Checksum, UpdateError> {
+    if let Some(tagged) = obj.get("checksum").and_then(Node::as_str) {
         return Checksum::parse_tagged(tagged);
     }
-    if let Some(sha256) = obj.get("sha256").and_then(Value::as_str) {
+    if let Some(sha256) = obj.get("sha256").and_then(Node::as_str) {
         return Checksum::from_hex_sha256(sha256);
     }
-    if let Some(sha512) = obj.get("sha512").and_then(Value::as_str) {
+    if let Some(sha512) = obj.get("sha512").and_then(Node::as_str) {
         return Checksum::from_hex_sha512(sha512);
     }
     Err(UpdateError::format("target missing sha256/sha512 checksum"))
 }
 
 fn parse_deltas(
-    value: Option<&Value>,
+    value: Option<Node<'_>>,
     manifest_url: &str,
     allow_origin_absolute: bool,
     target_sha256: Option<&str>,
     target_size: u64,
 ) -> Vec<DeltaPatch> {
-    let Some(items) = value.and_then(Value::as_array) else {
+    let Some(items) = value.and_then(Node::iter_array) else {
         return Vec::new();
     };
     let Some(to_sha) = target_sha256 else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            let from_sha = item.get("from_sha256").and_then(Value::as_str)?;
+    items.filter_map(|item| {
+            let from_sha = item.get("from_sha256").and_then(Node::as_str)?;
             let from_parsed = Checksum::from_hex_sha256(from_sha).ok()?;
             let from_hex = from_parsed.to_hex();
             let patch_checksum = parse_target_checksum(item).ok()?;
@@ -618,22 +615,22 @@ fn parse_deltas(
             if from_hex == to_sha || patch_hex == to_sha || patch_hex == from_hex {
                 return None;
             }
-            let fmt_name = item.get("format").and_then(Value::as_str)?;
+            let fmt_name = item.get("format").and_then(Node::as_str)?;
             let format = PatchFormat::from_format_name(fmt_name)?;
-            let raw_url = item.get("url").and_then(Value::as_str)?;
+            let raw_url = item.get("url").and_then(Node::as_str)?;
             let url = resolve_asset_url(manifest_url, raw_url, allow_origin_absolute).ok()?;
             let size = item
                 .get("size")
-                .and_then(Value::as_u64)
+                .and_then(Node::as_u64)
                 .filter(|&s| s > 0 && s < target_size)?;
             let from_version = item
                 .get("from_version")
-                .and_then(Value::as_str)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let signature = item
                 .get("signature")
-                .and_then(Value::as_str)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             Some(DeltaPatch {

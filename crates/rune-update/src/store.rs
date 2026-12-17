@@ -59,16 +59,13 @@ fn shared_file_store_lock(path: &Path) -> Arc<Mutex<()>> {
         .clone()
 }
 
-use serde::{Deserialize, Serialize};
-
 use crate::model::UpdateError;
 use crate::trust::SequenceState;
 
 /// Classified cause of a failed update apply attempt, persisted across launches to drive
 /// crash quarantine (`ReplacementCrashed`) and the 2-strike installer escape hatch
 /// (`MechanismBlocked`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ApplyFailureKind {
     #[default]
     MechanismBlocked,
@@ -78,13 +75,11 @@ pub enum ApplyFailureKind {
 }
 
 /// Persisted counter and classification for the most recent failed apply target.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedApply {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     pub count: u8,
-    #[serde(default)]
     pub kind: ApplyFailureKind,
 }
 
@@ -125,32 +120,23 @@ impl FailedApply {
 }
 
 /// Metadata recording the release currently installed at the target path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledRelease {
     pub version: String,
     pub sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
 }
 
 /// Persisted updater key-value state shared across launches.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StoreData {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_bucket: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_release: Option<InstalledRelease>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_sequence: Option<SequenceState>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sequences_by_channel: BTreeMap<String, SequenceState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staged_bundle: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub installed_bundle: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_bundle: Option<rune_json::Value>,
+    pub installed_bundle: Option<rune_json::Value>,
     pub failed_apply: Option<FailedApply>,
 }
 
@@ -421,7 +407,7 @@ impl FileUpdateStore {
 
     fn load_unlocked(&self) -> Result<StoreData, UpdateError> {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text)
+            Ok(text) => crate::json::from_str(&text)
                 .map_err(|e| UpdateError::format(format!("corrupt updater store JSON: {e}"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StoreData::default()),
             Err(e) => Err(UpdateError::io(format!(
@@ -442,7 +428,7 @@ impl FileUpdateStore {
             UpdateError::io(format!("creating store dir {}: {e}", parent.display()))
         })?;
 
-        let bytes = serde_json::to_vec_pretty(data)
+        let bytes = crate::json::to_vec_pretty(data)
             .map_err(|e| UpdateError::format(format!("serializing updater store: {e}")))?;
 
         let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);

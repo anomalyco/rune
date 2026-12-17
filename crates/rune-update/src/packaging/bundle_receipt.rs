@@ -7,48 +7,34 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-
 use crate::model::{Checksum, UpdateError};
 
 use super::manifest::{TargetArtifactInput, sha256_reader};
 
 /// Parsed `<stem>.bundle.json` receipt emitted by `rune bundle`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleReceiptDoc {
     pub schema: u32,
-    #[serde(default)]
     pub app_id: String,
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub executable: String,
-    #[serde(default)]
     pub version: String,
-    #[serde(default)]
     pub build_version: String,
     pub target: String,
-    #[serde(default)]
     pub signed: bool,
-    #[serde(default)]
     pub notarized: bool,
-    #[serde(default)]
     pub artifacts: Vec<BundleReceiptArtifact>,
 }
 
 /// One artifact entry inside a `<stem>.bundle.json` receipt.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleReceiptArtifact {
     pub format: String,
     pub path: String,
-    #[serde(default)]
     pub bytes: u64,
-    #[serde(default)]
     pub sha256: Option<String>,
-    #[serde(default)]
     pub blake3: Option<String>,
     /// Optional explicit manifest target key overriding format-derived naming.
-    #[serde(default)]
     pub target_key: Option<String>,
 }
 
@@ -156,7 +142,7 @@ pub fn parse_bundle_receipt_str(
     artifact_base_dir: Option<&Path>,
     url_base: Option<&str>,
 ) -> Result<IngestedBundleReceipt, UpdateError> {
-    let receipt: BundleReceiptDoc = serde_json::from_str(json_str)
+    let receipt: BundleReceiptDoc = crate::json::from_str(json_str)
         .map_err(|e| UpdateError::format(format!("malformed bundle receipt JSON: {e}")))?;
     if receipt.schema != 1 {
         return Err(UpdateError::format(format!(

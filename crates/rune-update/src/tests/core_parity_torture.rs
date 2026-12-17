@@ -83,7 +83,7 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
     let cs = sha256_of(b"unified-payload").to_hex();
 
     // 1. ReleaseV1 missing `rollout_percent` MUST fail closed.
-    let missing_rollout = serde_json::json!({
+    let missing_rollout = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -95,12 +95,12 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
                 "linux-x64-zst": {
                     "url": "/release/files/app.tar.zst",
                     "size": 15,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {
@@ -111,7 +111,7 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
     );
 
     // 2. Non-integer `rollout_percent` MUST fail closed in all schema: 1 feeds.
-    let bad_rollout = serde_json::json!({
+    let bad_rollout = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -124,12 +124,12 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
                 "linux-x64-zst": {
                     "url": "/release/files/app.tar.zst",
                     "size": 15,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/acme/desktop/dev.json",
         FaultBehavior::Normal {
@@ -141,7 +141,7 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
 
     // 3. UnifiedApi routes: stable -> latest, beta -> beta, with `minimum: true -> required: true`.
     //    Wire schema: `name` == artifact ("desktop"), `distribution` == app ("acme").
-    let unified_stable = serde_json::json!({
+    let unified_stable = rune_json::to_string(&rune_json::json!({
         "channel": "latest",
         "name": "desktop",
         "distribution": "acme",
@@ -154,17 +154,17 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
                 "linux-x64-zst": {
                     "url": "/cdn/acme-3.0.0.tar.zst",
                     "size": 15,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 },
                 "linux-x64": {
                     "url": "/cdn/acme-3.0.0.AppImage",
                     "size": 15,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/update/api/latest/desktop/acme?current=1.2.3%2Bmeta",
         FaultBehavior::Normal {
@@ -174,7 +174,7 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
         },
     );
 
-    let unified_beta = serde_json::json!({
+    let unified_beta = rune_json::to_string(&rune_json::json!({
         "channel": "beta",
         "name": "desktop",
         "distribution": "acme",
@@ -185,12 +185,12 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
                 "linux-x64-zst": {
                     "url": "/cdn/acme-beta.tar.zst",
                     "size": 15,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/api/beta/desktop/acme?current=1.2.3",
         FaultBehavior::Normal {
@@ -269,18 +269,18 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
     assert_eq!(beta_cand.offer.version, "3.1.0-beta.2");
 
     // Swapped name/distribution in UnifiedApi MUST fail verification.
-    let swapped = serde_json::json!({
+    let swapped = rune_json::to_string(&rune_json::json!({
         "channel": "beta",
         "name": "acme",
         "distribution": "desktop",
         "version": "3.2.0",
         "metadata": {
             "targets": {
-                "linux-x64-zst": { "url": "/cdn/a.tar.zst", "size": 15, "sha256": cs }
+                "linux-x64-zst": { "url": "/cdn/a.tar.zst", "size": 15, "sha256": cs.as_str() }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/api/beta/desktop/acme?current=1.2.3",
         FaultBehavior::Normal {
@@ -295,17 +295,17 @@ fn anomaly_feed_release_v1_unified_api_external_urls_and_fail_closed_rollout() {
     assert!(matches!(swap_err.kind(), UpdateErrorKind::Verification(_)));
 
     // Schema-less flat Tauri manifest MUST fail closed on ReleaseV1 (require_rollout_percent=true).
-    let flat_tauri = serde_json::json!({
+    let flat_tauri = rune_json::to_string(&rune_json::json!({
         "version": "9.9.9",
         "platforms": {
             "linux-x64-zst": {
                 "url": srv.url("/release/files/app.tar.zst"),
                 "size": 15,
-                "sha256": cs
+                "sha256": cs.as_str()
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {
@@ -350,7 +350,7 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
     // check_feed_required turns NoTarget into Err, and verify_candidate skips redundant save.
     let srv = LoopbackFaultServer::start();
     let cs = sha256_of(b"payload-seq").to_hex();
-    let no_target_json = serde_json::json!({
+    let no_target_json = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -363,12 +363,12 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
                 "macos-arm64-zst": {
                     "url": "/files/mac.tar.zst",
                     "size": 11,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {
@@ -415,7 +415,7 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
     );
 
     // Now serve a matching Linux target and verify sequence save happens ONCE across 2 checks.
-    let linux_json = serde_json::json!({
+    let linux_json = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -428,12 +428,12 @@ fn installed_sha256_for_notarget_error_and_skip_redundant_sequence_save() {
                 "linux-x64-zst": {
                     "url": "/files/lin.tar.zst",
                     "size": 11,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {

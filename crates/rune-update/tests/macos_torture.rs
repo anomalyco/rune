@@ -319,12 +319,12 @@ fn macos_happy_path_rename_swap_posix_spawn_mgr_and_fallback_swap() {
     wait_child_timeout(parent.child_mut().unwrap(), Duration::from_secs(2)).ok();
 
     assert_eq!(bundle_info(&dest).unwrap().version, "2.0.0");
-    let timing: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(updates.join("apply-timing.json")).unwrap())
+    let timing: rune_json::Value =
+        rune_json::parse_owned(&std::fs::read_to_string(updates.join("apply-timing.json")).unwrap())
             .unwrap();
-    assert_eq!(timing["ok"], true);
-    assert_eq!(timing["swapped_via"], STRATEGY_RENAME_SWAP);
-    assert_eq!(timing["launched_via"], "posix_spawn");
+    assert_eq!(timing["ok"].as_bool(), Some(true));
+    assert_eq!(timing["swapped_via"].as_str(), Some(STRATEGY_RENAME_SWAP));
+    assert_eq!(timing["launched_via"].as_str(), Some("posix_spawn"));
     for mark in [
         "helper.old_exited",
         "helper.swapped",
@@ -333,7 +333,7 @@ fn macos_happy_path_rename_swap_posix_spawn_mgr_and_fallback_swap() {
         "helper.ls_registered",
     ] {
         assert!(
-            timing["marks_delta_us"][mark].is_u64(),
+            timing["marks_delta_us"][mark].as_u64().is_some(),
             "missing timing mark {mark}"
         );
     }
@@ -433,18 +433,18 @@ fn macos_pre_m_corrupt_macho_and_posix_spawn_fallback_or_rollback() {
     let code_a = with_fault_plan(plan_a, || {
         run_supervisor(&args_a, &fast_supervisor_opts(2_000, 1_000), None)
     });
-    let timing_a: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(u_a.join("apply-timing.json")).unwrap())
+    let timing_a: rune_json::Value =
+        rune_json::parse_owned(&std::fs::read_to_string(u_a.join("apply-timing.json")).unwrap())
             .unwrap();
-    assert!(timing_a["marks_delta_us"]["helper.asn_cleared"].is_u64());
-    assert!(timing_a["marks_delta_us"]["helper.ls_registered"].is_u64());
+    assert!(timing_a["marks_delta_us"]["helper.asn_cleared"].as_u64().is_some());
+    assert!(timing_a["marks_delta_us"]["helper.ls_registered"].as_u64().is_some());
     if code_a == 0 {
         assert_eq!(bundle_info(&d_a).unwrap().version, "2.0.0");
-        assert_eq!(timing_a["launched_via"], "nsworkspace_fallback");
+        assert_eq!(timing_a["launched_via"].as_str(), Some("nsworkspace_fallback"));
     } else {
         assert_eq!(code_a, 1);
         assert_eq!(bundle_info(&d_a).unwrap().version, "1.0.0");
-        assert!(timing_a["marks_delta_us"]["helper.rolled_back"].is_u64());
+        assert!(timing_a["marks_delta_us"]["helper.rolled_back"].as_u64().is_some());
         assert!(receipt::take_apply_failure(&u_a).unwrap().contains("2.0.0"));
     }
     // Part B: corrupt Mach-O -> posix_spawn ENOEXEC -> NSWorkspace fails -> atomic rollback to v1.
@@ -507,12 +507,12 @@ fn macos_post_m_pre_r_crash_and_hang_kqueue_watchdog_rollback() {
             .unwrap()
             .contains("2.0.0-crash")
     );
-    let t_c: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(u_c.join("apply-timing.json")).unwrap())
+    let t_c: rune_json::Value =
+        rune_json::parse_owned(&std::fs::read_to_string(u_c.join("apply-timing.json")).unwrap())
             .unwrap();
-    assert_eq!(t_c["ok"], false);
-    assert!(t_c["marks_delta_us"]["helper.ready_main"].is_u64());
-    assert!(t_c["marks_delta_us"]["helper.rolled_back"].is_u64());
+    assert_eq!(t_c["ok"].as_bool(), Some(false));
+    assert!(t_c["marks_delta_us"]["helper.ready_main"].as_u64().is_some());
+    assert!(t_c["marks_delta_us"]["helper.rolled_back"].as_u64().is_some());
 
     // Part B: hang after 'M' ignoring SIGTERM -> kqueue watchdog SIGTERM->150ms->SIGKILL->rollback.
     let v2_hang = spec(

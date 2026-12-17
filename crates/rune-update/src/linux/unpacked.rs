@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use super::LinuxUpdateConfig;
 use super::appimage;
 use super::dirfd::{self, VerifiedDir};
@@ -32,13 +30,12 @@ pub const UNPACKED_SUBDIR: &str = "unpacked";
 pub(super) const ICON_SIZES: &[u32] = &[16, 22, 24, 32, 48, 64, 128, 256, 512];
 pub(super) static INSTALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallReceipt {
     pub schema: u32,
     pub channel: String,
     pub installed_at: u64,
     pub xdg_registered: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed_icons: Vec<String>,
 }
 
@@ -58,13 +55,13 @@ pub fn read_install_receipt(root: &Path) -> Option<InstallReceipt> {
         return None;
     }
     let text = fs::read_to_string(&path).ok()?;
-    let receipt: InstallReceipt = serde_json::from_str(&text).ok()?;
+    let receipt: InstallReceipt = crate::json::from_str(&text).ok()?;
     (receipt.schema == INSTALL_SCHEMA && !receipt.channel.is_empty()).then_some(receipt)
 }
 
 /// Atomically writes `<root>/install.json` with `0644` permissions.
 pub fn write_install_receipt(root: &Path, receipt: &InstallReceipt) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(receipt)
+    let bytes = crate::json::to_vec_pretty(receipt)
         .map_err(|e| format!("could not encode {INSTALL_RECEIPT_NAME}: {e}"))?;
     xdg::write_file_atomic(root, INSTALL_RECEIPT_NAME, &bytes, 0o644)
 }

@@ -34,6 +34,8 @@ pub use feed::ChannelSwitch;
 pub mod handoff;
 #[cfg(feature = "runtime")]
 pub mod hooks;
+#[cfg(any(feature = "runtime", feature = "win-install"))]
+pub(crate) mod json;
 #[cfg(feature = "runtime")]
 pub mod machine;
 #[cfg(feature = "runtime")]

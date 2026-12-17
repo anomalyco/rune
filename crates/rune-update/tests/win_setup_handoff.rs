@@ -183,12 +183,13 @@ fn non_admin_overlay_install_in_app_update_and_quiet_uninstall_lifecycle() {
         has_receipt(&spec_v1, &install_root),
         "install.json must validate against ProductSpec"
     );
-    let receipt_val: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(install_root.join(RECEIPT)).unwrap()).unwrap();
-    assert_eq!(receipt_val["method"], "direct");
-    assert_eq!(receipt_val["app"], "acme-app");
-    assert_eq!(receipt_val["artifact"], "desktop");
-    assert_eq!(receipt_val["channel"], "stable");
+    let receipt_val: rune_json::Value =
+        rune_json::parse_owned(&std::fs::read_to_string(install_root.join(RECEIPT)).unwrap())
+            .unwrap();
+    assert_eq!(receipt_val["method"].as_str(), Some("direct"));
+    assert_eq!(receipt_val["app"].as_str(), Some("acme-app"));
+    assert_eq!(receipt_val["artifact"].as_str(), Some("desktop"));
+    assert_eq!(receipt_val["channel"].as_str(), Some("stable"));
 
     assert_eq!(
         registry::read_display_version_under(&env.uninstall_key, &spec_v1.app_id).as_deref(),
@@ -272,10 +273,9 @@ fn non_admin_overlay_install_in_app_update_and_quiet_uninstall_lifecycle() {
     std::fs::create_dir_all(&leftover_ready).unwrap();
 
     // 5. Run self-uninstall from INSIDE install_root: `<root>\acme-app.exe --uninstall --quiet`.
-    let spec_v2_json = serde_json::to_string(&SetupMeta::from_product(&make_product_spec(
-        exe_name, "2.0.0",
-    )))
-    .unwrap();
+    let spec_v2_json = SetupMeta::from_product(&make_product_spec(exe_name, "2.0.0"))
+        .to_json_string()
+        .unwrap();
     let mut uninstall_cmd = Command::new(&installed_exe);
     env.apply_env(&mut uninstall_cmd);
     let uninstall_out = uninstall_cmd
@@ -336,7 +336,7 @@ fn uninstall_refuses_unowned_dir_and_purge_removes_verified_data_dir() {
 
     // Unowned directory (no install.json and no Uninstall key) must fail closed.
     let spec = make_product_spec(exe_name, "1.0.0");
-    let spec_json = serde_json::to_string(&SetupMeta::from_product(&spec)).unwrap();
+    let spec_json = SetupMeta::from_product(&spec).to_json_string().unwrap();
     let mut bad_cmd = Command::new(probe_bin());
     env.apply_env(&mut bad_cmd);
     let bad_out = bad_cmd
@@ -463,7 +463,7 @@ fn unregister_preserves_other_install_roots_uninstall_and_toast_identity_and_par
 
     // Both partial and completely absent test-hooks overrides must fail closed without falling
     // back to real HKCU hives or the real Start menu.
-    let spec_json = serde_json::to_string(&SetupMeta::from_product(&spec)).unwrap();
+    let spec_json = SetupMeta::from_product(&spec).to_json_string().unwrap();
     for set_uninstall in [true, false] {
         let mut cmd = Command::new(probe_bin());
         if set_uninstall {
@@ -546,15 +546,16 @@ fn uninstall_without_explicit_product_spec_hydrates_shortcuts_schemes_and_shared
     }
 
     // Confirm install.json persisted shortcut_basename, schemes, and both shared-ProgID file_types.
-    let receipt_val: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(install_root.join(RECEIPT)).unwrap()).unwrap();
-    assert_eq!(receipt_val["shortcut_basename"], "Acme Custom Launcher");
-    assert_eq!(receipt_val["scheme"], "acme-primary");
+    let receipt_val: rune_json::Value =
+        rune_json::parse_owned(&std::fs::read_to_string(install_root.join(RECEIPT)).unwrap())
+            .unwrap();
+    assert_eq!(receipt_val["shortcut_basename"].as_str(), Some("Acme Custom Launcher"));
+    assert_eq!(receipt_val["scheme"].as_str(), Some("acme-primary"));
     assert_eq!(
         receipt_val["extra_schemes"],
-        serde_json::json!(["acme-secondary"])
+        rune_json::json!(["acme-secondary"])
     );
-    assert_eq!(receipt_val["file_types"].as_array().map(Vec::len), Some(2));
+    assert_eq!(receipt_val["file_types"].as_array().map(<[_]>::len), Some(2));
 
     let custom_start_lnk = env.start_menu_dir.join("Acme Custom Launcher.lnk");
     let custom_desktop_lnk = env.desktop_dir.join("Acme Custom Launcher.lnk");
@@ -626,7 +627,7 @@ fn cli_refuses_exe_traversal_cross_channel_uninstall_and_forged_cleanup() {
     // 1. Traversal in spec.exe must be rejected before creating or touching root.
     let mut bad_exe_spec = make_product_spec(exe_name, "1.0.0");
     bad_exe_spec.exe = r"..\escape.exe".to_owned();
-    let bad_exe_json = serde_json::to_string(&SetupMeta::from_product(&bad_exe_spec)).unwrap();
+    let bad_exe_json = SetupMeta::from_product(&bad_exe_spec).to_json_string().unwrap();
     let mut bad_inst = Command::new(probe_bin());
     env.apply_env(&mut bad_inst);
     let bad_inst_out = bad_inst
@@ -650,7 +651,7 @@ fn cli_refuses_exe_traversal_cross_channel_uninstall_and_forged_cleanup() {
     // 2. Cross-channel uninstall refusal: install stable channel, then try to uninstall as dev
     //    channel sharing the same family_prefix — must fail closed and leave root intact!
     let stable_spec = make_product_spec(exe_name, "1.0.0");
-    let stable_json = serde_json::to_string(&SetupMeta::from_product(&stable_spec)).unwrap();
+    let stable_json = SetupMeta::from_product(&stable_spec).to_json_string().unwrap();
     let mut ok_inst = Command::new(probe_bin());
     env.apply_env(&mut ok_inst);
     let ok_out = ok_inst
@@ -670,7 +671,7 @@ fn cli_refuses_exe_traversal_cross_channel_uninstall_and_forged_cleanup() {
         .with_app_id("test.acme.winsetup.dev")
         .with_family("test.acme.winsetup", Vec::new())
         .with_channels("dev", "dev");
-    let dev_json = serde_json::to_string(&SetupMeta::from_product(&dev_spec)).unwrap();
+    let dev_json = SetupMeta::from_product(&dev_spec).to_json_string().unwrap();
     let mut cross_uninst = Command::new(probe_bin());
     env.apply_env(&mut cross_uninst);
     let cross_out = cross_uninst

@@ -167,11 +167,12 @@ pub(crate) fn write_stage_receipt_with_channel_unlocked(
         return;
     }
     let clean_channel = channel.map(str::trim).filter(|s| !s.is_empty());
-    let payload = match clean_channel {
-        Some(ch) => {
-            serde_json::json!({ "dir": dir_name, "version": version, "channel": ch }).to_string()
-        }
-        None => serde_json::json!({ "dir": dir_name, "version": version }).to_string(),
+    let payload_val = match clean_channel {
+        Some(ch) => rune_json::json!({ "dir": dir_name, "version": version, "channel": ch }),
+        None => rune_json::json!({ "dir": dir_name, "version": version }),
+    };
+    let Ok(payload) = rune_json::to_string(&payload_val) else {
+        return;
     };
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     if std::fs::symlink_metadata(&tmp).is_ok_and(|m| is_reparse_or_symlink(&m)) {
@@ -209,7 +210,9 @@ pub fn read_stage_receipt(root: &Path) -> Option<StageReceipt> {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let doc = rune_json::parse(text).ok()?;
+    let val = doc.root();
     let dir = val.get("dir")?.as_str()?.to_owned();
     let version = val.get("version")?.as_str()?.trim().to_owned();
     if version.is_empty() || !valid_stage_sibling_name(root, &dir) {
@@ -244,10 +247,12 @@ pub(crate) fn clear_stage_receipt_unlocked(root: &Path, only_if_dir: Option<&str
         let Ok(bytes) = std::fs::read(&path) else {
             return;
         };
-        let matches = serde_json::from_slice::<serde_json::Value>(&bytes)
+        let matches = std::str::from_utf8(&bytes)
             .ok()
-            .and_then(|v| {
-                v.get("dir")?
+            .and_then(|text| rune_json::parse(text).ok())
+            .and_then(|doc| {
+                doc.root()
+                    .get("dir")?
                     .as_str()
                     .map(|d| d.eq_ignore_ascii_case(expected))
             })

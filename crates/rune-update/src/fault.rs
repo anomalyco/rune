@@ -14,14 +14,11 @@ mod hooks {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use serde::{Deserialize, Serialize};
-
     /// Environment variable pointing child helper/probe processes at a JSON [`FaultPlan`] file.
     pub const FAULT_PLAN_ENV: &str = "RUNE_UPDATE_FAULT_PLAN";
 
     /// Named fault-injection sites shared across pure, Linux, macOS, and Windows update paths.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub enum FaultSite {
         BeforeSwap,
         AfterSwapBeforeSpawn,
@@ -37,8 +34,7 @@ mod hooks {
     }
 
     /// Fault behavior executed when a [`FaultSite`] is hit.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum FaultAction {
         Crash(i32),
         HangMs(u64),
@@ -48,7 +44,7 @@ mod hooks {
     }
 
     /// Overridable supervisor timeout budgets (in milliseconds) for fast deterministic torture tests.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Timeouts {
         pub exit_wait_ms: u64,
         pub main_timeout_ms: u64,
@@ -68,29 +64,24 @@ mod hooks {
     }
 
     /// Single fault rule pairing a [`FaultSite`] with a [`FaultAction`].
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct FaultRule {
         pub site: FaultSite,
         pub action: FaultAction,
     }
 
     /// Serializable fault-injection plan shared between parent harnesses and spawned helpers/probes.
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct FaultPlan {
-        #[serde(default)]
         pub rules: Vec<FaultRule>,
-        #[serde(default)]
         pub timeouts: Timeouts,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub ledger_path: Option<PathBuf>,
-        #[serde(default)]
         pub slow_parent_exit_ms: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         pub mode: Option<String>,
     }
 
     /// Append-only record written to [`FaultPlan::ledger_path`] whenever a site fires.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct LedgerEntry {
         pub pid: u32,
         pub site: FaultSite,
@@ -118,7 +109,7 @@ mod hooks {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut line = serde_json::to_string(entry)
+            let mut line = crate::json::to_string(entry)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             line.push('\n');
             let mut file = std::fs::OpenOptions::new()
@@ -140,7 +131,7 @@ mod hooks {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let entry: LedgerEntry = serde_json::from_str(line)
+                let entry: LedgerEntry = crate::json::from_str(line)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 entries.push(entry);
             }
@@ -168,7 +159,7 @@ mod hooks {
 
         pub fn load_from_file(path: &Path) -> io::Result<Self> {
             let text = std::fs::read_to_string(path)?;
-            serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            crate::json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         }
 
         /// Serializes this plan to `plan_file` and binds `RUNE_UPDATE_FAULT_PLAN` strictly on
@@ -177,7 +168,7 @@ mod hooks {
             if let Some(parent) = plan_file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let bytes = serde_json::to_vec_pretty(self)
+            let bytes = crate::json::to_vec_pretty(self)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             std::fs::write(plan_file, bytes)?;
             cmd.env(FAULT_PLAN_ENV, plan_file);

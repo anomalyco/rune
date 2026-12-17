@@ -9,7 +9,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rune_core::time::{Instant, now};
-use serde::{Deserialize, Serialize};
 
 use crate::store::{InstalledRelease, UpdateStore};
 
@@ -23,19 +22,27 @@ pub const LEGACY_APPLY_FAILED_FILE: &str = "apply-failed.json";
 
 /// Persisted bundle receipt stored in [`crate::store::StoreData::staged_bundle`] /
 /// [`crate::store::StoreData::installed_bundle`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub sha256: String,
     pub bundle: BundleId,
     /// Sibling folder name beside `root` (e.g. `.MyApp.ready-<sha>-<pid>-<seq>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
 }
 
 impl Release {
+    /// Serializes this receipt into an owned [`rune_json::Value`].
+    pub fn to_json_value(&self) -> Result<rune_json::Value, String> {
+        crate::json::to_value(self)
+    }
+
+    /// Parses a [`Release`] receipt from a [`rune_json::Value`].
+    pub fn from_json_value(value: &rune_json::Value) -> Result<Self, String> {
+        crate::json::from_value(value)
+    }
+
     /// Returns `true` when this receipt is compatible with `active_channel` (accepting legacy
     /// receipts with `channel: None` and refusing any receipt tagged for a different channel).
     pub fn matches_channel(&self, active_channel: &str) -> bool {
@@ -72,35 +79,24 @@ impl Release {
 }
 
 /// Persisted Windows `apply-error.json` / `apply-failed.json` receipt (`v1 <-> v2`-compatible).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyFailure {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default)]
     pub kind: crate::store::ApplyFailureKind,
     pub error: String,
-}
-
-#[derive(Serialize)]
-struct ApplyFailureRef<'a> {
-    version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    digest: Option<&'a str>,
-    kind: crate::store::ApplyFailureKind,
-    error: &'a str,
 }
 
 /// Reads the staged bundle receipt from `store`.
 pub fn staged(store: &dyn UpdateStore) -> Option<Release> {
     let val = store.load().ok()?.staged_bundle?;
-    serde_json::from_value(val).ok()
+    Release::from_json_value(&val).ok()
 }
 
 /// Reads the installed bundle receipt from `store`.
 pub fn installed(store: &dyn UpdateStore) -> Option<Release> {
     let val = store.load().ok()?.installed_bundle?;
-    serde_json::from_value(val).ok()
+    Release::from_json_value(&val).ok()
 }
 
 struct StageLockGuard {
@@ -143,7 +139,7 @@ pub fn clear_stage_if_dir(root: &Path, store: &dyn UpdateStore, only_if_dir: &st
             let matches = data
                 .staged_bundle
                 .as_ref()
-                .and_then(|val| Release::deserialize(val).ok())
+                .and_then(|val| Release::from_json_value(val).ok())
                 .and_then(|rel| rel.staged_dir_name(root))
                 .is_some_and(|dir| dir.eq_ignore_ascii_case(only_if_dir));
             if matches {
@@ -168,7 +164,7 @@ pub fn clear_stage(root: &Path, store: &dyn UpdateStore) {
             prev_dir = data
                 .staged_bundle
                 .as_ref()
-                .and_then(|v| Release::deserialize(v).ok())
+                .and_then(|v| Release::from_json_value(v).ok())
                 .and_then(|r| r.staged_dir_name(root));
             data.staged_bundle.take().is_some()
         })
@@ -231,7 +227,7 @@ pub fn stage_with_channel(
         dir: dir.clone(),
         channel: clean_channel.clone(),
     };
-    let value = serde_json::to_value(&rel)
+    let value = rel.to_json_value()
         .map_err(|e| format!("could not serialize staged receipt: {e}"))?;
     let mut prev_dir: Option<String> = None;
     {
@@ -242,7 +238,7 @@ pub fn stage_with_channel(
                 prev_dir = data
                     .staged_bundle
                     .as_ref()
-                    .and_then(|v| Release::deserialize(v).ok())
+                    .and_then(|v| Release::from_json_value(v).ok())
                     .and_then(|r| r.staged_dir_name(root));
                 data.staged_bundle = Some(value.clone());
                 true
@@ -356,7 +352,7 @@ pub fn at(
                 let Some(val) = data.staged_bundle.as_ref() else {
                     return false;
                 };
-                let Ok(mut r) = Release::deserialize(val) else {
+                let Ok(mut r) = Release::from_json_value(val) else {
                     return false;
                 };
                 if !bundle::matches_id_for_version(
@@ -376,7 +372,7 @@ pub fn at(
                 } else {
                     r.bundle.file_id = bundle::current_file_id(root, exe_name, companion_dll);
                 }
-                if let Ok(value) = serde_json::to_value(&r) {
+                if let Ok(value) = r.to_json_value() {
                     data.installed_bundle = Some(value);
                 }
                 data.clear_failed_apply_on_install();
@@ -412,19 +408,19 @@ fn write_apply_failure_file(
 ) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
-        let file = std::fs::File::create(&tmp)?;
-        let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(
-            &mut writer,
-            &ApplyFailureRef {
-                version,
-                digest: digest.map(str::trim).filter(|s| !s.is_empty()),
-                kind,
-                error,
-            },
-        )
+        let bytes = crate::json::to_vec(&ApplyFailure {
+            version: version.to_owned(),
+            digest: digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            kind,
+            error: error.to_owned(),
+        })
         .map_err(std::io::Error::other)?;
-        writer.flush()
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.flush()
     })();
     if let Err(err) = write_res {
         std::fs::remove_file(&tmp).ok();
@@ -531,7 +527,7 @@ fn read_apply_failure_raw(
                 std::fs::remove_file(path).ok();
             }
             if parsed.is_none()
-                && let Ok(f) = serde_json::from_slice::<ApplyFailure>(&raw)
+                && let Ok(f) = crate::json::from_slice::<ApplyFailure>(&raw)
             {
                 parsed = Some(f);
             }
@@ -741,7 +737,7 @@ mod tests {
             channel: None,
         };
         let mut data = store.load().unwrap();
-        data.staged_bundle = Some(serde_json::to_value(&new_rel).unwrap());
+        data.staged_bundle = Some(new_rel.to_json_value().unwrap());
         store.save(&data).unwrap();
         #[cfg(feature = "win-install")]
         crate::win_install::ready::write_stage_receipt_unlocked(&root, &new_name, "3.0.0");

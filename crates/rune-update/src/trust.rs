@@ -3,16 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use serde::{Deserialize, Serialize};
-
 use crate::model::{Checksum, PatchFormat, UpdateError};
 
 /// Domain separator prefix for all canonical `rune-update` signing tuples.
 pub const SIGNING_DOMAIN: &str = "rune-update-v1";
 
 /// How Ed25519 manifest signatures are enforced.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SignatureMode {
     /// Every target/patch must carry a valid Ed25519 signature matching `ed25519_public_keys`.
     #[default]
@@ -25,8 +22,7 @@ pub enum SignatureMode {
 }
 
 /// Apple code-signing certificate class enforced by [`MacTeamPolicy::WithCertificate`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MacCertificate {
     /// Production Developer ID Application certificate (intermediate OID
     /// `1.2.840.113635.100.6.2.6`, leaf OID `1.2.840.113635.100.6.1.13`).
@@ -41,7 +37,7 @@ pub enum MacCertificate {
 }
 
 /// macOS code-signing Team ID trust policy.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MacTeamPolicy {
     #[default]
     Disabled,
@@ -50,7 +46,6 @@ pub enum MacTeamPolicy {
     /// Allow one or more Apple Team IDs signed with a specific [`MacCertificate`] class.
     WithCertificate {
         teams: Vec<String>,
-        #[serde(default)]
         certificate: MacCertificate,
     },
     /// Enforce a custom macOS `codesign -R` designated requirement verbatim while still requiring
@@ -305,7 +300,7 @@ impl MacTeamPolicy {
 }
 
 /// Windows Authenticode publisher CN trust policy.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WindowsPublisherPolicy {
     #[default]
     Disabled,
@@ -313,14 +308,14 @@ pub enum WindowsPublisherPolicy {
 }
 
 /// Persisted high-water mark for monotonic release `sequence` anti-rollback / anti-equivocation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceState {
     pub last_sequence: u64,
     pub last_digest: String,
 }
 
 /// Complete cryptographic and OS code-signing trust policy for an application.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustPolicy {
     pub ed25519_public_keys: Vec<[u8; 32]>,
     pub signature_mode: SignatureMode,

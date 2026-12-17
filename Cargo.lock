@@ -2269,6 +2269,7 @@ dependencies = [
  "rune-core",
  "rune-deflate",
  "rune-http",
+ "rune-json",
  "rune-objc",
  "rune-patch",
  "rune-rand",
@@ -2276,8 +2277,6 @@ dependencies = [
  "rune-win32",
  "rune-zstd",
  "schannel",
- "serde",
- "serde_json",
  "winresource",
  "zeroize",
 ]

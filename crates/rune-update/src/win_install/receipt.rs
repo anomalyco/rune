@@ -11,7 +11,9 @@
 
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use rune_json::{JsonSink, JsonWriter, Node};
+
+use crate::json::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
 
 use super::product::{ProductSpec, WinFileAssoc};
 use super::registry;
@@ -20,21 +22,50 @@ use super::scheme::same_path;
 /// Filename of the installer receipt inside the install root.
 pub const RECEIPT: &str = "install.json";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 struct InstallReceiptDoc {
     app: String,
     artifact: String,
     channel: String,
     method: String,
     root: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     shortcut_basename: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     scheme: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_schemes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     file_types: Vec<WinFileAssoc>,
+}
+
+impl JsonEncode for InstallReceiptDoc {
+    fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
+        w.begin_object().map_err(jerr)?;
+        field(w, "app", &self.app)?;
+        field(w, "artifact", &self.artifact)?;
+        field(w, "channel", &self.channel)?;
+        field(w, "method", &self.method)?;
+        field(w, "root", &self.root)?;
+        field_opt(w, "shortcut_basename", &self.shortcut_basename)?;
+        field_opt(w, "scheme", &self.scheme)?;
+        field_slice(w, "extra_schemes", &self.extra_schemes)?;
+        field_slice(w, "file_types", &self.file_types)?;
+        w.end_object().map_err(jerr)
+    }
+}
+
+impl JsonDecode for InstallReceiptDoc {
+    fn decode(node: Node<'_>) -> Result<Self, String> {
+        let obj = Obj::from_node(node, "InstallReceiptDoc")?;
+        Ok(Self {
+            app: obj.req("app")?,
+            artifact: obj.req("artifact")?,
+            channel: obj.req("channel")?,
+            method: obj.req("method")?,
+            root: obj.req("root")?,
+            shortcut_basename: obj.opt("shortcut_basename")?,
+            scheme: obj.opt("scheme")?,
+            extra_schemes: obj.def("extra_schemes")?,
+            file_types: obj.def("file_types")?,
+        })
+    }
 }
 
 /// Optional shortcut name, URL-scheme, and file-type metadata persisted inside `<root>\install.json`.
@@ -64,7 +95,7 @@ pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
         extra_schemes: spec.extra_schemes.clone(),
         file_types: spec.file_types.clone(),
     };
-    let json = serde_json::to_string(&doc)
+    let json = crate::json::to_string(&doc)
         .map_err(|e| format!("couldn't serialize {RECEIPT}: {e}"))?;
     let path = root.join(RECEIPT);
     let partial = root.join(format!("{RECEIPT}.partial"));
@@ -82,10 +113,14 @@ pub fn has_receipt(spec: &ProductSpec, root: &Path) -> bool {
     let Ok(bytes) = std::fs::read(root.join(RECEIPT)) else {
         return false;
     };
-    let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    let field = |name: &str| receipt.get(name).and_then(serde_json::Value::as_str);
+    let Ok(doc) = rune_json::parse(text) else {
+        return false;
+    };
+    let receipt = doc.root();
+    let field = |name: &str| receipt.get(name).and_then(Node::as_str);
     let channel_ok =
         field("channel").is_some_and(|ch| ch == spec.feed_channel || ch == spec.build_channel);
     let artifact_ok = field("artifact").is_some_and(|art| {
@@ -101,11 +136,13 @@ pub fn has_receipt(spec: &ProductSpec, root: &Path) -> bool {
 /// Reads `(app, artifact, channel)` from `<root>\install.json` when present and well-formed.
 pub fn read_receipt_fields(root: &Path) -> Option<(String, String, String)> {
     let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
-    let receipt: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let doc = rune_json::parse(text).ok()?;
+    let receipt = doc.root();
     let field = |name: &str| {
         receipt
             .get(name)
-            .and_then(serde_json::Value::as_str)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
@@ -115,7 +152,7 @@ pub fn read_receipt_fields(root: &Path) -> Option<(String, String, String)> {
 /// Reads optional `scheme`, `extra_schemes`, and `file_types` recorded in `<root>\install.json`.
 pub fn read_receipt_associations(root: &Path) -> Option<ReceiptAssociations> {
     let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
-    let doc: InstallReceiptDoc = serde_json::from_slice(&bytes).ok()?;
+    let doc: InstallReceiptDoc = crate::json::from_slice(&bytes).ok()?;
     Some(ReceiptAssociations {
         shortcut_basename: doc.shortcut_basename.filter(|s| !s.trim().is_empty()),
         scheme: doc.scheme.filter(|s| !s.trim().is_empty()),
