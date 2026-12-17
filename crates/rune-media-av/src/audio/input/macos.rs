@@ -517,13 +517,20 @@ pub(super) fn open_stream(
             let Some(id) = find_input_device_id(uid) else {
                 return Err(AudioInputError::DeviceNotFound(uid.to_owned()));
             };
-            (id, Some(uid.to_owned()))
+            (id, uid.to_owned())
         }
         None => {
             let Some(id) = default_input_device_id() else {
                 return Err(AudioInputError::DeviceNotFound("no default audio input device".to_owned()));
             };
-            (id, read_cfstring_property(id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID))
+            let Some(uid) = read_cfstring_property(id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+                .filter(|u| !u.is_empty())
+            else {
+                return Err(AudioInputError::DeviceNotFound(
+                    "default audio input device has no UID".to_owned(),
+                ));
+            };
+            (id, uid)
         }
     };
 
@@ -567,36 +574,34 @@ pub(super) fn open_stream(
     // Pin the queue to the exact resolved device UID (including default-device opens) so a
     // concurrent default-input switch before `AudioQueueNewInput` cannot bind a different device
     // than the one `InputDeviceListeners` monitors.
-    if let Some(uid) = resolved_uid.as_deref().filter(|u| !u.is_empty()) {
-        // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
-        let cf_uid = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                uid.as_ptr(),
-                uid.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        if cf_uid.is_null() {
-            return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
-        }
-        // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
-        let prop_status = unsafe {
-            AudioQueueSetProperty(
-                queue,
-                K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
-                (&raw const cf_uid).cast::<c_void>(),
-                size_of::<*const c_void>() as u32,
-            )
-        };
-        // SAFETY: Releases the temporary `CFStringRef`.
-        unsafe { CFRelease(cf_uid) };
-        if prop_status != 0 {
-            return Err(AudioInputError::DeviceNotFound(format!(
-                "couldn't bind audio queue to device '{uid}' (OSStatus {prop_status})"
-            )));
-        }
+    // SAFETY: Creates a temporary UTF-8 `CFStringRef` and assigns it as the queue's device.
+    let cf_uid = unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            resolved_uid.as_ptr(),
+            resolved_uid.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        )
+    };
+    if cf_uid.is_null() {
+        return Err(AudioInputError::OpenFailed("couldn't allocate CoreFoundation device UID".to_owned()));
+    }
+    // SAFETY: Sets `kAudioQueueProperty_CurrentDevice` using a pointer to the `CFStringRef`.
+    let prop_status = unsafe {
+        AudioQueueSetProperty(
+            queue,
+            K_AUDIO_QUEUE_PROPERTY_CURRENT_DEVICE,
+            (&raw const cf_uid).cast::<c_void>(),
+            size_of::<*const c_void>() as u32,
+        )
+    };
+    // SAFETY: Releases the temporary `CFStringRef`.
+    unsafe { CFRelease(cf_uid) };
+    if prop_status != 0 {
+        return Err(AudioInputError::DeviceNotFound(format!(
+            "couldn't bind audio queue to device '{resolved_uid}' (OSStatus {prop_status})"
+        )));
     }
 
     let buffer_bytes = frames_per_buf.saturating_mul(bytes_per_frame);
@@ -631,11 +636,10 @@ pub(super) fn open_stream(
         opening.mark_stopping();
         listeners.mark_stopping();
         drop(listeners);
-        let label = resolved_uid.unwrap_or_else(|| "default audio input device".to_owned());
-        return Err(AudioInputError::DeviceNotFound(label));
+        return Err(AudioInputError::DeviceNotFound(resolved_uid));
     }
 
-    shared.set_resolved_device_id(resolved_uid);
+    shared.set_resolved_device_id(Some(resolved_uid));
     Ok(opening.disarm(listeners))
 }
 
