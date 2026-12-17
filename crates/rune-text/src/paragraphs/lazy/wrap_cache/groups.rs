@@ -128,6 +128,51 @@ fn push_group_token(non_ws: u32, ws: u32, space_unit: u16, out: &mut Vec<u16>) -
     Some(())
 }
 
+/// Compile-time soft-wrap decision table for printable ASCII pairs `(bytes[i - 1], bytes[i])` in
+/// `0x20..0x7f`: `0` = no break, `1` = break, `2` = depends on `bytes[i - 2]` (fall back to
+/// `is_soft_wrap_before`). Probes `None` against `b'Z'`, `b'0'`, `b' '`, and `b'-'`; the
+/// exhaustive 857,375-triple test in `groups_tests.rs` guards against future
+/// `chromium_break_override` rules depending on another `before_before` class.
+static PLAIN: [[u8; 95]; 95] = {
+    const PROBES: [u8; 4] = [b'Z', b'0', b' ', b'-'];
+    let mut t = [[0u8; 95]; 95];
+    let mut a = 0usize;
+    while a < 95 {
+        let mut b = 0usize;
+        while b < 95 {
+            let (left, right) = (a as u8 + 0x20, b as u8 + 0x20);
+            let base = is_soft_wrap_before(&[left, right], 1);
+            let mut varies = false;
+            let mut p = 0usize;
+            while p < PROBES.len() {
+                if is_soft_wrap_before(&[PROBES[p], left, right], 2) != base {
+                    varies = true;
+                    break;
+                }
+                p += 1;
+            }
+            t[a][b] = if varies { 2 } else { base as u8 };
+            b += 1;
+        }
+        a += 1;
+    }
+    t
+};
+
+/// Fast printable-ASCII soft-wrap check equivalent to `is_soft_wrap_before(bytes, i)` when
+/// `i > 0` and both `bytes[i - 1]` and `bytes[i]` lie in `0x20..0x7f`.
+#[inline]
+pub(super) fn pair_break(bytes: &[u8], i: usize) -> bool {
+    debug_assert!(
+        i > 0
+            && i < bytes.len()
+            && (0x20..0x7f).contains(&bytes[i - 1])
+            && (0x20..0x7f).contains(&bytes[i])
+    );
+    let code = PLAIN[(bytes[i - 1] - 0x20) as usize][(bytes[i] - 0x20) as usize];
+    code == 1 || (code == 2 && is_soft_wrap_before(bytes, i))
+}
+
 /// Encodes one eligible LTR printable-ASCII tab-free source row into compact `u16` break-group
 /// tokens in `out`, returning `false` (and clearing `out`) fail-closed if any invariant fails.
 #[allow(clippy::too_many_arguments)]
@@ -157,7 +202,7 @@ pub(in crate::paragraphs) fn encode_break_groups(
     let (mut non_ws, mut ws, mut seen_ws) = (0u32, 0u32, false);
     for (i, &b) in bytes.iter().enumerate() {
         if !(0x20..0x7f).contains(&b) { out.clear(); return false; }
-        if i > 0 && is_soft_wrap_before(bytes, i) {
+        if i > 0 && pair_break(bytes, i) {
             if push_group_token(non_ws, ws, space_unit, out).is_none() { out.clear(); return false; }
             (non_ws, ws, seen_ws) = (0, 0, false);
         }

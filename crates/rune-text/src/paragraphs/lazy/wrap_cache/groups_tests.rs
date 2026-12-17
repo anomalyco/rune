@@ -971,3 +971,19 @@ fn unit_pair_table_first_layout_six_width_resize_and_teardown() {
         assert_eq!(g_before - g_after, live_before as i64, "CACHES_GAUGE teardown delta");
     }
 }
+
+#[test]
+fn printable_break_table_matches_every_printable_context() {
+    use super::super::fixed_wrap::is_soft_wrap_before;
+    use super::groups::pair_break;
+    for a in 0x20..0x7f_u8 {
+        for b in 0x20..0x7f_u8 {
+            let pair = [a, b];
+            assert_eq!(pair_break(&pair, 1), is_soft_wrap_before(&pair, 1), "{pair:?}");
+            for c in 0x20..0x7f_u8 {
+                let triple = [c, a, b];
+                assert_eq!(pair_break(&triple, 2), is_soft_wrap_before(&triple, 2), "{triple:?}");
+            }
+        }
+    }
+}
