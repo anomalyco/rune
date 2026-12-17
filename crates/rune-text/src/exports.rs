@@ -66,8 +66,6 @@ pub use crate::fonts::families::choose_families;
 #[doc(hidden)]
 pub use crate::fonts::families::normalize_emoji_family;
 #[doc(hidden)]
-pub use crate::fonts::families::resolved_family_of;
-#[doc(hidden)]
 pub use crate::fonts::family_features::FamilyFeatureMap;
 #[doc(hidden)]
 pub use crate::fonts::family_features::build_family_feature_map;
@@ -442,5 +440,7 @@ pub use rune_motion::PlaybackClock;
 pub use rune_motion::PlaybackSample;
 pub use crate::segmenter::word_ends;
 pub use crate::system::FontConfig;
+#[doc(hidden)]
+pub use crate::system::epochs::resolved_family_of;
 pub use crate::whitespace::collapse_whitespace;
 pub use crate::whitespace::collapse_whitespace_owned;

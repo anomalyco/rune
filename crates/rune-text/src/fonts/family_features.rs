@@ -13,22 +13,33 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::blob::BlobBytes;
-use super::collection::FontCollection as Collection;
-use crate::engine::Feature as FontFeature;
 use rune_core::tok::Family;
 use rune_font::{FontRef, name_id};
+use rune_text_types::engine_types::Feature as FontFeature;
+use rune_text_types::is_hidden_size;
+use rune_text_types::span::map::SpanMap;
+use rune_text_types::span::{SpanStyle, parse_css_features};
 
+use super::blob::BlobBytes;
+use super::collection::FontCollection as Collection;
+use super::families::measure_scope;
+use crate::TextSystem;
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
-use crate::layout::span::{LIGATURES_OFF, parse_css_features};
-use crate::layout::span_map::SpanMap;
-use crate::{SpanStyle, TextSystem, measure};
 
 pub use rune_text_types::font_types::{
     FamilyFeatureMap, build_family_feature_map, normalize_family_feature_key,
     normalize_feature_list,
 };
 pub(crate) use rune_text_types::font_types::family_features_map_hash;
+
+/// Static OpenType ligature-disable slice for monospace code spans and styles (matches
+/// `crate::layout::span::LIGATURES_OFF` so `fonts/` stays independent of `layout/`).
+const LIGATURES_OFF: [FontFeature; 4] = [
+    FontFeature::new(*b"liga", 0),
+    FontFeature::new(*b"clig", 0),
+    FontFeature::new(*b"calt", 0),
+    FontFeature::new(*b"dlig", 0),
+];
 
 /// Maximum cached `(blob_id, face_index)` -> family defaults entries per `TextSystem`.
 const MAX_BLOB_CACHE: usize = 512;
@@ -121,7 +132,7 @@ pub fn choose_family_feature_list(family: &str, features: &[([u8; 4], u16)]) {
         }
     });
     if let Some(map) = updated {
-        measure::note_family_features(&map);
+        measure_scope::note_family_features(&map);
     }
 }
 
@@ -139,7 +150,7 @@ pub fn choose_all_family_features(map: FamilyFeatureMap) {
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
-        measure::note_family_features(&map);
+        measure_scope::note_family_features(&map);
     }
 }
 
@@ -360,7 +371,7 @@ impl TextSystem {
         }
         self.family_features_hash = family_features_map_hash(&self.family_features);
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -382,7 +393,7 @@ impl TextSystem {
         self.family_features.clear();
         self.family_features_hash = 0;
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -402,7 +413,7 @@ impl TextSystem {
         self.family_features = next;
         self.family_features_hash = family_features_map_hash(&self.family_features);
         if !self.isolated {
-            measure::note_family_features(&self.family_features);
+            measure_scope::note_family_features(&self.family_features);
         }
         self.drop_shaped();
         true
@@ -424,7 +435,7 @@ impl TextSystem {
     }
 
     /// Updates this text system's per-family feature map without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_family_features(&mut self, map: &FamilyFeatureMap) {
         if self.family_features == *map {
             return;
@@ -563,7 +574,7 @@ impl TextSystem {
         for line in layout.lines() {
             for run in line.runs() {
                 let range = run.text_range();
-                if range.is_empty() || crate::is_hidden_size(run.font_size()) {
+                if range.is_empty() || is_hidden_size(run.font_size()) {
                     continue;
                 }
                 let font = run.font();
