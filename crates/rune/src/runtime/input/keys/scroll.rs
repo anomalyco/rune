@@ -1,5 +1,6 @@
 //! Keyboard paging and scroll-view key routing on [`RuntimeCore`].
 use super::*;
+use crate::runtime::scroll::snap as scroll_snap;
 
 impl RuntimeCore {
     /// Page Up and Page Down scroll by most of a viewport, and Home and End to the top and
@@ -123,7 +124,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn page_to_x(&mut self, i: usize, directional: bool, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
+    pub(super) fn page_to_x(&mut self, i: usize, directional: bool, to: impl FnOnce(f64, f64, f64) -> f64) -> bool {
         let mut to = Some(to);
         self.page_to_axis_dyn_mode(i, true, crate::ScrollSource::Direct, directional, &mut |offset, max, page| to.take().expect("page_to_x runs once")(offset, max, page))
     }
@@ -134,8 +135,15 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         self.interrupt_scroll_coast(Some((id, horizontal)));
         if horizontal {
-            let page = f64::from(self.tree.nodes[i].local.w * 0.9);
-            let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| (st.x.offset, st.x.max, to(st.x.offset, st.x.max, page).clamp(0.0, st.x.max))) else { return false };
+            let raw_page = f64::from(self.tree.nodes[i].local.w * 0.9);
+            let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
+            let Some((before, max, raw)) = self.scroll.scrolls.get(&id).map(|st| {
+                let max = scroll_snap::clamp_max(st.x.max);
+                let cur = scroll_snap::clean_intended(st.x.offset, max);
+                let target = to(cur, max, page);
+                let raw = if target.is_finite() { target.clamp(0.0, max) } else { cur };
+                (cur, max, raw)
+            }) else { return false };
             let snapped = self.snap_step_target(i, true, before, raw, max, (raw - before).signum(), directional && raw != before);
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
             st.x.offset = snapped;
@@ -144,9 +152,21 @@ impl RuntimeCore {
             if (st.x.offset - before).abs() > 1e-6 { st.note_source(source); }
             return true;
         }
-        let (page, stick) = (f64::from(self.tree.nodes[i].local.h * 0.9), self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom));
+        let raw_page = f64::from(self.tree.nodes[i].local.h * 0.9);
+        let page = if raw_page.is_finite() && raw_page > 0.0 { raw_page } else { 0.0 };
+        let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
         self.cancel_glide_reveal_for(id);
-        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| { st.fold_slack(); (st.offset, st.max, to(st.offset, st.max, page).clamp(0.0, st.max)) }) else { return false };
+        let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+            let max = scroll_snap::clamp_max(st.max);
+            st.max = max;
+            if !st.offset.is_finite() { st.offset = 0.0; }
+            if !st.slack.height().is_finite() { st.slack = scroll_bottom::Slack::landed(st.slack.window); }
+            st.fold_slack();
+            let cur = scroll_snap::clean_intended(st.offset, max);
+            let target = to(cur, max, page);
+            let raw = if target.is_finite() { target.clamp(0.0, max) } else { cur };
+            (cur, max, raw)
+        }) else { return false };
         let snapped = self.snap_step_target(i, false, before, raw, max, (raw - before).signum(), directional && raw != before);
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return false };
         st.offset = snapped;

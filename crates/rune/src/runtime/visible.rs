@@ -159,17 +159,30 @@ pub(crate) fn compute_intersection(
     ];
     let empty = |root_rect: [f32; 4]| crate::IntersectionEntry::from_parts(false, 0.0, [0.0; 4], target_rect, root_rect);
     let Some(root) = root else { return empty([0.0; 4]); };
-    if !(root[2] > 0.0 && root[3] > 0.0) {
+    if !(root.iter().all(|v| v.is_finite()) && root[2] > 0.0 && root[3] > 0.0) {
         return empty([0.0; 4]);
     }
-    let [mt, mr, mb, ml] = root_margin;
-    let rx0 = root[0] - ml;
-    let ry0 = root[1] - mt;
-    let rx1 = root[0] + root[2] + mr;
-    let ry1 = root[1] + root[3] + mb;
-    let rw = rx1 - rx0;
-    let rh = ry1 - ry0;
-    if !(rw > 0.0 && rh > 0.0) {
+    let [mt, mr, mb, ml] = root_margin.map(|v| if v.is_finite() { f64::from(v) } else { 0.0 });
+    let rx0_64 = f64::from(root[0]) - ml;
+    let ry0_64 = f64::from(root[1]) - mt;
+    let rx1_64 = f64::from(root[0]) + f64::from(root[2]) + mr;
+    let ry1_64 = f64::from(root[1]) + f64::from(root[3]) + mb;
+    let rw64 = rx1_64 - rx0_64;
+    let rh64 = ry1_64 - ry0_64;
+    if !(rw64 > 0.0 && rh64 > 0.0) {
+        return empty([0.0; 4]);
+    }
+    let (rx0, ry0, rx1, ry1) = (rx0_64 as f32, ry0_64 as f32, rx1_64 as f32, ry1_64 as f32);
+    let (rw, rh) = (rw64 as f32, rh64 as f32);
+    if !(rx0.is_finite()
+        && ry0.is_finite()
+        && rx1.is_finite()
+        && ry1.is_finite()
+        && rw.is_finite()
+        && rh.is_finite()
+        && rw > 0.0
+        && rh > 0.0)
+    {
         return empty([0.0; 4]);
     }
     let root_rect = [rx0, ry0, rw, rh];
@@ -216,11 +229,14 @@ pub(crate) fn compute_intersection(
 /// `is_intersecting` is `true` (even for tiny positive overlaps); positive thresholds require
 /// `ratio >= t`. Callbacks fire strictly when this bucket changes between frames.
 pub(crate) fn threshold_bucket(is_intersecting: bool, ratio: f32, thresholds: &[f32]) -> u32 {
-    if !is_intersecting {
+    if !is_intersecting || !ratio.is_finite() {
         return 0;
     }
     let mut count = 0u32;
     for &t in thresholds {
+        if !t.is_finite() {
+            continue;
+        }
         if t <= 0.0 || ratio >= t {
             count += 1;
         } else {

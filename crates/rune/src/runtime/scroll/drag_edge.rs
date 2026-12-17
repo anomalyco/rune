@@ -401,6 +401,9 @@ impl RuntimeCore {
     }
 
     fn drag_edge_scroll_by(&mut self, id: NodeId, horizontal: bool, by: f64) {
+        if !by.is_finite() || by == 0.0 {
+            return;
+        }
         let stick = !horizontal
             && self
                 .tree
@@ -413,18 +416,27 @@ impl RuntimeCore {
                 return;
             };
             let moved = if horizontal {
-                let before = st.x.offset;
-                st.x.offset = (st.x.offset + by).clamp(0.0, st.x.max);
+                let max = super::snap::clamp_max(st.x.max);
+                let before_raw = st.x.offset;
+                let before = super::snap::clean_intended(before_raw, max);
+                let next = before + by;
+                st.x.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
                 st.x.motion = XMotion::Rest;
                 st.moved();
-                st.x.offset != before
+                st.x.offset != before_raw
             } else {
+                let max = super::snap::clamp_max(st.max);
+                st.max = max;
+                let before_raw = st.offset;
+                if !st.offset.is_finite() { st.offset = 0.0; }
+                if !st.slack.height().is_finite() { st.slack = super::bottom::Slack::landed(st.slack.window); }
                 st.fold_slack();
-                let before = st.offset;
-                st.offset = (st.offset + by).clamp(0.0, st.max);
+                let before = super::snap::clean_intended(st.offset, max);
+                let next = before + by;
+                st.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
                 st.moved();
                 st.land(stick && by >= 0.0);
-                st.offset != before
+                st.offset != before_raw
             };
             if moved {
                 st.note_source(crate::ScrollSource::Direct);

@@ -526,3 +526,85 @@ fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
     rt.frame(0.0);
     assert_eq!(rt.state.text.text, "hello");
 }
+
+#[test]
+fn autoscroll_guards_non_finite_coords_dt_speed_and_bounds() {
+    assert_eq!(speed(f32::NAN), 0.0);
+    assert_eq!(speed(f32::INFINITY), 0.0);
+    assert_eq!(speed(f32::NEG_INFINITY), 0.0);
+    assert_eq!(speed(1e20), MAX_SPEED);
+    assert_eq!(speed(-1e20), -MAX_SPEED);
+
+    let mut seq = Seq::default();
+    let views = (None, Some(NodeId(1)));
+    for (last, now) in [(1.0, f64::NAN), (1.0, f64::INFINITY), (f64::NAN, 2.0), (-f64::MAX, f64::MAX)] {
+        let mut state = State::Idle;
+        let _ = step(&mut seq, &mut state, Event::Down { views, origin: (50.0, 50.0), now: last });
+        let _ = step(&mut seq, &mut state, Event::Moved { at: (50.0, 120.0), now: last });
+        let State::Active { attempt: Some(attempt), .. } = state else { panic!("expected armed") };
+        let (_, effects) = step(&mut seq, &mut state, Event::Due { attempt, now });
+        let scroll = effects.into_iter().find_map(|e| match e { Effect::Scroll { by, .. } => Some(by), _ => None });
+        assert_eq!(scroll, Some((0.0, 0.0)), "last={last}, now={now}");
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(200.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_xy()
+            .child(el().size(800.0, 800.0).min_w(800.0).min_h(800.0))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().set_autoscroll_enabled(true);
+    rt.frame(0.0);
+    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+
+    assert!(!rt.core_mut().autoscroll_down(f32::NAN, 50.0));
+    assert!(!rt.core_mut().autoscroll_down(50.0, f32::INFINITY));
+    assert!(rt.core_mut().autoscroll_down(50.0, 50.0));
+    rt.core_mut().autoscroll_moved(f32::NAN, 50.0);
+    rt.core_mut().autoscroll_moved(50.0, f32::NEG_INFINITY);
+    assert!(!rt.core().pointer.autoscroll_armed());
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.x.offset = 30.0;
+    st.offset = 40.0;
+    assert!(rt.core_mut().autoscroll_by((Some(id), Some(id)), (f64::NAN, 20.0)));
+    assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (30.0, 60.0));
+    assert!(!rt.core_mut().autoscroll_by((Some(id), Some(id)), (f64::INFINITY, f64::NEG_INFINITY)));
+    assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (30.0, 60.0));
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.x.offset = f64::NAN;
+    st.offset = f64::INFINITY;
+    assert!(rt.core_mut().autoscroll_by((Some(id), Some(id)), (10.0, 15.0)));
+    assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (10.0, 15.0));
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.x.offset = f64::NAN;
+    st.offset = f64::NAN;
+    assert!(!rt.core_mut().autoscroll_by((Some(id), Some(id)), (f64::NAN, f64::NAN)));
+    assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (0.0, 0.0));
+
+    for bad_max in [-5.0, f64::NAN, f64::INFINITY] {
+        let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+        st.x.max = bad_max;
+        st.max = bad_max;
+        st.x.offset = 10.0;
+        st.offset = 10.0;
+        assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (100.0, 100.0)));
+        assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (-100.0, -100.0)));
+        let _ = rt.core_mut().autoscroll_by((Some(id), Some(id)), (10.0, 10.0));
+        assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (0.0, 0.0));
+    }
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.x.max = 200.0;
+    st.max = 200.0;
+    st.x.offset = f64::NAN;
+    st.offset = f64::INFINITY;
+    assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (-100.0, -100.0)));
+    assert!(rt.core().autoscroll_has_room((Some(id), Some(id)), (100.0, 100.0)));
+}
