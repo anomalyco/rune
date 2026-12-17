@@ -246,6 +246,7 @@ fn cpu_first_asked() -> Option<String> {
 
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
     panic_hook::install();
+    health::ensure_web_host_services();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
     if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
@@ -265,6 +266,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 /// `web::mount_island` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
     panic_hook::install();
+    health::ensure_web_host_services();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
     #[cfg(feature = "web-video")]

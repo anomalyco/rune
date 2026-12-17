@@ -74,7 +74,10 @@ impl Presenter {
     /// `RuntimeCore` for `tree.fileDialog` and synthetic `--inspect-socket` input events.
     /// Gated by `dev_tooling_enabled()` just like `--inspect-socket`.
     pub(crate) const fn virtual_dialogs_for(dev_tooling: bool, inspect_socket_active: bool) -> bool {
-        dev_tooling && inspect_socket_active
+        crate::overlay::runtime_hooks::shell_presenters::virtual_file_dialogs_for(
+            dev_tooling,
+            inspect_socket_active,
+        )
     }
 
     pub(crate) fn with_virtual_dialogs(mut self, enabled: bool) -> Self {
@@ -276,6 +279,28 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
+}
+
+impl crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter for Presenter {
+    #[inline]
+    fn cancel_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        Self::cancel_core(self, rt, app);
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        Self::dismiss(self);
+    }
 }
 
 #[allow(clippy::type_complexity)]

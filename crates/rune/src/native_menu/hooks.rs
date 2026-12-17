@@ -57,8 +57,6 @@ struct NativeMenuVtable {
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     shutdown: fn(),
     #[cfg(target_os = "macos")]
-    bar_waits: fn(),
-    #[cfg(target_os = "macos")]
     bar_ready: fn() -> bool,
     #[cfg(target_os = "macos")]
     list_window: fn(&winit::window::Window),
@@ -66,8 +64,6 @@ struct NativeMenuVtable {
     promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
     #[cfg(target_os = "macos")]
     install_standard_menus: fn(bool),
-    #[cfg(target_os = "macos")]
-    settle_standard_menus: fn(),
     #[cfg(target_os = "macos")]
     adopt_standard_view: fn(),
     #[cfg(target_os = "macos")]
@@ -92,6 +88,26 @@ pub(crate) fn register_native_menu() {
 #[inline(never)]
 fn register_native_menu_cold() {
     crate::ensure_el_hooks();
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "dbus")))]
+    crate::overlay::runtime_hooks::shell_presenters::register_native_menu_host(
+        crate::overlay::runtime_hooks::shell_presenters::NativeMenuHostHooks {
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            shutdown: linux::shutdown,
+            #[cfg(target_os = "macos")]
+            bar_waits: || {
+                super::guard::bar_waits_impl();
+                true
+            },
+            #[cfg(target_os = "macos")]
+            bar_ready: super::guard::bar_ready_impl,
+            #[cfg(target_os = "macos")]
+            settle_standard_menus: standard_macos::settle,
+            #[cfg(target_os = "macos")]
+            adopt_standard_view: standard_macos::adopt,
+            #[cfg(target_os = "macos")]
+            take_unhandled: |key| key.and_then(standard_macos::take_unhandled),
+        },
+    );
     NATIVE_MENU_HOOK.register(NativeMenuVtable {
         attach_hooked: MenuGuard::attach_hooked_impl,
         #[cfg(any(
@@ -120,8 +136,6 @@ fn register_native_menu_cold() {
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         shutdown: linux::shutdown,
         #[cfg(target_os = "macos")]
-        bar_waits: super::guard::bar_waits_impl,
-        #[cfg(target_os = "macos")]
         bar_ready: super::guard::bar_ready_impl,
         #[cfg(target_os = "macos")]
         list_window: super::guard::list_window_impl,
@@ -129,8 +143,6 @@ fn register_native_menu_cold() {
         promote_default_menu: super::guard::promote_default_menu_impl,
         #[cfg(target_os = "macos")]
         install_standard_menus: standard_macos::install,
-        #[cfg(target_os = "macos")]
-        settle_standard_menus: standard_macos::settle,
         #[cfg(target_os = "macos")]
         adopt_standard_view: standard_macos::adopt,
         #[cfg(target_os = "macos")]
@@ -268,20 +280,6 @@ pub(crate) fn shutdown() {
     }
 }
 
-/// Begins deferring macOS menu-bar creation until the first window's first frame when
-/// `NATIVE_MENU_HOOK` is registered, returning `true` so the event loop suppresses winit's eager
-/// default menu. Returns `false` when unregistered so menu-free apps keep winit's built-in default
-/// menu (`⌘Q`, `⌘H`, About, Services) without linking `native_menu::macos`.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn bar_waits() -> bool {
-    let Some(h) = NATIVE_MENU_HOOK.get() else {
-        return false;
-    };
-    (h.bar_waits)();
-    true
-}
-
 /// Installs the deferred macOS menu bar once the first frame is ready (or at the end of a
 /// windowless launch). No-op when `NATIVE_MENU_HOOK` is unregistered.
 #[cfg(target_os = "macos")]
@@ -317,16 +315,6 @@ pub(crate) fn promote_default_menu(app: &rune_objc::app_kit::NSApplication) {
 pub(crate) fn install_standard_menus(opt_in: bool) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
         (h.install_standard_menus)(opt_in);
-    }
-}
-
-/// Reconciles macOS standard Edit menu items once AppKit finishes launching. No-op when
-/// `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn settle_standard_menus() {
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.settle_standard_menus)();
     }
 }
 

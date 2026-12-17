@@ -8,7 +8,7 @@ use crate::window::surface::Win;
 /// after releasing the DX12 `SurfaceTexture`).
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
-    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &crate::clipboard::Client, menu_scheme: crate::ColorScheme) {
+    ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient, menu_scheme: crate::ColorScheme) {
     let focused = l.window.has_focus();
     secure_input.set(rt.has_secure_focus() && focused);
     l.apply_pointer_lock_core(rt, focused);

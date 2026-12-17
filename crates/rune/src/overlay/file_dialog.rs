@@ -280,7 +280,7 @@ impl OverlayCore {
             crate::FileDialogKind,
             bool,
             crate::FileDialogOptions,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::file_dialog::DialogOutcome>>>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = rune_el::file_dialog::choice::DialogOutcome>>>,
     {
         if !(self.presence.shown() || self.dialog_suspend.is_suspended()) {
             return false;
@@ -340,8 +340,8 @@ impl super::OverlayHost {
             &mut RuntimeCore,
             &mut dyn crate::runtime::AppDriver,
             &str,
-            &mut crate::file_dialog::Presenter,
-            &mut crate::popup_menu::Presenter,
+            &mut dyn super::runtime_hooks::shell_presenters::FileDialogPresenter,
+            &mut dyn super::runtime_hooks::shell_presenters::PopupMenuPresenter,
         ),
     ) {
         let key = self.core.name;

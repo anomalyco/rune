@@ -13,7 +13,7 @@ impl Host {
     /// hidden window first, so a reveal in the same turn sees what `poll` changed.
     pub(in crate::window) fn drain(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-        crate::drag_out::pump_x11();
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_pump_x11();
         if self.poll_gpu_loss() { self.drain_terminal(event_loop, wake); return; }
         if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {
             #[cfg(target_os = "macos")]

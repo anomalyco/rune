@@ -91,7 +91,6 @@ pub fn popup_menu_supported() -> bool { host::SUPPORTED }
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::type_complexity)]
 struct PopupMenuHooks {
-    start: fn(Waker),
     answer: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver) -> bool,
     open: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver, Option<&Arc<Window>>, bool) -> bool,
     cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
@@ -102,8 +101,6 @@ struct PopupMenuHooks {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static POPUP_MENU_HOOK: crate::runtime::hooks::HookSlot<PopupMenuHooks> = crate::runtime::hooks::HookSlot::new();
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-static PENDING_TURN: std::sync::Mutex<Option<Waker>> = std::sync::Mutex::new(None);
 
 /// Registers the native pop-up menu host hooks on first `PopupMenu` or `Tx::popup_menu*` use.
 #[inline]
@@ -116,15 +113,16 @@ pub(crate) fn register_popup_menu() {
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
-    rune_render::layers::register_layer_isolation(); POPUP_MENU_HOOK.register(PopupMenuHooks {
-        start: host::start, answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
+    rune_render::layers::register_layer_isolation();
+    crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(host::start);
+    POPUP_MENU_HOOK.register(PopupMenuHooks {
+        answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
         #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
         #[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
         will_suppress_left_mouse_down: |_| false,
     });
-    if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_TURN).clone() { host::start(turn); }
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -143,15 +141,6 @@ fn popup_menu_hooks() -> Option<&'static PopupMenuHooks> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn popup_menu_hook_registered() -> bool {
     POPUP_MENU_HOOK.get().is_some() || crate::el::used::popup_menu_used()
-}
-
-/// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
-/// menus hold the event loop in a modal loop of their own while they track (including Win32
-/// system titlebar menus and native menu bars).
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) fn start(turn: Waker) {
-    *crate::sync::lock_unpoisoned(&PENDING_TURN) = Some(turn.clone());
-    if let Some(h) = popup_menu_hooks() { (h.start)(turn); }
 }
 
 pub use rune_el::popup_menu::{PopupAnchor, PopupMenuError};
@@ -399,9 +388,52 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::overlay::runtime_hooks::shell_presenters::PopupMenuPresenter for Presenter {
+    #[inline]
+    fn answer_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) -> bool {
+        Self::answer_core(self, rt, app)
+    }
+
+    #[inline]
+    fn open_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+        window: Option<&Arc<Window>>,
+        paints: bool,
+    ) -> bool {
+        Self::open_core(self, rt, app, window, paints)
+    }
+
+    #[inline]
+    fn cancel_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        app: &mut dyn crate::runtime::AppDriver,
+    ) {
+        Self::cancel_core(self, rt, app);
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn dismiss(&mut self) {
+        Self::dismiss(self);
+    }
+}
+
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 pub(super) fn pending_turn() -> Option<Waker> {
-    crate::sync::lock_unpoisoned(&PENDING_TURN).clone()
+    crate::overlay::runtime_hooks::shell_presenters::pending_popup_turn()
 }
 
 #[cfg(test)]

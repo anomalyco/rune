@@ -216,6 +216,7 @@ pub(super) struct Host {
 
 impl Host {
     fn new(bridge: ViewBridge) -> Self {
+        NOTIFY_OPENED.set(notify_opened_impl).ok();
         #[cfg(feature = "media")]
         {
             crate::video::enable_playback();
@@ -583,6 +584,7 @@ pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
+    NOTIFY_OPENED.set(notify_opened_impl).ok();
     let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.install_specs(specs);
@@ -657,9 +659,9 @@ pub(crate) fn run_windows(
     Ok(())
 }
 
-/// Wakes the Android host when `rune::open_window` is called outside an active host turn.
-/// Inside an active turn (`HOST` already borrowed), the turn's own `stack.pump()` drains `OPENED`.
-pub(crate) fn notify_opened() {
+static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();
+
+fn notify_opened_impl() {
     let waker = HOST.with(|slot| {
         slot.try_borrow()
             .ok()
@@ -667,6 +669,14 @@ pub(crate) fn notify_opened() {
     });
     if let Some(waker) = waker {
         waker();
+    }
+}
+
+/// Wakes the Android host when `rune::open_window` is called outside an active host turn.
+/// Inside an active turn (`HOST` already borrowed), the turn's own `stack.pump()` drains `OPENED`.
+pub(crate) fn notify_opened() {
+    if let Some(&hook) = NOTIFY_OPENED.get() {
+        hook();
     }
 }
 

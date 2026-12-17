@@ -263,7 +263,7 @@ pub(in crate::window) const fn should_defer_close_for_quit_cleanup(
 /// made there, and returns `(should_redraw, requested_relaunch)`.
 pub(in crate::window) fn quit_cleanup_hook_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     life: Life,
     cleanup: crate::QuitCleanup,
 ) -> (bool, bool) {

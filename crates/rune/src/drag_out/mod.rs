@@ -28,15 +28,11 @@ pub(crate) use rune_transfer::drag_out::{
 };
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use snapshot::snapshot;
-#[cfg(target_os = "macos")]
-pub(crate) use start::consume_macos_escape;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) use start::ensure_portal_probe;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-pub(crate) use start::{pump_x11, shutdown_x11};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(unused_imports)]
-pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};
+pub(crate) use start::SnapshotSource;
 
 /// Registers the OS drag-out host hooks on first `El::drag_out`, `Tx::handoff_drag_out`, or
 /// `text_input` construction.

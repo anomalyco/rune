@@ -104,7 +104,7 @@ impl Host {
         if self.launcher() && self.win.as_ref().is_some_and(|w| !w.first_frame.notified()) { return false; }
         if stale { return false; }
         #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-        if let Some(w) = &self.win { crate::file_dialog::window_focus(&w.window, focused && self.life.shown()); }
+        if let Some(w) = &self.win { crate::overlay::runtime_hooks::shell_presenters::file_dialog_window_focus(&w.window, focused && self.life.shown()); }
         #[cfg(target_os = "macos")]
         {
             if focused {
@@ -231,7 +231,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if (matches!(event.physical_key, winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Escape))
             || matches!(event.logical_key, winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)))
-            && crate::drag_out::consume_macos_escape(
+            && crate::overlay::runtime_hooks::shell_presenters::drag_out_consume_macos_escape(
                 event.state == ElementState::Pressed,
                 event.repeat,
             )
@@ -327,7 +327,7 @@ impl Host {
         #[cfg(not(target_os = "macos"))]
         let macos_lookup: Option<crate::runtime::Unhandled> = None;
         let unhandled = win_menu_accel
-            .or_else(|| crate::native_menu::hooks::take_unhandled(logical.as_ref()))
+            .or_else(|| crate::overlay::runtime_hooks::shell_presenters::native_menu_take_unhandled(logical.as_ref()))
             .or_else(|| window_key_fallback(logical.as_ref(), &l.window))
             .or(macos_lookup);
         let pre_mapped_logical = (pressed && !suppress).then_some(logical);

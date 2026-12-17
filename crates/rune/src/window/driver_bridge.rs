@@ -6,6 +6,7 @@ use std::sync::Arc;
 use winit::window::Window;
 
 use crate::frame::clock::FrameClock;
+use crate::overlay::runtime_hooks::shell_presenters::{FileDialogPresenter, PopupMenuPresenter};
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
 
@@ -56,19 +57,19 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.set_network_status(app, status))
     }
 
-    fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
+    fn popup_answer(&mut self, popup: &mut dyn PopupMenuPresenter) -> bool {
         self.driver(|rt, app| popup.answer_core(rt, app))
     }
 
-    fn popup_open(&mut self, popup: &mut crate::popup_menu::Presenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
+    fn popup_open(&mut self, popup: &mut dyn PopupMenuPresenter, window: Option<&Arc<Window>>, paints: bool) -> bool {
         self.driver(|rt, app| popup.open_core(rt, app, window, paints))
     }
 
-    fn popup_cancel(&mut self, popup: &mut crate::popup_menu::Presenter) {
+    fn popup_cancel(&mut self, popup: &mut dyn PopupMenuPresenter) {
         self.driver(|rt, app| popup.cancel_core(rt, app));
     }
 
-    fn file_dialog_cancel(&mut self, file_dialog: &mut crate::file_dialog::Presenter) {
+    fn file_dialog_cancel(&mut self, file_dialog: &mut dyn FileDialogPresenter) {
         self.driver(|rt, app| file_dialog.cancel_core(rt, app));
     }
 

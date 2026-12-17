@@ -218,6 +218,15 @@ impl<'d> Scopes<'d> {
     }
 }
 
+/// Registers browser WebGPU JS error scopes and device-summary callbacks into `rune_render`'s
+/// `OnceLock` host-service table. Safe to call repeatedly; the first registration wins.
+pub(super) fn ensure_web_host_services() {
+    rune_render::register_web_host_services(rune_render::WebHostServices {
+        push_scopes: push_owned_scopes,
+        device_summary: summary,
+    });
+}
+
 pub(crate) fn push_owned_scopes(device: &rune_gpu::Device) -> Option<rune_render::WebScopes> {
     let js = js_device(device)?.clone();
     push_scopes(&js);
