@@ -430,8 +430,11 @@ impl PaneMotion {
 
     /// The spring a pane `width` points wide moves on.
     pub fn spring_for(&self, k: &Kit, width: f32) -> Spring {
-        let base = self.spring.unwrap_or(k.motion.disclosure);
-        if !width.is_finite() || !base.duration.is_finite() { return base; }
+        let fallback = Spring::try_new(k.motion.disclosure.duration, k.motion.disclosure.bounce)
+            .unwrap_or(rune::tok::motion::DEFAULT);
+        let raw = self.spring.unwrap_or(k.motion.disclosure);
+        let base = Spring::try_new(raw.duration, raw.bounce).unwrap_or(fallback);
+        if !width.is_finite() { return base; }
         match self.scale {
             Some([reference, min, max]) => {
                 let scaled = (base.duration * (width.max(0.0) / reference).sqrt()).clamp(min, max);
@@ -766,8 +769,17 @@ mod tests {
         for bad_w in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(scaled.spring_for(&k, bad_w), base);
         }
-        let nan_motion = PaneMotion::new().spring(Spring { duration: f32::NAN, bounce: 0.0 }).scale_with_width(480.0, 0.15, 0.3);
-        assert!(nan_motion.spring_for(&k, 240.0).duration.is_nan());
+        for bad_dur in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
+            let s = PaneMotion::new()
+                .spring(Spring { duration: bad_dur, bounce: 0.0 })
+                .scale_with_width(480.0, 0.15, 0.3)
+                .spring_for(&k, 240.0);
+            assert!(s.duration.is_finite() && s.duration > 0.0);
+        }
+        let mut bad_k = Kit::neutral(true);
+        bad_k.motion.disclosure = Spring { duration: f32::NAN, bounce: 0.0 };
+        let fb = PaneMotion::new().spring_for(&bad_k, 240.0);
+        assert!(fb.duration.is_finite() && fb.duration > 0.0);
         let huge = PaneMotion::new().spring(base).scale_with_width(1.0, 0.15, 1.0e5);
         assert!(huge.spring_for(&k, 1.0e30).duration.is_finite());
 

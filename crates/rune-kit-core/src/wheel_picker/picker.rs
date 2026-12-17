@@ -250,17 +250,25 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             return (None, 0.0);
         }
         let value_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
+        let normalize = |raw: f64| {
+            if !raw.is_finite() {
+                0.0
+            } else if self.looping {
+                wrap_offset(raw, len)
+            } else {
+                let pad = (self.chrome.visible_count / 2).saturating_add(3) as f64;
+                raw.clamp(-pad, (len - 1) as f64 + pad)
+            }
+        };
 
         if self.state.phase() != WheelPhase::Idle {
-            let raw = self.state.offset();
-            let offset = if raw.is_finite() { raw } else { 0.0 };
+            let offset = normalize(self.state.offset());
             let nearest = snap_nearest_index(offset, len, self.looping, |i| items[i].disabled);
             return (nearest, offset);
         }
 
         if self.state.is_initialized() {
-            let raw = self.state.offset();
-            let raw_offset = if raw.is_finite() { raw } else { 0.0 };
+            let raw_offset = normalize(self.state.offset());
             let is_mid_scroll = (raw_offset - raw_offset.round()).abs() > 1e-4;
             if is_mid_scroll {
                 let nearest = snap_nearest_index(raw_offset, len, self.looping, |i| items[i].disabled);
@@ -364,9 +372,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         let mut rows: Vec<El> = Vec::with_capacity(visible + 2);
         let mut active_row_key: Option<String> = None;
         if !items.is_empty() {
-            let len_i = items.len() as isize;
-            let base = offset.floor() as isize;
-            let overscan = (half as isize) + 1;
+            let len_i = items.len() as i128;
+            let overscan = (half as i128) + 1;
+            let render_offset = if looping {
+                wrap_offset(offset, items.len())
+            } else {
+                let pad = (overscan + 2) as f64;
+                if offset.is_finite() { offset.clamp(-pad, (len_i - 1) as f64 + pad) } else { 0.0 }
+            };
+            let base = render_offset.floor() as i128;
 
             for slot in -overscan..=overscan {
                 let v_idx = base + slot;
@@ -379,7 +393,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     v_idx as usize
                 };
                 let item = &items[item_idx];
-                let dist = (v_idx as f64 - offset) as f32;
+                let dist = (v_idx as f64 - render_offset) as f32;
                 let is_center = active_idx == Some(item_idx) && dist.abs() < 0.5;
                 let (look, y_factor) = compute_row_look(
                     dist,
