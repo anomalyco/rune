@@ -137,6 +137,17 @@ impl RuntimeCore {
                 }
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
+            // Asking for the same end again must not cut a continuous return
+            // short or change its spring. A hand, a new X aim or a custom
+            // spring still takes over, as does an instant jump.
+            if animate && snap_x.is_none() && !r.hand && !r.relative && r.pre_jump
+                && r.glide == Some(crate::tok::motion::GLIDE)
+                && let ScrollMode::Glide { to: GlideTo::Offset(y), direct: false, .. } = st.mode
+                && Some(y) == snap_y && y >= st.max
+            {
+                any_glide = true;
+                continue;
+            }
             let glide = r.glide.map(sanitize_glide_spring).filter(|_| animate);
             if glide.is_some() { st.spring = glide; }
             let mut started_glide = false;

@@ -606,7 +606,9 @@ impl RuntimeCore {
                 .map_or(parent_clip, |h| self.paint.inh_paint_clip_of(h));
             let parent_paint_top = parent_paint[1].max(parent_clip[1]);
             if self.motion.launches().rise_cleared(n.id) {
-                clip[3] = clip[3].min(parent_paint[3]).min(parent_clip[3]);
+                let bottom = self.motion.launches().rise_bottom(n.id, n.parent(), &self.tree.nodes, &self.paint)
+                    .unwrap_or_else(|| parent_paint[3].min(parent_clip[3]));
+                clip[3] = clip[3].min(bottom);
             }
             if self
                 .motion

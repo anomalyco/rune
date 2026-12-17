@@ -560,7 +560,9 @@ impl Launches {
         };
         // Evaluate bottom clip dynamically against the live destination top so pre-scroll shifts
         // (e.g. attachments or sibling rows appended in the same commit) never falsely drop it.
-        let clips_bottom = dest_top_pt < fc[3];
+        // A second launch can be held behind one still leaving the slot.
+        // Keep that queue inside the editor even if the list is far away.
+        let clips_bottom = l.rise.is_some() || dest_top_pt < fc[3];
         let bot_px = if clips_bottom { fc[3] * scale } else { crate::render::NO_CLIP[3] };
         Some([crate::render::NO_CLIP[0], top_px, crate::render::NO_CLIP[2], bot_px])
     }
@@ -709,12 +711,16 @@ impl Launches {
     /// drawn: the offset and velocity outside the scene its last frame drew it with, which the
     /// new path takes over, so the restart keeps its place and speed. It then flies on under
     /// the offsets it was last drawn under.
-    pub(in crate::runtime) fn restart(&mut self, scene: &Scene, id: NodeId) -> [rune_motion::Vec2; 2] {
+    pub(in crate::runtime) fn restart(&mut self, scene: &Scene, id: NodeId, target_x: f32) -> [rune_motion::Vec2; 2] {
         let Some(l) = self.flight_mut(id) else { return [rune_motion::Vec2::ZERO; 2] };
         let ([ox, oy], [vx, vy]) = l.blend(scene);
         // The new path takes over the bend as well as its speed. Never lift twice.
         let carried = l.carried(scene);
-        if let Some(rise) = &mut l.rise { rise.retarget(); }
+        // Retargeting starts at the unrounded position. Using the snapped
+        // rectangle here would add a pixel-grid error to the remaining bend.
+        if let Some(rise) = &mut l.rise && let Some(rect) = scene.exact_rect(id) {
+            rise.retarget(rect.x + ox - target_x);
+        }
         l.pass = None;
         if let Some(drawn) = l.drawn {
             let travel = scene.store().sample(id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));

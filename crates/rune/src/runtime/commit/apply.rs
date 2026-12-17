@@ -567,7 +567,7 @@ impl RuntimeCore {
                         } else {
                             layout_anim
                         };
-                        let [drawn, speed] = self.motion.launches_mut().restart(&self.scene, id);
+                        let [drawn, speed] = self.motion.launches_mut().restart(&self.scene, id, nodes[i].target[0]);
                         self.scene.retarget_drawn(id, scene_rect, la.screen(), drawn, speed);
                     }
                 } else if !live_rect {

@@ -92,7 +92,9 @@ fn reduced_motion_skips_the_rising_launch() {
     assert!((at[0] - 260.0).abs() < 0.5, "did not skip launch: {at:?}");
 }
 
-fn distant_rising_launch() -> rune::Runtime<Rising> {
+fn distant_rising_launch() -> rune::Runtime<Rising> { distant_return(true) }
+
+fn distant_return(fly: bool) -> rune::Runtime<Rising> {
     use rune::{ScrollSpec, col, el, text};
     let mut rt = rune::Runtime::new(Rising::default(), |state, _| {
         let sent = state.sent > 0;
@@ -117,7 +119,7 @@ fn distant_rising_launch() -> rune::Runtime<Rising> {
         tx.motion(rune_motion::Spring::new(0.36, 0.0));
         tx.scroll_to_glide("list", 0.0, f32::MAX, rune::ScrollGlide::new()
             .spring(rune_motion::Spring::new(0.225, 0.0)).pre_jump(false));
-        tx.launch_rising("field", "rows/row-180/bubble", 106.0);
+        if fly { tx.launch_rising("field", "rows/row-180/bubble", 106.0); }
     });
     rt
 }
@@ -232,4 +234,182 @@ fn a_retarget_before_clearance_still_lifts() {
         run.step();
     }
     assert!(y < 440.0, "never cleared: {y}");
+}
+
+/// An insertion can still be opening when a second message leaves the same editor.
+/// The end of the list is already following; its new last row is not full height yet.
+#[test]
+fn a_second_rising_launch_clears_the_first_while_its_row_opens() {
+    // At 120 Hz these are 75 and 150 ms between send events.
+    for gap in [9, 18] {
+        for leading in [889.0, 8428.0, 20428.0] { follow_up(gap, leading, false); }
+    }
+}
+
+#[test]
+fn wheel_takeover_clips_both_flights_to_the_list() {
+    // The hand catches the first message while the second is still leaving
+    // the field. Its predecessor can keep it from ever clearing on its own.
+    follow_up(9, 630.0, true);
+}
+
+fn follow_up(gap: usize, leading: f32, scroll_away: bool) {
+    use rune::{Color, Env, GrowthSpec, Runtime, ScrollGlide, ScrollSpec, col, el, text};
+    let mut rt = Runtime::new((0usize, leading), |(n, _), _: &mut rune::Cx<(usize, f32)>| {
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default())
+            .virtual_rows(*n + 2, 41.0,
+                |(n, _): &(usize, f32), j| if j > *n { "tail".into() } else { ["leading", "first", "second"][j].into() },
+                |(n, h): &(usize, f32), j| {
+                    if j == 0 { return el().h(*h); }
+                    if j > *n { return el().h(86.0); }
+                    let w = if j == 1 { 122.48 } else { 160.05 };
+                    col().w_full().h(41.0).pt(4.0).child(col().key("bubble").w(w).h(37.0)
+                        .ml(468.0 - w).fill(Color::WHITE).child(text("one")))
+                });
+        col().size(516.0, 680.0)
+            .child(col().key("list").size(516.0, 555.0).scroll(ScrollSpec { stick_bottom: true }).child(rows))
+            .child(el().h(8.0))
+            .child(col().key("editor").ml(40.0).h(37.0).instant_changes()
+                .child(text("one").key("field")))
+    }, (516.0, 680.0), Env::new(true, 2.0));
+    rt.set_system_reduced_motion(false);
+    let tick = 1.0 / 120.0;
+    for _ in 0..90 { rt.frame(tick); }
+    rt.update(|_, tx| tx.scroll_to_y("list", 0.0));
+    for _ in 0..90 { rt.frame(tick); }
+    for target in ["first/bubble", "second/bubble"] {
+        rt.update(move |n, tx| {
+            n.0 += 1;
+            tx.animated();
+            tx.follow_edge();
+            tx.motion(rune_motion::Spring::new(0.36, 0.0));
+            tx.scroll_to_glide("list", 0.0, f32::MAX, ScrollGlide::new()
+                .spring(rune_motion::Spring::new(0.225, 0.0)).pre_jump(false));
+            tx.launch_rising("field", target, 106.0);
+        });
+        let mut last_y = 563.0;
+        for k in 0..if target == "first/bubble" { gap } else { 130 } {
+            if scroll_away && target == "second/bubble" && (5..11).contains(&k) {
+                rt.wheel(200.0, 200.0, 8.0);
+            }
+            rt.frame(tick);
+            let b = rt.presented(target).unwrap().0;
+            if k == 0 { assert!(b[0] < 50.0 && b[1] > 550.0, "missing launch {target}: {b:?}"); }
+            if target == "first/bubble" { continue; }
+            if scroll_away {
+                if k >= 5 {
+                    let row = rt.elements().into_iter().find(|e| e.path.ends_with("/second/bubble")).unwrap();
+                    let expected = (555.0 - b[1]).clamp(0.0, b[3]);
+                    assert!((row.visible[3] - expected).abs() < 0.02,
+                        "frame {k}: visible over editor: {:?}", row.visible);
+                }
+            } else {
+                assert!(b[1] <= last_y + 0.02, "second send dipped at {gap}/{k}: {last_y} -> {b:?}");
+            }
+            last_y = b[1];
+            let a = rt.presented("first/bubble").unwrap().0;
+            if b[0] + b[2] > a[0] {
+                assert!(b[1] >= a[1] + a[3] + 1.98, "touching at {gap}/{k}: {a:?} {b:?}");
+            }
+        }
+    }
+    if scroll_away { assert_eq!(rt.scroll_at_bottom("list"), Some(false)); return; }
+    let last = rt.presented("second/bubble").unwrap().0;
+    assert!((last[1] - 432.0).abs() < 0.1, "missed landing {last:?}");
+}
+
+/// Let the first bubble pass on the right while the viewport catches up.
+/// Include a very long return: crossing too early also releases the vertical
+/// clearance while the destination is still below the viewport.
+#[test]
+fn rising_launch_clears_a_neighbour_on_short_and_long_returns() {
+    use rune::{Color, Cx, El, Env, Runtime, ScrollGlide, ScrollSpec, col, el, text};
+
+    struct Stack {
+        distance: f32,
+        width: f32,
+        sent: bool,
+    }
+    fn view(s: &Stack, _: &mut Cx<Stack>) -> El {
+        let row = |key: &'static str, w: f32| {
+            col().key(key).w_full().h(41.0)
+                .child(col().key("bubble").w(w).h(37.0).ml(468.0 - w).fill(Color::WHITE).child(text("one")))
+        };
+        let rows = col().w_full().child(el().h(480.0 + s.distance - 41.0 - 48.0))
+            .child(row("prior", 160.61))
+            .children(s.sent.then(|| row("new", s.width)))
+            .child(el().h(48.0));
+        col().size(516.0, 680.0)
+            .child(col().key("list").size(516.0, 480.0).scroll(ScrollSpec::default()).child(rows))
+            .child(el().h(28.0))
+            .child(col().key("editor").ml(40.0).h(37.0).instant_changes()
+                .children((!s.sent).then(|| text("one").key("field"))))
+    }
+
+    let tick = 1.0 / 120.0;
+    for (distance, width, resize) in [
+        (302.0, 122.48, None), (461.0, 122.48, None), (1600.0, 193.18, None),
+        (6760.0, 193.18, None), (144800.0, 193.18, None),
+        (502.0, 122.48, Some(3)), (1600.0, 122.48, Some(6)), (20000.0, 193.18, Some(18)),
+    ] {
+        let state = Stack { distance, width, sent: false };
+        let mut rt = Runtime::new(state, view, (516.0, 680.0), Env::new(true, 2.0));
+        rt.set_system_reduced_motion(false);
+        for _ in 0..20 { rt.frame(tick); }
+        rt.update(|s, tx| {
+            s.sent = true;
+            tx.animated();
+            tx.motion(rune_motion::Spring::new(0.36, 0.0));
+            tx.scroll_to_glide("list", 0.0, f32::MAX, ScrollGlide::new()
+                .spring(rune_motion::Spring::new(0.225, 0.0)).pre_jump(false));
+            tx.launch_rising("field", "new/bubble", 106.0);
+        });
+        let mut last = [40.0, 508.0];
+        for k in 0..140 {
+            if resize == Some(k) {
+                // A wider destination moves left. A straight re-aim crosses the prior row.
+                rt.update(|s, tx| {
+                    s.width += 8.0;
+                    tx.animated();
+                    tx.motion(rune_motion::Spring::new(0.36, 0.0));
+                });
+            }
+            rt.frame(tick);
+            let a = rt.presented("prior/bubble").unwrap().0;
+            let b = rt.presented("new/bubble").unwrap().0;
+            if k == 0 { assert!(b[1] > 470.0 && b[0] < 50.0, "missing launch {b:?}"); }
+            assert!(b[0] >= last[0] - 0.02 && b[1] <= last[1] + 0.02, "reversed at {distance}/{k}: {last:?} -> {b:?}");
+            if b[0] + b[2] > a[0] && a[1] < 480.0 {
+                assert!(b[1] >= a[1] + a[3], "overlap at {distance}/{k}: {a:?} {b:?}");
+            }
+            last = [b[0], b[1]];
+        }
+        assert!((last[0] + rt.state.width - 468.0).abs() < 0.1 && (last[1] - 391.0).abs() < 0.1, "landed at {last:?}");
+    }
+}
+
+/// A follow-up that can't launch (for example, an attachment) still asks the
+/// list to go to the end. Don't skip ahead or slow the return already underway.
+#[test]
+fn another_request_for_the_end_keeps_the_return() {
+    for fly in [false, true] {
+        compare_return(fly);
+    }
+}
+
+fn compare_return(fly: bool) {
+    let mut expected = distant_return(fly);
+    let mut rt = distant_return(fly);
+    for k in 0..120 {
+        if k == 6 {
+            rt.update(|_, tx| {
+                tx.animated();
+                tx.scroll_to("list", 0.0, f32::MAX);
+            });
+        }
+        for run in [&mut expected, &mut rt] { run.frame(1.0 / 120.0); }
+        let y = rt.scroll_offset_f64("list").unwrap().1;
+        let control = expected.scroll_offset_f64("list").unwrap().1;
+        assert!((y - control).abs() < 0.02, "return changed (fly={fly}) at {k}: {y} vs {control}");
+    }
 }
