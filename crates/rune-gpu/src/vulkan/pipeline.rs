@@ -503,7 +503,7 @@ impl VulkanRenderPipeline {
         };
 
         let depth_stencil = desc.depth_stencil.as_ref().map(build_depth_stencil_state);
-        let blend_attachments: Vec<_> = desc.targets.iter().map(|t| t.as_ref().map_or_else(vk::PipelineColorBlendAttachmentState::default, build_color_blend_attachment)).collect();
+        let blend_attachments = build_color_blend_attachments(desc.targets, shared.has_independent_blend)?;
         let color_blend = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: blend_attachments.len() as u32,
             p_attachments: blend_attachments.as_ptr(),
@@ -716,6 +716,20 @@ fn build_color_blend_attachment(t: &ColorTargetDesc) -> vk::PipelineColorBlendAt
     } else {
         vk::PipelineColorBlendAttachmentState { blend_enable: vk::FALSE, color_write_mask: mask, ..Default::default() }
     }
+}
+pub(crate) fn blend_attachment_eq(a: &vk::PipelineColorBlendAttachmentState, b: &vk::PipelineColorBlendAttachmentState) -> bool {
+    (a.blend_enable, a.src_color_blend_factor, a.dst_color_blend_factor, a.color_blend_op, a.src_alpha_blend_factor, a.dst_alpha_blend_factor, a.alpha_blend_op, a.color_write_mask)
+        == (b.blend_enable, b.src_color_blend_factor, b.dst_color_blend_factor, b.color_blend_op, b.src_alpha_blend_factor, b.dst_alpha_blend_factor, b.alpha_blend_op, b.color_write_mask)
+}
+pub(crate) fn build_color_blend_attachments(targets: &[Option<ColorTargetDesc>], independent_blend: bool) -> Result<Vec<vk::PipelineColorBlendAttachmentState>, VulkanError> {
+    if independent_blend { return Ok(targets.iter().map(|t| t.as_ref().map_or_else(vk::PipelineColorBlendAttachmentState::default, build_color_blend_attachment)).collect()); }
+    let mut fill = None;
+    for t in targets.iter().flatten() {
+        let state = build_color_blend_attachment(t);
+        if fill.is_some_and(|first| !blend_attachment_eq(&first, &state)) { return Err(VulkanError::InvalidArgument("distinct color target blend states require independentBlend")); }
+        fill.get_or_insert(state);
+    }
+    Ok(vec![fill.unwrap_or_default(); targets.len()])
 }
 pub const COMMAND_SPIKE_MIN: u32 = 512;
 pub const COMMAND_SHRINK_FACTOR: u32 = 4;

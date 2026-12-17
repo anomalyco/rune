@@ -697,3 +697,23 @@ fn live_finish_failure_marks_recording_ended_before_drop() {
     let enc4 = dev.0.create_command_encoder().expect("enc4 after recycle");
     drop(enc4.finish().expect("finish recycled encoder"));
 }
+
+#[test]
+fn sparse_color_blend_attachments_respect_independent_blend() {
+    use super::pipeline::{ColorTargetDesc, blend_attachment_eq, build_color_blend_attachments};
+    use crate::types::{BlendState, ColorWrites};
+    let rgba = ColorTargetDesc { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL };
+    let blended = ColorTargetDesc { format: TextureFormat::Rgba8Unorm, blend: Some(BlendState::ALPHA_BLENDING), write_mask: ColorWrites::ALL };
+    let sparse = [None, Some(rgba), None, Some(rgba)];
+    let shared = build_color_blend_attachments(&sparse, false).expect("matching sparse targets without independentBlend");
+    assert_eq!(shared.len(), 4);
+    assert_eq!(shared[0].color_write_mask, vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A);
+    assert!(shared.iter().all(|s| blend_attachment_eq(&shared[0], s)));
+    let all_none = build_color_blend_attachments(&[None, None], false).expect("all-None targets");
+    assert_eq!(all_none.len(), 2);
+    assert!(all_none.iter().all(|s| blend_attachment_eq(s, &vk::PipelineColorBlendAttachmentState::default())));
+    assert!(matches!(build_color_blend_attachments(&[Some(rgba), None, Some(blended)], false), Err(VulkanError::InvalidArgument(_))));
+    let indep = build_color_blend_attachments(&[None, Some(rgba), Some(blended)], true).expect("distinct sparse targets with independentBlend");
+    assert!(blend_attachment_eq(&indep[0], &vk::PipelineColorBlendAttachmentState::default()));
+    assert!(!blend_attachment_eq(&indep[0], &indep[1]) && !blend_attachment_eq(&indep[1], &indep[2]));
+}
