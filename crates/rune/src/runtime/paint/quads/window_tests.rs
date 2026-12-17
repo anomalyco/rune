@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, Easing, El, Env, Key, KeyEvent, LoopSpec, Mods, Runtime, TextEdit, TextStyle, col,
@@ -101,7 +103,7 @@ fn make_editor_pair(content: &str, caret: usize, width: f32, scale: f32) -> (Run
     };
     let cached = make();
     let mut uncached = make();
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     (cached, uncached)
 }
 
@@ -117,8 +119,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
 
     assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256);
     assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-    assert_eq!(cached.paint.text_quads.len(), 1);
-    assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+    assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     for step in 0..12 {
@@ -133,8 +135,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
 
         assert_eq!(cached.paint.quads_copied(), copies_before + 1, "88 KiB step {step}: must hit TextQuads");
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached.paint.text_quads.len(), 1);
-        assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+        assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(cached.paint_keep_mismatches(), 0);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
     }
@@ -162,8 +164,8 @@ fn stationary_88k_hex_arrow_hits_and_96k_typing_stay_under_256_quads() {
             cached_t.paint.glyph_scratch.len()
         );
         assert_eq!(cached_t.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached_t.paint.text_quads.len(), 1);
-        assert!(cached_t.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached_t.paint.text_quads.or_init().len(), 1);
+        assert!(cached_t.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(cached_t.paint_keep_mismatches(), 0);
         assert_eq!(instance_bytes(&cached_t), instance_bytes(&uncached_t));
     }
@@ -284,7 +286,7 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
     let (mut cached, mut uncached) = make_editor_pair(&hex_88k, 1, 200.0, 1.0);
     cached.frame(0.0);
     uncached.frame(0.0);
-    assert_eq!(cached.paint.text_quads.len(), 1);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     // 1. Widening clip[2] must miss and expose newly visible right-side glyphs.
@@ -369,12 +371,12 @@ fn windowed_runtime_widening_clip_horizontal_scroll_and_loop_slide() {
     };
     let mut s_cached = make_slide();
     let mut s_uncached = make_slide();
-    s_uncached.paint.text_quads.set_limits(0, 0);
+    s_uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     s_cached.frame(0.0);
     s_uncached.frame(0.0);
     assert!(s_cached.paint.glyph_scratch.len() < 256);
-    assert_eq!(s_cached.paint.text_quads.len(), 1);
+    assert_eq!(s_cached.paint.text_quads.or_init().len(), 1);
     assert_instances_draw_bits_eq(&s_cached, &s_uncached, "slide rest");
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -447,20 +449,20 @@ fn windowed_narrowing_clip_and_rigid_translation_across_scales() {
         };
         let mut cached = make();
         let mut uncached = make();
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
         assert!(cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256, "scale={scale}: initial cull");
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-        assert_eq!(cached.paint.text_quads.len(), 1);
-        assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+        assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
         assert_eq!(instance_bytes(&cached), instance_bytes(&uncached), "scale={scale}: initial parity");
 
         // 1. Narrowing clip width inside cached window: must hit `TextQuads`.
         let before = cached.paint.quads_copied();
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.update(|s, tx| {
                 s.w = 240.0;
                 tx.instant();
@@ -474,7 +476,7 @@ fn windowed_narrowing_clip_and_rigid_translation_across_scales() {
         // 2. Rigid translation by exact integer device pixels (16*scale, 24*scale): must hit.
         let before = cached.paint.quads_copied();
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.update(|s, tx| {
                 s.ox = 32.0;
                 s.oy = 40.0;

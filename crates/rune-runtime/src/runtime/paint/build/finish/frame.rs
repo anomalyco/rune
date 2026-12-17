@@ -17,15 +17,19 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
                 self.keep_swap();
             }
             self.instances.clear();
-            self.paint.keep.built_srgb_blend = (!self.paint.is_snapshot()).then_some(self.paint.srgb_blend);
+            self.paint.keep.or_insert().built_srgb_blend = (!self.paint.is_snapshot()).then_some(self.paint.srgb_blend);
             self.paint.selection_rect_indices.clear();
             if !retry {
                 // Quads a text hasn't drawn with for a while go, with the layouts they hold.
-                self.paint.text_quads.begin_frame();
-                self.paint.gradient_glyphs.begin_frame();
+                if let Some(text_quads) = self.paint.text_quads.get_mut() {
+                    text_quads.begin_frame();
+                }
+                if let Some(gradient_glyphs) = self.paint.gradient_glyphs.get_mut() {
+                    gradient_glyphs.begin_frame();
+                }
                 crate::runtime::hooks::begin_stroke_frame();
                 let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
-                let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
+                let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.or_init().prev_has_outlines;
                 if !self.motion.flights().is_empty() {
                     pinned_pages |= self.paint_flight_glyph_pages_cold();
                 }
@@ -144,14 +148,15 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         }
         let active_cache: Option<ActiveCache> = None;
+        let pixel_snap = self.paint.pixel_snap.or_insert();
         if retry {
-            self.paint.pixel_snap.reset_pass();
+            pixel_snap.reset_pass();
         } else {
-            self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
+            pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
         }
-        self.paint.pixel_snap.set_settled(self.settled);
-        self.paint.pixel_snap.set_reduced_motion(self.reduced_motion);
-        self.paint.pixel_snap.set_cpu_integer_rigid(self.host.renderer_kind.is_cpu());
+        pixel_snap.set_settled(self.settled);
+        pixel_snap.set_reduced_motion(self.reduced_motion);
+        pixel_snap.set_cpu_integer_rigid(self.host.renderer_kind.is_cpu());
         PaintFrameInit {
             video_clock,
             video_signature,
@@ -248,7 +253,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         if self.track_marks { self.marks.resize(self.instances.len(), 0); }
         self.finish_upload_prefix_frame();
         self.stats.glyphs = glyph_count;
-        self.paint.keep.cycles.ambient_period = ambient;
+        self.paint.keep.or_insert().cycles.ambient_period = ambient;
         self.ambient = ambient.map(|dt| dt as f32);
         // A live transform can change hover paint with no handler and no running spring.
         // Retarget from the new geometry and schedule the frame that samples that paint. A

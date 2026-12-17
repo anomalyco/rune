@@ -74,7 +74,8 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// The paint the instances come from, and the instances a loop-only step changes (ascending).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn cycle_paint(&self) -> (u64, Vec<u32>) {
-        let c = &self.paint.keep.cycles;
+        let Some(keep) = self.paint.keep.get() else { return (0, Vec::new()); };
+        let c = &keep.cycles;
         let mut out = Vec::with_capacity(c.slots.len());
         for s in &c.slots {
             s.push_indices(&mut out);
@@ -91,12 +92,12 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// instance keeps its index, so the host cannot tell it changed from the slot list alone.
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), target_arch = "wasm32")), allow(dead_code))]
     fn cycle_shape_spliced(&self) -> bool {
-        self.paint.keep.cycles.shape_spliced
+        self.paint.keep.get().is_some_and(|k| k.cycles.shape_spliced)
     }
 
     /// The paint the instances come from.
     fn paint_count(&self) -> u64 {
-        self.paint.keep.cycles.paint
+        self.paint.keep.get().map_or(0, |keep| keep.cycles.paint)
     }
 
     /// Stamp uniquely identifying the current contents of `self.instances` across full `build()`
@@ -146,7 +147,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn set_loop_check_clock(&mut self, clock: f64) {
-        self.paint.keep.cycles.check_clock = Some(clock);
+        self.paint.keep.or_insert().cycles.check_clock = Some(clock);
     }
 
     #[inline]
@@ -156,7 +157,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn set_paint_keep_force_copy(&mut self, on: bool) {
-        self.paint.keep.force_copy = on;
+        self.paint.keep.or_insert().force_copy = on;
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -173,13 +174,13 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         patched: &mut Vec<u32>,
     ) -> Result<(), &'static str> {
         patched.clear();
-        if self.paint.has_busy_retained_layers() || self.paint.keep.cycles.retained_conflict {
+        if self.paint.has_busy_retained_layers() || self.paint.keep.or_init().cycles.retained_conflict {
             return Err("retained present");
         }
         // Checked on the virtual clock (headless), the step is due where the frame will be.
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
-        let keep = &self.paint.keep.cycles;
+        let keep = &self.paint.keep.or_init().cycles;
         let loops = keep.slots.len() + keep.rotations.len() + keep.slides.iter().map(super::super::slide::Slide::loop_count).sum::<usize>();
         let drawn_loops = keep.drawn_loops.len();
         let has_icons = !keep.icons.is_empty();
@@ -253,11 +254,11 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             if !rewind.can_record_unchanged(self.motion.rewind_writer_id(), self.viewport) {
                 return Err("rewind: needs sync");
             }
-            if self.paint.keep.cycles.slides.iter().any(|sl| !sl.can_update_drawn()) {
+            if self.paint.keep.or_init().cycles.slides.iter().any(|sl| !sl.can_update_drawn()) {
                 return Err("rewind: slide");
             }
             let active = !rewind.is_paused();
-            if active && self.paint.keep.cycles.has_inexact_rewind_cycle {
+            if active && self.paint.keep.or_init().cycles.has_inexact_rewind_cycle {
                 return Err("rewind: keyed cycle");
             }
             active
@@ -281,13 +282,13 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         if check {
             // What the step would draw, for the ordinary frame that runs instead (`loop_checked`).
             let mut predicted = self.instances.clone();
-            for s in &self.paint.keep.cycles.slots {
+            for s in &self.paint.keep.or_init().cycles.slots {
                 s.apply(s.curve.sample(wall), &mut predicted);
             }
-            for s in &self.paint.keep.cycles.dot_cycles {
+            for s in &self.paint.keep.or_init().cycles.dot_cycles {
                 s.apply(wall, self.reduced_motion, &mut predicted);
             }
-            for (r, &turn) in self.paint.keep.cycles.rotations.iter().zip(&turns) {
+            for (r, &turn) in self.paint.keep.or_init().cycles.rotations.iter().zip(&turns) {
                 predicted[r.at].params[0] = turn;
             }
             self.paint.predict_slides(&mut predicted);
@@ -297,16 +298,16 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             self.predict_opacity_plan(&opacity_plan, &mut predicted);
             self.predict_scroll_steps(&scroll_steps, &mut predicted);
             if let Some(cp) = caret_plan
-                && let Some(slot) = &self.paint.keep.cycles.caret_pulse
+                && let Some(slot) = &self.paint.keep.or_init().cycles.caret_pulse
             {
                 slot.apply_fill(cp.fill, &mut predicted);
             }
             if let Some(sp) = shape_plan {
                 self.predict_loop_shape_splices(sp, &mut predicted);
             }
-            self.paint.keep.cycles.check = Some(predicted);
-            self.paint.keep.cycles.check_clock = Some(wall);
-            self.paint.keep.cycles.check_t = Some(t);
+            self.paint.keep.or_insert().cycles.check = Some(predicted);
+            self.paint.keep.or_insert().cycles.check_clock = Some(wall);
+            self.paint.keep.or_insert().cycles.check_t = Some(t);
             return Err("checked against an ordinary frame");
         }
         let stamp_snap = self.idle_stamp_loop_snapshot();
@@ -334,7 +335,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         if let Some(sp) = shape_plan {
             self.apply_loop_shape_splices(sp);
         }
-        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+        for range in &self.paint.keep.or_init().cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);
         }
         if has_icons {
@@ -354,11 +355,12 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         if non_quiet_slots {
             if !self.animating {
                 if !opacity_plan.track_updates.is_empty() || !opacity_plan.live_updates.is_empty() {
-                    let slots = &self.paint.keep.cycles.track_slots;
+                    let keep = self.paint.keep.or_insert();
+                    let slots = &keep.cycles.track_slots;
                     // Updated opacity slots already invalidated their `PaintRec` keep chain in
                     // `apply_single_opacity_slot`, so drop only their IDs from `keep.moved` to
                     // allow `record_idle_paint_stamp` to restore `idle_stamp` when nothing else moved.
-                    self.paint.keep.moved.retain(|id| {
+                    keep.moved.retain(|id| {
                         !opacity_plan
                             .track_updates
                             .iter()
@@ -382,7 +384,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// Why a loop on screen has no slot or window (`loop_step`'s answer): the first such loop's
     /// reason, from what paint read.
     fn loop_refusal(&self) -> &'static str {
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         if let Some(why) = c.missed { return why; }
         for &i in &c.drawn_loops {
             if c.slots.iter().any(|s| s.node == i)
@@ -426,9 +428,9 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// (the largest difference in any field, in pixels or colour; infinite when their number or
     /// soft edges differ). None when no step was checked.
     fn loop_checked(&mut self) -> Option<(usize, f32)> {
-        self.paint.keep.cycles.check_clock = None;
-        self.paint.keep.cycles.check_t = None;
-        let predicted = self.paint.keep.cycles.check.take()?;
+        self.paint.keep.or_insert().cycles.check_clock = None;
+        self.paint.keep.or_insert().cycles.check_t = None;
+        let predicted = self.paint.keep.or_insert().cycles.check.take()?;
         if predicted.len() != self.instances.len() { return Some((usize::MAX, f32::INFINITY)); }
         let (mut differ, mut worst) = (0, 0.0f32);
         for (i, (p, q)) in predicted.iter().zip(&self.instances).enumerate() {
@@ -452,7 +454,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// A layer may have folded a primitive after its slot was observed. Never patch a different
     /// instance, even if the instance count stayed the same.
     fn slots_hold(&self) -> bool {
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         c.slots.iter().all(|s| s.holds(&self.instances))
             && c.dot_cycles.iter().all(|s| s.holds(&self.instances))
             && c.rotations.iter().all(|s| self.instances.get(s.at).is_some_and(|q| q.rect == s.rect && q.params[1] == KIND_GLYPH && q.uv == s.uv))
@@ -466,7 +468,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// The angle (radians) each recorded rotation slot takes at animation time `t`, or why a step
     /// can't draw it.
     fn rotation_turns(&self, wall: f64, t: f64) -> Result<Vec<f32>, &'static str> {
-        let rotations = &self.paint.keep.cycles.rotations;
+        let rotations = &self.paint.keep.or_init().cycles.rotations;
         if rotations.is_empty() {
             return Ok(Vec::new());
         }
@@ -498,7 +500,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         patched: &mut Vec<u32>,
         include_prior_dirty: bool,
     ) {
-        for (s, &turn) in self.paint.keep.cycles.rotations.iter_mut().zip(turns) {
+        for (s, &turn) in self.paint.keep.or_insert().cycles.rotations.iter_mut().zip(turns) {
             let dst = &mut self.instances[s.at].params[0];
             let changed = dst.to_bits() != turn.to_bits();
             if changed {
@@ -514,14 +516,14 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// True when every recorded animated icon already has both double-buffered atlas slots on
     /// live (non-evicted) pages so `loop_step` never allocates or evicts a glyph page.
     fn icon_slots_ready(&self) -> bool {
-        if self.paint.keep.cycles.icons.is_empty() {
+        if self.paint.keep.or_init().cycles.icons.is_empty() {
             return true;
         }
         crate::runtime::hooks::icon_slots_ready(self)
     }
 
     fn icon_slots_ready_impl(&self) -> bool {
-        self.paint.keep.cycles.icons.iter().all(|s| {
+        self.paint.keep.or_init().cycles.icons.iter().all(|s| {
             self.text.icon_anim_slots_ready_with_playback_source(&s.ic, s.sized, s.facing, s.stroke_scale, s.rate, s.playback, s.scope_id)
         })
     }
@@ -530,16 +532,16 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// Updates the in-place double-buffered atlas tiles without mutating stored playback clocks so
     /// the ordinary frame running immediately after advances identically and reuses the tile slot.
     fn predict_icon_slots(&mut self, t: f64, predicted: &mut [Instance]) {
-        if self.paint.keep.cycles.icons.is_empty() {
+        if self.paint.keep.or_init().cycles.icons.is_empty() {
             return;
         }
         crate::runtime::hooks::predict_icon_slots(self, t, predicted);
     }
 
     fn predict_icon_slots_impl(&mut self, t: f64, predicted: &mut [Instance]) {
-        let count = self.paint.keep.cycles.icons.len();
+        let count = self.paint.keep.or_init().cycles.icons.len();
         for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx].clone();
+            let s = self.paint.keep.or_init().cycles.icons[idx].clone();
             let Some((dur, is_indef)) = self.text.icon_anim_clip_info_source(&s.ic) else { continue };
             let ic_key = s.ic.cache_key();
             let mut clock = self.paint.icon_playback_clock(s.node_id, s.scope_id, ic_key);
@@ -560,22 +562,22 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// patching only the `uv` and atlas page of instances whose quantized pixels actually changed
     /// and returning the earliest next animated-icon sample timestamp (in animation time).
     fn sample_icon_slots(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
-        if self.paint.keep.cycles.icons.is_empty() {
+        if self.paint.keep.or_init().cycles.icons.is_empty() {
             return None;
         }
         crate::runtime::hooks::sample_icon_slots(self, patched)
     }
 
     fn sample_icon_slots_impl(&mut self, patched: &mut Vec<u32>) -> Option<f64> {
-        if self.paint.keep.cycles.icons.is_empty() {
+        if self.paint.keep.or_init().cycles.icons.is_empty() {
             return None;
         }
         let mut next_wake: Option<f64> = None;
         let mut any_live = false;
         let mut any_moving = false;
-        let count = self.paint.keep.cycles.icons.len();
+        let count = self.paint.keep.or_init().cycles.icons.len();
         for idx in 0..count {
-            let s = self.paint.keep.cycles.icons[idx].clone();
+            let s = self.paint.keep.or_init().cycles.icons[idx].clone();
             let Some((dur, is_indef)) = self.text.icon_anim_clip_info_source(&s.ic) else { continue };
             let ic_key = s.ic.cache_key();
             let (mount_t, clock_snap) = if s.playback.is_auto() && is_indef && !self.paint.has_icon_playback_clock(s.node_id, s.scope_id, ic_key) {
@@ -626,7 +628,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     fn rearm_loop_wake(&mut self, icon_wake: Option<f64>) {
         let prev_scroll_hold = self.motion.scroll_hold_wake();
         self.motion.clear_loop_wake();
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         let has_other_loops = !c.slots.is_empty() || !c.rotations.is_empty() || !c.slides.is_empty();
         let store = self.scene.store();
         for s in &c.dot_cycles {
@@ -690,10 +692,10 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     ) {
         let clock = self.clock;
         let reduced_motion = self.reduced_motion;
-        let slot_count = self.paint.keep.cycles.slots.len();
+        let slot_count = self.paint.keep.or_init().cycles.slots.len();
         for idx in 0..slot_count {
             let (node, op_sc, paint_sc, hit_sc, v, changed, desc_len) = {
-                let s = &self.paint.keep.cycles.slots[idx];
+                let s = &self.paint.keep.or_init().cycles.slots[idx];
                 let v = s.curve.sample(clock);
                 let changed = s.apply_changed(v, &mut self.instances);
                 (s.node, s.opacity_scale, s.paint_scale, s.hit_scale, v, changed, s.descendants.len())
@@ -704,11 +706,11 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 m.hit_opacity = v * hit_sc;
             });
             for di in 0..desc_len {
-                let (child, op_scale, hit_scale) = self.paint.keep.cycles.slots[idx].descendants[di];
+                let (child, op_scale, hit_scale) = self.paint.keep.or_init().cycles.slots[idx].descendants[di];
                 self.paint.inh_scratch[child].opacity = v * op_scale;
                 self.paint.update_inh_mod_at_anim(child, |m| m.hit_opacity = v * hit_scale);
             }
-            let cyc = &mut self.paint.keep.cycles;
+            let cyc = &mut self.paint.keep.or_insert().cycles;
             if changed {
                 if idx < 64 {
                     cyc.slots_dirty |= 1u64 << idx;
@@ -725,7 +727,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 cyc.slots[idx].push_indices(patched);
             }
         }
-        let cyc = &mut self.paint.keep.cycles;
+        let cyc = &mut self.paint.keep.or_insert().cycles;
         for (idx, s) in cyc.dot_cycles.iter_mut().enumerate() {
             let mut changed = false;
             if !s.matches_sample(clock, reduced_motion) {
@@ -770,7 +772,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
 
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     fn record_loop_rewind(&mut self, opacity_plan: &fast::OpacityPlan) {
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         let any_slide = c.slides.iter().any(|sl| sl.has_rewind_target);
         let any_track = opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates)
             .any(|&(idx, _)| c.track_slots[idx].has_rewind_target);
@@ -778,10 +780,10 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
             return;
         }
-        let mut changed = std::mem::take(&mut self.paint.keep.cycles.rewind_changed);
-        let mut deltas = std::mem::take(&mut self.paint.keep.cycles.rewind_deltas);
+        let mut changed = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_changed);
+        let mut deltas = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_deltas);
         changed.clear();
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         if c.has_keyed_cycle {
             for s in &c.slots { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
         }
@@ -796,8 +798,8 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
         self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
-        self.paint.keep.cycles.rewind_changed = changed;
-        self.paint.keep.cycles.rewind_deltas = deltas;
+        self.paint.keep.or_insert().cycles.rewind_changed = changed;
+        self.paint.keep.or_insert().cycles.rewind_deltas = deltas;
     }
 }
 

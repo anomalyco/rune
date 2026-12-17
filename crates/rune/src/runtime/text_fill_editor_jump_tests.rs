@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 
 use super::*;
@@ -29,7 +31,7 @@ fn init_without_bg_fill<S: 'static>(rt: &mut Runtime<S>) {
     rt.commit(&Tx::default());
     let _ = rt.core_mut().scene.frame();
     let _ = rt.core_mut().step_scroll(0.0);
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
 }
 
@@ -50,7 +52,7 @@ fn jump_and_paint<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, target: f64
         st.max
     );
     st.offset = target;
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
     rt.core().scroll.scrolls[&sid].offset
 }
@@ -299,7 +301,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: forward jump prepaint must shape only visible rows"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let fwd_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -336,7 +338,7 @@ fn multiline_editor_scroll_jumps_emit_complete_first_frame_glyphs_across_scales(
             "scale={scale}: reverse jump must preserve waiting offscreen lines"
         );
         rt.core_mut().fill_text_near();
-        rt.core_mut().paint.keep.off_once = true;
+        rt.core_mut().paint.keep.or_insert().off_once = true;
         rt.build();
         let rev_settled = glyph_quads(&rt.instances);
         assert_eq!(
@@ -497,7 +499,7 @@ fn collapsed_and_unclipped_transforms_do_not_trigger_unbounded_synchronous_edito
         "unclipped rotate(0.1) editor must keep waiting paragraphs unshaped (shaped={shaped_rot})"
     );
     let gen_rot = rt_rotated.core().tree.text_fill_gen;
-    rt_rotated.core_mut().paint.keep.off_once = true;
+    rt_rotated.core_mut().paint.keep.or_insert().off_once = true;
     rt_rotated.build();
     assert_eq!(
         shaped_count(&rt_rotated, "editor"),

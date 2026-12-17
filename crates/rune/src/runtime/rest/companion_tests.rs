@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -346,11 +348,11 @@ fn drop_hidden_masks_clears_cached_text_quads_and_repaints_cleanly() {
 
     let mut rt = Runtime::new((), text_view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_ne!(rt.paint.text_quads.len(), 0);
+    assert_ne!(rt.paint.text_quads.or_init().len(), 0);
 
     rt.core_mut().drop_hidden_masks();
-    assert_eq!(rt.paint.text_quads.len(), 0);
-    assert_eq!(rt.paint.gradient_glyphs.len(), 0);
+    assert_eq!(rt.paint.text_quads.or_init().len(), 0);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().len(), 0);
 
     rt.core_mut().invalidate();
     rt.frame(1.0 / 60.0);

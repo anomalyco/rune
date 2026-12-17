@@ -12,7 +12,7 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
     let s = rt.env.scale;
     let pow2 = is_pow2_scale(s);
     let exact_y = pow2 && !plan.recompute_drawn_y;
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let (now, was) = (k.recs[r], k.prev[o]);
     let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
     let mut differ = Vec::new();

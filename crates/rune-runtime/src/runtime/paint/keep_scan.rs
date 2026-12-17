@@ -186,15 +186,18 @@ impl InhBaseKey {
     if let Some(fi) = collapsed_caret
         && fi < n
     {
-        rt.paint.keep.scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
+        rt.paint.keep.or_insert().scan_flags[fi] |= SCAN_DYNAMIC_EXCL;
     }
-    if !rt.paint.static_scales.is_empty() {
-        let node_index = &rt.tree.node_index;
-        let state::PaintState {
-            static_scales,
-            keep,
-            ..
-        } = &mut rt.paint;
+    let node_index = &rt.tree.node_index;
+    let state::PaintState {
+        static_scales,
+        keep,
+        ..
+    } = &mut rt.paint;
+    if let Some(static_scales) = static_scales.get()
+        && !static_scales.is_empty()
+    {
+        let keep = keep.or_insert();
         for &id in static_scales.keys() {
             if let Some(&i) = node_index.get(&id)
                 && i < n
@@ -205,7 +208,7 @@ impl InhBaseKey {
     }
     if !rt.motion.retreating_shadows.is_empty() {
         let node_index = &rt.tree.node_index;
-        let scan_flags = &mut rt.paint.keep.scan_flags;
+        let scan_flags = &mut rt.paint.keep.or_insert().scan_flags;
         for &id in rt.motion.retreating_shadows.keys() {
             if let Some(&i) = node_index.get(&id)
                 && i < n
@@ -217,7 +220,7 @@ impl InhBaseKey {
     let mut has_unresolved_hold = false;
     if rt.scroll.requests.has_keeps() {
         let tree = &rt.tree;
-        let scan_flags = &mut rt.paint.keep.scan_flags;
+        let scan_flags = &mut rt.paint.keep.or_insert().scan_flags;
         for keep in rt.scroll.requests.keeps() {
             if let Some(hold) = &keep.hold {
                 if let Some(i) = tree.index_of_path(&hold.path)
@@ -233,7 +236,7 @@ impl InhBaseKey {
     let mut has_unresolved_fold_header = false;
     if !rt.motion.fold_headers.is_empty() {
         let tree = &rt.tree;
-        let scan_flags = &mut rt.paint.keep.scan_flags;
+        let scan_flags = &mut rt.paint.keep.or_insert().scan_flags;
         for path in rt.motion.fold_headers.values() {
             if let Some(i) = tree.index_of_path(path)
                 && i < n
@@ -251,7 +254,7 @@ impl InhBaseKey {
     let has_reveals = !rt.motion.reveals_is_empty();
     let has_loops = !rt.motion.loops_is_empty();
     let has_active_growth = rt.motion.has_active_growth;
-    let has_active_rigid = rt.paint.pixel_snap.has_any_active_rigid();
+    let has_active_rigid = rt.paint.pixel_snap.get().is_some_and(|snap| snap.has_any_active_rigid());
     let has_exits = !rt.scene.exiting().is_empty();
     let has_row_mask = !rt.paint.row_mask.is_empty();
     let plain_own = (!has_dissolve
@@ -429,17 +432,17 @@ impl PaintKeep {
     #[cfg(debug_assertions)]
     for idx in s..e {
         let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
-        let r = &rt.paint.keep.prev[idx];
+        let r = &rt.paint.keep.or_init().prev[idx];
         let up = rt.tree.nodes[idx].parent().map_or(0, |p| (idx - p) as u32);
         debug_assert_eq!(dbg_own, default_own, "clean span own mismatch at node {idx}");
         debug_assert_eq!(r.epoch, rt.tree.nodes[idx].epoch, "clean span epoch mismatch at node {idx}");
         debug_assert_eq!(r.own, default_own, "clean span prev.own mismatch at node {idx}");
         debug_assert_eq!(r.up, up, "clean span up mismatch at node {idx}");
-        debug_assert_eq!(dbg_fit, (rt.paint.keep.scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
+        debug_assert_eq!(dbg_fit, (rt.paint.keep.or_init().scan_flags[idx] & (SCAN_FITS | SCAN_DYNAMIC_EXCL)) == SCAN_FITS, "clean span fit mismatch at node {idx}");
     }
     #[cfg(not(debug_assertions))]
     let _ = ctx;
-    let k = &mut rt.paint.keep;
+    let k = rt.paint.keep.or_insert();
     k.own_at.resize(e, default_own);
     for f in &mut k.scan_flags[s..e] {
         let flags = *f;
@@ -492,7 +495,7 @@ impl PaintKeep {
 #[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
     let n = rt.tree.nodes.len();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
-    let k = &mut rt.paint.keep;
+    let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
     let nodes = &rt.tree.nodes;
     let update_node = |k: &mut PaintKeep, i: usize| {
@@ -567,7 +570,7 @@ fn own_key_with(
         Some(default_own) if !rt.tree.nodes[i].virtual_list() && !rt.tree.nodes[i].vis.screen_box() => default_own,
         _ => own_key_with(rt, ctx.has_dissolve, ctx.has_modal, ctx.has_versioned_shape, ctx.passive_shape_mode, None, i),
     };
-    let flags = rt.paint.keep.scan_flags[i];
+    let flags = rt.paint.keep.or_init().scan_flags[i];
     let fit = (flags & FIT_MASK) == SCAN_FITS
         && (!ctx.any_per_node_dynamic || dynamic_ok_with(rt, ctx, i));
     (own, fit)
@@ -611,7 +614,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 /// Node `i`'s own key and whether it may be copied, as `keep_begin` found them while copying is
 /// on (nothing between it and the node's open changes what they read), else asked now.
 #[doc(hidden)] pub fn own_and_keep(rt: &RuntimeCore, i: usize) -> (u64, bool) {
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let flags = k.scan_flags[i];
     if !k.on {
         return (own_key(rt, i), (flags & SCAN_FITS) != 0 && dynamic_ok(rt, i, flags));
@@ -670,7 +673,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 /// reveals, loops, scales settling, sticky holds, exiting subtrees and folds.
 #[doc(hidden)] pub fn dynamic_ok(rt: &RuntimeCore, i: usize, flags: u8) -> bool {
     if (flags & SCAN_RANGED) != 0
-        || (rt.paint.keep.has_lifted && (flags & SCAN_LIFTED_EXCL) != 0)
+        || (rt.paint.keep.or_init().has_lifted && (flags & SCAN_LIFTED_EXCL) != 0)
         || rt.paint.row_mask_at(i) >= 0.0
         || rt.caret_browse_collapsed_on(i).is_some()
     {
@@ -679,7 +682,7 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     let id = rt.tree.nodes[i].id;
     (!rt.motion.reveal_fading(id))
         && (rt.motion.loops_is_empty() || !rt.motion.has_loop(id))
-        && (rt.paint.static_scales.is_empty() || !rt.paint.static_scales.contains_key(&id))
+        && rt.paint.static_scales.get().is_none_or(|scales| !scales.contains_key(&id))
         && !rt.motion.has_retreating_shadows(id)
         && (rt.tree.nodes[i].growth.is_none() || !rt.growth_rigid_active(id))
         && (!rt.scroll.requests.has_keeps() || rt.scroll.hold_of(&rt.tree.nodes[i].path).is_none())
@@ -692,12 +695,14 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 impl state::PaintState {
     #[inline]
     #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool {
-        self.keep.moved.is_empty() && self.idle_paint_state_ready_ignoring_moved()
+        self.keep.get().is_none_or(|keep| keep.moved.is_empty())
+            && self.idle_paint_state_ready_ignoring_moved()
     }
 
     #[inline]
     #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        (!self.keep.off_once || (self.fast.headless_step && self.fast.headless_geom_only))
+        (self.keep.get().is_none_or(|keep| !keep.off_once)
+            || (self.fast.headless_step && self.fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self
@@ -705,7 +710,7 @@ impl state::PaintState {
                 .iter()
                 .all(|d| d.textures.iter().all(|t| t.page.is_none()))
             && self.scale_frame.is_none()
-            && !self.pixel_snap.easing()
+            && self.pixel_snap.get().is_none_or(|snap| !snap.easing())
     }
 
     #[inline]
@@ -724,20 +729,21 @@ impl state::PaintState {
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
     #[inline]
     #[doc(hidden)] pub fn keep_off_once(&self) -> bool {
-        self.keep.off_once
+        self.keep.get().is_some_and(|keep| keep.off_once)
     }
 
     /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
     /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
     #[inline]
     #[doc(hidden)] pub fn advance_keep_frame(&mut self) {
-        self.keep.frame += 1;
+        self.keep.or_insert().frame += 1;
     }
 
     #[inline]
     #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) {
-        self.keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
-        self.keep.frame_misses = 0;
+        let keep = self.keep.or_insert();
+        keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
+        keep.frame_misses = 0;
     }
 
     #[inline] #[doc(hidden)] pub fn clear_web_images(&mut self) { self.web_images.clear(); }

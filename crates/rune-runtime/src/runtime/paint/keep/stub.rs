@@ -9,8 +9,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use super::keep_rest::headroom_for;
 #[doc(hidden)] pub use super::keep_rest::shrink_live_vec;
 #[doc(hidden)] pub use super::keep_rest::{
@@ -23,18 +21,7 @@ use super::*;
 #[path = "stub/runtime.rs"]
 #[doc(hidden)] pub mod runtime;
 
-static EPOCH: AtomicU32 = AtomicU32::new(1);
-
-/// A new commit epoch for a node built from its element.
-#[inline]
-#[doc(hidden)] pub fn next_epoch() -> u32 {
-    EPOCH.fetch_add(1, Ordering::Relaxed)
-}
-
-#[inline]
-#[doc(hidden)] pub fn current_epoch() -> u32 {
-    EPOCH.load(Ordering::Relaxed)
-}
+#[doc(hidden)] pub use super::state::{current_epoch, next_epoch};
 
 #[doc(hidden)] pub const RANGE_HITS: u8 = 1 << 0;
 #[doc(hidden)] pub const RANGE_WHEEL: u8 = 1 << 1;

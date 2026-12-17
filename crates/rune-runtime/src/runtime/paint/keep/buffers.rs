@@ -244,7 +244,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// come from.
     fn keep_swap(&mut self) {
         let had_markers = self.paint.has_compositor_markers;
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.page_track.swap(&self.text.atlas);
         k.has_marks = had_markers;
         k.prev_has_outlines = k.has_outlines;
@@ -343,7 +343,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// `cur_scene_stamps` lazily (staying 0-cap when no growth-row virtual list is mounted),
     /// clearing active slots to `SceneStamp::NONE` so stale stamps never leak across swaps.
     fn prepare_virtual_origins(&mut self, n: usize) {
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.cur_virtual_origins.clear();
         k.stepped_virtual_origins.clear();
         if !self.commit.virtuals.is_empty() && !self.motion.stacks.is_empty() {
@@ -373,7 +373,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     /// and non-rect presentation state.
     fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
         let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {
             return;
         }

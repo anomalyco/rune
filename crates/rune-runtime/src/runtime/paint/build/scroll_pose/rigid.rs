@@ -157,7 +157,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
     /// or an active/settling/snapped `RigidTrack`).
     #[inline]
     fn growth_rigid_active(&self, id: rune_motion::NodeId) -> bool {
-        self.paint.pixel_snap.has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
+        self.paint.pixel_snap.or_init().has_active_or_snapped_rigid(id) || self.growth_stack_moving(id)
     }
 
     /// Computes vertical rigid-motion flags `(y_driven, reflow_only_y, hold_corr_y, target_y_end)`
@@ -270,13 +270,13 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
     /// paint frame (e.g. a `wheel_glide(false)` discrete notch or `scroll_to_instant` jump).
     #[inline]
     fn enclosing_scroll_snapped_y(&self, i: usize) -> bool {
-        if !self.paint.pixel_snap.any_snapped_y_this_frame() {
+        if !self.paint.pixel_snap.or_init().any_snapped_y_this_frame() {
             return false;
         }
         let mut cur = self.tree.nodes[i].parent();
         while let Some(p) = cur {
             let pn = &self.tree.nodes[p];
-            if pn.scroll.is_some() && self.paint.pixel_snap.snapped_y_this_frame(pn.id) {
+            if pn.scroll.is_some() && self.paint.pixel_snap.or_init().snapped_y_this_frame(pn.id) {
                 return true;
             }
             cur = pn.parent();
@@ -318,7 +318,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
             // pixels (`round(raw)`) so `PaintKeep` and `CpuPainter`'s tile scroll blitter hit and
             // glyph `subpy` stays 0. Keep `rigid_tracks` synced at `Rest` so a later CPU->GPU
             // handover starts smoothly across half-pixel boundaries.
-            self.paint.pixel_snap.rest_rigid(id, raw);
+            self.paint.pixel_snap.or_insert().rest_rigid(id, raw);
             next_cold.rigid_corr = [0.0; 2];
             next_cold.rigid_gliding = [false; 2];
             return;
@@ -334,8 +334,8 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                 // scroll translations to whole physical pixels (`round(raw)`) so every drag,
                 // wheel, and fling frame produces an exact integer `(dx, dy)` for `ScrollBlit`
                 // and stable `inh_base` for `PaintKeep`.
-                self.paint.pixel_snap.rest_rigid(id, raw);
-                scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
+                self.paint.pixel_snap.or_insert().rest_rigid(id, raw);
+                scroll_snapped_y = self.paint.pixel_snap.or_init().snapped_y_this_frame(id);
                 for a in 0..2 {
                     if !pcold.rigid_gliding[a] {
                         next_cold.rigid_corr[a] = 0.0;
@@ -364,7 +364,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     });
                     let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
                         || next_cold.snap_phase != pcold.snap_phase;
-                    if let Some((moving, held, remaining)) = self.paint.pixel_snap.nested_motion_y(id, owners, raw[1], local_phase) {
+                    if let Some((moving, held, remaining)) = self.paint.pixel_snap.or_init().nested_motion_y(id, owners, raw[1], local_phase) {
                         // The child may still need to settle when the owner lands exactly,
                         // or already be at rest while the owner is settling.
                         y_driven = moving;
@@ -383,16 +383,16 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                         next_cold.rigid_gliding[1] = false;
                         next_cold.rigid_corr[1] = 0.0;
                     } else {
-                        self.paint.pixel_snap.inherit_rigid_y(id);
+                        self.paint.pixel_snap.or_insert().inherit_rigid_y(id);
                     }
                 } else if reflow_only_y && self.enclosing_scroll_snapped_y(i) {
-                    self.paint.pixel_snap.snap_rigid_y(id);
+                    self.paint.pixel_snap.or_insert().snap_rigid_y(id);
                 }
                 let direct_y = n.scroll.is_some() && st.user_hand_moving();
                 let rest_held_target_y = !y_driven
                     && !direct_y
                     && !hold_corr_y
-                    && self.paint.pixel_snap.has_held_target_rigid_y(id);
+                    && self.paint.pixel_snap.or_init().has_held_target_rigid_y(id);
                 let target_raw_y = if target_y_end
                     && let Some(drawn_now) = drawn_y
                 {
@@ -420,7 +420,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     nested_target
                 };
                 if rest_held_target_y {
-                    self.paint.pixel_snap.rest_rigid_y(id, raw);
+                    self.paint.pixel_snap.or_insert().rest_rigid_y(id, raw);
                 }
                 let env_override = scroll_pixel_snap_env();
                 let fast_axis_query = |vel_mode: Option<(f64, bool)>| -> Option<(bool, bool, bool)> {
@@ -482,13 +482,13 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     .then_some(direct_thresholds.map(|(e, x, ts)| (e, x, ts, !reflow_only_y)))
                     .flatten();
                 let fingers_held = self.scroll.wheel_active_phased(self.now_clock());
-                let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.prepare_rigid_fast_snap(
+                let [fast_scroll_x, fast_scroll_y] = self.paint.pixel_snap.or_insert().prepare_rigid_fast_snap(
                     id,
                     raw,
                     [fast_x_driver, fast_y_driver],
                     [fast_x_direct, fast_y_direct],
                 );
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
+                let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide_scroll(
                     id,
                     raw,
                     [x_driven && !fast_scroll_x, y_driven && !fast_scroll_y && !rest_held_target_y],
@@ -498,8 +498,8 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     [None, target_raw_y],
                     !fingers_held,
                 );
-                self.paint.pixel_snap.set_independent_y(id, independent);
-                scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
+                self.paint.pixel_snap.or_insert().set_independent_y(id, independent);
+                scroll_snapped_y = self.paint.pixel_snap.or_init().snapped_y_this_frame(id);
                 for a in 0..2 {
                     if gliding[a] {
                         next_cold.rigid_corr[a] = corr[a];
@@ -517,13 +517,13 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                 // Reset this stack's track to `Rest` at the current `raw` so when the outer glide
                 // finishes settling, this stack rebases onto the new resting pixel phase instead
                 // of resuming a stale pre-scroll `from_corr`.
-                self.paint.pixel_snap.rest_rigid(id, raw);
+                self.paint.pixel_snap.or_insert().rest_rigid(id, raw);
             } else if should_snap_scroll_to_pixels(s, self.text.draws_outline_glides()) {
                 // Match `is_scroll`: atlas-only smoothing modes (e.g. macOS default
                 // `FontSmoothing::On`) snap rigid growth translations to whole physical pixels so
                 // streaming growth keeps `PaintKeep` and glyph `subpy` stable without per-frame
                 // subpixel glyph allocations.
-                self.paint.pixel_snap.rest_rigid(id, raw);
+                self.paint.pixel_snap.or_insert().rest_rigid(id, raw);
                 if !pcold.rigid_gliding[1] {
                     next_cold.rigid_corr[1] = 0.0;
                     next_cold.rigid_gliding[1] = false;
@@ -535,9 +535,9 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
                     // `wheel_glide(false)` discrete notch or `scroll_to_instant` jump): snap any
                     // stale track on this growth stack so idle stacks land cleanly and active
                     // stacks rebase onto the new resting pixel phase.
-                    self.paint.pixel_snap.snap_rigid_y(id);
+                    self.paint.pixel_snap.or_insert().snap_rigid_y(id);
                 }
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_with(
+                let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide_with(
                     id,
                     raw,
                     [false, stack_moving],
@@ -597,7 +597,7 @@ impl PaintBuildScrollPoseRigid2CoreExt for RuntimeCore {
             let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
             let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
             let (fast_x, changed) =
-                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 0, enter, stay, is_momentum);
+                self.paint.pixel_snap.or_init().eval_rigid_fast_snap(node_id, 0, enter, stay, is_momentum);
             if fast_x == slot_gliding[0] || changed {
                 return true;
             }
@@ -606,7 +606,7 @@ impl PaintBuildScrollPoseRigid2CoreExt for RuntimeCore {
             let enter = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, false);
             let stay = should_snap_fast_wheel_axis(vel, self.time_scale, s, env_override, true);
             let (fast_y, changed) =
-                self.paint.pixel_snap.eval_rigid_fast_snap(node_id, 1, enter, stay, is_momentum);
+                self.paint.pixel_snap.or_init().eval_rigid_fast_snap(node_id, 1, enter, stay, is_momentum);
             if fast_y == slot_gliding[1] || changed {
                 return true;
             }

@@ -148,7 +148,7 @@ fn eval_node_snap_x(
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     match if anim && !steps { rt.scene.rest(n.id) } else { None } {
         None => {
-            if rt.paint.pixel_snap.node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
+            if rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
                 || ddx_px != ddx_px.trunc() || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
                 || (prev_r_x[0] + ddx_px).to_bits() != cur_r_x[0].to_bits() || (prev_r_x[1] + ddx_px).to_bits() != cur_r_x[1].to_bits()
             { return None; }
@@ -156,7 +156,7 @@ fn eval_node_snap_x(
         }
         Some(rest_key) => {
             let (by_x, prev_by_x) = glide_by_x(rt, n, p, rest_key, cur_r_x, prev_r_x, dx, in_scroll, s)?;
-            let pv = rt.paint.pixel_snap.preview_kept_x_glide(n.id, rest_key.edges(), cur_r_x, prev_r_x, by_x, prev_by_x, rigid_x, eff_shift_x, ent_sp, !n.in_flow())?;
+            let pv = rt.paint.pixel_snap.or_init().preview_kept_x_glide(n.id, rest_key.edges(), cur_r_x, prev_r_x, by_x, prev_by_x, rigid_x, eff_shift_x, ent_sp, !n.in_flow())?;
             let mut outline_rebase = None;
             if let Some(spec) = n.text() {
                 let ox = pv.out_x[0] - pv.out_x[0].round();
@@ -183,7 +183,7 @@ fn eval_node_snap_xy_rigid(
 ) -> Option<Option<pixel_snap::Parent>> {
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     if (anim && !steps && rt.scene.rest(n.id).is_some())
-        || rt.paint.pixel_snap.node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
+        || rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
         || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
         || (ddx_px != 0.0 && ((prev_r_x[0] + ddx_px).to_bits() != cur_r_x[0].to_bits() || (prev_r_x[1] + ddx_px).to_bits() != cur_r_x[1].to_bits()))
         || (prev_r_y[0] + ddy_px).to_bits() != cur_r_y[0].to_bits() || (prev_r_y[1] + ddy_px).to_bits() != cur_r_y[1].to_bits()
@@ -252,7 +252,7 @@ fn plan_layout_shift(
     rt: &RuntimeCore, i: usize, o: usize, end: usize, pinh: &Inh,
     pinh_clips: ([f32; 4], [f32; 4]), pcold: &InhCold, inh_full: u64, inh_base: u64,
 ) -> Option<LayoutShiftPlan> {
-    let ((k, len), (r, sr)) = ((&rt.paint.keep, end - i), (rt.paint.keep.prev[o], rt.paint.keep.prev_shift[o]));
+    let ((k, len), (r, sr)) = ((rt.paint.keep.or_init(), end - i), (rt.paint.keep.or_init().prev[o], rt.paint.keep.or_init().prev_shift[o]));
     let (pmod, sr_origin) = (rt.paint.inh_mod_of(pinh), k.prev_origin_of(sr));
     if !r.keep() || r.capture_slot() != 0 || r.end as usize - o != len || sr.contain != 0
         || rt.paint.is_capturing_retained() || rt.paint.is_snapshot()
@@ -406,7 +406,7 @@ fn plan_layout_shift(
             let (steps, mut out_sp) = (ent_steps || n.vis.cold.get().is_some_and(|c| c.motion_snaps), old_c.snap_parent);
             if is_visible {
                 if !k.seen.get(old_j).copied().unwrap_or(false) {
-                    if rt.paint.pixel_snap.node_gliding(n.id) || out_sp.is_some() || (k.prev_shift[old_j].flags & shift::ANY_SEEN) != 0 { return None; }
+                    if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() || (k.prev_shift[old_j].flags & shift::ANY_SEEN) != 0 { return None; }
                     let (nc, pc) = (k.prev_shift[old_j].cull, if d == 0 { vis_clip } else { k.prev_inh_clips_of(&k.inh[o + (n.parent().unwrap() - i)]).1 });
                     let (x_hi, eff_x0) = if pc[0] == old_outer_paint_clip[0] { (nc[2] + ddx_px.max(0.0), pc[0].min(vis_clip[0])) } else { (nc[2], pc[0]) };
                     let (y_hi, eff_y0) = if pc[1] == old_outer_paint_clip[1] { (nc[3] + ddy_px.max(0.0), pc[1].min(vis_clip[1])) } else { (nc[3], pc[1]) };
@@ -434,7 +434,7 @@ fn plan_layout_shift(
                         out_sp = eval_node_snap_xy_rigid(rt, n, &p, cur_r_x, drawn_to_rx(old_drawn, s), cur_r_y, drawn_to_ry(old_drawn, s), out_sp, ent_sp, steps, k.prev_shift[old_j].flags, ddx_px, ddy_px)?;
                     }
                 }
-            } else if rt.paint.pixel_snap.node_gliding(n.id) || out_sp.is_some() {
+            } else if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() {
                 return None;
             }
             if j + 1 < end && rt.tree.nodes[j + 1].parent() == Some(j) {
@@ -612,34 +612,38 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
-        let (o, end) = (self.paint.keep.old[i] as usize, self.paint.keep.end[i] as usize);
+        let (o, end) = (self.paint.keep.or_init().old[i] as usize, self.paint.keep.or_init().end[i] as usize);
         let plan = plan_layout_shift(self, i, o, end, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
-        let r_imgs = self.paint.keep.prev[o].images(&self.paint.keep.prev_rec_extras);
+        let r_imgs = self.paint.keep.or_init().prev[o].images(&self.paint.keep.or_init().prev_rec_extras);
         let (needs_images, imgs) = (r_imgs[1] > r_imgs[0] && plan.sp.mode == shift::ShiftMode::Visible, r_imgs[0] as usize..r_imgs[1] as usize);
         #[cfg(debug_assertions)]
-        if !self.paint.keep.force_copy {
-            if needs_images && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
-                if self.paint.keep.track_reasons { self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
+        if !self.paint.keep.or_init().force_copy {
+            if needs_images && !self.paint.keep.or_init().prev_images[imgs].iter().all(|h| self.images.can_hold(h)) {
+                if self.paint.keep.or_init().track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
                 return Some(None);
             }
-            if !(self.paint.keep.verify_span.0..self.paint.keep.verify_span.1).contains(&i) {
+            if !(self.paint.keep.or_init().verify_span.0..self.paint.keep.or_init().verify_span.1).contains(&i) {
                 let n = self.tree.nodes.len();
-                if self.paint.keep.verify_layout_shift.len() != n { self.paint.keep.verify_layout_shift.resize(n, None); }
-                (self.paint.keep.verify[i], self.paint.keep.verify_layout_shift[i], self.paint.keep.verify_span) = (o as u32, Some(plan), (i, end));
-                self.paint.keep.kept += end - i;
+                let k = self.paint.keep.or_insert();
+                if k.verify_layout_shift.len() != n { k.verify_layout_shift.resize(n, None); }
                 #[cfg(any(test, feature = "test-helpers"))]
-                if plan.slack_text.is_some() { self.paint.keep.last_slack_text_hits += 1; }
+                let had_slack = plan.slack_text.is_some();
+                (k.verify[i], k.verify_layout_shift[i], k.verify_span) = (o as u32, Some(plan), (i, end));
+                k.kept += end - i;
+                #[cfg(any(test, feature = "test-helpers"))]
+                if had_slack { k.last_slack_text_hits += 1; }
             }
             return Some(None);
         }
-        if needs_images && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
-            if self.paint.keep.track_reasons { self.paint.keep.bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
+        if needs_images && !self.images.hold_all(&self.paint.keep.or_init().prev_images[imgs]) {
+            if self.paint.keep.or_init().track_reasons { self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ImageOrMedia); }
             return Some(None);
         }
         self.copy_layout_shifted(i, o, end, plan, glyph_count);
         #[cfg(any(test, feature = "test-helpers"))]
-        if plan.slack_text.is_some() { self.paint.keep.last_slack_text_hits += 1; }
-        self.paint.keep.hi = self.paint.keep.hi.max(end);
+        if plan.slack_text.is_some() { self.paint.keep.or_insert().last_slack_text_hits += 1; }
+        let k = self.paint.keep.or_insert();
+        k.hi = k.hi.max(end);
         Some(Some(end - i))
     }
 
@@ -656,52 +660,52 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                     }
                 }
                 for j in i..end { if self.tree.nodes[j].text().is_some() { self.text.keep_outline_moving(self.tree.nodes[j].id.0); } }
-                self.paint.keep.has_outlines = true;
+                self.paint.keep.or_insert().has_outlines = true;
             }
         }
         self.paint.copy_kept_drawn_scale(i, o, len);
         self.paint.copy_kept_seen(i, o, len);
-        self.paint.keep.invalidate_scene_stamps(i, len);
+        self.paint.keep.or_insert().invalidate_scene_stamps(i, len);
         let (has_clip, has_layer, has_hover, has_sticky) = ((sp.flags & shift::INNER_CLIP) != 0, (sp.flags & shift::HAS_LAYER) != 0, (sp.flags & shift::INNER_HOVER) != 0, self.tree.has_sticky);
         let (shift_round, rigid_x) = ((sp.flags & shift::INNER_ROUND) != 0 && sp.mode == shift::ShiftMode::Visible, pixel_snap::quantize_px(plan.entering_rigid_x * s));
-        let has_mods = !self.paint.keep.inh_mods.is_empty();
+        let has_mods = !self.paint.keep.or_init().inh_mods.is_empty();
         let (eff_shift_x, mut last_cold, mut last_clip, mut last_mod, mut last_sticky) = ((rigid_x + 0.5).floor(), (0u32, 0u32), (0u16, 0u16), (0u32, 0u32), (0u16, 0u16));
         let (mut layer_end, mut round_end, mut depth, mut stack) = (0usize, 0usize, 0usize, [(0usize, None::<pixel_snap::Parent>, false); MAX_STACK_DEPTH]);
         for d in 0..len {
             let (idx, old_idx) = (i + d, o + d);
-            if has_layer && (self.paint.keep.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((self.paint.keep.prev[old_idx].end as usize).saturating_sub(o)); }
-            if shift_round && (self.tree.nodes[idx].vis.clip_radius.is_some() || self.tree.nodes[idx].vis.clip_corners.is_some()) { round_end = round_end.max((self.paint.keep.prev[old_idx].end as usize).saturating_sub(o)); }
+            if has_layer && (self.paint.keep.or_init().prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((self.paint.keep.or_init().prev[old_idx].end as usize).saturating_sub(o)); }
+            if shift_round && (self.tree.nodes[idx].vis.clip_radius.is_some() || self.tree.nodes[idx].vis.clip_corners.is_some()) { round_end = round_end.max((self.paint.keep.or_init().prev[old_idx].end as usize).saturating_sub(o)); }
             let (ent_sp, ent_steps) = if d == 0 { (plan.entering_snap_parent, plan.entering_steps) } else {
                 let pr = self.tree.nodes[idx].parent().unwrap();
                 while depth > 0 && stack[depth - 1].0 != pr { depth -= 1; }
                 (stack[depth - 1].1, stack[depth - 1].2)
             };
-            let old_drawn = self.paint.keep.drawn[old_idx];
+            let old_drawn = self.paint.keep.or_init().drawn[old_idx];
             let new_drawn = if let Some(sw) = plan.slack_text {
                 [old_drawn[0], old_drawn[1], sw.new_drawn_w, old_drawn[3]]
             } else {
                 [expected_drawn_coord(old_drawn[0], sp.ddx, s, pow2), expected_drawn_coord(old_drawn[1], sp.ddy, s, pow2), old_drawn[2], old_drawn[3]]
             };
             self.paint.drawn[idx] = new_drawn;
-            let (old_h, steps) = (self.paint.keep.inh[old_idx], ent_steps || self.tree.nodes[idx].vis.cold.get().is_some_and(|c| c.motion_snaps));
+            let (old_h, steps) = (self.paint.keep.or_init().inh[old_idx], ent_steps || self.tree.nodes[idx].vis.cold.get().is_some_and(|c| c.motion_snaps));
             let (mut h, old_cold) = (old_h, old_h.cold);
             if has_mods && h.mod_id != 0 {
                 let old_m = h.mod_id;
                 h.mod_id = if old_m == last_mod.0 { last_mod.1 } else {
                     let pm = self.tree.nodes[idx].parent().map_or(0, |pr| self.paint.inh_scratch[pr].mod_id);
-                    let m = inh::store_inh_mod_in(&mut self.paint.inh_mods, pm, self.paint.keep.inh_mods[old_m as usize - 1]);
+                    let m = inh::store_inh_mod_in(&mut self.paint.inh_mods, pm, self.paint.keep.or_init().inh_mods[old_m as usize - 1]);
                     last_mod = (old_m, m);
                     m
                 };
             }
-            let old_c = old_cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| self.paint.keep.inh_cold[c as usize]);
+            let old_c = old_cold.checked_sub(1).map_or(InhCold::DEFAULT, |c| self.paint.keep.or_init().inh_cold[c as usize]);
             let (mut new_sp, mut sp_changed) = (old_c.snap_parent, false);
-            if plan.slack_text.is_none() && sp.mode == shift::ShiftMode::Visible && self.paint.keep.seen.get(old_idx).copied().unwrap_or(false) {
+            if plan.slack_text.is_none() && sp.mode == shift::ShiftMode::Visible && self.paint.keep.or_init().seen.get(old_idx).copied().unwrap_or(false) {
                 if sp.ddy == 0.0 {
                     let node_id = self.tree.nodes[idx].id;
                     let p = self.scene.presented(node_id).unwrap();
-                    let (_, next_sp, gl, _) = eval_node_snap_x(self, &self.tree.nodes[idx], &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s).unwrap();
-                    if gl { self.paint.pixel_snap.commit_kept_x_glide(node_id, ent_sp); }
+                    let (_, next_sp, gl, _) = eval_node_snap_x(self, &self.tree.nodes[idx], &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_c.snap_parent, ent_sp, steps, self.paint.keep.or_init().prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, eff_shift_x), plan.entering_in_scroll, s).unwrap();
+                    if gl { self.paint.pixel_snap.or_insert().commit_kept_x_glide(node_id, ent_sp); }
                     if old_c.snap_parent.is_some() { (new_sp, sp_changed) = (next_sp, true); }
                 } else if let Some(old_sp) = old_c.snap_parent {
                     (new_sp, sp_changed) = (Some(old_sp.translate_rest_xy(sp.ddx_px, sp.ddy_px, sp.ddx_px, sp.ddy_px)), true);
@@ -721,12 +725,12 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 if sp_changed { cold.snap_parent = new_sp; }
                 h.cold = intern_cold(&self.tree.nodes, &self.paint.inh_scratch, &mut self.paint.inh_cold, idx, cold);
             } else if old_cold != 0 {
-                h.cold = shift::remap_kept_inh_cold_one(&self.tree.nodes, &self.paint.inh_scratch, &mut self.paint.inh_cold, &self.paint.keep, (i, o, idx), old_cold, &mut last_cold);
+                h.cold = shift::remap_kept_inh_cold_one(&self.tree.nodes, &self.paint.inh_scratch, &mut self.paint.inh_cold, self.paint.keep.or_init(), (i, o, idx), old_cold, &mut last_cold);
             }
             let parent_cid = self.tree.nodes[idx].parent().map_or(inh::CLIP_DEFAULT, |pr| self.paint.inh_scratch[pr].clip_id);
             if has_clip || has_layer || sp.clip_changed {
                 let (cur_c, cur_pc) = if sp.mode == shift::ShiftMode::Visible {
-                    let (mut c, mut pc) = self.paint.keep.prev_inh_clips_of(&old_h);
+                    let (mut c, mut pc) = self.paint.keep.or_init().prev_inh_clips_of(&old_h);
                     patch_visible_clips_xy(&mut c, &mut pc, &sp, has_clip, d < layer_end);
                     (c, pc)
                 } else {
@@ -740,19 +744,19 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 store_clip_pair(&self.tree.nodes, &mut self.paint, idx, &mut h, parent_cid, cur_c, cur_pc);
             } else if old_h.clip_id != inh::CLIP_DEFAULT && old_h.clip_id != inh::CLIP_OVERFLOW {
                 if old_h.clip_id == last_clip.0 { h.clip_id = last_clip.1; } else {
-                    let (c, pc) = self.paint.keep.inh_clips[(old_h.clip_id - 1) as usize];
+                    let (c, pc) = self.paint.keep.or_init().inh_clips[(old_h.clip_id - 1) as usize];
                     store_clip_pair(&self.tree.nodes, &mut self.paint, idx, &mut h, parent_cid, c, pc);
                     if h.clip_id != inh::CLIP_OVERFLOW { last_clip = (old_h.clip_id, h.clip_id); }
                 }
             }
             self.paint.inh_scratch[idx] = h;
-            if has_sticky { self.scroll.sticky_frame.copy_shifted_one(idx, old_idx, &self.paint.keep.sticky_frame, sp.ddx, sp.ddy, &mut last_sticky); }
+            if has_sticky { self.scroll.sticky_frame.copy_shifted_one(idx, old_idx, &self.paint.keep.or_init().sticky_frame, sp.ddx, sp.ddy, &mut last_sticky); }
             if idx + 1 < end && self.tree.nodes[idx + 1].parent() == Some(idx) { stack[depth] = (idx, new_sp, steps); depth += 1; }
         }
         if sp.mode == shift::ShiftMode::Visible && !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 {
             recompute_non_pow2_hits(self, i, sp.outer_clip, bases, s);
         }
-        let (root_up, k) = (self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32), &mut self.paint.keep);
+        let (root_up, k) = (self.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32), self.paint.keep.or_insert());
         let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&k.prev_rec_extras), bases, o, i);
         for d in 0..len {
             let (idx, p, mut ps) = (i + d, k.prev[o + d], k.prev_shift[o + d]);
@@ -775,7 +779,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
                 } else {
                     let mut cold = *cp_cold; cold.first_fade = 1.0;
                     let cp_mod = inh::resolve_inh_mod(&cpinh, &self.paint.inh_mods);
-                    let (full, base) = inh_keys_for(&self.tree.nodes, has_sticky, &self.scroll.sticky_frame, &self.paint.pixel_snap, idx, &cpinh, cp_mod, cp_clips, &cold, cold.is_default_sans_clip_spill());
+                    let (full, base) = inh_keys_for(&self.tree.nodes, has_sticky, &self.scroll.sticky_frame, self.paint.pixel_snap.or_init(), idx, &cpinh, cp_mod, cp_clips, &cold, cold.is_default_sans_clip_spill());
                     ps.inh_base = base; full
                 }
             };

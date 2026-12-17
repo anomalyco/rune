@@ -2,6 +2,7 @@
 //! split from `cache_layer.rs`.
 
 use std::hash::Hasher;
+use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
 
@@ -17,7 +18,7 @@ impl state::PaintState {
         let glyph_start = match ac.pass {
             RasterPass::Paint { glyph_start } => glyph_start,
             RasterPass::Elide { glyphs } => {
-                let entry = self.node_caches.get_mut(&ac.node_id).expect("elided cache entry");
+                let entry = self.node_caches.get_mut().and_then(|m| m.get_mut(&ac.node_id)).expect("elided cache entry");
                 entry.scale = ac.scale;
                 entry.awaiting_elision = false;
                 let k = if (ac.cur_scale - entry.raster_scale).abs() <= 1e-4 { 1.0 } else { ac.cur_scale / entry.raster_scale.max(1e-4) };
@@ -90,7 +91,7 @@ impl state::PaintState {
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
             if instances.len() < before {
-                self.keep.cycles.layer_folded(start, primitives, opacity);
+                self.keep.or_insert().cycles.layer_folded(start, primitives, opacity);
                 self.shift_selection_rect_indices_signed(start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
                 crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.backdrop_filters, instances, start);
@@ -112,12 +113,12 @@ impl state::PaintState {
         let is_resident = text.atlas.resident_caches.get(&ac.node_id.0) == Some(&sig)
             && (!is_tiled || (ac.allow_tiled && crate::render::tiled_cache_resident(
                 &text.atlas.resident_cache_tiles, ac.node_id.0, sig, [b0, b1, b2, b3], ac.outer_vis)));
-        if cached_materials.is_empty() && let Some(prev) = self.node_caches.get_mut(&ac.node_id) {
+        if cached_materials.is_empty() && let Some(prev) = self.node_caches.get_mut().and_then(|m| m.get_mut(&ac.node_id)) {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();
         }
         let awaiting_elision = !is_resident && surfaces.len() == surface_start && !is_tiled;
-        self.node_caches.insert(ac.node_id, NodeCache {
+        self.node_caches.or_insert().insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
             commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision,
@@ -182,7 +183,7 @@ impl state::PaintState {
     /// per-window material cap.
     fn capture_and_filter_cached_materials(&mut self, ac: ActiveCache) -> Vec<CachedMaterial> {
         if self.materials.len() == ac.material_start { return Vec::new(); }
-        let mut cached = self.node_caches.get_mut(&ac.node_id).map_or_else(Vec::new, |prev| std::mem::take(&mut prev.materials));
+        let mut cached = self.node_caches.get_mut().and_then(|m| m.get_mut(&ac.node_id)).map_or_else(Vec::new, |prev| std::mem::take(&mut prev.materials));
         cached.clear();
         let inv_opacity = if ac.effective_opacity > 1e-6 { 1.0 / ac.effective_opacity } else { 0.0 };
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
@@ -240,7 +241,7 @@ impl state::PaintState {
     }
 
     fn evict_cache(&mut self, text: &mut TextSystem, id: NodeId) {
-        self.node_caches.remove(&id);
+        if let Some(caches) = self.node_caches.get_mut() { caches.remove(&id); }
         text.atlas.resident_caches.remove(&id.0);
         text.atlas.resident_cache_tiles.remove(&id.0);
     }

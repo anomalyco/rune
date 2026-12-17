@@ -73,8 +73,8 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
             fn drop(&mut self) {
                 self.core.paint.fast.headless_step = false;
                 if self.core.tree.build_gen != self.build_gen0 {
-                    self.core.paint.keep.off_once = true;
-                    self.core.paint.keep.cycles.begin(0);
+                    self.core.paint.keep.or_insert().off_once = true;
+                    self.core.paint.keep.or_insert().cycles.begin(0);
                 }
             }
         }

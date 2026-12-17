@@ -4,6 +4,8 @@
 //! output, `cpu_boot` BGRA8 pixel parity, `same_visual` / `PaintKeep` / `El::cache` invalidation,
 //! `Runtime::paint_at_scale`, `Runtime::frame_snapshot`, versioned shapes, and hot struct sizes.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
@@ -39,13 +41,13 @@ fn rgba_at(bgra: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
 fn enable_strict_keep<S: 'static>(_rt: &mut Runtime<S>) {
     #[cfg(debug_assertions)]
     {
-        _rt.core_mut().paint.keep.strict_check = true;
+        _rt.core_mut().paint.keep.or_insert().strict_check = true;
     }
 }
 
 fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
     #[cfg(debug_assertions)]
-    assert_eq!(_rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(_rt.core().paint.keep.or_init().check_mismatches, 0);
 }
 
 #[test]

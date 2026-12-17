@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 
 
@@ -111,7 +113,7 @@ fn secure_revealed_display_does_not_survive_in_layout_or_raster_caches() {
     assert!(n.text().unwrap().cold.source.is_none(), "case conversion is ignored on inputs");
     assert_eq!(Rc::strong_count(n.text_layout().and_then(crate::text::TextLayout::single).unwrap()), 1, "only the node owns the shaped run");
     assert_eq!(rt.text.cached_layout_count(), cached, "measurement and paint leave no cached run");
-    assert!(rt.paint.node_caches.is_empty(), "an unfocused secret also disables ancestor raster caches");
+    assert!(rt.paint.node_caches.or_init().is_empty(), "an unfocused secret also disables ancestor raster caches");
     assert!(rt.text.atlas.resident_caches.is_empty());
     let path = n.path.clone();
     assert!(!rt.selection_menu(&path, 10.0, 10.0), "no context-menu copy");
@@ -325,7 +327,7 @@ fn secure_multiline_conceal_snaps_geometry_scroll_and_bypasses_caches() {
     let mut rt = Runtime::new(edit, view, (180.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.text.cached_layout_count(), 0);
-    assert!(rt.paint.node_caches.is_empty());
+    assert!(rt.paint.node_caches.or_init().is_empty());
     let scroll_id = rt.tree.nodes.iter().find(|n| n.scroll.is_some()).unwrap().id;
     assert!(rt.scroll.scrolls[&scroll_id].max > 100.0);
     rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 300.0;
@@ -501,7 +503,7 @@ fn secure_label_masks_reveals_conceals_and_never_leaks_plaintext() {
             assert!(!dbg.contains(needle), "Debug/elements leaked {needle}");
         }
         assert_eq!(rt.text.cached_layout_count(), cached0, "secure labels must bypass TextSystem layout/shape caches");
-        assert!(rt.paint.node_caches.is_empty(), "secure labels must disable ancestor El::cache raster");
+        assert!(rt.paint.node_caches.or_init().is_empty(), "secure labels must disable ancestor El::cache raster");
         assert!(rt.text.atlas.resident_caches.is_empty());
         for key in ["single", "trunc", "multi", "clamped"] {
             let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();

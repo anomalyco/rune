@@ -1,5 +1,7 @@
 //! Strict parity and fail-closed tests for stationary slack-width text leaf reuse on resize.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::Direction;
 use crate::render::Instance;
 use crate::text::outline::Support;
@@ -44,18 +46,18 @@ fn resize_triple<S: 'static>(rts: &mut [Runtime<S>; 3], width: f32, height: f32,
     }
     rts[0].frame(1.0 / 60.0);
     rts[1].frame(1.0 / 60.0);
-    rts[2].paint.keep.off_once = true;
+    rts[2].paint.keep.or_insert().off_once = true;
     rts[2].frame(1.0 / 60.0);
 }
 
 fn assert_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     let [strict, copied, fresh] = rts;
     assert_eq!(
-        strict.paint.keep.check_mismatches, 0,
+        strict.paint.keep.or_init().check_mismatches, 0,
         "{label}: check_mismatches"
     );
     assert_eq!(
-        strict.paint.keep.verify_mismatches, 0,
+        strict.paint.keep.or_init().verify_mismatches, 0,
         "{label}: verify_mismatches"
     );
     let a = bytemuck::cast_slice::<Instance, u8>(&copied.instances);
@@ -134,11 +136,11 @@ fn stationary_slack_width_text_leaf_reuses_across_pow2_and_fractional_scales() {
                 &format!("slack-text scale={scale} step={step} w={width}"),
             );
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, 8,
+                rts[0].paint.keep.or_init().last_slack_text_hits, 8,
                 "scale={scale} step={step}: all 8 stationary slack-width text leaves must verify-reuse",
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, 8,
+                rts[1].paint.keep.or_init().last_slack_text_hits, 8,
                 "scale={scale} step={step}: all 8 stationary slack-width text leaves must copy-reuse",
             );
         }
@@ -198,11 +200,11 @@ fn slack_width_text_leaf_fails_closed_for_rtl_and_truncate_fade() {
                 &format!("fail-closed scale={scale} step={step} w={width}"),
             );
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, 0,
+                rts[0].paint.keep.or_init().last_slack_text_hits, 0,
                 "scale={scale} step={step}: RTL and truncate_fade leaves must fail closed on verify",
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, 0,
+                rts[1].paint.keep.or_init().last_slack_text_hits, 0,
                 "scale={scale} step={step}: RTL and truncate_fade leaves must fail closed on copy",
             );
         }
@@ -257,11 +259,11 @@ fn slack_width_text_leaf_elided_transitions_fail_closed_and_resume_reuse() {
             );
             let expected_hits = usize::from(expect_slack_reuse);
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, expected_hits,
+                rts[0].paint.keep.or_init().last_slack_text_hits, expected_hits,
                 "scale={scale} {tag}: strict slack reuse mismatch"
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, expected_hits,
+                rts[1].paint.keep.or_init().last_slack_text_hits, expected_hits,
                 "scale={scale} {tag}: copy slack reuse mismatch"
             );
         }
@@ -295,11 +297,11 @@ fn slack_width_text_leaf_reuses_with_tight_px8_padding_on_resize() {
                 &format!("tight-px8 scale={scale} step={step} w={width}"),
             );
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, 1,
+                rts[0].paint.keep.or_init().last_slack_text_hits, 1,
                 "scale={scale} step={step}: tight .px(8.0) slack-width text leaf must verify-reuse",
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, 1,
+                rts[1].paint.keep.or_init().last_slack_text_hits, 1,
                 "scale={scale} step={step}: tight .px(8.0) slack-width text leaf must copy-reuse",
             );
         }
@@ -359,15 +361,15 @@ fn slack_width_text_leaf_nonzero_left_inset_fails_closed_across_clip_widening() 
         }
         rts[0].frame(1.0 / 60.0);
         rts[1].frame(1.0 / 60.0);
-        rts[2].paint.keep.off_once = true;
+        rts[2].paint.keep.or_insert().off_once = true;
         rts[2].frame(1.0 / 60.0);
         assert_parity(&rts, &format!("inset-clip-widen scale={scale}"));
         assert_eq!(
-            rts[0].paint.keep.last_slack_text_hits, 0,
+            rts[0].paint.keep.or_init().last_slack_text_hits, 0,
             "scale={scale}: widening clip over inset text must fail closed on verify",
         );
         assert_eq!(
-            rts[1].paint.keep.last_slack_text_hits, 0,
+            rts[1].paint.keep.or_init().last_slack_text_hits, 0,
             "scale={scale}: widening clip over inset text must fail closed on copy",
         );
 
@@ -381,15 +383,15 @@ fn slack_width_text_leaf_nonzero_left_inset_fails_closed_across_clip_widening() 
         }
         rts[0].frame(1.0 / 60.0);
         rts[1].frame(1.0 / 60.0);
-        rts[2].paint.keep.off_once = true;
+        rts[2].paint.keep.or_insert().off_once = true;
         rts[2].frame(1.0 / 60.0);
         assert_parity(&rts, &format!("inset-clear-reuse scale={scale}"));
         assert_eq!(
-            rts[0].paint.keep.last_slack_text_hits, 1,
+            rts[0].paint.keep.or_init().last_slack_text_hits, 1,
             "scale={scale}: fully clear inset text must resume slack-text verify-reuse",
         );
         assert_eq!(
-            rts[1].paint.keep.last_slack_text_hits, 1,
+            rts[1].paint.keep.or_init().last_slack_text_hits, 1,
             "scale={scale}: fully clear inset text must resume slack-text copy-reuse",
         );
     }
@@ -400,7 +402,7 @@ fn assert_shift_rec_parity<S: 'static>(rts: &[Runtime<S>; 3], keys: &[&str], lab
     for &key in keys {
         let idx = node_idx(copied, key);
         assert_eq!(idx, node_idx(fresh, key), "{label}: node idx for {key}");
-        let (s1, s2) = (copied.paint.keep.shift[idx], fresh.paint.keep.shift[idx]);
+        let (s1, s2) = (copied.paint.keep.or_init().shift[idx], fresh.paint.keep.or_init().shift[idx]);
         assert_eq!(
             s1.bounds.map(f32::to_bits),
             s2.bounds.map(f32::to_bits),
@@ -426,7 +428,7 @@ fn assert_shift_rec_parity<S: 'static>(rts: &[Runtime<S>; 3], keys: &[&str], lab
 fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3]) {
     rts[0].frame(1.0 / 60.0);
     rts[1].frame(1.0 / 60.0);
-    rts[2].paint.keep.off_once = true;
+    rts[2].paint.keep.or_insert().off_once = true;
     rts[2].frame(1.0 / 60.0);
 }
 
@@ -482,11 +484,11 @@ fn slack_width_text_leaf_fractional_pad_and_y_192_case_sweep() {
                         assert_parity(&rts, &label);
                         assert_shift_rec_parity(&rts, &keys, &label);
                         assert_eq!(
-                            rts[0].paint.keep.last_slack_text_hits, 4,
+                            rts[0].paint.keep.or_init().last_slack_text_hits, 4,
                             "{label}: strict slack hits",
                         );
                         assert_eq!(
-                            rts[1].paint.keep.last_slack_text_hits, 4,
+                            rts[1].paint.keep.or_init().last_slack_text_hits, 4,
                             "{label}: copy slack hits",
                         );
                     }
@@ -544,11 +546,11 @@ fn slack_width_text_leaf_parent_centring_flip_fails_closed() {
         assert_parity(&rts, &label);
         assert_shift_rec_parity(&rts, &["leaf"], &label);
         assert_eq!(
-            rts[0].paint.keep.last_slack_text_hits, expect_hits,
+            rts[0].paint.keep.or_init().last_slack_text_hits, expect_hits,
             "{label}: strict hits",
         );
         assert_eq!(
-            rts[1].paint.keep.last_slack_text_hits, expect_hits,
+            rts[1].paint.keep.or_init().last_slack_text_hits, expect_hits,
             "{label}: copy hits",
         );
     }
@@ -602,11 +604,11 @@ fn slack_width_text_leaf_fractional_scroll_in_scroll_parity() {
                 assert_parity(&rts, &label);
                 assert_shift_rec_parity(&rts, &keys, &label);
                 assert_eq!(
-                    rts[0].paint.keep.last_slack_text_hits, 4,
+                    rts[0].paint.keep.or_init().last_slack_text_hits, 4,
                     "{label}: strict slack hits",
                 );
                 assert_eq!(
-                    rts[1].paint.keep.last_slack_text_hits, 4,
+                    rts[1].paint.keep.or_init().last_slack_text_hits, 4,
                     "{label}: copy slack hits",
                 );
             }
@@ -665,11 +667,11 @@ fn slack_width_text_leaf_sub_half_pixel_width_transition_fails_closed() {
             assert_parity(&rts, &label);
             assert_shift_rec_parity(&rts, &["subpx"], &label);
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, expect_hits,
+                rts[0].paint.keep.or_init().last_slack_text_hits, expect_hits,
                 "{label}: strict hits",
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, expect_hits,
+                rts[1].paint.keep.or_init().last_slack_text_hits, expect_hits,
                 "{label}: copy hits",
             );
         }
@@ -722,11 +724,11 @@ fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
             assert_parity(&rts, &label);
             assert_shift_rec_parity(&rts, &["left-clip"], &label);
             assert_eq!(
-                rts[0].paint.keep.last_slack_text_hits, expect_hits,
+                rts[0].paint.keep.or_init().last_slack_text_hits, expect_hits,
                 "{label}: strict hits",
             );
             assert_eq!(
-                rts[1].paint.keep.last_slack_text_hits, expect_hits,
+                rts[1].paint.keep.or_init().last_slack_text_hits, expect_hits,
                 "{label}: copy hits",
             );
         }
@@ -799,17 +801,17 @@ fn slack_width_text_leaf_left_clip_1ulp_visibility_boundary_fails_closed() {
         );
         if !expect_seen {
             assert_eq!(
-                rts[2].paint.keep.shift[leaf_idx].cull[2].to_bits(),
+                rts[2].paint.keep.or_init().shift[leaf_idx].cull[2].to_bits(),
                 33.0f32.to_bits(),
                 "{label}: expected cull[2] = sr0[2] + m to round up to 33.0",
             );
         }
         assert_eq!(
-            rts[0].paint.keep.last_slack_text_hits, expect_hits,
+            rts[0].paint.keep.or_init().last_slack_text_hits, expect_hits,
             "{label}: strict hits",
         );
         assert_eq!(
-            rts[1].paint.keep.last_slack_text_hits, expect_hits,
+            rts[1].paint.keep.or_init().last_slack_text_hits, expect_hits,
             "{label}: copy hits",
         );
     }

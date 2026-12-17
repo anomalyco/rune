@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -137,7 +139,7 @@ fn paint_contained_origin_and_self_horizontal_integer_shift_reuses_bit_exact() {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         for x in [12.0f32, 24.0, 36.0, 12.0] {
             for r in [&mut strict, &mut copy, &mut fresh] {
@@ -148,7 +150,7 @@ fn paint_contained_origin_and_self_horizontal_integer_shift_reuses_bit_exact() {
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} x={x}: strict mismatch");
@@ -157,18 +159,18 @@ fn paint_contained_origin_and_self_horizontal_integer_shift_reuses_bit_exact() {
                 let oi = node_idx_by_key(&strict, "origin-pane");
                 let si = node_idx_by_key(&strict, "self-pane");
                 assert!(
-                    strict.paint.keep.verify_shift[oi].is_some(),
+                    strict.paint.keep.or_init().verify_shift[oi].is_some(),
                     "scale={scale} x={x}: paint_contained pane should shift-reuse on integer horizontal shift",
                 );
                 assert!(
-                    strict.paint.keep.verify_shift[si].is_some(),
+                    strict.paint.keep.or_init().verify_shift[si].is_some(),
                     "scale={scale} x={x}: paint_contained_self pane should shift-reuse on integer horizontal shift",
                 );
             }
             assert!(
-                copy.paint.keep.last_kept >= 8,
+                copy.paint.keep.or_init().last_kept >= 8,
                 "scale={scale} x={x}: expected >= 8 kept nodes across contained panes, got {}",
-                copy.paint.keep.last_kept,
+                copy.paint.keep.or_init().last_kept,
             );
             assert_bit_exact(&copy, &fresh, &format!("contained_h_shift scale={scale} x={x}"));
         }
@@ -186,7 +188,7 @@ fn paint_contained_non_integer_dx_bails_and_matches_fresh() {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.update_if(|_, tx| {
@@ -196,7 +198,7 @@ fn paint_contained_non_integer_dx_bails_and_matches_fresh() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step_x={step_x}: strict mismatch");
@@ -205,11 +207,11 @@ fn paint_contained_non_integer_dx_bails_and_matches_fresh() {
             let oi = node_idx_by_key(&strict, "origin-pane");
             let si = node_idx_by_key(&strict, "self-pane");
             assert!(
-                strict.paint.keep.verify_shift[oi].is_none(),
+                strict.paint.keep.or_init().verify_shift[oi].is_none(),
                 "scale={scale} step_x={step_x}: non-integer ddx_px must bail on paint_contained pane",
             );
             assert!(
-                strict.paint.keep.verify_shift[si].is_none(),
+                strict.paint.keep.or_init().verify_shift[si].is_none(),
                 "scale={scale} step_x={step_x}: non-integer ddx_px must bail on paint_contained_self pane",
             );
         }
@@ -270,7 +272,7 @@ fn paint_contained_clip_expansion_exposing_clipped_child_repaints_without_droppi
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let exposed_idx = node_idx_by_key(&copy, "newly-exposed");
     assert!(!copy.paint.seen[exposed_idx], "newly-exposed child starts clipped outside 220 pt viewport");
@@ -288,7 +290,7 @@ fn paint_contained_clip_expansion_exposing_clipped_child_repaints_without_droppi
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     assert_eq!(strict.paint_keep_mismatches(), 0, "clip expansion strict mismatch");
@@ -296,8 +298,8 @@ fn paint_contained_clip_expansion_exposing_clipped_child_repaints_without_droppi
     {
         let int_idx = node_idx_by_key(&strict, "interior-pane");
         let clip_idx = node_idx_by_key(&strict, "clipped-pane");
-        assert!(strict.paint.keep.verify_shift[int_idx].is_some(), "strictly interior contained pane should shift-reuse");
-        assert!(strict.paint.keep.verify_shift[clip_idx].is_none(), "pane exposing clipped child must bail and repaint");
+        assert!(strict.paint.keep.or_init().verify_shift[int_idx].is_some(), "strictly interior contained pane should shift-reuse");
+        assert!(strict.paint.keep.or_init().verify_shift[clip_idx].is_none(), "pane exposing clipped child must bail and repaint");
     }
     assert!(copy.paint.seen[exposed_idx], "newly-exposed child must be painted after clip expansion");
     assert_bit_exact(&copy, &fresh, "clip_expansion_exposing_child");
@@ -314,7 +316,7 @@ fn paint_contained_vertical_shift_and_nested_self_origin_mix_safely_bail() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update_if(|_, tx| {
@@ -324,7 +326,7 @@ fn paint_contained_vertical_shift_and_nested_self_origin_mix_safely_bail() {
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     assert_eq!(strict.paint_keep_mismatches(), 0);
@@ -332,8 +334,8 @@ fn paint_contained_vertical_shift_and_nested_self_origin_mix_safely_bail() {
     {
         let oi = node_idx_by_key(&strict, "origin-pane");
         let si = node_idx_by_key(&strict, "self-pane");
-        assert!(strict.paint.keep.verify_shift[oi].is_none(), "vertical shift must bail on paint_contained");
-        assert!(strict.paint.keep.verify_shift[si].is_none(), "vertical shift must bail on paint_contained_self");
+        assert!(strict.paint.keep.or_init().verify_shift[oi].is_none(), "vertical shift must bail on paint_contained");
+        assert!(strict.paint.keep.or_init().verify_shift[si].is_none(), "vertical shift must bail on paint_contained_self");
     }
     assert_bit_exact(&copy, &fresh, "vertical_shift_contained_bail");
 
@@ -368,7 +370,7 @@ fn paint_contained_vertical_shift_and_nested_self_origin_mix_safely_bail() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update_if(|_, tx| {
             tx.scroll_to_instant("vp", 12.0, 0.0);
@@ -377,14 +379,14 @@ fn paint_contained_vertical_shift_and_nested_self_origin_mix_safely_bail() {
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     assert_eq!(strict.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
     {
         let outer_idx = node_idx_by_key(&strict, "outer-self");
-        assert!(strict.paint.keep.verify_shift[outer_idx].is_none(), "nested Origin inside SelfOrigin must bail");
+        assert!(strict.paint.keep.or_init().verify_shift[outer_idx].is_none(), "nested Origin inside SelfOrigin must bail");
     }
     assert_bit_exact(&copy, &fresh, "nested_self_origin_mix_bail");
 }
@@ -428,7 +430,7 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         // Dirty `self-ancestor`'s own fill while scrolling horizontally by an integer pixel delta
         // so `self-ancestor` repaints fresh and shifts `snap_steady[0]` / `snap_contain[0]`,
@@ -443,18 +445,18 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict mismatch");
             #[cfg(debug_assertions)]
             {
                 let ci = node_idx_by_key(&strict, "clean-child");
-                let plan = strict.paint.keep.verify_shift[ci]
+                let plan = strict.paint.keep.or_init().verify_shift[ci]
                     .expect("clean child inside shifted SelfOrigin ancestor should shift-reuse");
                 assert!(plan.contain_x_shifted, "scale={scale} step={step}: expected contain_x_shifted");
             }
-            assert!(copy.paint.keep.last_kept >= 3, "scale={scale} step={step}: expected clean child subtree kept");
+            assert!(copy.paint.keep.or_init().last_kept >= 3, "scale={scale} step={step}: expected clean child subtree kept");
             assert_bit_exact(&copy, &fresh, &format!("self_ancestor_shift scale={scale} step={step}"));
         }
     }
@@ -527,7 +529,7 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
             r.frame(1.0 / 60.0);
         }
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let card_idx = node_idx_by_key(&strict, "layer-card");
     let layer_id = strict.paint.inh_cold_of(&strict.paint.inh_scratch[card_idx]).snap_layer;
@@ -543,18 +545,18 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "snap_layer h-shift x={x}: strict mismatch");
         #[cfg(debug_assertions)]
         {
             let ci = node_idx_by_key(&strict, "layer-card");
-            let plan = strict.paint.keep.verify_shift[ci]
+            let plan = strict.paint.keep.or_init().verify_shift[ci]
                 .expect("settled snap_layer child should shift-reuse on integer horizontal shift");
             assert_eq!(plan.snap_layer, layer_id);
         }
-        assert!(copy.paint.keep.last_kept >= 3, "snap_layer h-shift x={x}: expected kept nodes");
+        assert!(copy.paint.keep.or_init().last_kept >= 3, "snap_layer h-shift x={x}: expected kept nodes");
         assert_bit_exact(&copy, &fresh, &format!("snap_layer_h_shift x={x}"));
     }
 
@@ -567,14 +569,14 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     assert_eq!(strict.paint_keep_mismatches(), 0, "snap_layer v-shift: strict mismatch");
     #[cfg(debug_assertions)]
     {
         let ci = node_idx_by_key(&strict, "layer-card");
-        assert!(strict.paint.keep.verify_shift[ci].is_none(), "vertical shift in snap_layer != 0 must bail");
+        assert!(strict.paint.keep.or_init().verify_shift[ci].is_none(), "vertical shift in snap_layer != 0 must bail");
     }
     assert_bit_exact(&copy, &fresh, "snap_layer_v_shift_bail");
 
@@ -588,7 +590,7 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
 
     assert_eq!(strict.paint_keep_mismatches(), 0, "snap_layer changed: strict mismatch");
@@ -596,7 +598,7 @@ fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_l
     {
         let ci = node_idx_by_key(&strict, "layer-card");
         assert_ne!(strict.paint.inh_cold_of(&strict.paint.inh_scratch[ci]).snap_layer, layer_id);
-        assert!(strict.paint.keep.verify_shift[ci].is_none(), "changed snap_layer must bail");
+        assert!(strict.paint.keep.or_init().verify_shift[ci].is_none(), "changed snap_layer must bail");
     }
     assert_bit_exact(&copy, &fresh, "snap_layer_changed_bail");
 }
@@ -636,7 +638,7 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     let child_x = |rt: &Runtime<()>| {
         rt.instances
@@ -656,7 +658,7 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
@@ -665,11 +667,11 @@ fn paint_contained_half_quantum_zero_crossing_bails_and_matches_fresh() {
             let pi = node_idx_by_key(&strict, "half-q-pane");
             let ci = node_idx_by_key(&strict, "uncentered-child");
             assert!(
-                strict.paint.keep.verify_shift[pi].is_none(),
+                strict.paint.keep.or_init().verify_shift[pi].is_none(),
                 "step={step}: half-quantum zero-crossing pane must bail",
             );
             assert!(
-                strict.paint.keep.verify_shift[ci].is_none(),
+                strict.paint.keep.or_init().verify_shift[ci].is_none(),
                 "step={step}: half-quantum zero-crossing child must bail",
             );
         }
@@ -787,7 +789,7 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
             });
             r.frame(1.0 / 60.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         // Steps 56 -> 72 -> 48 keep top row straddling y = 80; step 116 moves bottom_reentry_card
         // from bottom-edge straddling (screen y = 192..292) cleanly into full visibility (124..224).
@@ -800,7 +802,7 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             assert_eq!(
@@ -816,26 +818,26 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
                 let shadow_idx = node_idx_by_key(&strict, "shadow-edge-card");
                 let bottom_idx = node_idx_by_key(&strict, "bottom-reentry-card");
                 if y < 100.0 {
-                    let plan = strict.paint.keep.verify_shift[flat_idx]
+                    let plan = strict.paint.keep.or_init().verify_shift[flat_idx]
                         .expect("flat rectangular edge-straddling card must reuse PaintKeep::shift");
                     assert!(
                         plan.edge_clipped,
                         "scale={scale} y={y}: flat card straddling scrollport edge must use edge_clipped shift"
                     );
                     assert!(
-                        strict.paint.keep.verify_shift[round_idx].is_none(),
+                        strict.paint.keep.or_init().verify_shift[round_idx].is_none(),
                         "scale={scale} y={y}: rounded-clipped edge-straddling card must repaint conservatively"
                     );
                     assert!(
-                        strict.paint.keep.verify_shift[layer_idx].is_none(),
+                        strict.paint.keep.or_init().verify_shift[layer_idx].is_none(),
                         "scale={scale} y={y}: layered edge-straddling card must repaint conservatively"
                     );
                     assert!(
-                        strict.paint.keep.verify_shift[shadow_idx].is_none(),
+                        strict.paint.keep.or_init().verify_shift[shadow_idx].is_none(),
                         "scale={scale} y={y}: shadow-bearing edge-straddling card must repaint conservatively"
                     );
                 }
-                let bottom_plan = strict.paint.keep.verify_shift[bottom_idx]
+                let bottom_plan = strict.paint.keep.or_init().verify_shift[bottom_idx]
                     .expect("flat card straddling/re-entering bottom edge must reuse PaintKeep::shift");
                 assert!(
                     bottom_plan.edge_clipped,
@@ -844,8 +846,8 @@ fn flat_rect_edge_straddling_card_reuses_shift_while_rounded_layered_and_shadow_
             }
             let expected_clip = [0.0, 80.0 * scale, 480.0 * scale, 240.0 * scale];
             let bottom_copy_idx = node_idx_by_key(&copy, "bottom-reentry-card");
-            let rec = copy.paint.keep.recs[bottom_copy_idx];
-            let rec_inst = rec.inst(&copy.paint.keep.rec_extras);
+            let rec = copy.paint.keep.or_init().recs[bottom_copy_idx];
+            let rec_inst = rec.inst(&copy.paint.keep.or_init().rec_extras);
             assert!(rec_inst[1] > rec_inst[0]);
             for q in &copy.instances[rec_inst[0] as usize..rec_inst[1] as usize] {
                 assert_eq!(

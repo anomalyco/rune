@@ -522,15 +522,15 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         }
         let node_id = n.id;
         let node_epoch = n.epoch;
-        if self.paint.keep.in_lifted {
+        if self.paint.keep.or_init().in_lifted {
             self.paint.fast.shape_slots.remove(&node_id);
             return;
         }
-        let Some((rec_inst0, rec_inh)) = self.paint.keep.recording_header(i) else {
+        let Some((rec_inst0, rec_inh)) = self.paint.keep.or_init().recording_header(i) else {
             self.paint.fast.shape_slots.remove(&node_id);
             return;
         };
-        let in_open_cycle = self.paint.keep.cycles.has_open_cycle();
+        let in_open_cycle = self.paint.keep.or_init().cycles.has_open_cycle();
         let in_retained_capture = self.paint.is_capturing_retained();
         let isolate_sensitive = isolate || own_faded || n.vis.layer_opacity < 1.0 || n.looping.is_some();
         let slot = match pending.filter(|p| p.node_idx == i && p.node_id == node_id) {
@@ -628,13 +628,13 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
     fn loop_shape_splice_preconditions(&self) -> bool {
         self.tree.built
             && self.tree.built_matches()
-            && self.paint.keep.is_recording()
+            && self.paint.keep.or_init().is_recording()
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && self.paint.paint_rank.is_none()
             && !self.paint.has_busy_retained_layers()
             && crate::app_drag::peek_global().is_none()
-            && self.paint.keep.recs_len() == self.tree.nodes.len()
+            && self.paint.keep.or_init().recs_len() == self.tree.nodes.len()
             && (!self.track_marks || self.marks.len() == self.instances.len())
     }
 
@@ -686,7 +686,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
+            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
             let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
@@ -735,7 +735,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if self.paint.keep.cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
+            if self.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end) {
                 ok = false; break;
             }
             let base_insts = if retained_active {
@@ -824,7 +824,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if !new_slice.is_empty() {
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
                 self.paint
-                    .keep
+                    .keep.or_insert()
                     .cycles
                     .record_spliced_shape_range((p.abs_start as u32)..(p.abs_end as u32));
                 if self.track_marks {

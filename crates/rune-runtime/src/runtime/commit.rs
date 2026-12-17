@@ -1,5 +1,6 @@
 //! View-to-scene commit orchestration (`Runtime::commit`, `Measurement`, `Measured`).
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 /// The window and system facts every [`Measurement`] reads the same way in a commit pass and in
 /// a text-prepare pass: one list, so a field added to one can't drift from the other.
@@ -784,7 +785,9 @@ impl RuntimeCore {
         self.tree.nodes_changed();
         let after_gen = self.tree.nodes_gen();
         self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
-        self.paint.keep.on_identity_nodes_gen(before_gen, after_gen);
+        if let Some(keep) = self.paint.keep.get_mut() {
+            keep.on_identity_nodes_gen(before_gen, after_gen);
+        }
         if self.commit.apply_scratch.prev_summary.matches(
             before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
         ) {

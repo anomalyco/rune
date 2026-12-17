@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     AccessibilityLink, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollFade, ScrollSpec,
@@ -153,8 +155,8 @@ fn virtual_rows_scroll_copies_rows_and_matches_fresh_paint() {
             let delta = if step < 6 { -3.0 } else { 3.0 };
             rt.wheel(500.0, 300.0, delta);
             rt.frame(1.0 / 120.0);
-            verified_kept = verified_kept.max(rt.paint.keep.last_kept);
-            assert_eq!(rt.paint.keep.verify_mismatches, 0, "scale={scale} step={step}: debug verify mismatch");
+            verified_kept = verified_kept.max(rt.paint.keep.or_init().last_kept);
+            assert_eq!(rt.paint.keep.or_init().verify_mismatches, 0, "scale={scale} step={step}: debug verify mismatch");
             assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} step={step}: unified paint_keep_mismatches");
         }
         assert!(
@@ -166,7 +168,7 @@ fn virtual_rows_scroll_copies_rows_and_matches_fresh_paint() {
         // Phase 2: force actual copy execution and compare against a fresh unskipped paint.
         settle(&mut rt);
         settle(&mut fresh);
-        rt.paint.keep.force_copy = true;
+        rt.paint.keep.or_insert().force_copy = true;
         let mut copied_frames = 0usize;
         let mut max_kept = 0usize;
         for step in 0..40 {
@@ -175,11 +177,11 @@ fn virtual_rows_scroll_copies_rows_and_matches_fresh_paint() {
             rt.wheel(500.0, 300.0, delta);
             rt.frame(1.0 / 120.0);
             fresh.wheel(500.0, 300.0, delta);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
             if rt.stats.commits == c0 {
                 copied_frames += 1;
-                max_kept = max_kept.max(rt.paint.keep.last_kept);
+                max_kept = max_kept.max(rt.paint.keep.or_init().last_kept);
             }
             assert_matches_fresh(&mut rt, &mut fresh, &format!("plain scale={scale} step={step}"));
         }
@@ -210,16 +212,16 @@ fn table_style_rows_with_hover_press_clip_truncate_and_help_match_fresh_paint() 
         r.update(|_, tx| { tx.scroll_to_y("table", 5000.0 * ROW_H); });
         for _ in 0..120 { r.frame(1.0 / 120.0); }
     }
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     let mut max_kept = 0usize;
     for step in 0..30 {
         let delta = if step < 15 { -3.5 } else { 3.5 };
         rt.wheel(500.0, 300.0, delta);
         rt.frame(1.0 / 120.0);
         fresh.wheel(500.0, 300.0, delta);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
-        max_kept = max_kept.max(rt.paint.keep.last_kept);
+        max_kept = max_kept.max(rt.paint.keep.or_init().last_kept);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("rich step={step}"));
     }
     assert!(max_kept > 1000, "rich table rows should copy on scroll, got {max_kept}");
@@ -230,7 +232,7 @@ fn table_style_rows_with_hover_press_clip_truncate_and_help_match_fresh_paint() 
     rt.frame(1.0 / 120.0);
     fresh.pointer_down(100.0, 200.0);
     fresh.pointer_up(100.0, 200.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 120.0);
     assert!(!rt.state.clicks.is_empty(), "clicking a copied row must trigger on_press");
     assert_eq!(rt.state.clicks, fresh.state.clicks, "click target must match fresh paint");
@@ -280,16 +282,16 @@ fn scroll_wide_with_sticky_header_matches_fresh_paint() {
         r.update(|_, tx| { tx.scroll_to_y("vp", 200.0 * ROW_H); });
         for _ in 0..60 { r.frame(1.0 / 120.0); }
     }
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     let mut max_kept = 0usize;
     for step in 0..16 {
         let dy = if step < 8 { -5.0 } else { 5.0 };
         rt.wheel(400.0, 200.0, dy);
         rt.frame(1.0 / 120.0);
         fresh.wheel(400.0, 200.0, dy);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
-        max_kept = max_kept.max(rt.paint.keep.last_kept);
+        max_kept = max_kept.max(rt.paint.keep.or_init().last_kept);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("sticky vertical step={step}"));
     }
     assert!(max_kept > 500, "rows below sticky header should copy on scroll, got {max_kept}");
@@ -300,7 +302,7 @@ fn scroll_wide_with_sticky_header_matches_fresh_paint() {
         rt.wheel_xy(400.0, 200.0, dx, 0.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel_xy(400.0, 200.0, dx, 0.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("sticky horizontal step={step}"));
     }
@@ -343,15 +345,15 @@ fn soft_fade_and_rounded_clip_viewport_match_fresh_paint() {
             r.update(|_, tx| { tx.scroll_to_y("vp", 150.0 * ROW_H); });
             for _ in 0..60 { r.frame(1.0 / 120.0); }
         }
-        rt.paint.keep.force_copy = true;
+        rt.paint.keep.or_insert().force_copy = true;
         let mut max_kept = 0usize;
         for step in 0..16 {
             rt.wheel(200.0, 200.0, -4.0);
             rt.frame(1.0 / 120.0);
             fresh.wheel(200.0, 200.0, -4.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
-            max_kept = max_kept.max(rt.paint.keep.last_kept);
+            max_kept = max_kept.max(rt.paint.keep.or_init().last_kept);
             assert_matches_fresh(&mut rt, &mut fresh, &format!("fade={fade} step={step}"));
         }
         assert!(max_kept > 60, "fade={fade}: interior and offscreen rows should still copy, got {max_kept}");
@@ -384,12 +386,12 @@ fn a11y_bounds_offscreen_and_onscreen_match_fresh_paint() {
         let _ = link.service(r, "Table");
     }
 
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     for step in 0..10 {
         rt.wheel(500.0, 300.0, -4.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel(500.0, 300.0, -4.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
 
         let u_rt = link_rt.service(&mut rt, "Table");
@@ -403,7 +405,7 @@ fn a11y_bounds_offscreen_and_onscreen_match_fresh_paint() {
             }
         }
     }
-    assert!(rt.paint.keep.last_kept > 1000, "a11y active should still copy shifted rows");
+    assert!(rt.paint.keep.or_init().last_kept > 1000, "a11y active should still copy shifted rows");
 }
 
 #[test]
@@ -475,13 +477,13 @@ fn on_visible_on_drawn_layout_and_drawn_rect_into_offscreen_match_fresh_paint() 
         r.state.drawn_log.clear();
     }
 
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     for step in 0..30 {
         // Scroll far enough for row 235 to enter view and row 205 to move, while row 180 stays offscreen.
         rt.wheel(200.0, 200.0, -15.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel(200.0, 200.0, -15.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_eq!(rt.state.live_offscreen.get(), fresh.state.live_offscreen.get(), "step={step}: offscreen drawn_rect_into differs");
         assert_eq!(rt.state.live_onscreen.get(), fresh.state.live_onscreen.get(), "step={step}: onscreen drawn_rect_into differs");
@@ -543,12 +545,12 @@ fn focused_input_and_ime_area_in_offscreen_row_stay_exact() {
         for _ in 0..10 { r.frame(1.0 / 120.0); }
     }
 
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     for step in 0..10 {
         rt.wheel(200.0, 200.0, -3.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel(200.0, 200.0, -3.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert!(rt.ime_area.is_some(), "step={step}: focused offscreen input must keep IME area");
         assert_eq!(rt.ime_area, fresh.ime_area, "step={step}: IME area differs");
@@ -592,14 +594,14 @@ fn video_surface_in_offscreen_row_folds_signature_without_spurious_commit() {
         for _ in 0..60 { r.frame(1.0 / 120.0); }
     }
     let commits_before = rt.stats.commits;
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     // Scroll row 100 from visible across the top edge to offscreen and back.
     for step in 0..20 {
         let dy = if step < 10 { -10.0 } else { 10.0 };
         rt.wheel(200.0, 200.0, dy);
         rt.frame(1.0 / 120.0);
         fresh.wheel(200.0, 200.0, dy);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("video step={step}"));
     }
@@ -643,12 +645,12 @@ fn growing_row_does_not_copy_stale_height_while_scrolling() {
         for _ in 0..60 { r.frame(1.0 / 120.0); }
         r.update(|st, _| st.tall = true);
     }
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     for step in 0..20 {
         rt.wheel(200.0, 200.0, -2.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel(200.0, 200.0, -2.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("growing step={step}"));
     }
@@ -706,12 +708,12 @@ fn matched_flight_and_rewind_match_fresh_paint_across_scroll() {
         r.update(|st, _| st.moved = true);
     }
 
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     for step in 0..25 {
         rt.wheel(200.0, 200.0, -3.0);
         rt.frame(1.0 / 120.0);
         fresh.wheel(200.0, 200.0, -3.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
         assert_matches_fresh(&mut rt, &mut fresh, &format!("flight+rewind step={step}"));
     }
@@ -762,8 +764,8 @@ fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
         for step in 0..8 {
             rt.wheel(200.0, 300.0, if step < 4 { -3.0 } else { 3.0 });
             rt.frame(1.0 / 120.0);
-            kept = kept.max(rt.paint.keep.last_kept);
-            assert_eq!(rt.paint.keep.verify_mismatches, 0, "scale={scale} step={step}");
+            kept = kept.max(rt.paint.keep.or_init().last_kept);
+            assert_eq!(rt.paint.keep.or_init().verify_mismatches, 0, "scale={scale} step={step}");
             assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale} step={step}");
         }
         assert!(kept > 50, "scale={scale}: rows should copy on scroll, got {kept}");
@@ -808,7 +810,7 @@ fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
             r.frame(0.1);
             r.frame(1.0 / 60.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         for &y in &offsets {
             for r in [&mut strict, &mut copy, &mut fresh] {
                 r.update_if(|_, tx| {
@@ -818,9 +820,9 @@ fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
-            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: icon subtree should shift-copy");
+            assert!(copy.paint.keep.or_init().last_kept > 0, "scale={scale} y={y}: icon subtree should shift-copy");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("icon scale={scale} y={y}"));
         }
     }
@@ -875,7 +877,7 @@ fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
         }
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         for &y in &offsets {
             for r in [&mut strict, &mut copy, &mut fresh] {
                 r.update_if(|_, tx| {
@@ -885,9 +887,9 @@ fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
-            assert!(copy.paint.keep.last_kept > 0, "scale={scale} y={y}: sibling subtree should shift-copy");
+            assert!(copy.paint.keep.or_init().last_kept > 0, "scale={scale} y={y}: sibling subtree should shift-copy");
             assert_matches_fresh(&mut copy, &mut fresh, &format!("siblings scale={scale} y={y}"));
         }
     }
@@ -927,16 +929,16 @@ fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
     let mut fresh = Runtime::new(false, view, (320.0, 260.0), Env::new(true, 1.0));
     copy.frame(0.0);
     fresh.frame(0.0);
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
 
     // Frame 1: dirty only the sibling badge so "tool-row" paints fresh while "subtitle"
     // (which carries INNER_CLIP from truncate_fade) is reused via keep_copy.
     copy.update(|s, tx| { *s = true; tx.instant(); });
     fresh.update(|s, tx| { *s = true; tx.instant(); });
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
-    assert!(copy.paint.keep.last_kept > 0, "frame 1 should keep-copy unchanged children");
+    assert!(copy.paint.keep.or_init().last_kept > 0, "frame 1 should keep-copy unchanged children");
     assert_matches_fresh(&mut copy, &mut fresh, "after keep_copy of truncate_fade child");
 
     // Frame 2: scroll so "tool-row" itself is eligible for copy_shifted. Without folding the
@@ -949,9 +951,9 @@ fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
         });
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
-    assert!(copy.paint.keep.last_kept > 0, "frame 2 should shift-copy tool-row");
+    assert!(copy.paint.keep.or_init().last_kept > 0, "frame 2 should shift-copy tool-row");
     assert_matches_fresh(&mut copy, &mut fresh, "after scroll following keep_copy");
 
     // Frame 3: dirty sibling again while scrolling simultaneously so "subtitle" is reused via
@@ -964,7 +966,7 @@ fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
         });
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
     assert_matches_fresh(&mut copy, &mut fresh, "after copy_shifted of truncate_fade child");
 
@@ -975,7 +977,7 @@ fn copied_truncate_fade_child_preserves_parent_inner_clip_across_scroll() {
         });
     }
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
     assert_matches_fresh(&mut copy, &mut fresh, "after scroll following copy_shifted");
 }

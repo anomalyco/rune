@@ -127,8 +127,8 @@ struct MaskedSnapshotGuard<'a> {
     saved_drawn_scale: Vec<f32>,
     saved_seen: paint_state::BitVec,
     saved_unturned_drawn: Vec<([f32; 4], [f32; 4])>,
-    saved_pixel_snap: pixel_snap::Glides,
-    saved_static_scales: HashMap<NodeId, ScaleSettle>,
+    saved_pixel_snap: paint_state::PixelSnapSlot,
+    saved_static_scales: Option<HashMap<NodeId, ScaleSettle>>,
     saved_material_fallbacks: Vec<NodeId>,
     saved_last_anchors: HashMap<NodeId, ([f32; 4], f32, [f32; 4])>,
     saved_text_rows: HashMap<NodeId, (f32, f32)>,
@@ -181,7 +181,11 @@ impl Drop for MaskedSnapshotGuard<'_> {
         self.core.paint.seen = std::mem::take(&mut self.saved_seen);
         self.core.paint.unturned_drawn = std::mem::take(&mut self.saved_unturned_drawn);
         self.core.paint.pixel_snap = std::mem::take(&mut self.saved_pixel_snap);
-        self.core.paint.static_scales = std::mem::take(&mut self.saved_static_scales);
+        if let Some(saved) = self.saved_static_scales.take() {
+            *self.core.paint.static_scales.or_insert() = saved;
+        } else {
+            self.core.paint.static_scales = Default::default();
+        }
         self.core.paint.material_fallbacks = std::mem::take(&mut self.saved_material_fallbacks);
         self.core.paint.last_anchor_targets = std::mem::take(&mut self.saved_last_anchors);
         self.core.paint.text_rows = std::mem::take(&mut self.saved_text_rows);
@@ -386,7 +390,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let saved_seen = std::mem::take(&mut self.paint.seen);
         let saved_unturned_drawn = std::mem::take(&mut self.paint.unturned_drawn);
         let saved_pixel_snap = std::mem::take(&mut self.paint.pixel_snap);
-        let saved_static_scales = self.paint.static_scales.clone();
+        let saved_static_scales = self.paint.static_scales.get().cloned();
         let saved_material_fallbacks = std::mem::take(&mut self.paint.material_fallbacks);
         let saved_last_anchors = self.paint.last_anchor_targets.clone();
         let saved_text_rows = self.paint.text_rows.clone();

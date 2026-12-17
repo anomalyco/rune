@@ -201,7 +201,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
 
         #[cfg_attr(not(any(target_os = "windows", any(test, feature = "test-helpers"))), allow(unused_variables))]
         let (hit_changed, drag_changed, carry_hits_ptr) = {
-            let prev = self.paint.keep.prev_hit_geom();
+            let prev = self.paint.keep.or_init().prev_hit_geom();
             let base_changed = !was_built
                 || prev_meta.scale_bits != cur_meta.scale_bits
                 || (prev_meta.flags & META_COMPARE_MASK) != (cur_meta.flags & META_COMPARE_MASK)
@@ -239,7 +239,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             self.hit.carry_unchanged_hits_grid(prev_ptr, self.viewport, cur_meta.scale_bits, self.tree.nodes_gen());
         } else if self.hit.has_present_hits_stamp() {
             let prev_ptr = {
-                let prev = self.paint.keep.prev_hit_geom();
+                let prev = self.paint.keep.or_init().prev_hit_geom();
                 hits_ids_equal(&self.hit.hits, prev.hits).then(|| prev.hits.as_ptr().cast())
             };
             if let Some(prev_ptr) = prev_ptr {
@@ -252,7 +252,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             self.paint.bump_drawn_gen();
         } else {
             let drawn_changed = {
-                let prev = self.paint.keep.prev_hit_geom();
+                let prev = self.paint.keep.or_init().prev_hit_geom();
                 !was_built
                     || self.paint.drawn.len() != prev.drawn.len()
                     || !self

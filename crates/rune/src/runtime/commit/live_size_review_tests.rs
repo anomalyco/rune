@@ -1,6 +1,8 @@
 //! Regression tests for the 7 blockers identified in Wave 10c dual review (Opus 5.5 High +
 //! Gemini 4 Neon High).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -86,7 +88,7 @@ fn cached_subtree_invalidates_on_live_width_and_still_elides_on_live_offset() {
     // Simulate GPU renderer marking the freshly rasterized `card` cache resident.
     let card_id = rt_c.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
     let mark_resident = |rt: &mut Runtime<S>| {
-        if let Some(entry) = rt.core().paint.node_caches.get(&card_id) {
+        if let Some(entry) = rt.core().paint.node_caches.or_init().get(&card_id) {
             let sig = entry.signature;
             rt.text.atlas.resident_caches.insert(card_id.0, sig);
         }

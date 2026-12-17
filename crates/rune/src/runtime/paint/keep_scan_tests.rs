@@ -1,3 +1,4 @@
+#[allow(unused_imports)] use crate::runtime::paint::PaintSlotExt as _;
 use super::super::*;
 use crate::{Color, Cx, El, Env, LoopSpec, Runtime, TextMark, col, el, text};
 
@@ -47,13 +48,13 @@ fn marked_and_selected_text_is_never_copied_and_copies_match_fresh() {
     let mut rt = make(true);
     rt.set_paint_keep_strict(true);
     for _ in 0..3 { rt.frame(dt); }
-    assert!(rt.core().paint.keep.on, "paint keep is on while the spinner turns");
-    let recs = |rt: &Runtime<State>, key: &str| rt.core().paint.keep.recs[idx(rt, key)];
+    assert!(rt.core().paint.keep.or_init().on, "paint keep is on while the spinner turns");
+    let recs = |rt: &Runtime<State>, key: &str| rt.core().paint.keep.or_init().recs[idx(rt, key)];
     assert!(!rt.core().mark_ranges().is_empty(), "the mark resolves");
     assert!(!recs(&rt, "t2").keep(), "marked text is never copied");
     assert!(recs(&rt, "t4").keep(), "unmarked text is copied");
     assert!(recs(&rt, "row-4").keep() && !recs(&rt, "row-2").keep(), "a marked row isn't copied whole");
-    assert!(rt.core().paint.keep.unmarked > 0, "the nested scopes folded and moved later records down");
+    assert!(rt.core().paint.keep.or_init().unmarked > 0, "the nested scopes folded and moved later records down");
 
     // Select inside t4: it stops being copied with its row, while t2 stays marked.
     let d = rt.core().paint.drawn[idx(&rt, "t4")];
@@ -69,21 +70,21 @@ fn marked_and_selected_text_is_never_copied_and_copies_match_fresh() {
     rt.frame(dt);
     assert!(rt.selected_text().is_some_and(|t| !t.is_empty()), "the drag selected text in t4 at {d:?}");
     assert!(rt.core().selection_ranges().iter().any(|r| r.0 == idx(&rt, "t4")));
-    assert!(rt.core().paint.keep.on);
+    assert!(rt.core().paint.keep.or_init().on);
     assert!(!recs(&rt, "t4").keep() && !recs(&rt, "row-4").keep(), "selected text is never copied");
     assert!(!recs(&rt, "t2").keep() && recs(&rt, "t5").keep());
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     // Release-like copies match a full paint byte for byte, frame after frame.
     let (mut copy, mut fresh) = (make(true), make(true));
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for f in 0..8 {
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_same(&copy, &fresh, &format!("frame {f}"));
     }
-    assert!(copy.core().paint.keep.last_kept > 0, "copies happened");
+    assert!(copy.core().paint.keep.or_init().last_kept > 0, "copies happened");
 }
 
 #[test]
@@ -91,7 +92,7 @@ fn records_after_a_folded_scope_shift_only_inside_the_subtree() {
     let dt = 1.0 / 60.0;
     let mut rt = make(false);
     for _ in 0..3 { rt.frame(dt); }
-    let k = &rt.core().paint.keep;
+    let k = rt.core().paint.keep.or_init();
     // Each row's records sit after the rows before it: one instance range per row, in order,
     // with no record reaching into the next row's after the folds moved markers out.
     let mut last = 0;
@@ -144,7 +145,7 @@ fn scroll_svg_icon_under_group_opacity_folded_layer_matches_fresh() {
             r.frame(0.0);
             r.frame(dt);
         }
-        copy.core_mut().paint.keep.force_copy = true;
+        copy.core_mut().paint.keep.or_insert().force_copy = true;
         for (step, &(px, py, dy)) in [
             (120.0f32, 80.0f32, -48.0f32),
             (120.0, 80.0, 48.0),
@@ -160,7 +161,7 @@ fn scroll_svg_icon_under_group_opacity_folded_layer_matches_fresh() {
             for sub in 0..4 {
                 strict.frame(dt);
                 copy.frame(dt);
-                fresh.core_mut().paint.keep.off_once = true;
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
                 fresh.frame(dt);
                 assert_eq!(
                     bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
@@ -205,16 +206,16 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
     }
     let wrap_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
     let icon_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
-    assert!(strict.core().paint.keep.recs[wrap_idx].keep(), "folding owner itself remains keepable");
-    assert!(!strict.core().paint.keep.recs[icon_idx].keep(), "folded descendant cannot be copied independently");
-    copy.core_mut().paint.keep.force_copy = true;
+    assert!(strict.core().paint.keep.or_init().recs[wrap_idx].keep(), "folding owner itself remains keepable");
+    assert!(!strict.core().paint.keep.or_init().recs[icon_idx].keep(), "folded descendant cannot be copied independently");
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for step in 1..=4 {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.update(|t, _| *t = step);
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
@@ -259,10 +260,10 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
         let outer_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer")).unwrap();
         let inner_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner")).unwrap();
         let icon_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
-        assert!(strict.core().paint.keep.recs[outer_i].keep(), "outer folded owner stays keepable");
-        assert!(!strict.core().paint.keep.recs[inner_i].keep(), "inner folded scope is not independently keepable");
-        assert!(!strict.core().paint.keep.recs[icon_i].keep(), "leaf under nested fold is not independently keepable");
-        copy.core_mut().paint.keep.force_copy = true;
+        assert!(strict.core().paint.keep.or_init().recs[outer_i].keep(), "outer folded owner stays keepable");
+        assert!(!strict.core().paint.keep.or_init().recs[inner_i].keep(), "inner folded scope is not independently keepable");
+        assert!(!strict.core().paint.keep.or_init().recs[icon_i].keep(), "leaf under nested fold is not independently keepable");
+        copy.core_mut().paint.keep.or_insert().force_copy = true;
         for (step, &(px, dy)) in [(90.0f32, -40.0f32), (180.0, 40.0), (240.0, -64.0), (140.0, 32.0)].iter().enumerate() {
             for r in [&mut strict, &mut copy, &mut fresh] {
                 r.update(|t, _| *t = step as u32 + 1);
@@ -272,7 +273,7 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
             for sub in 0..3 {
                 strict.frame(dt);
                 copy.frame(dt);
-                fresh.core_mut().paint.keep.off_once = true;
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
                 fresh.frame(dt);
                 assert_eq!(
                     bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
@@ -344,7 +345,7 @@ fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() {
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
     let mut copy = setup();
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     let mut fresh = setup();
 
     let pane_id = strict.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
@@ -355,17 +356,17 @@ fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() {
         let before_y = strict.core().scroll.scrolls[&pane_id].offset;
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
 
         // `off_once = true` must stay fresh across any follow_keeps compensating rebuilds too.
-        assert!(!fresh.core().paint.keep.on, "frame {f}: off_once must force PaintKeep off for the full frame");
+        assert!(!fresh.core().paint.keep.or_init().on, "frame {f}: off_once must force PaintKeep off for the full frame");
 
         let after_y = strict.core().scroll.scrolls[&pane_id].offset;
         if (after_y - before_y).abs() > 1e-3 {
-            assert!(copy.core().paint.keep.on, "frame {f}: PaintKeep must stay active across follow_keeps compensation");
+            assert!(copy.core().paint.keep.or_init().on, "frame {f}: PaintKeep must stay active across follow_keeps compensation");
             kept_during_follow += 1;
-            max_kept_on_follow = max_kept_on_follow.max(copy.core().paint.keep.last_kept);
+            max_kept_on_follow = max_kept_on_follow.max(copy.core().paint.keep.or_init().last_kept);
         }
 
         assert_eq!(
@@ -424,7 +425,7 @@ fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
     let mut rt = make_rt();
     let mut fresh = make_rt();
     #[cfg(debug_assertions)]
-    assert!(!rt.core().paint.keep.force_copy, "copies mode must default to off in debug builds");
+    assert!(!rt.core().paint.keep.or_init().force_copy, "copies mode must default to off in debug builds");
 
     // Warm frame 0 on both runtimes.
     rt.frame(0.0);
@@ -434,14 +435,14 @@ fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
     rt.update(|s, _| s.ticks += 1);
     rt.frame(dt);
     fresh.update(|s, _| s.ticks += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 32, "expected static rows kept on unshifted verify frame");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
     {
-        assert!(rt.core().paint.keep.verify.iter().any(|&o| o != NONE), "debug verify pass must populate verify table when copies is false");
-        assert!(rt.core().paint.keep.verify_span.1 > rt.core().paint.keep.verify_span.0);
+        assert!(rt.core().paint.keep.or_init().verify.iter().any(|&o| o != NONE), "debug verify pass must populate verify table when copies is false");
+        assert!(rt.core().paint.keep.or_init().verify_span.1 > rt.core().paint.keep.or_init().verify_span.0);
     }
     assert_parity(&rt, &fresh, "disabled unshifted");
 
@@ -449,81 +450,81 @@ fn set_paint_keep_copies_toggles_between_copy_and_verify_paths() {
     rt.update(|_, tx| tx.scroll_to_y("list", 24.0));
     rt.frame(dt);
     fresh.update(|_, tx| tx.scroll_to_y("list", 24.0));
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 16, "expected scrolled rows kept on shifted verify frame");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
-    assert!(rt.core().paint.keep.verify_shift.iter().any(Option::is_some), "debug verify pass must populate verify_shift on scroll when copies is false");
+    assert!(rt.core().paint.keep.or_init().verify_shift.iter().any(Option::is_some), "debug verify pass must populate verify_shift on scroll when copies is false");
     assert_parity(&rt, &fresh, "disabled shifted");
 
     // 3. Enabled path (`set_paint_keep_copies(true)`): copies both unshifted and scroll-shifted
     //    subtrees directly without running the debug verify pass, matching fresh paint bit-for-bit.
     rt.set_paint_keep_copies(true);
     #[cfg(debug_assertions)]
-    assert!(rt.core().paint.keep.force_copy);
+    assert!(rt.core().paint.keep.or_init().force_copy);
 
     rt.update(|s, _| s.ticks += 1);
     rt.frame(dt);
     fresh.update(|s, _| s.ticks += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 32, "expected static rows copied when copies is true");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
     {
-        assert!(rt.core().paint.keep.verify.is_empty(), "verify table must stay empty when copies is true");
-        assert!(rt.core().paint.keep.verify_shift.is_empty(), "verify_shift must stay empty when copies is true");
-        assert_eq!(rt.core().paint.keep.verify_span, (0, 0));
+        assert!(rt.core().paint.keep.or_init().verify.is_empty(), "verify table must stay empty when copies is true");
+        assert!(rt.core().paint.keep.or_init().verify_shift.is_empty(), "verify_shift must stay empty when copies is true");
+        assert_eq!(rt.core().paint.keep.or_init().verify_span, (0, 0));
     }
     assert_parity(&rt, &fresh, "enabled unshifted");
 
     rt.update(|_, tx| tx.scroll_to_y("list", 48.0));
     rt.frame(dt);
     fresh.update(|_, tx| tx.scroll_to_y("list", 48.0));
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 16, "expected scrolled rows copied when copies is true");
     assert_eq!(rt.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
     {
-        assert!(rt.core().paint.keep.verify.is_empty());
-        assert!(rt.core().paint.keep.verify_shift.is_empty());
+        assert!(rt.core().paint.keep.or_init().verify.is_empty());
+        assert!(rt.core().paint.keep.or_init().verify_shift.is_empty());
     }
     assert_parity(&rt, &fresh, "enabled shifted");
 
     // 4. `release_hidden` preserves `set_paint_keep_copies(true)` so hidden/shown cycles stay in copy mode.
-    rt.core_mut().paint.keep.release_hidden();
+    rt.core_mut().paint.keep.or_insert().release_hidden();
     #[cfg(debug_assertions)]
-    assert!(rt.core().paint.keep.force_copy, "release_hidden must preserve set_paint_keep_copies");
+    assert!(rt.core().paint.keep.or_init().force_copy, "release_hidden must preserve set_paint_keep_copies");
     rt.update(|s, _| s.ticks += 1);
     rt.frame(dt);
     fresh.update(|s, _| s.ticks += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     rt.update(|s, _| s.ticks += 1);
     rt.frame(dt);
     fresh.update(|s, _| s.ticks += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 32);
     #[cfg(debug_assertions)]
-    assert!(rt.core().paint.keep.verify.is_empty());
+    assert!(rt.core().paint.keep.or_init().verify.is_empty());
     assert_parity(&rt, &fresh, "post release_hidden enabled");
 
     // 5. Toggling back off via `RuntimeCore::set_paint_keep_copies(false)` resumes debug verification.
     rt.core_mut().set_paint_keep_copies(false);
     #[cfg(debug_assertions)]
-    assert!(!rt.core().paint.keep.force_copy);
+    assert!(!rt.core().paint.keep.or_init().force_copy);
     rt.update(|s, _| s.ticks += 1);
     rt.frame(dt);
     fresh.update(|s, _| s.ticks += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert!(rt.paint_keep_last_kept() >= 32);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     #[cfg(debug_assertions)]
-    assert!(rt.core().paint.keep.verify.iter().any(|&o| o != NONE), "toggling copies back to false must resume debug verify pass");
+    assert!(rt.core().paint.keep.or_init().verify.iter().any(|&o| o != NONE), "toggling copies back to false must resume debug verify pass");
     assert_parity(&rt, &fresh, "re-disabled unshifted");
 }
 
@@ -668,7 +669,7 @@ fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
         copy.state.badge.set(label.clone());
         fresh.state.badge.set(label);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
 
         assert!(
@@ -776,7 +777,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         );
         rt.core_mut()
             .paint
-            .static_scales
+            .static_scales.or_insert()
             .insert(id1, ScaleSettle::Still(1.0));
         rt.core_mut().motion.retreating_shadows.insert(
             id2,
@@ -816,13 +817,13 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         );
     }
 
-    for f in &mut copy.core_mut().paint.keep.scan_flags {
+    for f in &mut copy.core_mut().paint.keep.or_insert().scan_flags {
         *f &= SCAN_FITS;
     }
     let ctx = super::prepare_scan_ctx(copy.core_mut());
     for &excluded in &[r1, r2, r3, r4] {
         assert_ne!(
-            copy.core().paint.keep.scan_flags[excluded] & SCAN_DYNAMIC_EXCL,
+            copy.core().paint.keep.or_init().scan_flags[excluded] & SCAN_DYNAMIC_EXCL,
             0,
             "node {excluded} must be pre-marked with SCAN_DYNAMIC_EXCL"
         );
@@ -832,14 +833,14 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         "fading reveal node r0 must be excluded by own_and_dynamic"
     );
     assert_eq!(
-        copy.core().paint.keep.scan_flags[r5] & SCAN_DYNAMIC_EXCL,
+        copy.core().paint.keep.or_init().scan_flags[r5] & SCAN_DYNAMIC_EXCL,
         0,
         "unaffected sibling row-5 must stay clear of SCAN_DYNAMIC_EXCL"
     );
     let n = copy.core().tree.nodes.len();
     for i in 0..n {
         let (_, fast_fit) = super::own_and_dynamic(copy.core(), &ctx, i);
-        let flags = copy.core().paint.keep.scan_flags[i];
+        let flags = copy.core().paint.keep.or_init().scan_flags[i];
         let oracle_fit = (flags & SCAN_FITS) != 0 && super::dynamic_ok(copy.core(), i, flags);
         assert_eq!(
             fast_fit, oracle_fit,
@@ -849,7 +850,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
 
     // 2. End-to-end strict PaintKeep frame parity with fading reveal + static_scale + sticky hold.
     copy.frame(1.0 / 60.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
     assert_eq!(copy.paint_keep_mismatches(), 0);
     assert_eq!(
@@ -980,14 +981,14 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
             });
         }
         if force_off {
-            copy.core_mut().paint.keep.off_once = true;
+            copy.core_mut().paint.keep.or_insert().off_once = true;
         }
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
 
         if !force_off {
-            let k = &copy.core().paint.keep;
+            let k = copy.core().paint.keep.or_init();
             assert!(k.on, "{label}: PaintKeep must be active");
             assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
             assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");

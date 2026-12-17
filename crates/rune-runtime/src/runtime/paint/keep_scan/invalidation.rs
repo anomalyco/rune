@@ -1,6 +1,7 @@
 //! Marks nodes affected by focus, link interaction, or lifted painting.
 
 use super::{NodeId, PaintKeep, RuntimeCore, SCAN_LIFTED_EXCL, SCAN_MOVED};
+use crate::runtime::paint::PaintSlotExt;
 
 /// Updates the stored focus stamp in place without reallocating `prev_focus` when possible.
 #[doc(hidden)] pub fn sync_focus_stamp(
@@ -149,7 +150,7 @@ use super::{NodeId, PaintKeep, RuntimeCore, SCAN_LIFTED_EXCL, SCAN_MOVED};
         nodes[i].vis_flags.raise()
             || (tree_order && u32::try_from(i).is_ok_and(|idx| lifted_anchors.binary_search(&idx).is_ok()))
     };
-    let k = &mut rt.paint.keep;
+    let k = rt.paint.keep.or_insert();
     for i in 0..n {
         if is_lifted_root(i) || nodes[i].parent().is_some_and(|p| (k.scan_flags[p] & SCAN_LIFTED_EXCL) != 0) {
             k.scan_flags[i] |= SCAN_LIFTED_EXCL;

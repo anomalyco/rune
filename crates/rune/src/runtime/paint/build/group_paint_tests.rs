@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::{C_BORDER, C_FILL, C_GRADIENT};
 use crate::render::{Instance, KIND_GRADIENT, KIND_LAYER, KIND_RADIAL, KIND_RECT};
@@ -591,7 +593,7 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
     let mut fresh = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
     copy.set_srgb_blend(false);
     fresh.set_srgb_blend(false);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(DT);
@@ -603,11 +605,11 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
         tab(rt);
         rt.frame(DT);
     }
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
     copy.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("btn-a"));
-    assert!(copy.core().paint.keep.last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
     assert_instances_eq(&copy, &fresh, "group_focus_within enter");
     let div = find_rect(&copy, 120.0, 0.0, 20.0).expect("div rect");
     assert!(approx4(div.fill, lit.premul(1.0), 1e-4));
@@ -625,7 +627,7 @@ fn group_focus_within_lights_fill_and_border_with_paint_keep_parity() {
     for rt in [&mut copy, &mut fresh] {
         tab(rt);
     }
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
     copy.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("outside"));

@@ -3,6 +3,8 @@
 //! preserve `RasterPass::Elide`, while every change affecting a cached subtree invalidates it
 //! with exact CPU-rendered pixel parity against an uncached reference runtime.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::cpu_boot::{CpuPainter, Scene as CpuScene, Target};
 use crate::runtime::selectable::phase::{Event as SelEvent, Selection};
@@ -52,7 +54,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 }
 
 fn paint_hash_of<S: 'static>(rt: &Runtime<S>, id: NodeId) -> u64 {
-    match rt.paint.node_caches.get(&id).expect("cached node entry").phase {
+    match rt.paint.node_caches.or_init().get(&id).expect("cached node entry").phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
         RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),
     }
@@ -69,7 +71,7 @@ fn frame_painted<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
 /// Marks `id`'s current signature resident in the atlas and arms `ELIDE_SENTINEL` so the next
 /// `build()` reveals directly whether `NodeCache::open` picked `RasterPass::Elide` or `Paint`.
 fn arm_elide<S: 'static>(rt: &mut Runtime<S>, id: NodeId) -> u64 {
-    let entry = rt.paint.node_caches.get_mut(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_insert().get_mut(&id).expect("cached node entry");
     let sig = entry.signature;
     let hash = match entry.phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
@@ -81,7 +83,7 @@ fn arm_elide<S: 'static>(rt: &mut Runtime<S>, id: NodeId) -> u64 {
 }
 
 fn assert_elided<S: 'static>(rt: &Runtime<S>, id: NodeId, expected_hash: u64, label: &str) {
-    let entry = rt.paint.node_caches.get(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_init().get(&id).expect("cached node entry");
     assert_eq!(
         entry.glyphs, ELIDE_SENTINEL,
         "{label}: expected RasterPass::Elide (sentinel preserved), got RasterPass::Paint (glyphs={})",
@@ -91,7 +93,7 @@ fn assert_elided<S: 'static>(rt: &Runtime<S>, id: NodeId, expected_hash: u64, la
 }
 
 fn assert_repainted<S: 'static>(rt: &Runtime<S>, id: NodeId, label: &str) {
-    let entry = rt.paint.node_caches.get(&id).expect("cached node entry");
+    let entry = rt.paint.node_caches.or_init().get(&id).expect("cached node entry");
     let repainted = matches!(entry.phase, RasterPhase::Live) || entry.glyphs != ELIDE_SENTINEL;
     assert!(repainted, "{label}: expected cached subtree to invalidate (Paint or Live), but it stayed Elide");
 }

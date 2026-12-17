@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, El, Env, FontSmoothing, Runtime, ScrollSpec, Span, TextStyle, col, rich, text,
@@ -196,7 +198,7 @@ fn fractional_scales_padded_and_centered_text_hit_quads_and_match_uncached() {
             );
             cached.set_font_smoothing(mode);
             uncached.set_font_smoothing(mode);
-            uncached.paint.text_quads.set_limits(0, 0);
+            uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
             cached.frame(0.0);
             uncached.frame(0.0);
@@ -227,7 +229,7 @@ fn fractional_scales_padded_and_centered_text_hit_quads_and_match_uncached() {
                         p.y = ny;
                         tx.instant();
                     });
-                    rt.paint.keep.off_once = true;
+                    rt.paint.keep.or_insert().off_once = true;
                     rt.frame((step as f64 + 1.0) / 120.0);
                 }
                 total_hits += cached.paint.quads_copied() - copies_before;
@@ -450,7 +452,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
     let y0_pt = target_y_px / scale;
     let mut cached = Runtime::new(y0_pt, y_view, (300.0, 260.0), Env::new(true, scale));
     let mut uncached = Runtime::new(y0_pt, y_view, (300.0, 260.0), Env::new(true, scale));
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     cached.frame(0.0);
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
@@ -462,7 +464,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
                 *y = ny_pt;
                 tx.instant();
             });
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame((step as f64 + 1.0) / 120.0);
         }
         assert_eq!(
@@ -526,7 +528,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
         // 48-line block (<= 64): whole-piece cache survives vis_lines shifts across scroll steps.
         let mut cached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
         let mut uncached = Runtime::with_text(48usize, code_view, (380.0, 200.0), Env::new(true, scale), make_text());
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         for r in [&mut cached, &mut uncached] {
             r.set_font_smoothing(FontSmoothing::WindfoilChromium);
@@ -538,7 +540,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
                 }
             }
         }
-        assert!(!uncached.paint.text_quads.is_enabled());
+        assert!(!uncached.paint.text_quads.or_init().is_enabled());
         assert_instances_draw_bits_eq(
             &cached,
             &uncached,
@@ -554,7 +556,7 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
             let copies_before = cached.paint.quads_copied();
             for r in [&mut cached, &mut uncached] {
                 r.wheel(100.0, 60.0, step_pt);
-                r.paint.keep.off_once = true;
+                r.paint.keep.or_insert().off_once = true;
                 r.frame(1.0 / 120.0);
             }
             hits += cached.paint.quads_copied() - copies_before;
@@ -602,13 +604,13 @@ fn partially_clipped_code_block_up_to_64_lines_hits_quads_across_scroll() {
         r.set_outline_gliding(false);
         r.set_wheel_glide(false);
     }
-    uncached72.paint.text_quads.set_limits(0, 0);
+    uncached72.paint.text_quads.or_insert().set_limits(0, 0);
     cached72.frame(0.0);
     uncached72.frame(0.0);
     for step in 0..6 {
         for r in [&mut cached72, &mut uncached72] {
             r.wheel(100.0, 60.0, -20.0 / 1.8);
-            r.paint.keep.off_once = true;
+            r.paint.keep.or_insert().off_once = true;
             r.frame(1.0 / 120.0);
         }
         assert_eq!(
@@ -733,12 +735,12 @@ fn reusable_side_buffers_and_scratch_avoid_realloc_and_trim_on_rest() {
     );
     rt.frame(0.0);
     assert!(
-        rt.paint.text_quads.scratch_caps().1 > 0,
+        rt.paint.text_quads.or_init().scratch_caps().1 > 0,
         "multi-paragraph ColorSpans populate reusable piece_color_scratch"
     );
     rt.rest();
     assert_eq!(
-        rt.paint.text_quads.scratch_caps(),
+        rt.paint.text_quads.or_init().scratch_caps(),
         (0, 0),
         "Runtime::rest() drops TextQuads scratch buffers"
     );

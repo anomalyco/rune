@@ -136,7 +136,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     #[inline(never)]
     fn keep_reset_retry(&mut self) {
         let n = self.tree.nodes.len();
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         let preserve_keep = k.on
             && k.recording
             && k.scan_flags.len() == n
@@ -189,7 +189,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
     #[inline(never)]
     fn keep_finish_retry_begin(&mut self, evicted_pages: u32) {
         let n = self.tree.nodes.len();
-        let (present, keep) = (&self.paint.present, &mut self.paint.keep);
+        let (present, keep) = (&self.paint.present, self.paint.keep.or_insert());
         if evicted_pages != 0 {
             for i in 0..n {
                 if (keep.scan_flags[i] & SCAN_CLEAN) == 0 {

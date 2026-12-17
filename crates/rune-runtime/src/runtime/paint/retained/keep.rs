@@ -324,7 +324,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     paint: &'a PaintState,
     was: PaintRec,
 ) -> PrevPaintSlices<'a> {
-    let k = &paint.keep;
+    let k = paint.keep.or_init();
     let ex = &k.prev_rec_extras;
     let was_inst = was.inst(ex);
     if was.capture_slot() == BASE_CAPTURE_SLOT || !rune_core::render_used::retained_layer_used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
@@ -371,7 +371,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
         if rt.track_marks {
             rt.marks.resize(inst_base, 0);
             if let Some(copied) = prev.marks {
-                found_marker = rt.paint.keep.has_marks
+                found_marker = rt.paint.keep.or_init().has_marks
                     && !rt.paint.has_compositor_markers
                     && copied.iter().any(|&m| m != 0);
                 rt.marks.extend_from_slice(copied);
@@ -387,13 +387,13 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
             rt.hit.overlay_hits.extend_from_slice(prev.overlay);
         }
         if r.capture_slot() == BASE_CAPTURE_SLOT {
-            let prev_range = range_of(r.hits(&rt.paint.keep.prev_rec_extras));
-            rt.hit.copy_kept_packed_hits(prev_range, rt.paint.keep.hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
+            let prev_range = range_of(r.hits(&rt.paint.keep.or_init().prev_rec_extras));
+            rt.hit.copy_kept_packed_hits(prev_range, rt.paint.keep.or_init().hits.len(), hit_base, rt.tree.nodes_gen(), rt.commit.commit_gen(), shift_pt);
         } else if !prev.hits.is_empty() {
             rt.hit.abort_packed_recording();
         }
         if !prev.help.is_empty() || !prev.drop.is_empty() {
-            let r_hits0 = r.hits(&rt.paint.keep.prev_rec_extras)[0] as usize;
+            let r_hits0 = r.hits(&rt.paint.keep.or_init().prev_rec_extras)[0] as usize;
             let seq = |sq: usize| sq + hit_base - r_hits0;
             let sr = |rect: [f32; 4]| shift_pt.map_or(rect, |d| shift_rect(rect, d));
             rt.hit.help_hits.extend(prev.help.iter().map(|&(id, rect, sq, l)| (id, sr(rect), seq(sq), l)));
@@ -404,12 +404,12 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
         rt.paint.has_compositor_markers = true;
     }
     if rune_core::render_used::retained_layer_used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
-        let slot = rt.paint.keep.retained.prev_slots[(r.capture_slot() - 1) as usize];
+        let slot = rt.paint.keep.or_init().retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)
         {
-            let (o, o_end) = (rt.paint.keep.old[cur_i] as usize, r.end as usize);
-            let (present, keep) = (&mut rt.paint.present, &mut rt.paint.keep);
+            let (o, o_end) = (rt.paint.keep.or_init().old[cur_i] as usize, r.end as usize);
+            let (present, keep) = (&mut rt.paint.present, rt.paint.keep.or_insert());
             if let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) {
                 for idx in slot.unpainted_base..slot.unpainted_base + slot.unpainted_len {
                     let u = keep.retained.prev_unpainted[idx];
@@ -480,7 +480,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         i: usize,
         keep: bool,
     ) -> (bool, u8) {
-        self.paint.keep.retained.node_unpainted = false;
+        self.paint.keep.or_insert().retained.node_unpainted = false;
         let Some(cap) = self
             .paint
             .present
@@ -516,7 +516,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         {
             return ACTIVE_CAPTURE_SLOT;
         }
-        self.paint.keep.recs[owner].capture_slot()
+        self.paint.keep.or_init().recs[owner].capture_slot()
     }
 
     /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
@@ -531,7 +531,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         }
         let Some(slot) = self
             .paint
-            .keep
+            .keep.or_init()
             .retained
             .prev_slots
             .get((was_slot - 1) as usize)
@@ -566,7 +566,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
     ) -> bool {
         let (i, o, end) = span;
         let (any_seen, bounds, cull, shift_px) = geom;
-        let Some(slot) = self.paint.keep.retained.prev_slots.get((r.capture_slot() - 1) as usize) else {
+        let Some(slot) = self.paint.keep.or_init().retained.prev_slots.get((r.capture_slot() - 1) as usize) else {
             return false;
         };
         let Some(bridge) = self.paint.present.as_deref() else { return false };
@@ -578,7 +578,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         else {
             return false;
         };
-        let ex = &self.paint.keep.prev_rec_extras;
+        let ex = &self.paint.keep.or_init().prev_rec_extras;
         let r_inst = r.inst(ex);
         let (r_hits, r_wheel, r_help, r_overlay, r_drop) =
             (r.hits(ex), r.wheel(ex), r.help(ex), r.overlay(ex), r.drop_hits(ex));
@@ -620,11 +620,11 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         // Inside a scrollable retained capture, `shift::plan` validates against the overscan
         // `cull_rect_px` (wider than window `vp`), so shifting a `DotCycle` could cross the window
         // viewport edge without recomputing `loop_vis`/`wakes`; repaint the `DotCycle` row fresh.
-        if shifted_move && !self.paint.keep.prev_dot_cycles.is_empty() {
+        if shifted_move && !self.paint.keep.or_init().prev_dot_cycles.is_empty() {
             let o_end = o + (end - i);
             if self
                 .paint
-                .keep
+                .keep.or_init()
                 .prev_dot_cycles
                 .iter()
                 .any(|kd| kd.node >= o && kd.node < o_end)
@@ -637,10 +637,10 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         // any `ShiftPlan` (`recs[i].inh != r.inh`, including zero-translation clip/group-rect
         // `Some([0, 0])` plans) so only exact unshifted copies (`shift_pt == None`) replay
         // `prev_unpainted` into `open_capture`.
-        let has_plan = self.paint.keep.recs[i].inh != r.inh;
+        let has_plan = self.paint.keep.or_init().recs[i].inh != r.inh;
         if slot.unpainted_len > 0 && (!cull_same || shifted_move || has_plan) {
             let o_end = o + (end - i);
-            let slice = &self.paint.keep.retained.prev_unpainted
+            let slice = &self.paint.keep.or_init().retained.prev_unpainted
                 [slot.unpainted_base..slot.unpainted_base + slot.unpainted_len];
             if slice.iter().any(|u| { let n = u.node as usize; n >= o && n < o_end }) {
                 return false;
@@ -701,7 +701,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         starts: [usize; 5],
     ) {
         self.hit.abort_packed_recording();
-        if !self.paint.keep.recording || self.paint.keep.in_lifted {
+        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted {
             return;
         }
         let [
@@ -712,12 +712,12 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
             overlay_start,
         ] = starts;
         let drop_start = cap.drop_start.min(self.hit.drop_hits.len());
-        let slot_idx = self.paint.keep.retained.cur_slots.len();
+        let slot_idx = self.paint.keep.or_init().retained.cur_slots.len();
         if slot_idx >= MAX_RETAINED_KEEP_SLOTS {
             self.invalidate_retained_keep_capture(cap);
             return;
         }
-        let ret = &mut self.paint.keep.retained;
+        let ret = &mut self.paint.keep.or_insert().retained;
         let hits_base = ret.cur_hits.len();
         ret.cur_hits.extend_from_slice(&self.hit.hits[hit_start..]);
         let hits_len = ret.cur_hits.len() - hits_base;
@@ -745,7 +745,7 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         });
 
         let slot_tag = (slot_idx + 1) as u8;
-        let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+        let hi = self.paint.keep.or_init().hi.min(self.paint.keep.or_init().recs.len());
         let start_node = cap.node_index.saturating_add(1);
         let hit_bases = [
             hit_start as u32, wheel_start as u32, overlay_start as u32,
@@ -753,16 +753,16 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         ];
         if start_node < hi {
             let is0 = inst_start as u32;
-            let k = &mut self.paint.keep;
+            let k = self.paint.keep.or_insert();
             for rec in &mut k.recs[start_node..hi] {
                 if rec.capture_slot() != ACTIVE_CAPTURE_SLOT { continue; }
                 rec.sub_inst_base(&mut k.rec_extras, is0);
                 rec.rebase_retained_hit_ranges(&mut k.rec_extras, hit_bases);
                 rec.set_capture_slot(slot_tag);
             }
-            Self::rebase_retained_dot_cycles(&mut self.paint.keep, start_node, hi, inst_start, slot_tag);
+            Self::rebase_retained_dot_cycles(self.paint.keep.or_insert(), start_node, hi, inst_start, slot_tag);
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if let Some(root_rec) = k.recs.get_mut(cap.node_index) {
             root_rec.clamp_inst_end(&mut k.rec_extras, inst_start as u32);
             root_rec.clamp_retained_hit_ends(&mut k.rec_extras, hit_bases);
@@ -776,18 +776,18 @@ impl PaintRetainedKeepCoreExt for RuntimeCore {
         &mut self,
         cap: &OpenRetainedCapture,
     ) {
-        let ret = &mut self.paint.keep.retained;
+        let ret = &mut self.paint.keep.or_insert().retained;
         if cap.early_fallback.is_none() {
             ret.cur_unpainted.truncate(ret.open_unpainted_start);
         }
         ret.open_unpainted_start = ret.cur_unpainted.len();
-        if !self.paint.keep.recording || self.paint.keep.in_lifted {
+        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted {
             return;
         }
-        let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+        let hi = self.paint.keep.or_init().hi.min(self.paint.keep.or_init().recs.len());
         let start_node = cap.node_index.saturating_add(1);
         if start_node < hi {
-            for rec in &mut self.paint.keep.recs[start_node..hi] {
+            for rec in &mut self.paint.keep.or_insert().recs[start_node..hi] {
                 if rec.capture_slot() == ACTIVE_CAPTURE_SLOT {
                     rec.set_keep(false);
                     rec.set_capture_slot(BASE_CAPTURE_SLOT);

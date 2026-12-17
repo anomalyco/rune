@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::color::{Color, hex};
 use crate::motion_gate::check::paint::S_RADIUS;
 use crate::render::{
@@ -472,7 +474,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     let mut fresh = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
     copy.set_full_keyboard_access(true);
     fresh.set_full_keyboard_access(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for rt in [&mut copy, &mut fresh] {
         rt.frame(0.0);
         rt.frame(DT);
@@ -482,18 +484,18 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Pointer hover into cached hover_group invalidates .cache() and matches fresh paint bit-exactly.
     copy.pointer_move(50.0, 24.0);
     fresh.pointer_move(50.0, 24.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     let sig_hov = cache_sig(&copy);
     assert_ne!(sig_hov, sig_rest, ".cache() invalidates when hover_radius/group_radius activate");
-    assert!(copy.core().paint.keep.last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 1, "PaintKeep kept unchanged sibling nodes");
     assert_instances_eq(&copy, &fresh, "hover_radius + group_radius enter");
 
     // Pointer leave restores rest state and matches fresh paint bit-exactly.
     copy.pointer_move(280.0, 100.0);
     fresh.pointer_move(280.0, 100.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(cache_sig(&copy), sig_rest, ".cache() restores rest signature on leave");
@@ -502,7 +504,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Keyboard Tab focuses "btn" inside "cached_grp": group_focus_within lights "badge"'s group_radius.
     tab(&mut copy);
     tab(&mut fresh);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("btn"));
@@ -513,7 +515,7 @@ fn paint_keep_cache_and_group_focus_within_parity() {
     // Tab to "outside" clears group_focus_within and restores resting radius.
     tab(&mut copy);
     tab(&mut fresh);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     copy.frame(DT);
     fresh.frame(DT);
     assert_eq!(copy.focused_key().as_deref(), Some("outside"));

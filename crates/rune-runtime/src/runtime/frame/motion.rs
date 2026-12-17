@@ -1,5 +1,6 @@
 //! Per-frame motion stepping, delayed-motion wakes, loop visibility and layer paint order.
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod cold;
 
@@ -470,7 +471,7 @@ impl RuntimeCore {
             && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
-        if self.tree.has_cache && !self.paint.node_caches.is_empty() {
+        if self.tree.has_cache && self.paint.node_caches.get().is_some_and(|m| !m.is_empty()) {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =

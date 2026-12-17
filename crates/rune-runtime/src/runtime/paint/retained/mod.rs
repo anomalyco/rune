@@ -94,7 +94,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn begin_retained_paint_impl(&mut self) {
-        self.paint.keep.retained.clear_drawn_rects();
+        self.paint.keep.or_insert().retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
         if let Some(bridge) = self.paint.present.as_deref_mut() {
@@ -289,9 +289,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 }
             }
             if early_fallback.is_none() {
-                self.paint.keep.retained.begin_open_capture();
+                self.paint.keep.or_insert().retained.begin_open_capture();
             }
-            self.paint.keep.cycles.begin_retained_capture();
+            self.paint.keep.or_insert().cycles.begin_retained_capture();
         }
 
         let inst_start = self.instances.len();
@@ -360,7 +360,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         let mut traits = cap.early_traits;
         if let Some(reason) = cap.early_fallback {
             if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture(false);
+                self.paint.keep.or_insert().cycles.end_retained_capture(false);
             }
             self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
@@ -419,7 +419,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
                 return;
             }
             if cap.cycles_active {
-                self.paint.keep.cycles.end_retained_capture(false);
+                self.paint.keep.or_insert().cycles.end_retained_capture(false);
             }
             self.invalidate_retained_keep_capture(&cap);
             self.apply_retained_fallback(cap, traits, reason);
@@ -447,7 +447,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
             return;
         }
         if cap.cycles_active {
-            self.paint.keep.cycles.end_retained_capture(true);
+            self.paint.keep.or_insert().cycles.end_retained_capture(true);
         }
         let (content_hash, pages_mask) = rune_present::content::hash_and_scan_retained_content(
             cap.dpi_scale,

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 
 use crate::render::Instance;
@@ -272,7 +274,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
 
     // Compare bit-for-bit against a brand-new fresh unkept Runtime in the same state.
     let mut fresh = Runtime::new(State { tick: 1 }, view, (640.0, 480.0), Env::new(true, 1.0));
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(0.0);
 
     assert_eq!(

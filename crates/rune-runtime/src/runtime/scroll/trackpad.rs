@@ -11,6 +11,7 @@
 #[doc(hidden)] pub mod host;
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::machine::{Attempt, Effects};
 
 /// Native hosts without OS-supplied trackpad momentum or edge bounce (Linux, BSDs, and iOS).
@@ -485,7 +486,9 @@ impl RuntimeCore {
                     };
                     if in_bounds {
                         *self.pointer.touch_scroll_mut() = None;
-                        self.paint.pixel_snap.settle_rigid(id);
+                        if let Some(snap) = self.paint.pixel_snap.get_mut() {
+                            snap.settle_rigid(id);
+                        }
                     }
                 }
                 let mut settled_ids = Vec::new();
@@ -525,8 +528,10 @@ impl RuntimeCore {
                         settled_ids.push(id);
                     }
                 }
-                for id in settled_ids {
-                    self.paint.pixel_snap.settle_rigid(id);
+                if let Some(snap) = self.paint.pixel_snap.get_mut() {
+                    for id in settled_ids {
+                        snap.settle_rigid(id);
+                    }
                 }
             }
             Some((id, horizontal)) => {
@@ -552,15 +557,15 @@ impl RuntimeCore {
                     st.clear_fling_axis(axis);
                     interrupted = true;
                 }
-                if interrupted {
+                if interrupted && let Some(snap) = self.paint.pixel_snap.get_mut() {
                     if self.reduced_motion || self.settled || !self.scroll.trackpad_momentum() {
                         if horizontal {
-                            self.paint.pixel_snap.snap_rigid_x(id);
+                            snap.snap_rigid_x(id);
                         } else {
-                            self.paint.pixel_snap.snap_rigid_y(id);
+                            snap.snap_rigid_y(id);
                         }
                     } else {
-                        self.paint.pixel_snap.settle_rigid(id);
+                        snap.settle_rigid(id);
                     }
                 }
                 if self.scroll.trackpad_state().panning() == Some((id, horizontal)) {

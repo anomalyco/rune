@@ -136,7 +136,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
     ) -> bool {
         let node_id = self.tree.nodes[i].id;
         if self.paint.cache_live_scratch[i]
-            && let Some(entry) = self.paint.node_caches.get_mut(&node_id)
+            && let Some(entry) = self.paint.node_caches.get_mut().and_then(|m| m.get_mut(&node_id))
         {
             entry.phase = RasterPhase::Live;
         }
@@ -144,7 +144,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         // live until it rests instead of trusting a partial content hash or allocating a
         // new raster on each commit. Live-only transforms still composite the old raster.
         let mut committed_scale_moving = false;
-        if let Some(entry) = self.paint.node_caches.get_mut(&node_id)
+        if let Some(entry) = self.paint.node_caches.get_mut().and_then(|m| m.get_mut(&node_id))
             && entry.commit_gen != self.commit.commit_gen()
         {
             if let Some(target) = scale_target {
@@ -173,7 +173,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         {
             let eff_scale = sc * s;
             let n = &self.tree.nodes[i];
-            let est_bounds = if let Some(entry) = self.paint.node_caches.get(&node_id) {
+            let est_bounds = if let Some(entry) = self.paint.node_caches.get().and_then(|m| m.get(&node_id)) {
                 let k = eff_scale / entry.raster_scale.max(1e-4);
                 let mut eb = [
                     r[0] + entry.rel_bounds[0] * k,
@@ -684,7 +684,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
                     .is_some_and(|inst| inst.params[3] == crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
             });
             let allow_tiled = !self.host.renderer_kind.is_cpu() && !in_scroll_fade_blur;
-            let (scale, pass, frame) = if let Some(entry) = self.paint.node_caches.get(&node_id) {
+            let (scale, pass, frame) = if let Some(entry) = self.paint.node_caches.get().and_then(|m| m.get(&node_id)) {
                 let est_edges = [
                     (a.r[0] + entry.rel_bounds[0]).floor(),
                     (a.r[1] + entry.rel_bounds[1]).floor(),

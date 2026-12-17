@@ -3,6 +3,8 @@
 //! coalescing, zero-churn invariants, separate width-narrow and display-scale (`2.0 -> 1.333`)
 //! transitions, and pinning across `trim_unused()` and `rest()`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -54,7 +56,7 @@ fn scroll_to<S: 'static>(rt: &mut Runtime<S>, scroll_key: &str, offset: f64) {
     let sid = editor_node(rt, scroll_key).id;
     let st = rt.core_mut().scroll.scrolls.get_mut(&sid).expect("scroll state");
     st.offset = offset.clamp(0.0, st.max);
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.build();
 }
 

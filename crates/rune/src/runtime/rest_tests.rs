@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{Cx, El, Env, Runtime, col, el, memo, text};
 
 struct State {
@@ -760,26 +762,26 @@ fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
         }
     }
 
-    let quads_before = rt.paint.text_quads.len();
-    let bytes_before = rt.paint.text_quads.bytes();
+    let quads_before = rt.paint.text_quads.or_init().len();
+    let bytes_before = rt.paint.text_quads.or_init().bytes();
     assert!(quads_before >= 10, "expected top + scrolled paragraphs cached, got {quads_before}");
 
     // Active soft trim_unused() keeps off-screen mounted text quads warm while scrolling.
     rt.core_mut().trim_unused();
-    assert_eq!(rt.paint.text_quads.len(), quads_before);
+    assert_eq!(rt.paint.text_quads.or_init().len(), quads_before);
 
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
 
     // Idle rest() evicts off-screen mounted TextQuads entries while keeping visible ones warm.
     rt.rest();
-    let quads_after = rt.paint.text_quads.len();
+    let quads_after = rt.paint.text_quads.or_init().len();
     assert!(quads_after > 0, "visible on-screen text quads must stay warm across rest()");
     assert!(
         quads_after < quads_before,
         "off-screen mounted text quads must evict at rest(): before={quads_before}, after={quads_after}"
     );
-    assert!(rt.paint.text_quads.bytes() < bytes_before);
-    assert!(rt.paint.text_quads.bytes() <= super::paint::quads::IDLE_TEXT_QUAD_BYTES);
+    assert!(rt.paint.text_quads.or_init().bytes() < bytes_before);
+    assert!(rt.paint.text_quads.or_init().bytes() <= super::paint::quads::IDLE_TEXT_QUAD_BYTES);
 
     // Waking renders bit-for-bit identical instances with zero PaintKeep mismatches.
     rt.frame(1.0 / 60.0);
@@ -905,7 +907,7 @@ fn release_hidden_frees_atlas_text_layout_and_paint_caches_and_rebuilds_cleanly(
     assert_eq!(rt.marks.capacity(), 0, "marks buffer freed");
     assert_eq!(rt.paint.inh_scratch.capacity(), 0, "paint inh_scratch freed");
     assert_eq!(rt.paint.drawn.capacity(), 0, "paint drawn buffer freed");
-    assert_eq!(rt.paint.keep.retained_bytes(), 0, "PaintKeep swap arenas freed");
+    assert_eq!(rt.paint.keep.or_init().retained_bytes(), 0, "PaintKeep swap arenas freed");
     assert!(!rt.tree.built);
     assert!(rt.commit.dirty, "marked dirty for build_for_show / reopen");
 

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::hash::Hasher;
 
 use super::*;
@@ -39,7 +41,7 @@ fn check_scroll(
     let [mut strict, mut copy, mut fresh] = rts;
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update_if(|_, tx| {
             tx.scroll_to_instant("scroll", 0.0, end);
@@ -48,9 +50,9 @@ fn check_scroll(
     }
     strict.frame(1.0 / 60.0);
     copy.frame(1.0 / 60.0);
-    fresh.paint.keep.off_once = true;
+    fresh.paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
-    assert!(copy.paint.keep.last_kept > 0, "{label}: subtree should shift-copy");
+    assert!(copy.paint.keep.or_init().last_kept > 0, "{label}: subtree should shift-copy");
     assert_instances_byte_identical(&copy, &fresh, label);
     copy
 }
@@ -129,7 +131,7 @@ fn shadow_siblings_match_fresh_byte_for_byte_across_pow2_boundaries_and_scales()
     };
     for (scale, scroll_y) in [(4.0 / 3.0, 150.0f32), (5.0 / 3.0, 180.0), (1.0, 160.0), (1.25, 160.0), (1.5, 160.0), (2.0, 160.0)] {
         let rt = check_scroll(0.0, view, (420.0, 720.0), scale, 0.0, scroll_y, &format!("shadow siblings scale={scale}"));
-        assert!(rt.paint.keep.last_kept >= 7, "scale={scale}: all 7 shadow subtrees should shift-copy");
+        assert!(rt.paint.keep.or_init().last_kept >= 7, "scale={scale}: all 7 shadow subtrees should shift-copy");
         assert_eq!(
             rt.instances.iter().filter(|q| q.params[1] == KIND_SHADOW && q.uv[2] < 0.0).count(),
             4,
@@ -209,7 +211,7 @@ fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scale
     for scale in [1.0f32, 1.25, 4.0 / 3.0, 1.5, 5.0 / 3.0, 2.0] {
         let scroll_y = rune_motion::snap::grid(120.0, scale);
         let rt = check_scroll(0.0, view, (400.0, 700.0), scale, 0.0, scroll_y, &format!("hairline/shape scale={scale}"));
-        assert!(rt.paint.keep.last_kept >= 3, "scale={scale}: hairline and shape subtrees should shift-copy");
+        assert!(rt.paint.keep.or_init().last_kept >= 3, "scale={scale}: hairline and shape subtrees should shift-copy");
     }
 }
 
@@ -272,7 +274,7 @@ fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_acr
         }
         let [mut strict, mut copy, mut fresh] = rts;
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         for (step, &raw_y) in offsets.iter().enumerate() {
             let y = rune_motion::snap::grid(raw_y, scale);
@@ -284,7 +286,7 @@ fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_acr
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             let label = format!("expanded stroke scale={scale} step={step} y={y}");
@@ -300,7 +302,7 @@ fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_acr
             );
             if step > 0 {
                 assert!(
-                    copy.paint.keep.last_kept >= 2,
+                    copy.paint.keep.or_init().last_kept >= 2,
                     "{label}: clean sibling box and filled shape must still shift-copy",
                 );
             }
@@ -313,10 +315,10 @@ fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_acr
         // Stationary frame (no scroll): the stroke node itself still exact-copies via PaintKeep.
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: stationary strict mismatch");
-        assert!(copy.paint.keep.last_kept >= 3, "scale={scale}: stationary frame should exact-copy stroke leaf");
+        assert!(copy.paint.keep.or_init().last_kept >= 3, "scale={scale}: stationary frame should exact-copy stroke leaf");
         assert_instances_byte_identical(&copy, &fresh, &format!("stationary scale={scale}"));
     }
 }
@@ -370,7 +372,7 @@ fn styled_square_dashed_view_box_and_gradient_shapes_match_fresh_across_scrolls(
         }
         let [mut strict, mut copy, mut fresh] = rts;
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         for (step, &raw_y) in offsets.iter().enumerate() {
             let y = rune_motion::snap::grid(raw_y, scale);
@@ -382,7 +384,7 @@ fn styled_square_dashed_view_box_and_gradient_shapes_match_fresh_across_scrolls(
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
 
             let label = format!("styled/gradient scale={scale} step={step} y={y}");
@@ -460,7 +462,7 @@ fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
             vp,
             Env::new(true, 1.0),
         );
-        retained.paint.keep.force_copy = true;
+        retained.paint.keep.or_insert().force_copy = true;
         retained.frame(0.0);
         assert!(
             retained.present_layer_content(RetainedLayerId(1)).is_none(),
@@ -482,7 +484,7 @@ fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
             vp,
             Env::new(true, 1.0),
         );
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(0.0);
 
         let tris: Vec<&Instance> = retained
@@ -582,7 +584,7 @@ fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu
         }
         let [mut strict, mut copy, mut fresh] = rts;
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         let mut prev_y = marker_y(&copy, scale);
         for r in [&mut strict, &mut copy, &mut fresh] {
@@ -593,7 +595,7 @@ fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu
         for step in 1..=60 {
             strict.frame(1.0 / 120.0);
             let moving = copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             let y = marker_y(&copy, scale);

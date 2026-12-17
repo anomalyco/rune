@@ -1,6 +1,8 @@
 //! Deterministic parity and fail-closed unit tests for 2D `(ddx, ddy)` and pure vertical
 //! `(0, ddy)` rigid layout-translation `PaintKeep` reuse across `1.0x`, `1.25x`, `1.5x`, and `2.0x`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::super::layout_shift_tests::{assert_triple_parity, make_triple, rgb, step_triple};
 use crate::{
     Color, Cx, El, Icon, Runtime, ScrollSpec, Span, Spring, TextStyle, col, el, icon, memo, rich,
@@ -27,8 +29,8 @@ fn assert_xy_parity<S: 'static>(rts: &[Runtime<S>; 3], label: &str) {
     assert_triple_parity(rts, label);
     #[cfg(debug_assertions)]
     {
-        assert_eq!(rts[0].paint.keep.check_mismatches, 0, "{label}: check_mismatches");
-        assert_eq!(rts[0].paint.keep.verify_mismatches, 0, "{label}: verify_mismatches");
+        assert_eq!(rts[0].paint.keep.or_init().check_mismatches, 0, "{label}: check_mismatches");
+        assert_eq!(rts[0].paint.keep.or_init().verify_mismatches, 0, "{label}: verify_mismatches");
     }
     assert_eq!(
         rts[1].scroll.sticky_frame, rts[2].scroll.sticky_frame,
@@ -114,11 +116,11 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
         );
         let comp_idx = node_idx(&rts[1], "composer");
         assert!(
-            rts[1].paint.keep.shift[comp_idx].cull[0] < 0.0,
+            rts[1].paint.keep.or_init().shift[comp_idx].cull[0] < 0.0,
             "scale={scale}: full-width x=0 shadowed composer must have negative cull[0]"
         );
         for step in 1..=3 {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, tx| {
                     tx.instant();
@@ -129,7 +131,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
             let label = format!("composer-flow scale={scale} step={step}");
             assert_xy_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: pure vertical (0, ddy) shift must reuse despite cull[0] < 0"
             );
         }
@@ -164,7 +166,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
     for scale in SCALES {
         let mut rts = make_triple((), pinned_footer_view, (600.0, 600.0), scale, false);
         let pow2 = scale == 1.0 || scale == 2.0;
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.set_viewport((600.0, 648.0), scale);
         }
@@ -173,7 +175,7 @@ fn pure_vertical_bottom_docked_composer_with_shadow_bleed_parity() {
         assert_xy_parity(&rts, &label);
         if pow2 {
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: bottom-pinned footer must reuse on pow2 viewport height resize"
             );
         }
@@ -244,7 +246,7 @@ fn width_drag_paragraph_wrap_pushes_50_sibling_cards_vertically() {
         );
         let first_idx = node_idx(&rts[1], "card-00");
         let y_before = rts[1].paint.drawn[first_idx][1];
-        let shifted_before = rts[1].paint.keep.stats.shifted_hits;
+        let shifted_before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.update(|s, tx| {
                 tx.instant();
@@ -263,12 +265,12 @@ fn width_drag_paragraph_wrap_pushes_50_sibling_cards_vertically() {
             "{label}: lh(20.0) wrap delta must land on whole device pixels (got {ddy_px})"
         );
         assert!(
-            rts[1].paint.keep.frame_hits as usize >= CARD_COUNT,
+            rts[1].paint.keep.or_init().frame_hits as usize >= CARD_COUNT,
             "{label}: frame_hits ({}) must cover all {CARD_COUNT} sibling cards",
-            rts[1].paint.keep.frame_hits
+            rts[1].paint.keep.or_init().frame_hits
         );
         assert!(
-            rts[1].paint.keep.stats.shifted_hits >= shifted_before + CARD_COUNT as u64,
+            rts[1].paint.keep.or_init().stats.shifted_hits >= shifted_before + CARD_COUNT as u64,
             "{label}: expected shifted_hits delta >= {CARD_COUNT}"
         );
         click_node(&mut rts, "card-49", &label);
@@ -382,7 +384,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
         );
         let pow2 = scale == 1.0 || scale == 2.0;
         for (step, (w, h)) in [(0, (864.0, 648.0)), (1, (784.0, 568.0))] {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.set_viewport((w, h), scale);
             }
@@ -391,7 +393,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             assert_xy_parity(&rts, &label);
             if pow2 {
                 assert!(
-                    rts[1].paint.keep.stats.shifted_hits > before,
+                    rts[1].paint.keep.or_init().stats.shifted_hits > before,
                     "{label}: diagonal corner resize must reuse pinned card at pow2 scale"
                 );
             }
@@ -417,7 +419,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             false,
         );
         for (step, (px, py)) in [(0, (56.0, 60.0)), (1, (48.0, 52.0))] {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, tx| {
                     tx.instant();
@@ -429,7 +431,7 @@ fn diagonal_corner_resize_nested_clips_rounds_layers_hover_sticky_parity() {
             let label = format!("diag-pad scale={scale} step={step}");
             assert_xy_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: diagonal integer-pixel shift must reuse at all scales"
             );
         }
@@ -480,7 +482,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
             scale,
             false,
         );
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         for r in &mut rts {
             r.update(|s, tx| {
                 tx.instant();
@@ -491,7 +493,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         let label = format!("frac-y scale={scale}");
         assert_xy_parity(&rts, &label);
         assert_eq!(
-            rts[1].paint.keep.stats.shifted_hits, before,
+            rts[1].paint.keep.or_init().stats.shifted_hits, before,
             "{label}: fractional subpixel ddy_px must fail closed"
         );
     }
@@ -512,7 +514,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
     let mut gliding_steps = 0usize;
     for step in 1..=30 {
         let prev_y = rts[1].paint.drawn[card_idx][1];
-        let before = rts[1].paint.keep.stats.shifted_hits;
+        let before = rts[1].paint.keep.or_init().stats.shifted_hits;
         step_triple(&mut rts, 1.0 / 60.0);
         let label = format!("spring-y step={step}");
         assert_xy_parity(&rts, &label);
@@ -520,7 +522,7 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
         if ddy != 0.0 && rts[1].scene.rest(card_id).is_some() {
             gliding_steps += 1;
             assert_eq!(
-                rts[1].paint.keep.stats.shifted_hits, before,
+                rts[1].paint.keep.or_init().stats.shifted_hits, before,
                 "{label}: active Y-spring glide must fail closed"
             );
         }
@@ -559,5 +561,5 @@ fn fractional_subpixel_y_and_active_y_spring_glide_fail_closed() {
     step_triple(&mut oc, 1.0 / 60.0);
     assert_xy_parity(&oc, "offcenter-y-snap-parent");
     assert_eq!(oc[1].instances.last().unwrap().rect[3], 40.0);
-    assert_eq!(oc[1].paint.keep.stats.shifted_hits, 0);
+    assert_eq!(oc[1].paint.keep.or_init().stats.shifted_hits, 0);
 }

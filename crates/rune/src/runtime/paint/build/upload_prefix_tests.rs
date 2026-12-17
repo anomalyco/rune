@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -865,22 +867,22 @@ fn subtree_rejects_has_outline_glyph_landing_to_still_and_non_zero_capture_slot(
     assert!(kept(&rt));
 
     // 1. `Landing -> Still`: `HAS_OUTLINE_GLYPH` present on prev only (or both while still).
-    rt.core_mut().paint.keep.prev_shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
+    rt.core_mut().paint.keep.or_insert().prev_shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
     assert!(!kept(&rt));
-    rt.core_mut().paint.keep.shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
+    rt.core_mut().paint.keep.or_insert().shift[list_idx].flags |= super::shift::HAS_OUTLINE_GLYPH;
     assert!(!kept(&rt));
-    rt.core_mut().paint.keep.prev_shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
-    rt.core_mut().paint.keep.shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
+    rt.core_mut().paint.keep.or_insert().prev_shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
+    rt.core_mut().paint.keep.or_insert().shift[list_idx].flags &= !super::shift::HAS_OUTLINE_GLYPH;
     assert!(kept(&rt));
 
     // 2. Cleared `REC_FLAG_KEPT_COPY` and non-zero `capture_slot` must both reject.
-    rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(false);
+    rt.core_mut().paint.keep.or_insert().recs[list_idx].set_kept_copy(false);
     assert!(!kept(&rt));
-    rt.core_mut().paint.keep.recs[list_idx].set_kept_copy(true);
-    rt.core_mut().paint.keep.recs[list_idx].set_capture_slot(1);
+    rt.core_mut().paint.keep.or_insert().recs[list_idx].set_kept_copy(true);
+    rt.core_mut().paint.keep.or_insert().recs[list_idx].set_capture_slot(1);
     assert!(!kept(&rt));
-    rt.core_mut().paint.keep.recs[list_idx].set_capture_slot(0);
-    rt.core_mut().paint.keep.prev[list_idx].set_capture_slot(1);
+    rt.core_mut().paint.keep.or_insert().recs[list_idx].set_capture_slot(0);
+    rt.core_mut().paint.keep.or_insert().prev[list_idx].set_capture_slot(1);
     assert!(!kept(&rt));
 }
 
@@ -970,7 +972,7 @@ fn empty_patched_loop_tick_replaces_stale_proof_and_hold_promote_requires_flag()
     rev.set(1);
     hold_step(&mut rt, "v3 hold dirty passive");
     let p_hold = rt.upload_prefix_proof().expect("hold build proof");
-    assert_eq!(hold_frame(&rt), Some(rt.core().paint.keep.frame));
+    assert_eq!(hold_frame(&rt), Some(rt.core().paint.keep.or_init().frame));
     let (pre_paint, pre_len) = (rt.core().paint_count(), rt.instances.len());
     rt.core_mut().finish_upload_prefix_splice(
         (pre_paint, pre_len),

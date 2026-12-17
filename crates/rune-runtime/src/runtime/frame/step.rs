@@ -1,6 +1,7 @@
 //! One runtime frame, from queued input and polling to the final paint.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::frame::stage::{FrameStage, StageGuard};
 
 #[doc(hidden)] pub mod cold;
@@ -48,9 +49,11 @@ impl RuntimeCore {
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
         self.paint.reset_keep_frame_counts();
-        self.paint
-            .keep
-            .begin_frame_telemetry(crate::frame::stage::obs_active());
+        if crate::frame::stage::obs_active() {
+            self.paint.keep.or_insert().begin_frame_telemetry(true);
+        } else if let Some(keep) = self.paint.keep.get_mut() {
+            keep.begin_frame_telemetry(false);
+        }
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
             self.apply_hot_reload_in_frame_cold(app);

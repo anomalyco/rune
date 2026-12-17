@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 use crate::text::{FontSmoothing, SubpixelOrder, note_dual_source};
@@ -101,7 +103,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             rt.set_font_smoothing(mode);
             let _o = rt.text.set_subpixel_order(order);
         }
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -122,7 +124,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
         for step in 1..=36 {
             let before_hits = cached.paint.quads_copied();
             for rt in [&mut cached, &mut uncached] {
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 120.0);
             }
             let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
@@ -147,7 +149,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             );
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
 
-            if cached.paint.text_quads.glide_len() > 0 {
+            if cached.paint.text_quads.or_init().glide_len() > 0 {
                 glided_frames += 1;
             }
             total_hits += cached.paint.quads_copied() - before_hits;
@@ -219,7 +221,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
             rt.set_font_smoothing(mode);
         }
         let expect_compact = matches!(mode, FontSmoothing::Windfoil | FontSmoothing::WindfoilChromium);
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -230,7 +232,7 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
             let before = cached.paint.quads_copied();
             for rt in [&mut cached, &mut uncached] {
                 rt.wheel(100.0, 80.0, -0.22);
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 160.0);
             }
             assert_instances_draw_bits_eq(&cached, &uncached, &format!("{mode:?}/{support:?} scroll step={step}"));
@@ -359,7 +361,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         attach_text(&mut rt.text.atlas);
         rt.set_font_smoothing(FontSmoothing::WindfoilRgb);
     }
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -368,11 +370,11 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     }
     for _ in 0..10 {
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame(1.0 / 120.0);
         }
     }
-    assert!(cached.paint.text_quads.glide_len() > 0);
+    assert!(cached.paint.text_quads.or_init().glide_len() > 0);
 
     let warm_slide = |cached: &mut Runtime<f32>, uncached: &mut Runtime<f32>, target: f32| {
         for rt in [&mut *cached, &mut *uncached] {
@@ -380,7 +382,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         }
         for _ in 0..8 {
             for rt in [&mut *cached, &mut *uncached] {
-                rt.paint.keep.off_once = true;
+                rt.paint.keep.or_insert().off_once = true;
                 rt.frame(1.0 / 120.0);
             }
         }
@@ -391,7 +393,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     cached.text.release_masks();
     uncached.text.release_masks();
     for rt in [&mut cached, &mut uncached] {
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "atlas reset must invalidate TextQuads");
@@ -402,7 +404,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         assert!(rt.text.set_subpixel_order(SubpixelOrder::Bgr));
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "subpixel order change must invalidate TextQuads");
@@ -413,7 +415,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         rt.set_font_smoothing(FontSmoothing::On);
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "smoothing change must invalidate TextQuads");
@@ -424,7 +426,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
     let hits_before = cached.paint.quads_copied();
     for rt in [&mut cached, &mut uncached] {
         rt.set_viewport((320.0, 200.0), 2.0);
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(cached.paint.quads_copied(), hits_before, "scale change must invalidate TextQuads");
@@ -437,7 +439,7 @@ fn glided_text_quads_strictly_invalidates_and_trims_cleanly() {
         }
     }
     cached.rest();
-    assert_eq!(cached.paint.text_quads.glide_len(), 0, "Runtime::rest() drops glide-phase entries");
+    assert_eq!(cached.paint.text_quads.or_init().glide_len(), 0, "Runtime::rest() drops glide-phase entries");
 }
 
 /// Regression test: nonnegative piece origin (`[0.0, 0.0]`), glyph pen Y `-0.25` (with zero top

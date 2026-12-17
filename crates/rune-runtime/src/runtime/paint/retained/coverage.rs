@@ -84,7 +84,7 @@ impl PaintState {
             && cap.early_fallback.is_none()
         {
             cap.note_unpainted_px(clipped);
-            self.keep.retained.mark_node_unpainted();
+            self.keep.or_insert().retained.mark_node_unpainted();
         }
     }
 }
@@ -319,9 +319,9 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
             return;
         };
         if open_child_clip {
-            self.paint.keep.retained.begin_open_capture();
+            self.paint.keep.or_insert().retained.begin_open_capture();
         }
-        self.paint.keep.cycles.begin_retained_capture();
+        self.paint.keep.or_insert().cycles.begin_retained_capture();
         if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
             self.paint.set_inh_clips(
                 &mut inh,

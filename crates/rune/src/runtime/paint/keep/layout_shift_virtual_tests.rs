@@ -1,6 +1,8 @@
 //! Focused regression tests for cross-binade horizontal spring glide `KIND_RECT` width invariance
 //! and `2.0x` right-aligned `.px(10.0)` virtual badge `ShiftRec::bounds` clearance.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::borrow::Cow;
 
 use super::layout_shift::offscreen::take_deferred_cull_skip_ranges;
@@ -71,7 +73,7 @@ fn cross_binade_640pt_spring_glide_kind_rect_width_invariant_1_5x() {
         assert_eq!(found, 1, "{label}: expected exactly one 640pt card KIND_RECT");
     }
     assert!(
-        rts[1].paint.keep.stats.shifted_hits > 0,
+        rts[1].paint.keep.or_init().stats.shifted_hits > 0,
         "1.5x cross-binade 640pt spring glide must reuse via LayoutShift",
     );
 }
@@ -138,7 +140,7 @@ fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
         .iter()
         .position(|n| n.key.as_deref() == Some("badge-000"))
         .expect("missing badge-000");
-    let sr = rts[1].paint.keep.shift[badge_idx];
+    let sr = rts[1].paint.keep.or_init().shift[badge_idx];
     let safe_right = 960.0 * 2.0 - 3.0;
     assert!(
         sr.bounds[2] < safe_right,
@@ -146,7 +148,7 @@ fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
         sr.bounds[2],
     );
 
-    let hits_before = rts[1].paint.keep.stats.shifted_hits;
+    let hits_before = rts[1].paint.keep.or_init().stats.shifted_hits;
     for (step, w) in [(0, 1280.0), (1, 960.0)] {
         for r in &mut rts {
             r.set_viewport((w, 320.0), 2.0);
@@ -155,7 +157,7 @@ fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
         assert_triple_parity(&rts, &format!("virt-badge-resize step={step} w={w}"));
     }
     assert!(
-        rts[1].paint.keep.stats.shifted_hits > hits_before,
+        rts[1].paint.keep.or_init().stats.shifted_hits > hits_before,
         "2.0x .px(10.0) right-aligned virtual badges must reuse via LayoutShift on horizontal resize",
     );
 }
@@ -204,7 +206,7 @@ fn step_triple_with_skips<S: 'static>(
     let _ = take_deferred_cull_skip_ranges();
     rts[1].frame(dt);
     let skips = take_deferred_cull_skip_ranges();
-    rts[2].paint.keep.off_once = true;
+    rts[2].paint.keep.or_insert().off_once = true;
     rts[2].frame(dt);
     skips
 }
@@ -254,18 +256,18 @@ fn assert_deferred_inh_parity<S: 'static>(
             "{label}: node {idx} drawn_scale differs",
         );
         assert_eq!(
-            copied.paint.keep.recs[idx].inh,
-            fresh.paint.keep.recs[idx].inh,
+            copied.paint.keep.or_init().recs[idx].inh,
+            fresh.paint.keep.or_init().recs[idx].inh,
             "{label}: node {idx} PaintRec::inh differs",
         );
         assert_eq!(
-            copied.paint.keep.shift[idx].inh_base,
-            fresh.paint.keep.shift[idx].inh_base,
+            copied.paint.keep.or_init().shift[idx].inh_base,
+            fresh.paint.keep.or_init().shift[idx].inh_base,
             "{label}: node {idx} ShiftRec::inh_base differs",
         );
         assert_eq!(
-            copied.paint.keep.recs[idx].has_marker(),
-            fresh.paint.keep.recs[idx].has_marker(),
+            copied.paint.keep.or_init().recs[idx].has_marker(),
+            fresh.paint.keep.or_init().recs[idx].has_marker(),
             "{label}: node {idx} has_marker differs",
         );
     }
@@ -336,7 +338,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
     assert!(run_start <= r71 && c74 < run_end, "expected rows 71..=74 inside deferred run");
     for &(name, idx) in &[("row-71", r71), ("child-71", c71), ("child-72", c72), ("child-73", c73), ("child-74", c74)] {
         assert_ne!(
-            rts[1].paint.keep.shift[idx].flags & super::shift::SHIFT_OFF,
+            rts[1].paint.keep.or_init().shift[idx].flags & super::shift::SHIFT_OFF,
             0,
             "{name} must qualify for SHIFT_OFF so the deferred skip exercises it",
         );
@@ -363,10 +365,10 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         "deferred-inh-preserve copy-1: expected exact deferred cull skip range",
     );
     assert!(
-        rts[1].paint.keep.unshifted_kept >= run_end - run_start,
+        rts[1].paint.keep.or_init().unshifted_kept >= run_end - run_start,
         "deferred-inh-preserve copy-1: expected unshifted_kept >= {}, got {}",
         run_end - run_start,
-        rts[1].paint.keep.unshifted_kept,
+        rts[1].paint.keep.or_init().unshifted_kept,
     );
     assert_triple_parity(&rts, "deferred-inh-preserve copy-1");
     assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-preserve copy-1");
@@ -379,11 +381,11 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         r.pointer_move(500.0, 17.0);
     }
     let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
-    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-unshifted: expected paint pass");
+    assert!(rts[1].paint.keep.or_init().frame_paint_passes > 0, "deferred-inh-preserve verify-unshifted: expected paint pass");
     assert_no_debug_skips(&skips, "deferred-inh-preserve verify-unshifted");
     #[cfg(debug_assertions)]
     assert!(
-        rts[1].paint.keep.verify[run_start..run_end].iter().any(|&o| o != super::NONE),
+        rts[1].paint.keep.or_init().verify[run_start..run_end].iter().any(|&o| o != super::NONE),
         "deferred-inh-preserve verify-unshifted: copied runtime must self-verify skipped rows",
     );
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-unshifted: copied runtime mismatch");
@@ -418,7 +420,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         56.0_f32.to_bits(),
         "deferred-inh-preserve verify-outer-shift: vp should shift right by 40pt",
     );
-    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-outer-shift: expected paint pass");
+    assert!(rts[1].paint.keep.or_init().frame_paint_passes > 0, "deferred-inh-preserve verify-outer-shift: expected paint pass");
     assert_no_debug_skips(&skips, "deferred-inh-preserve verify-outer-shift");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-outer-shift: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve verify-outer-shift");
@@ -450,11 +452,11 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         });
     }
     let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
-    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve verify-scroll: expected paint pass");
+    assert!(rts[1].paint.keep.or_init().frame_paint_passes > 0, "deferred-inh-preserve verify-scroll: expected paint pass");
     assert_no_debug_skips(&skips, "deferred-inh-preserve verify-scroll");
     #[cfg(debug_assertions)]
     assert!(
-        rts[1].paint.keep.verify[run_start..run_end].iter().any(|&o| o != super::NONE),
+        rts[1].paint.keep.or_init().verify[run_start..run_end].iter().any(|&o| o != super::NONE),
         "deferred-inh-preserve verify-scroll: copied runtime must self-verify shifted skipped rows",
     );
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve verify-scroll: copied runtime mismatch");
@@ -469,7 +471,7 @@ fn deferred_cull_run_preserves_descendant_inh_across_clipped_dimmed_hover_group_
         });
     }
     let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
-    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-preserve post-scroll: expected paint pass");
+    assert!(rts[1].paint.keep.or_init().frame_paint_passes > 0, "deferred-inh-preserve post-scroll: expected paint pass");
     assert_no_debug_skips(&skips, "deferred-inh-preserve post-scroll");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-preserve post-scroll: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-preserve post-scroll");
@@ -539,7 +541,7 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         "expected plain prefix before row-70 and modifying rows inside deferred run",
     );
     assert_ne!(
-        rts[1].paint.keep.shift[m70].flags & super::shift::SHIFT_OFF,
+        rts[1].paint.keep.or_init().shift[m70].flags & super::shift::SHIFT_OFF,
         0,
         "mod-70 must carry SHIFT_OFF so the !same_parent_inh guard rejects row-70",
     );
@@ -562,10 +564,10 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         assert_triple_parity(&rts, &label);
         assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), &label);
         assert!(
-            rts[1].paint.keep.unshifted_kept >= r70 - run_start,
+            rts[1].paint.keep.or_init().unshifted_kept >= r70 - run_start,
             "{label}: plain prefix ({} nodes) should still bulk-skip on outer clip resize, got {}",
             r70 - run_start,
-            rts[1].paint.keep.unshifted_kept,
+            rts[1].paint.keep.or_init().unshifted_kept,
         );
         let parent_clip = rts[1].paint.inh_clips_of(&rts[1].paint.inh_scratch[list_idx]);
         assert_eq!(rts[1].paint.inh_scratch[m70].opacity.to_bits(), 0.5_f32.to_bits(), "{label}: mod-70 opacity overwritten");
@@ -576,8 +578,8 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         );
         if w > 240.0 {
             assert_ne!(
-                rts[1].paint.keep.recs[m71].inh,
-                rts[1].paint.keep.recs[r71].inh,
+                rts[1].paint.keep.or_init().recs[m71].inh,
+                rts[1].paint.keep.or_init().recs[r71].inh,
                 "{label}: mod-71-leaf must retain its clipped PaintRec::inh distinct from row-71",
             );
         }
@@ -590,7 +592,7 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
         r.set_viewport((520.0, 240.0), 1.0);
     }
     let skips = step_triple_with_skips(&mut rts, 1.0 / 60.0);
-    assert!(rts[1].paint.keep.frame_paint_passes > 0, "deferred-inh-resize verify: expected paint pass");
+    assert!(rts[1].paint.keep.or_init().frame_paint_passes > 0, "deferred-inh-resize verify: expected paint pass");
     assert_no_debug_skips(&skips, "deferred-inh-resize verify");
     assert_eq!(rts[1].paint_keep_mismatches(), 0, "deferred-inh-resize verify: copied runtime mismatch");
     assert_triple_parity(&rts, "deferred-inh-resize verify");

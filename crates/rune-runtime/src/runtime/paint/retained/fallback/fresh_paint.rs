@@ -31,7 +31,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
             return n_nodes;
         }
         self.paint
-            .keep
+            .keep.or_init()
             .subtree_end_for_gen(root_idx, n_nodes, self.tree.nodes_gen())
             .filter(|&e| e > root_idx && e <= n_nodes)
             .unwrap_or_else(|| (self.tree.subtree_end(root_idx) + 1).min(n_nodes))
@@ -239,12 +239,12 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
         let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
             || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
         let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
-        let has_active_rigid = self.paint.pixel_snap.has_active_rigid(node_id)
-            || self.paint.pixel_snap.has_active_rigid(scroll_key);
+        let has_active_rigid = self.paint.pixel_snap.or_init().has_active_rigid(node_id)
+            || self.paint.pixel_snap.or_init().has_active_rigid(scroll_key);
         let needs_bake = forced_reason.is_some()
             || has_active_rigid
             || (is_frac
-                && (self.paint.pixel_snap.easing() || self.subtree_has_integer_baked_leaves(i)))
+                && (self.paint.pixel_snap.or_init().easing() || self.subtree_has_integer_baked_leaves(i)))
             || (has_shift && self.subtree_has_unquantized_shape_ops(i));
         if !needs_bake {
             return None;
@@ -259,7 +259,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
             .and_then(|b| b.latest_frame())
             .is_some_and(|f| f.layer(spec.id).is_some_and(|l| l.has_active_motion));
         if pose.translation != Vec2::ZERO
-            || (!has_own_rigid_owner && self.paint.pixel_snap.has_active_rigid(node_id))
+            || (!has_own_rigid_owner && self.paint.pixel_snap.or_init().has_active_rigid(node_id))
         {
             pinh.dx += pose.translation.x;
             pinh.dy += pose.translation.y;
@@ -270,8 +270,8 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
                     pixel_snap::quantize_px(pinh.rigid[0] * s),
                     pixel_snap::quantize_px(pinh.rigid[1] * s),
                 ];
-                if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(node_id) {
-                    self.paint.pixel_snap.seed_moving_rigid(node_id, raw);
+                if was_eligible_moving && !self.paint.pixel_snap.or_init().has_rigid_track(node_id) {
+                    self.paint.pixel_snap.or_insert().seed_moving_rigid(node_id, raw);
                 }
                 let moving = [
                     pose.has_active_motion && pose.translation.x != 0.0,
@@ -279,7 +279,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
                 ];
                 let (corr, gliding) =
                     self.paint
-                        .pixel_snap
+                        .pixel_snap.or_insert()
                         .rigid_glide(node_id, raw, moving, [false, false], true);
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
                 for a in 0..2 {
@@ -331,7 +331,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
         };
         if node_idx != i
             || (scroll_delta == Vec2::ZERO
-                && (has_own_rigid_owner || !self.paint.pixel_snap.has_active_rigid(key)))
+                && (has_own_rigid_owner || !self.paint.pixel_snap.or_init().has_active_rigid(key)))
         {
             return false;
         }
@@ -361,7 +361,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
         ];
         let (corr, gliding) =
             self.paint
-                .pixel_snap
+                .pixel_snap.or_insert()
                 .rigid_glide(key, raw, moving, [false, false], true);
         for a in 0..2 {
             if gliding[a] {

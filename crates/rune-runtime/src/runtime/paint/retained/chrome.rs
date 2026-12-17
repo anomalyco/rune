@@ -402,19 +402,19 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
         // lifted popover/tooltip/modal exists in the window; read Pass 0 `keep.recs` whenever
         // `recording` is on while rejecting fail-closed if any node in `track_idx..track_end`
         // itself painted in Pass 1 (`fallback_spans`).
-        let (track_inst_count, thumb_slot_opt) = if self.paint.keep.recording {
+        let (track_inst_count, thumb_slot_opt) = if self.paint.keep.or_init().recording {
             for j in track_idx..track_end {
                 let nid = self.tree.nodes[j].id;
                 if fallback_spans.iter().any(|&(sid, _, _, _)| sid == nid) {
                     return None;
                 }
             }
-            let tr_rec = self.paint.keep.recs.get(track_idx)?;
-            let th_rec = self.paint.keep.recs.get(thumb_idx)?;
+            let tr_rec = self.paint.keep.or_init().recs.get(track_idx)?;
+            let th_rec = self.paint.keep.or_init().recs.get(thumb_idx)?;
             if tr_rec.capture_slot() != 0 || th_rec.capture_slot() != 0 {
                 return None;
             }
-            let ex = &self.paint.keep.rec_extras;
+            let ex = &self.paint.keep.or_init().rec_extras;
             let (tr, th) = (tr_rec.inst(ex), th_rec.inst(ex));
             if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
                 return None;
@@ -755,7 +755,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             let _ = self.latch_live(true);
             self.scene.present();
         }
-        self.paint.keep.off_once = true;
+        self.paint.keep.or_insert().off_once = true;
         self.build();
         let _ = self.write_drawn_rects();
         self.sync_captured_drawn_rects_latest();

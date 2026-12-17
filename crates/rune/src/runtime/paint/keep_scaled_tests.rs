@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, GROWTH, GrowthSpec, Live, Runtime, ScrollSpec, StreamEdge, col, edge, el, oklch, row, text};
 
@@ -102,7 +104,7 @@ fn settled_scaled_layer_records_and_copies_unchanged_children_matching_fresh() {
                         s.scale = target;
                     }
                 });
-                fresh.core_mut().paint.keep.off_once = true;
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
                 rt.frame(dt);
                 fresh.frame(dt);
 
@@ -111,17 +113,17 @@ fn settled_scaled_layer_records_and_copies_unchanged_children_matching_fresh() {
                 let scaled_bar = idx_of(&rt, "scaled");
                 let bar_layer = rt.core().paint.inh_cold_of(&rt.core().paint.inh_scratch[scaled_bar]).snap_layer;
                 let bar_motion = rt.core().paint.inh_scratch[scaled_bar].scale_motion;
-                if f >= 3 && bar_layer != 0 && (!rt.core().paint.pixel_snap.layer_settled(bar_layer) || bar_motion != ScaleMotion::Still) {
+                if f >= 3 && bar_layer != 0 && (!rt.core().paint.pixel_snap.or_init().layer_settled(bar_layer) || bar_motion != ScaleMotion::Still) {
                     assert!(
-                        !rt.core().paint.keep.recs[tab0].keep(),
+                        !rt.core().paint.keep.or_init().recs[tab0].keep(),
                         "target={target} f={f}: scaled layer child must not be recorded while scaling/easing",
                     );
                     saw_unkept_while_moving = true;
                 }
                 if f == 135 {
-                    assert!(rt.core().paint.pixel_snap.layer_settled(bar_layer), "target={target}: scaled layer should be settled");
+                    assert!(rt.core().paint.pixel_snap.or_init().layer_settled(bar_layer), "target={target}: scaled layer should be settled");
                     assert!(bar_motion == ScaleMotion::Still, "target={target}: scaled bar should be Still");
-                    assert!(rt.core().paint.keep.recs[tab0].keep(), "target={target}: settled scaled child must be kept");
+                    assert!(rt.core().paint.keep.or_init().recs[tab0].keep(), "target={target}: settled scaled child must be kept");
                     // Unscaled bar (16 nodes + wrap) + 15 nodes inside settled scaled bar = 32 copied.
                     assert!(
                         rt.paint_keep_last_kept() >= 30,
@@ -152,7 +154,7 @@ fn settled_scaled_layer_records_and_copies_unchanged_children_matching_fresh() {
                         s.scale = 1.0;
                     }
                 });
-                fresh.core_mut().paint.keep.off_once = true;
+                fresh.core_mut().paint.keep.or_insert().off_once = true;
                 rt.frame(dt);
                 fresh.frame(dt);
                 assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -219,13 +221,13 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
     for f in 0..3 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("initial settled f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "static-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "live-child")].keep());
     assert!(rt.paint_keep_last_kept() >= 4, "expected both settled scaled subtrees copied");
 
     // Step 2: instant scale change invalidates `static-child` immediately (no stale copy).
@@ -237,22 +239,22 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         s.tick += 1;
         s.scale = 0.72;
     });
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep(), "moving scaled layer must not keep");
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "static-child")].keep(), "moving scaled layer must not keep");
     assert_parity(&rt, &fresh, "after scale change");
 
     // Settle past SETTLE (0.1s) so `static-child` resumes copying.
     for f in 0..14 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("re-settle scale f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "static-child")].keep());
 
     // Step 3: origin change alone invalidates cleanly.
     rt.update(|s, _| {
@@ -263,10 +265,10 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         s.tick += 1;
         s.origin = [0.0, 0.0];
     });
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "static-child")].keep(), "origin move must invalidate keep");
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "static-child")].keep(), "origin move must invalidate keep");
     assert_parity(&rt, &fresh, "after origin change");
 
     // Step 4: active `live_scale` gesture enters `ScaleMotion::Live` -> must NOT keep while moving/settling.
@@ -276,22 +278,22 @@ fn scaled_layer_invalidates_on_scale_origin_and_live_scale_changes() {
         fresh.state.live.set(next);
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
-        assert!(!rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep(), "live_scale moving step {step} must not keep");
+        assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "live-child")].keep(), "live_scale moving step {step} must not keep");
         assert_parity(&rt, &fresh, &format!("live_scale step {step}"));
     }
     // Hold steady past SETTLE / STATIC_SCALE_SETTLE: `live-child` settles and resumes copying.
     for f in 0..16 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("live_scale settle f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "live-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "live-child")].keep());
     assert!(rt.paint_keep_last_kept() >= 4);
 }
 
@@ -385,18 +387,18 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
     for f in 0..2 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("settled all f={f}"));
     }
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-lbl")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-scale")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "unit-child")].keep());
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-in-scaled")].keep(), "El::rotate must stay excluded");
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "turned-child")].keep(), "child of El::rotate must stay excluded");
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "nested-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "nested-lbl")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "srow-0")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "unit-scale")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "unit-child")].keep());
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "turned-in-scaled")].keep(), "El::rotate must stay excluded");
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "turned-child")].keep(), "child of El::rotate must stay excluded");
     let settled_kept = rt.paint_keep_last_kept();
     assert!(settled_kept >= 22, "expected nested + scroll + unit-scale nodes copied, got {settled_kept}");
 
@@ -409,12 +411,12 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
         s.tick += 1;
         s.sibling_scale = 0.65;
     });
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "sibling-child")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep());
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "sibling-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "nested-child")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "srow-0")].keep());
     assert!(rt.paint_keep_last_kept() >= 20, "settled scaled layers must still copy while sibling layer animates");
     assert_parity(&rt, &fresh, "sibling animating");
 
@@ -428,17 +430,17 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
         s.tick += 1;
         tx.scroll_to_y("scaled-scroll", 20.0);
     });
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
     assert_parity(&rt, &fresh, "scroll inside scaled layer");
 
     rt.update(|s, _| s.tick += 1);
     fresh.update(|s, _| s.tick += 1);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(rt.core().paint.keep.recs[idx_of(&rt, "srow-0")].keep());
+    assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "srow-0")].keep());
     assert_parity(&rt, &fresh, "scroll inside scaled layer settled");
 
     // Changing outer scaled layer invalidates nested inner layer's children cleanly.
@@ -450,10 +452,10 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
         s.tick += 1;
         s.outer_scale = 0.9;
     });
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     rt.frame(dt);
     fresh.frame(dt);
-    assert!(!rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep(), "outer scale change must invalidate nested children");
+    assert!(!rt.core().paint.keep.or_init().recs[idx_of(&rt, "nested-child")].keep(), "outer scale change must invalidate nested children");
     assert_parity(&rt, &fresh, "outer scale changed");
 }
 
@@ -550,14 +552,14 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     for f in 0..2 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("growth-card initial settled f={f}"));
     }
     let card_idx = idx_of(&rt, "growth-card");
     let full_h = rt.core().paint.drawn[card_idx][3];
-    assert!(rt.core().paint.keep.recs[card_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[card_idx].keep());
 
     // Grow the streaming row below `clip-box`'s bottom so `clip` and `fade` stay constant
     // while `growth_bottom` moves upward across frames and updates the clamped card border.
@@ -578,7 +580,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
                 s.tail_h = 60.0;
             }
         });
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_eq!(rt.paint_keep_mismatches(), 0, "growth-card climbing f={f}: strict keep mismatch");
@@ -593,7 +595,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
             max_clamped_h = max_clamped_h.max(h);
             clamped_steps += 1;
         }
-        assert!(rt.core().paint.keep.recs[idx_of(&rt, "steady-sibling")].keep());
+        assert!(rt.core().paint.keep.or_init().recs[idx_of(&rt, "steady-sibling")].keep());
     }
     assert!(
         clamped_steps >= 4 && max_clamped_h - min_clamped_h > 10.0,
@@ -615,7 +617,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
                 s.streaming = false;
             }
         });
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_eq!(rt.paint_keep_mismatches(), 0);
@@ -623,7 +625,7 @@ fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
     }
     let card_idx = idx_of(&rt, "growth-card");
     assert!((rt.core().paint.drawn[card_idx][3] - full_h).abs() < 0.5);
-    assert!(rt.core().paint.keep.recs[card_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[card_idx].keep());
 }
 
 #[test]
@@ -678,7 +680,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     for f in 0..2 {
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(dt);
         fresh.frame(dt);
         assert_parity(&rt, &fresh, &format!("press-offset initial settled f={f}"));
@@ -686,9 +688,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
     let peer_idx = idx_of(&rt, "steady-peer");
-    assert!(rt.core().paint.keep.recs[btn_idx].keep());
-    assert!(rt.core().paint.keep.recs[child_idx].keep());
-    assert!(rt.core().paint.keep.recs[peer_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[child_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[peer_idx].keep());
 
     let btn_rect = rt.core().paint.drawn[btn_idx];
     let (px, py) = (btn_rect[0] + btn_rect[2] * 0.5, btn_rect[1] + btn_rect[3] * 0.5);
@@ -706,7 +708,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let step_dt = if step == 0 || step == 4 { 0.0 } else { dt };
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(step_dt);
         fresh.frame(step_dt);
         assert_eq!(rt.paint_keep_mismatches(), 0, "press-down step={step}: strict keep mismatch");
@@ -716,10 +718,10 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let child_idx = idx_of(&rt, "press-child");
         let peer_idx = idx_of(&rt, "steady-peer");
         let child_id = rt.core().tree.nodes[child_idx].id;
-        if rt.core().paint.pixel_snap.node_gliding(child_id) {
-            assert!(!rt.core().paint.keep.recs[btn_idx].keep(), "press-down step={step}: gliding button must not keep");
-            assert!(!rt.core().paint.keep.recs[child_idx].keep(), "press-down step={step}: gliding child must not keep");
-            assert!(rt.core().paint.keep.recs[peer_idx].keep(), "press-down step={step}: steady sibling must keep");
+        if rt.core().paint.pixel_snap.or_init().node_gliding(child_id) {
+            assert!(!rt.core().paint.keep.or_init().recs[btn_idx].keep(), "press-down step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.or_init().recs[child_idx].keep(), "press-down step={step}: gliding child must not keep");
+            assert!(rt.core().paint.keep.or_init().recs[peer_idx].keep(), "press-down step={step}: steady sibling must keep");
             saw_down_glide = true;
         }
     }
@@ -727,9 +729,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
     let child_id = rt.core().tree.nodes[child_idx].id;
-    assert!(!rt.core().paint.pixel_snap.node_gliding(child_id));
-    assert!(rt.core().paint.keep.recs[btn_idx].keep());
-    assert!(rt.core().paint.keep.recs[child_idx].keep());
+    assert!(!rt.core().paint.pixel_snap.or_init().node_gliding(child_id));
+    assert!(rt.core().paint.keep.or_init().recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[child_idx].keep());
 
     // Release and verify the return glide also stays unkept while gliding and resumes keeping at rest.
     rt.pointer_up(px, py);
@@ -739,7 +741,7 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let step_dt = if step == 0 || step == 4 { 0.0 } else { dt };
         rt.update(|s, _| s.tick += 1);
         fresh.update(|s, _| s.tick += 1);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt.frame(step_dt);
         fresh.frame(step_dt);
         assert_eq!(rt.paint_keep_mismatches(), 0, "press-up step={step}: strict keep mismatch");
@@ -748,9 +750,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
         let btn_idx = idx_of(&rt, "press-btn");
         let child_idx = idx_of(&rt, "press-child");
         let child_id = rt.core().tree.nodes[child_idx].id;
-        if rt.core().paint.pixel_snap.node_gliding(child_id) {
-            assert!(!rt.core().paint.keep.recs[btn_idx].keep(), "press-up step={step}: gliding button must not keep");
-            assert!(!rt.core().paint.keep.recs[child_idx].keep(), "press-up step={step}: gliding child must not keep");
+        if rt.core().paint.pixel_snap.or_init().node_gliding(child_id) {
+            assert!(!rt.core().paint.keep.or_init().recs[btn_idx].keep(), "press-up step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.or_init().recs[child_idx].keep(), "press-up step={step}: gliding child must not keep");
             saw_up_glide = true;
         }
     }
@@ -758,9 +760,9 @@ fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
     assert_eq!(rt.state.presses, 1);
     let btn_idx = idx_of(&rt, "press-btn");
     let child_idx = idx_of(&rt, "press-child");
-    assert!(!rt.core().paint.pixel_snap.node_gliding(rt.core().tree.nodes[child_idx].id));
-    assert!(rt.core().paint.keep.recs[btn_idx].keep());
-    assert!(rt.core().paint.keep.recs[child_idx].keep());
+    assert!(!rt.core().paint.pixel_snap.or_init().node_gliding(rt.core().tree.nodes[child_idx].id));
+    assert!(rt.core().paint.keep.or_init().recs[btn_idx].keep());
+    assert!(rt.core().paint.keep.or_init().recs[child_idx].keep());
 }
 #[test]
 fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_across_scales() {
@@ -881,7 +883,7 @@ fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_acr
                     }
                 });
             }
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             strict.frame(dt);
             copy.frame(dt);
             fresh.frame(dt);
@@ -900,8 +902,8 @@ fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_acr
                     && gb.is_some()
                     && gb.unwrap().to_bits() != prev_gb.unwrap().to_bits();
                 if gb_moved
-                    && strict.core().paint.keep.verify_shift[c0_idx].is_some()
-                    && strict.core().paint.keep.verify_shift[c1_idx].is_some()
+                    && strict.core().paint.keep.or_init().verify_shift[c0_idx].is_some()
+                    && strict.core().paint.keep.or_init().verify_shift[c1_idx].is_some()
                 {
                     settled_reused_steps += 1;
                 }
@@ -912,7 +914,7 @@ fn growth_bottom_advancing_reuses_settled_cards_and_repaints_straddling_card_acr
                 trailing_clamped_steps += 1;
                 #[cfg(debug_assertions)]
                 assert!(
-                    strict.core().paint.keep.verify_shift[tail_idx].is_none(),
+                    strict.core().paint.keep.or_init().verify_shift[tail_idx].is_none(),
                     "scale={scale} f={f}: straddling trailing growth_card must repaint (h={tail_h})"
                 );
             }
@@ -978,7 +980,7 @@ fn vertical_shift_under_stationary_growth_bottom_repaints_newly_clamped_card() {
         // Scroll inner-vp back up with dt = 0.0: growth_bottom stays bit-identical (stationary) while
         // shift-card translates downward across growth_bottom and must newly clamp and repaint.
         for rt in [&mut strict, &mut copy, &mut fresh] { rt.wheel(120.0, 80.0, 110.0); }
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         strict.frame(0.0);
         copy.frame(0.0);
         fresh.frame(0.0);
@@ -988,7 +990,7 @@ fn vertical_shift_under_stationary_growth_bottom_repaints_newly_clamped_card() {
         assert_eq!(gb_before.map(f32::to_bits), gb_after.map(f32::to_bits), "scale={scale}: growth_bottom must stay stationary");
         assert!(h_after < h_before - 1.0, "scale={scale}: shift-card must newly clamp ({h_before} -> {h_after})");
         #[cfg(debug_assertions)]
-        assert!(strict.core().paint.keep.verify_shift[card_idx].is_none(), "scale={scale}: newly clamped card must not shift-reuse");
+        assert!(strict.core().paint.keep.or_init().verify_shift[card_idx].is_none(), "scale={scale}: newly clamped card must not shift-reuse");
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: stationary gb strict mismatch");
         assert_parity(&copy, &fresh, &format!("stationary_gb scale={scale}"));
     }

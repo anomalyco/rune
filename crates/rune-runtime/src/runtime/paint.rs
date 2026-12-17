@@ -9,6 +9,8 @@ use super::*;
 pub use build::scaled::ScaledPaint;
 pub use build::snapshot::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 #[doc(hidden)] pub mod cache_layer;
+#[doc(hidden)] pub mod caches;
+#[doc(hidden)] pub use caches::PaintSlotExt;
 #[doc(hidden)] pub mod content;
 #[doc(hidden)] pub mod exit_mask;
 #[doc(hidden)] pub mod grid;
@@ -100,6 +102,7 @@ pub(crate) mod paint_ext {
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     pub(crate) use crate::runtime::paint::keep::scan::upload_prefix::spans::PaintBuildUploadPrefixSpansCoreExt;
     pub(crate) use crate::runtime::paint::cache_layer::PaintCacheLayerCoreExt;
+    pub(crate) use crate::runtime::paint::caches::PaintSlotExt;
     pub(crate) use crate::runtime::paint::content::clip::PaintContentClipCoreExt;
     pub(crate) use crate::runtime::paint::content::PaintContentCoreExt;
     pub(crate) use crate::runtime::paint::content::icon::PaintContentIconCoreExt;

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::text::LinkPaint;
 use crate::{
@@ -17,7 +19,7 @@ fn assert_copy_matches_fresh<S: 'static>(
 ) {
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
     assert_eq!(
         bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
@@ -76,7 +78,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         r.frame(0.0);
         r.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     // 1. Idle frame: all three link-bearing cards pass static_ok and keep cleanly.
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle");
@@ -85,10 +87,10 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     };
     for k in ["card-0", "link-text-0", "card-1", "link-text-1", "card-2", "link-text-2"] {
         let i = idx_of(&copy, k);
-        assert!(copy.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
-        assert!(copy.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean while idle");
+        assert!(copy.core().paint.keep.or_init().scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(copy.core().paint.keep.or_init().scan_flag(i, SCAN_CLEAN), "{k} must be clean while idle");
     }
-    let idle_kept = copy.core().paint.keep.last_kept;
+    let idle_kept = copy.core().paint.keep.or_init().last_kept;
     assert!(idle_kept >= 6, "expected all 3 link cards kept while idle, got {idle_kept}");
     let idle_instances = copy.core().instances.clone();
     let assert_matches_idle_except_spinner = |cur: &[Instance], label: &str| {
@@ -153,14 +155,14 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         bytemuck::cast_slice::<Instance, u8>(&idle_instances[1..]),
         "hover must change painted output",
     );
-    assert!(copy.core().paint.keep.last_kept >= 4, "sibling link cards must stay kept while hovering a-0");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "sibling link cards must stay kept while hovering a-0");
 
     // 3. Press link a-0, release, move hover to link b-0 on the same text node.
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.pointer_down(lx0, ly0);
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "press a-0");
-    assert!(copy.core().paint.keep.last_kept >= 4, "sibling link cards must stay kept while pressing a-0");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "sibling link cards must stay kept while pressing a-0");
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.pointer_up(lx0, ly0);
@@ -175,7 +177,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "pointer_leave");
     assert_matches_idle_except_spinner(&copy.core().instances, "pointer_leave");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle after pointer_leave");
-    assert_eq!(copy.core().paint.keep.last_kept, idle_kept, "card-0 must keep again after pointer_leave");
+    assert_eq!(copy.core().paint.keep.or_init().last_kept, idle_kept, "card-0 must keep again after pointer_leave");
 
     // 5. Keyboard focus via Tab, advance to next link, then blur: restores idle paint and keeps.
     let tab = || KeyEvent { key: Key::Tab, mods: Mods::default() };
@@ -183,7 +185,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
         r.key(tab());
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "kbd focus link 0");
-    assert!(copy.core().paint.keep.last_kept >= 4, "unfocused link cards must keep during link focus");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "unfocused link cards must keep during link focus");
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.key(tab());
     }
@@ -194,7 +196,7 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "kbd blur");
     assert_matches_idle_except_spinner(&copy.core().instances, "blur");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "idle after blur");
-    assert_eq!(copy.core().paint.keep.last_kept, idle_kept, "all link cards must keep after blur");
+    assert_eq!(copy.core().paint.keep.or_init().last_kept, idle_kept, "all link cards must keep after blur");
 
     // 6. Focus link on card-0 while hovering card-1, then unmount card-0 while card-1 stays hovered.
     let (c1x, c1y) = copy.core().find_link("a-1").expect("a-1 link rect");
@@ -270,11 +272,11 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
         r.frame(0.0);
         r.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     assert!(copy.core().tree.has_raise);
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise plain");
-    assert!(copy.core().paint.keep.last_kept >= 5, "non-raised siblings must keep when .raise() is mounted, got {}", copy.core().paint.keep.last_kept);
+    assert!(copy.core().paint.keep.or_init().last_kept >= 5, "non-raised siblings must keep when .raise() is mounted, got {}", copy.core().paint.keep.or_init().last_kept);
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.layer_on_last = true);
@@ -283,7 +285,7 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 1");
     assert!(copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity should animate");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 2");
-    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 layer animates opacity");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 3, "siblings keep while rightmost Pass-0 layer animates opacity");
     for _ in 0..120 {
         if !copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY) { break; }
         assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last animating");
@@ -291,14 +293,14 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     assert!(!copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity must settle");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last settled");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last steady");
-    assert!(copy.core().paint.keep.last_kept >= 5, "rightmost Pass-0 layer subtree itself should also keep cleanly");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 5, "rightmost Pass-0 layer subtree itself should also keep cleanly");
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.show_extra_child = false);
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child unmounted");
     assert!(!copy.core().scene.exiting().is_empty(), "label-c2 should animate its exit");
-    assert!(copy.core().paint.keep.last_kept >= 3, "siblings keep while rightmost Pass-0 child exits");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 3, "siblings keep while rightmost Pass-0 child exits");
     for _ in 0..120 {
         if copy.core().scene.exiting().is_empty() { break; }
         assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child exiting");
@@ -306,7 +308,7 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     assert!(copy.core().scene.exiting().is_empty(), "label-c2 exit must complete");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child settled");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child steady");
-    assert!(copy.core().paint.keep.last_kept >= 5, "siblings stay kept after rightmost spine shrinks");
+    assert!(copy.core().paint.keep.or_init().last_kept >= 5, "siblings stay kept after rightmost spine shrinks");
 }
 
 #[test]
@@ -389,14 +391,14 @@ fn folded_layer_before_raised_overlay_backpatches_and_never_copies_raised_or_pan
             r.frame(0.0);
             r.frame(dt);
         }
-        copy.core_mut().paint.keep.force_copy = true;
+        copy.core_mut().paint.keep.or_insert().force_copy = true;
 
         for step in 1..=4u32 {
             for r in [&mut strict, &mut copy, &mut fresh] {
                 r.update(|s, _| s.tick = step);
             }
             assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, &format!("mode={mode} step={step}"));
-            assert!(copy.core().paint.keep.last_kept >= 2, "mode={mode} step={step}: clean-sib must keep");
+            assert!(copy.core().paint.keep.or_init().last_kept >= 2, "mode={mode} step={step}: clean-sib must keep");
         }
     }
 }
@@ -443,11 +445,11 @@ fn lifted_anchor_preserves_paint_keep_for_non_lifted_siblings() {
         r.frame(0.0);
         r.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     assert!(copy.core().paint.has_lifted_anchors(), "popover must be lifted after its anchor");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "lifted anchor");
-    assert!(copy.core().paint.keep.last_kept >= 4, "clean-card and anchor-target must keep when a lifted anchor is mounted, got {}", copy.core().paint.keep.last_kept);
+    assert!(copy.core().paint.keep.or_init().last_kept >= 4, "clean-card and anchor-target must keep when a lifted anchor is mounted, got {}", copy.core().paint.keep.or_init().last_kept);
 }
 
 #[test]
@@ -487,7 +489,7 @@ fn edge_scroll_same_frame_repaint_preserves_paint_keep() {
         r.frame(0.0);
         r.frame(dt);
     }
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     // Start dragging selection on row 0 and hold pointer below the bottom edge to drive edge_scroll.
     for r in [&mut strict, &mut copy, &mut fresh] {
@@ -497,10 +499,10 @@ fn edge_scroll_same_frame_repaint_preserves_paint_keep() {
 
     let mut saw_edge_repaint_kept = false;
     for step in 0..16 {
-        let frame_before = copy.core().paint.keep.frame;
+        let frame_before = copy.core().paint.keep.or_init().frame;
         assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, &format!("edge_scroll step={step}"));
-        let frame_delta = copy.core().paint.keep.frame - frame_before;
-        if frame_delta >= 2 && copy.core().paint.keep.last_kept >= 4 {
+        let frame_delta = copy.core().paint.keep.or_init().frame - frame_before;
+        if frame_delta >= 2 && copy.core().paint.keep.or_init().last_kept >= 4 {
             saw_edge_repaint_kept = true;
         }
     }

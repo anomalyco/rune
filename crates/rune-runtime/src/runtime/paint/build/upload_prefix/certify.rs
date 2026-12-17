@@ -38,7 +38,7 @@ fn prev_inh_cold_of<'a>(k: &'a PaintKeep, h: &Inh) -> &'a InhCold {
         .upload_prefix
         .inh_eq_calls
         .set(rt.paint.fast.upload_prefix.inh_eq_calls.get() + 1);
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let (Some(cur), Some(prev)) = (rt.paint.inh_scratch.get(i), k.inh.get(o)) else {
         return false;
     };
@@ -64,7 +64,7 @@ fn prev_inh_cold_of<'a>(k: &'a PaintKeep, h: &Inh) -> &'a InhCold {
     if cur.cold != 0 || prev.cold != 0 {
         let (cur_cold, prev_cold) = (rt.paint.inh_cold_of(cur), prev_inh_cold_of(k, prev));
         if !cur_cold.eq_sans_clip_spill(prev_cold)
-            || (cur_cold.snap_layer != 0 && !rt.paint.pixel_snap.layer_steady(cur_cold.snap_layer))
+            || (cur_cold.snap_layer != 0 && rt.paint.pixel_snap.get().is_none_or(|snap| !snap.layer_steady(cur_cold.snap_layer)))
         {
             return false;
         }
@@ -145,7 +145,7 @@ fn debug_assert_certified_slice(
 impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
     fn compute_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
         let t = &self.paint.fast.upload_prefix;
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let tree_order = self.paint.fast.last_build_tree_order;
         if t.prev_stream_gen == 0
             || k.unshifted_kept == 0
@@ -304,7 +304,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         base_len: usize,
         proof_compared: &mut u64,
     ) -> (usize, bool) {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         if k.has_lifted || base_len != k.instances.len() || suffix_floor >= base_len {
             return (0, false);
         }
@@ -424,7 +424,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         proof_compared: &mut u64,
         has_layers: &mut bool,
     ) -> bool {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let (Some(&was), Some(&was_shift)) = (k.prev.get(co), k.prev_shift.get(co)) else {
             return false;
         };
@@ -500,7 +500,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         first_child: usize,
         tree_order: bool,
     ) -> Option<(usize, u64)> {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let live = self
             .paint
             .present
@@ -600,7 +600,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         o_raw: u32,
         max_inst: usize,
     ) -> bool {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let now = k.recs[i];
         #[cfg(debug_assertions)]
         let copied_ok = if k.force_copy {
@@ -675,7 +675,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
     }
 
     fn kept_dot_cycles_unchanged(&self, i: usize, end: usize, o: usize, was_end: usize) -> bool {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         if k.prev_dot_cycles.is_empty() && k.dot_cycles.is_empty() {
             return true;
         }

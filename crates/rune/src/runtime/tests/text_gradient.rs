@@ -1,6 +1,8 @@
 //! Headless Runtime, CPU-boot, GPU offscreen, PaintKeep, cache-budget, and CSS export tests
 //! for `El::text_gradient`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::color::{Color, hex};
 use crate::el::{col, el, text};
@@ -244,8 +246,8 @@ fn gradient_glyph_cache_enforces_limits_and_reuses_across_translation() {
     }
     let mut rt = Runtime::new(0.0f32, view, (200.0, 140.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let initial_entries = rt.paint.gradient_glyphs.len();
-    let initial_bytes = rt.paint.gradient_glyphs.bytes();
+    let initial_entries = rt.paint.gradient_glyphs.or_init().len();
+    let initial_bytes = rt.paint.gradient_glyphs.or_init().bytes();
     assert_eq!(initial_entries, 4, "4 glyphs cached on first frame");
     assert!(initial_bytes > 0);
 
@@ -255,15 +257,15 @@ fn gradient_glyph_cache_enforces_limits_and_reuses_across_translation() {
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.paint.gradient_glyphs.len(), initial_entries, "whole-pixel shift must hit gradient glyph cache without adding entries");
-    assert_eq!(rt.paint.gradient_glyphs.bytes(), initial_bytes);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().len(), initial_entries, "whole-pixel shift must hit gradient glyph cache without adding entries");
+    assert_eq!(rt.paint.gradient_glyphs.or_init().bytes(), initial_bytes);
 
     // Entry and byte limits evict cleanly.
-    rt.paint.gradient_glyphs.set_limits(2, usize::MAX);
-    assert!(rt.paint.gradient_glyphs.len() <= 2);
-    rt.paint.gradient_glyphs.set_limits(16, 1);
-    assert_eq!(rt.paint.gradient_glyphs.len(), 0);
-    assert_eq!(rt.paint.gradient_glyphs.bytes(), 0);
+    rt.paint.gradient_glyphs.or_insert().set_limits(2, usize::MAX);
+    assert!(rt.paint.gradient_glyphs.or_init().len() <= 2);
+    rt.paint.gradient_glyphs.or_insert().set_limits(16, 1);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().len(), 0);
+    assert_eq!(rt.paint.gradient_glyphs.or_init().bytes(), 0);
 }
 
 #[test]

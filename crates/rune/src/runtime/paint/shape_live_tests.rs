@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -238,7 +240,7 @@ fn live_shape_and_live_rev_update_under_tx_live_only_with_zero_view_rebuilds() {
         Env::new(true, 2.0),
     );
     rt.check_live_only(false);
-    rt.core_mut().paint.keep.strict_check = true;
+    rt.core_mut().paint.keep.or_insert().strict_check = true;
     rt.frame(0.0);
     // Warm PaintKeep cleanly.
     rt.frame(1.0 / 60.0);
@@ -251,8 +253,8 @@ fn live_shape_and_live_rev_update_under_tx_live_only_with_zero_view_rebuilds() {
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.stats.commits, commits0, "step {step}: tx.live_only must not commit");
         assert_eq!(views.get(), 1, "step {step}: App::view must not rebuild");
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0, "step {step}: PaintKeep check mismatch");
-        assert_eq!(rt.core().paint.keep.last_kept, 3, "step {step}: unchanged sibling subtree (3 nodes) must be reused");
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0, "step {step}: PaintKeep check mismatch");
+        assert_eq!(rt.core().paint.keep.or_init().last_kept, 3, "step {step}: unchanged sibling subtree (3 nodes) must be reused");
         let fresh = make_fresh(x);
         assert_bit_identical(&rt, &fresh, &format!("live_only step {step} x={x}"));
         assert!(rt.core().rests(), "step {step}: runtime must return to rest after painting live update");
@@ -481,7 +483,7 @@ fn live_shape_and_live_rev_empty_non_empty_transitions_and_splice_bit_identity()
             (160.0, 80.0),
             Env::new(true, 1.0),
         );
-        rt.core_mut().paint.keep.strict_check = true;
+        rt.core_mut().paint.keep.or_insert().strict_check = true;
         rt.frame(0.0);
         let commits0 = rt.stats.commits;
 
@@ -494,7 +496,7 @@ fn live_shape_and_live_rev_empty_non_empty_transitions_and_splice_bit_identity()
             }
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.stats.commits, commits0);
-            assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+            assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
             let mut fresh = Runtime::new(
                 St {
@@ -607,7 +609,7 @@ fn live_shape_cache_invalidation_reuse_resize_subscription_and_loop_step() {
     let sub_lr = rt.core().frame.live_subscription(lr.source.id()).expect("LiveRev subscribed");
     let epoch_ls0 = rt.core().tree.nodes[idx_of(&rt, "ls")].epoch;
     let cache_id = rt.core().tree.nodes[idx_of(&rt, "cached")].id;
-    let sig0 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig0 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 
     // Unrelated commit keeps LiveShape's node epoch (same_for_reuse) and reuses Arc<Subscription>s.
@@ -627,7 +629,7 @@ fn live_shape_cache_invalidation_reuse_resize_subscription_and_loop_step() {
         assert_eq!(r.core_mut().loop_step(1.0 / 60.0), Err("versioned shape changed"));
     });
     rt.frame(1.0 / 60.0);
-    let sig1 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig1 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig1, sig0, "LiveShape update must invalidate enclosing El::cache signature");
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig1);
 
@@ -640,7 +642,7 @@ fn live_shape_cache_invalidation_reuse_resize_subscription_and_loop_step() {
     lr.bump();
     rt.frame(1.0 / 60.0);
     assert_eq!(lr_calls.get(), calls_before_elide + 1, "LiveRev bump must invalidate enclosing El::cache");
-    let sig2 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig2 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig2, sig1, "LiveRev bump must invalidate enclosing El::cache signature");
 
     // ShapeBuilder for LiveShape hits its cached Rc<Shape> across size/scale changes.
@@ -715,7 +717,7 @@ fn concurrent_background_writer_never_panics_keep_check_or_swallows_latest_rev()
 
     while !done.load(Ordering::Acquire) {
         rt.frame(1.0 / 120.0);
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     }
     writer.join().unwrap();
 
@@ -725,7 +727,7 @@ fn concurrent_background_writer_never_panics_keep_check_or_swallows_latest_rev()
             break;
         }
         rt.frame(1.0 / 120.0);
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     }
     assert!(rt.core().rests());
     assert!(!rt.core().has_dirty_active_shape());

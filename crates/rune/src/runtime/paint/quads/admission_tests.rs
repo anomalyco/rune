@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Span, Spring, TextEdit, TextStyle, col, el,
@@ -58,7 +60,7 @@ fn make_field_pair(content: &str, scale: f32) -> (Runtime<FieldState>, Runtime<F
     };
     let cached = make();
     let mut uncached = make();
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     (cached, uncached)
 }
 
@@ -152,11 +154,11 @@ fn arrow_keys_horizontally_cull_and_hit_windowed_cache_across_64k_to_96k() {
             0,
             "{kib} KiB must stage 0 records in quad_inst_scratch"
         );
-        assert_eq!(cached.paint.text_quads.len(), 1, "{kib} KiB must be admitted as a windowed entry");
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1, "{kib} KiB must be admitted as a windowed entry");
         assert!(
-            cached.paint.text_quads.bytes() < 16 * 1024,
+            cached.paint.text_quads.or_init().bytes() < 16 * 1024,
             "{kib} KiB windowed entry must stay < 16 KiB, got {}",
-            cached.paint.text_quads.bytes()
+            cached.paint.text_quads.or_init().bytes()
         );
 
         for (step, (key, expect_caret)) in [(Key::Right, 5usize), (Key::Left, 4usize)].into_iter().enumerate() {
@@ -180,8 +182,8 @@ fn arrow_keys_horizontally_cull_and_hit_windowed_cache_across_64k_to_96k() {
                 copies_before + 1,
                 "{kib} KiB step {step}: arrow key must hit windowed TextQuads"
             );
-            assert_eq!(cached.paint.text_quads.len(), 1);
-            assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+            assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+            assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
             assert_eq!(
                 cached.paint.quad_inst_scratch.len(),
                 0,
@@ -202,8 +204,8 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     let (mut cached_line, mut uncached_line) = make_field_pair(&small_line, 1.0);
     cached_line.frame(0.0);
     uncached_line.frame(0.0);
-    assert_eq!(cached_line.paint.text_quads.len(), 1);
-    assert!(cached_line.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached_line.paint.text_quads.or_init().len(), 1);
+    assert!(cached_line.paint.text_quads.or_init().bytes() < 16 * 1024);
     assert_eq!(instance_bytes(&cached_line), instance_bytes(&uncached_line));
 
     for rt in [&mut cached_line, &mut uncached_line] {
@@ -219,8 +221,8 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     uncached_line.frame(1.0 / 120.0);
     assert!(cached_line.paint.glyph_scratch.len() > 0 && cached_line.paint.glyph_scratch.len() < 256);
     assert_eq!(cached_line.paint.quad_inst_scratch.len(), 0);
-    assert_eq!(cached_line.paint.text_quads.len(), 1);
-    assert!(cached_line.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached_line.paint.text_quads.or_init().len(), 1);
+    assert!(cached_line.paint.text_quads.or_init().bytes() < 16 * 1024);
     assert_eq!(cached_line.paint_keep_mismatches(), 0);
     assert_eq!(instance_bytes(&cached_line), instance_bytes(&uncached_line));
 
@@ -239,12 +241,12 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     let mut cached = Runtime::new(small_wrap.clone(), wrapped_view, (1000.0, 40_000.0), Env::new(true, 1.0));
     let mut uncached = Runtime::new(small_wrap, wrapped_view, (1000.0, 40_000.0), Env::new(true, 1.0));
     cached.set_paint_keep_strict(true);
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
-    assert_eq!(cached.paint.text_quads.len(), 1);
-    assert!(cached.paint.text_quads.bytes() > 0);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1);
+    assert!(cached.paint.text_quads.or_init().bytes() > 0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     cached.paint.quad_inst_scratch.clear();
@@ -257,8 +259,8 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     cached.frame(1.0 / 120.0);
     uncached.frame(1.0 / 120.0);
 
-    assert_eq!(cached.paint.text_quads.len(), 0, "prior smaller slot must be evicted");
-    assert_eq!(cached.paint.text_quads.bytes(), 0);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 0, "prior smaller slot must be evicted");
+    assert_eq!(cached.paint.text_quads.or_init().bytes(), 0);
     assert_eq!(
         cached.paint.quad_inst_scratch.len(),
         0,
@@ -284,8 +286,8 @@ fn space_heavy_long_line_admitted_when_visible_quads_fit() {
         cached.paint.glyph_scratch.len()
     );
     assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
-    assert_eq!(cached.paint.text_quads.len(), 1, "visible quads must be admitted in TextQuads");
-    assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached.paint.text_quads.or_init().len(), 1, "visible quads must be admitted in TextQuads");
+    assert!(cached.paint.text_quads.or_init().bytes() < 16 * 1024);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     for (step, (key, expect_caret)) in [(Key::Right, 5usize), (Key::Left, 4usize)].into_iter().enumerate() {
@@ -364,13 +366,13 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
             (220.0, 80.0),
             Env::new(true, scale),
         );
-        cached.paint.text_quads.set_limits(8, tight_limit);
+        cached.paint.text_quads.or_insert().set_limits(8, tight_limit);
         cached.set_paint_keep_strict(true);
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
-        assert_eq!(cached.paint.text_quads.len(), 1, "scale={scale}: 32-glyph coloured text admitted");
+        assert_eq!(cached.paint.text_quads.or_init().len(), 1, "scale={scale}: 32-glyph coloured text admitted");
         assert_instances_draw_bits_eq(&cached, &uncached, &format!("scale={scale} short"));
 
         // Grow past tight_limit: must evict prior slot and stage 0 in quad_inst_scratch.
@@ -383,8 +385,8 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
             });
             rt.frame(1.0 / 120.0);
         }
-        assert_eq!(cached.paint.text_quads.len(), 0, "scale={scale}: oversized coloured text evicted prior slot");
-        assert_eq!(cached.paint.text_quads.bytes(), 0);
+        assert_eq!(cached.paint.text_quads.or_init().len(), 0, "scale={scale}: oversized coloured text evicted prior slot");
+        assert_eq!(cached.paint.text_quads.or_init().bytes(), 0);
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "scale={scale}: 0 staged records");
         assert_eq!(cached.paint_keep_mismatches(), 0);
         assert_instances_draw_bits_eq(&cached, &uncached, &format!("scale={scale} long"));
@@ -400,9 +402,9 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
                 rt.frame(step as f64 / 120.0);
             }
             assert!(
-                cached.paint.keep.last_kept >= 2,
+                cached.paint.keep.or_init().last_kept >= 2,
                 "scale={scale} step={step}: PaintKeep must reuse unchanged oversized text subtree (kept={})",
-                cached.paint.keep.last_kept
+                cached.paint.keep.or_init().last_kept
             );
             assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "scale={scale} step={step}: 0 staged");
             assert_eq!(cached.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict PaintKeep");
@@ -430,8 +432,8 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
         rt.set_outline_gliding(false);
         rt.set_paint_keep_strict(true);
     }
-    cached.paint.text_quads.set_limits(16, tight_limit);
-    uncached.paint.text_quads.set_limits(0, 0);
+    cached.paint.text_quads.or_insert().set_limits(16, tight_limit);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -440,12 +442,12 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
     }
     for step in 1..=6 {
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame(step as f64 / 120.0);
         }
         assert_instances_draw_bits_eq(&cached, &uncached, &format!("glide warm step={step}"));
     }
-    assert_ne!(cached.paint.text_quads.len(), 0, "glided short text must populate TextQuads");
+    assert_ne!(cached.paint.text_quads.or_init().len(), 0, "glided short text must populate TextQuads");
 
     // Mid-glide, replace text with an oversized line exceeding tight_limit:
     // (a) force paint_text_glyphs directly (off_once) to verify 0 staged records on glide misses;
@@ -459,7 +461,7 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
     }
     for step in 7..=10 {
         for rt in [&mut cached, &mut uncached] {
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame(step as f64 / 120.0);
         }
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "glide oversized step={step}: 0 staged");
@@ -490,9 +492,9 @@ fn tight_limits_color_spans_fractional_scales_and_glided_phases() {
             rt.frame(step as f64 / 120.0);
         }
         assert!(
-            cached.paint.keep.last_kept >= 2,
+            cached.paint.keep.or_init().last_kept >= 2,
             "glide settled keep step={step}: PaintKeep must reuse settled oversized subtree (kept={})",
-            cached.paint.keep.last_kept
+            cached.paint.keep.or_init().last_kept
         );
         assert_eq!(cached.paint.quad_inst_scratch.len(), 0, "glide settled step={step}: 0 staged");
         assert_eq!(cached.paint_keep_mismatches(), 0, "glide settled step={step}: strict PaintKeep");

@@ -26,7 +26,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
     glyph_count: &mut usize,
     tree_order: bool,
 ) -> usize {
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let r0 = k.prev[o];
     if tree_order
         || plan.edge_clipped
@@ -63,7 +63,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
     }
 
     let pcold = pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh));
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let n = rt.tree.nodes.len();
     let s = rt.env.scale;
     let first_origin_bits = k.prev_origin_of(k.prev_shift[o]).map(f32::to_bits);
@@ -261,7 +261,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         let d_pt = [merged_plan.ddx, merged_plan.ddy];
         let mut found_marker = false;
         {
-            let k = &rt.paint.keep;
+            let k = rt.paint.keep.or_init();
             rt.instances.extend_from_slice(&k.instances[ilo..ihi]);
             layers::shift_instances(&mut rt.instances[bases[0]..], &merged_plan);
             if rt.track_marks {
@@ -294,7 +294,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         let [plo, phi] = merged_ranges[5];
         if phi > plo {
             let pages = plo as usize..phi as usize;
-            let k = &mut rt.paint.keep;
+            let k = rt.paint.keep.or_insert();
             k.pages.extend_from_slice(&k.prev_pages[pages.clone()]);
             for &(page, texels) in &k.prev_pages[pages] {
                 rt.text.touch_quad(page, texels);
@@ -302,7 +302,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         }
         let [img_lo, img_hi] = merged_ranges[6];
         if img_hi > img_lo {
-            let k = &mut rt.paint.keep;
+            let k = rt.paint.keep.or_insert();
             k.images.extend_from_slice(&k.prev_images[img_lo as usize..img_hi as usize]);
         }
         *glyph_count += total_glyphs;
@@ -317,7 +317,7 @@ fn shift_rect(rect: [f32; 4], d: [f32; 2]) -> [f32; 4] {
         replay::recompute_shifted_hit_y(rt, i, Some(parent), bases, &merged_plan, s, true);
     }
 
-    let k = &mut rt.paint.keep;
+    let k = rt.paint.keep.or_insert();
     let mut sib = i;
     while sib < end {
         let closed = k.recs[sib];

@@ -84,7 +84,7 @@ use super::*;
     if y_out && !(y_toward && !x_out) {
         return true;
     }
-    !rt.tree.nodes[i..rt.paint.keep.end[i] as usize]
+    !rt.tree.nodes[i..rt.paint.keep.or_init().end[i] as usize]
         .iter()
         .any(|n| {
             n.text_spec().is_some_and(|sp| {
@@ -165,7 +165,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         s: f32,
         tree_order: bool,
     ) -> Option<usize> {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         if tree_order || !k.recording || !k.on || k.in_lifted || !k.recs[i].keep() {
             return None;
         }
@@ -187,7 +187,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<usize> {
         let (k, n_nodes, pcold) = (
-            &self.paint.keep,
+            self.paint.keep.or_init(),
             self.tree.nodes.len(),
             self.paint.inh_cold_of(pinh),
         );
@@ -327,12 +327,12 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         }
         let (inst_pos, inh_i, inh_base_i, origin) = (
             self.instances.len() as u32,
-            self.paint.keep.recs[i].inh,
-            self.paint.keep.shift[i].inh_base,
+            self.paint.keep.or_init().recs[i].inh,
+            self.paint.keep.or_init().shift[i].inh_base,
             [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]],
         );
-        self.paint.keep.open.pop();
-        self.paint.keep.open_starts.pop();
+        self.paint.keep.or_insert().open.pop();
+        self.paint.keep.or_insert().open_starts.pop();
         for d in 0..len {
             let (j, n) = (i + d, &self.tree.nodes[i + d]);
             let (rect_pt, sr) = if d < cached.len() {
@@ -381,7 +381,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 && !n.cold.get().is_some_and(|c| c.help_open)
                 && !self.scene.store().is_node_animating(n.id)
                 && !(n.vis.tracks_press() && self.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
-            let k = &mut self.paint.keep;
+            let k = self.paint.keep.or_insert();
             let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
             k.recs[j] = PaintRec {
                 id: n.id,
@@ -408,7 +408,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 k.cur_scene_stamps[j] = super::super::buffers::SceneStamp::capture(&self.scene, n);
             }
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         for j in (i + 1..end).rev() {
             if let Some(p) = self.tree.nodes[j].parent() {
                 fold_child_rec(&self.tree.nodes, k, j, p);
@@ -439,7 +439,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     ) -> Option<usize> {
         let parent = node_parent?;
         let n_nodes = self.tree.nodes.len();
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         if tree_order
             || !k.recording
             || !k.on
@@ -518,12 +518,12 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let origin = [pinh.dx, pinh.dy, pinh.rigid[0], pinh.rigid[1]];
         let origin_bits = origin.map(f32::to_bits);
         let (inh_i, inh_base_i) = {
-            let k = &mut self.paint.keep;
+            let k = self.paint.keep.or_insert();
             scan::cached_inh_keys(
                 &mut k.base_cache,
                 &self.paint.inh_mods,
                 &self.paint.inh_cold,
-                &self.paint.pixel_snap,
+                self.paint.pixel_snap.or_init(),
                 &self.tree.nodes,
                 self.tree.has_sticky,
                 &k.sticky_frame,
@@ -533,7 +533,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 None,
             )
         };
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let prev_list_rec_inh = k.prev[run_start].inh;
         let prev_list_inh_base = k.prev_shift[run_start].inh_base;
         let same_parent_inh = prev_list_rec_inh == inh_i && prev_list_inh_base == inh_base_i;
@@ -617,16 +617,16 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let inst_pos = self.instances.len() as u32;
         let len = valid_end - run_start;
         self.paint.drawn[run_start..valid_end]
-            .copy_from_slice(&self.paint.keep.drawn[run_start..valid_end]);
+            .copy_from_slice(&self.paint.keep.or_init().drawn[run_start..valid_end]);
         self.paint.copy_kept_drawn_scale(run_start, run_start, len);
         if same_parent_inh {
             self.paint.inh_scratch[run_start..valid_end]
-                .copy_from_slice(&self.paint.keep.inh[run_start..valid_end]);
+                .copy_from_slice(&self.paint.keep.or_init().inh[run_start..valid_end]);
             self.remap_kept_inh_range(run_start, run_start, len);
         } else {
             self.paint.inh_scratch[run_start..valid_end].fill(pinh);
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
         let nodes = &self.tree.nodes;

@@ -238,7 +238,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     /// unchanged) while a stationary retained layer is mounted.
     fn compute_retained_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
         let t = &self.paint.fast.upload_prefix;
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let tree_order = self.paint.fast.last_build_tree_order;
         if t.prev_stream_gen == 0
             || self.instances.len() < MIN_UPLOAD_PREFIX_INSTANCES
@@ -552,7 +552,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
         walk_limit: usize,
         live: &[Instance],
     ) -> (usize, u64, bool) {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let is_lifted_root = |idx: usize| -> bool {
             self.tree.nodes[idx].vis_flags.raise()
                 || (tree_order && self.paint.is_lifted_anchor(idx))

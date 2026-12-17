@@ -284,7 +284,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let scale_settling = if p_scale_target.is_some()
                 || tracked_scale != 1.0
                 || has_live_scale
-                || !self.paint.static_scales.is_empty()
+                || self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty())
             {
                 motion_cold::update_static_scale_cold(&mut self.paint, n.id, p_scale_target, tracked_scale, self.t, self.settled, has_live_scale)
             } else {
@@ -533,12 +533,12 @@ impl PaintBuildCoreExt for RuntimeCore {
             let sp = scroll_pose::resolve_scroll_pose_y(
                 &self.scene, n.id, masked_pose.map(|mp| mp.exact), r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
-                self.paint.pixel_snap.layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
+                self.paint.pixel_snap.or_init().layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
             let mut r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
-                self.paint.pixel_snap.layer_with_shift(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
+                self.paint.pixel_snap.or_insert().layer_with_shift(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold_snap.snap_layer
             };
@@ -546,10 +546,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
-                self.paint.pixel_snap.at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
+                self.paint.pixel_snap.or_insert().at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
             } else {
                 motion_cold::snap_moving_node(
-                    &mut self.paint.pixel_snap, &self.scene, n, &p,
+                    self.paint.pixel_snap.or_insert(), &self.scene, n, &p,
                     motion_cold::MovingSnapArgs {
                         row_h, exact_snap, unscaled, is_flight, flight_dest_none: flight_dest.is_none(),
                         has_children, rest, size_frac, off_d_rest, off_d_now, off_travel,
@@ -689,8 +689,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                 visible
             };
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && paint_visible;
-            let loop_drawn = has_loop && (((visible || loop_vis) && (base_opacity >= 1.0 / 255.0 || painted)) || in_cache || self.paint.keep.cycles.open_slide_owns(i));
-            if loop_drawn && !loop_still { self.paint.keep.cycles.note_drawn_loop(i); }
+            let loop_drawn = has_loop && (((visible || loop_vis) && (base_opacity >= 1.0 / 255.0 || painted)) || in_cache || self.paint.keep.or_init().cycles.open_slide_owns(i));
+            if loop_drawn && !loop_still { self.paint.keep.or_insert().cycles.note_drawn_loop(i); }
             if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.

@@ -6,6 +6,8 @@
 //! - Unchanged keyboard-only / non-excluding defaults, `PaintKeep` parity, `El::cache` scoping,
 //!   and `El`/`Tx` size invariants.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::edit::TextEdit;
 use crate::render::{Instance, KIND_RECT};
 use crate::runtime::paint::cache_layer::RasterPhase;
@@ -604,7 +606,7 @@ fn paint_keep_and_cache_layer_track_pointer_ring_always_and_within_except_accura
     rtc.set_srgb_blend(false);
     rtc.frame(0.0);
     let panel_id = id_of(&rtc, "panel");
-    let hash_of = |rt: &Runtime<bool>| match rt.core().paint.node_caches.get(&panel_id).expect("cached panel").phase {
+    let hash_of = |rt: &Runtime<bool>| match rt.core().paint.node_caches.or_init().get(&panel_id).expect("cached panel").phase {
         RasterPhase::Raster { paint_hash } => paint_hash,
         RasterPhase::Live => panic!("expected RasterPhase::Raster"),
     };

@@ -8,11 +8,11 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// found, say whether it can be copied.
     fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
-        let node_unquantized_tri = std::mem::take(&mut self.paint.keep.node_unquantized_tri);
+        let node_unquantized_tri = std::mem::take(&mut self.paint.keep.or_insert().node_unquantized_tri);
         let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
-        if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
-        debug_assert_eq!(self.paint.keep.open.last().copied(), Some(i));
-        let Some(&open_start) = self.paint.keep.open_starts.last() else { return; };
+        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted { return; }
+        debug_assert_eq!(self.paint.keep.or_init().open.last().copied(), Some(i));
+        let Some(&open_start) = self.paint.keep.or_init().open_starts.last() else { return; };
         let noted = match shift_node {
             Some(info) => shift::note_painted(
                 self,
@@ -27,7 +27,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             None => shift::NotePainted::EMPTY,
         };
         let missed = self.text.atlas.missed();
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if self.hit.hits.len() as u32 > open_start.hits
             || self.hit.wheel_hits.len() as u32 > open_start.wheel
             || self.hit.overlay_hits.len() as u32 > open_start.overlay
@@ -66,8 +66,8 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     /// Closes the records of the open subtrees node `next`'s parent isn't inside (all of them
     /// for None), with the layers they opened.
     fn keep_close(&mut self, parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) {
-        if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
-        while let Some(&r) = self.paint.keep.open.last() {
+        if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted { return; }
+        while let Some(&r) = self.paint.keep.or_init().open.last() {
             if let Some(Some(p)) = parent && r <= p { break; }
             while let Some(&(owner, start, surface_start)) = layers.last() {
                 if owner < r { break; }
@@ -85,15 +85,15 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 // recorded after the marker moved down one.
                 if folded {
                     let owner_slot = self.retained_unmark_owner_slot(owner);
-                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot, layer_opacity);
+                    scan::unmark_after(self.paint.keep.or_insert(), owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
-                    self.paint.keep.recs[owner].set_keep(false);
+                    self.paint.keep.or_insert().recs[owner].set_keep(false);
                 }
             }
-            self.paint.keep.open.pop();
-            let open_start = self.paint.keep.open_starts.pop().expect("open_starts matches open");
-            let k = &mut self.paint.keep;
+            self.paint.keep.or_insert().open.pop();
+            let open_start = self.paint.keep.or_insert().open_starts.pop().expect("open_starts matches open");
+            let k = self.paint.keep.or_insert();
             let (pages_end, images_end) = (k.pages.len() as u32, k.images.len() as u32);
             let rec = &mut k.recs[r];
             let inst_end = self.instances.len() as u32;
@@ -116,7 +116,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             }
             if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
-            if self.paint.keep.verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }
+            if self.paint.keep.or_init().verify.get(r).is_some_and(|&o| o != NONE) { self.keep_check(r); }
         }
     }
 
@@ -124,7 +124,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     fn keep_end(&mut self) {
         self.paint.close_slide(self.instances.len(), self.env.scale);
         let n = self.tree.nodes.len();
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.moved.clear();
         #[cfg(debug_assertions)]
         { k.verify_layout_shift = Vec::new(); }

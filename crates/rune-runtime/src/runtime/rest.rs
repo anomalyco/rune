@@ -1,6 +1,7 @@
 //! Rest-time memory release across the runtime's owning subsystems and companion thread-local caches.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod companion;
 #[doc(hidden)] pub mod overscan;
@@ -40,7 +41,9 @@ impl paint_state::PaintState {
         inst_cap
             .saturating_mul(size_of::<Instance>())
             .saturating_add(marks_cap.saturating_mul(size_of::<u32>()))
-            .saturating_add(self.keep.retained_bytes())
+            .saturating_add(self.keep.get().map_or(0, |keep| {
+                std::mem::size_of_val(keep).saturating_add(keep.retained_bytes())
+            }))
             .saturating_add(self.scratch_retained_bytes())
     }
 
@@ -210,9 +213,9 @@ impl RuntimeCore {
         if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
         self.motion.clear_flights();
         self.text.release_masks();
-        self.paint.text_quads.clear();
+        if let Some(text_quads) = self.paint.text_quads.get_mut() { text_quads.clear(); }
         self.paint.clear_isolated_caches();
-        self.paint.gradient_glyphs.clear();
+        if let Some(gradient_glyphs) = self.paint.gradient_glyphs.get_mut() { gradient_glyphs.clear(); }
     }
 
     /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
@@ -271,7 +274,7 @@ impl RuntimeCore {
             paint_keep::shrink_live_vec(&mut self.marks, 64, idle_rest);
         } else {
             if !self.marks.is_empty() {
-                self.paint.keep.invalidate();
+                if let Some(keep) = self.paint.keep.get_mut() { keep.invalidate(); }
                 if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             }
             self.marks = Vec::new();
@@ -399,8 +402,10 @@ impl RuntimeCore {
         self.prune_path_ids_if_needed();
         self.tree.rest(true, Some(&self.commit.memo));
         if self.text.trim_after_view_close() {
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
+            if let Some(keep) = self.paint.keep.get_mut() {
+                keep.cycles.bump_paint();
+                keep.invalidate();
+            }
             if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             self.invalidate();
         }
@@ -466,8 +471,10 @@ impl RuntimeCore {
     fn finish_compacted_image_moves(&mut self, moved: &[crate::pixels::RelocatedSlot]) {
         if moved.is_empty() { return; }
         self.remap_compacted_image_uvs(moved);
-        self.paint.keep.cycles.bump_paint();
-        self.paint.keep.invalidate();
+        if let Some(keep) = self.paint.keep.get_mut() {
+            keep.cycles.bump_paint();
+            keep.invalidate();
+        }
         if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
     }
 
@@ -485,8 +492,10 @@ impl RuntimeCore {
         self.defer_idle_eager_scroll_overscan();
         self.evict_offscreen_text(text_fill::REST_EVICT_VIEWPORTS, std::time::Duration::MAX);
         if self.text.rest_held_only() {
-            self.paint.keep.cycles.bump_paint();
-            self.paint.keep.invalidate();
+            if let Some(keep) = self.paint.keep.get_mut() {
+                keep.cycles.bump_paint();
+                keep.invalidate();
+            }
             if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
             self.invalidate();
         }

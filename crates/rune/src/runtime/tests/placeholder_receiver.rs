@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::render::KIND_GLYPH;
 use crate::runtime::motion::flights::VisibleRect;
@@ -922,7 +924,7 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
     );
     let mark_resident = |rt: &mut Runtime<CachedDockApp>| {
         let dock_id = node(rt, "composer-dock");
-        if let Some(entry) = rt.core().paint.node_caches.get(&dock_id) {
+        if let Some(entry) = rt.core().paint.node_caches.or_init().get(&dock_id) {
             let sig = entry.signature;
             rt.core_mut().text.atlas.resident_caches.insert(dock_id.0, sig);
         }
@@ -983,7 +985,7 @@ fn unfocused_receiving_editor_inside_el_cache_fades_placeholder_cleanly_to_one()
     assert!(saw_live_mid_fade, "unfocused cached editor must paint live mid-fade frames");
     assert!(!rt.core().paint.cache_live_scratch[dock_idx], "dock returns to cacheable at alpha == 1.0");
     assert!(
-        matches!(rt.core().paint.node_caches.get(&dock_id).map(|e| e.phase), Some(RasterPhase::Raster { .. })),
+        matches!(rt.core().paint.node_caches.or_init().get(&dock_id).map(|e| e.phase), Some(RasterPhase::Raster { .. })),
         "settled El::cache() dock records a full-alpha cached raster"
     );
     assert!(

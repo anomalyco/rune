@@ -1,3 +1,4 @@
+#[allow(unused_imports)] use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -74,7 +75,7 @@ fn rotation_icon_loop_step_matches_ordinary_frames_across_scales_and_wraps() {
                 saw_nonzero = true;
             }
             // Keep ordinary frame's clock identical to the stepped runtime's.
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("scale {scale} frame {frame}"));
         }
@@ -128,7 +129,7 @@ fn rotation_slot_preserves_base_icon_rotation_time_scale_and_cycles_beside_it() 
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 2, "frame {frame}: patches both dot and rotating icon");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("combined frame {frame}"));
     }
@@ -296,7 +297,7 @@ fn paced_rotation_loop_step_advances_timer_and_matches_ordinary_frames() {
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("paced wake {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 1);
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         assert!(!ordinary.frame(dt));
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("paced wake {frame}"));
         let next_due = stepped.wake_deadline().expect("next wake armed");
@@ -360,7 +361,7 @@ fn rotation_spinner_in_faded_parent_steps_when_layer_folds_and_when_it_stays_ope
                 .loop_step(dt)
                 .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the spinner glyph");
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
         }
@@ -398,7 +399,7 @@ fn rotation_spinner_alone_in_faded_box_under_same_sized_spinner_turns_the_right_
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("stacked frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched.len(), 2, "stacked frame {frame}: both spinners patched");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("stacked frame {frame}"));
     }
@@ -508,13 +509,13 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
         ordinary.wall_start = stepped.wall_start;
 
         assert!(stepped.frame(0.0), "{label}: cycle animates");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         assert!(ordinary.frame(0.0));
         let has_layer = stepped.instances.iter().any(|q| q.params[1] == crate::render::KIND_LAYER);
         assert_eq!(has_layer, expect_layer, "{label}: layer fold expectation");
         assert_instances_identical(&stepped.instances, &ordinary.instances, &format!("{label} frame 0"));
 
-        let dot_node = stepped.core().paint.keep.cycles.slots[0].node;
+        let dot_node = stepped.core().paint.keep.or_init().cycles.slots[0].node;
         let dt = 1.0 / 20.0;
         for frame in 1..=12 {
             let wall_t = frame as f64 * dt;
@@ -524,7 +525,7 @@ fn cycle_dot_in_faded_parent_steps_when_layer_folds_and_when_it_stays_open() {
                 .loop_step(dt)
                 .unwrap_or_else(|why| panic!("{label} frame {frame}: loop_step refused: {why}"));
             assert_eq!(patched.len(), 1, "{label} frame {frame}: patches only the cycle dot");
-            ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+            ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
             ordinary.frame(dt);
             assert_instances_close(&stepped.instances, &ordinary.instances, &format!("{label} frame {frame}"));
             let (s_inh, o_inh) = (stepped.core().paint.inh_scratch[dot_node], ordinary.core().paint.inh_scratch[dot_node]);
@@ -609,7 +610,7 @@ fn cycle_dot_alone_in_faded_box_under_like_dot_steps_the_right_instance() {
             .loop_step(dt)
             .unwrap_or_else(|why| panic!("stacked dot frame {frame}: loop_step refused: {why}"));
         assert_eq!(patched, vec![0, 1], "stacked dot frame {frame}: patches both dots");
-        ordinary.core_mut().paint.keep.cycles.check_clock = Some(stepped.clock);
+        ordinary.core_mut().paint.keep.or_insert().cycles.check_clock = Some(stepped.clock);
         ordinary.frame(dt);
         assert_instances_close(&stepped.instances, &ordinary.instances, &format!("stacked dot frame {frame}"));
     }

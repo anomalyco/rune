@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, text};
 
 #[test]
@@ -27,11 +29,11 @@ fn slack_text_width_grow_and_shrink_keep_bit_exact_bounds_and_cull() {
             rt.set_viewport((w, 200.0), scale);
             rt.frame(f64::from(step) / 60.0);
             assert!(
-                rt.core().paint.keep.last_slack_text_hits >= 1,
+                rt.core().paint.keep.or_init().last_slack_text_hits >= 1,
                 "expected slack_text hit at scale {scale} width {w}"
             );
-            assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-            assert_eq!(rt.core().paint.keep.verify_mismatches, 0);
+            assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+            assert_eq!(rt.core().paint.keep.or_init().verify_mismatches, 0);
         }
     }
 }
@@ -73,19 +75,19 @@ fn slack_text_fractional_scale_and_offset_match_fresh_shift_rec_bits() {
             fresh.set_viewport((w, 200.0), scale);
             strict.frame(t);
             copied.frame(t);
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             fresh.frame(t);
 
             assert!(
-                strict.core().paint.keep.last_slack_text_hits >= 1,
+                strict.core().paint.keep.or_init().last_slack_text_hits >= 1,
                 "expected strict slack_text hit at scale {scale} width {w}",
             );
             assert!(
-                copied.core().paint.keep.last_slack_text_hits >= 1,
+                copied.core().paint.keep.or_init().last_slack_text_hits >= 1,
                 "expected copy slack_text hit at scale {scale} width {w}",
             );
-            assert_eq!(strict.core().paint.keep.check_mismatches, 0);
-            assert_eq!(strict.core().paint.keep.verify_mismatches, 0);
+            assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0);
+            assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0);
 
             let c_idx = copied
                 .core()
@@ -101,8 +103,8 @@ fn slack_text_fractional_scale_and_offset_match_fresh_shift_rec_bits() {
                 .iter()
                 .position(|n| n.key.as_deref() == Some("leaf"))
                 .expect("leaf node in fresh");
-            let csr = copied.core().paint.keep.shift[c_idx];
-            let fsr = fresh.core().paint.keep.shift[f_idx];
+            let csr = copied.core().paint.keep.or_init().shift[c_idx];
+            let fsr = fresh.core().paint.keep.or_init().shift[f_idx];
             assert_eq!(
                 csr.bounds.map(f32::to_bits),
                 fsr.bounds.map(f32::to_bits),

@@ -2,6 +2,8 @@
 //! cleanly via `Live<f32>` bindings (`El::live_conic_angle`, `El::live_dash_phase`) and animation
 //! loops (`LoopSpec::conic_angle`, `LoopSpec::dash_phase`) with zero `view()` rebuilds.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
@@ -448,7 +450,7 @@ fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
         .expect("missing cached node")
         .id;
     let cache_state = |rt: &Runtime<State>| -> (u64, u64, [u32; 4]) {
-        let entry = rt.paint.node_caches.get(&cache_id).expect("cached layer entry");
+        let entry = rt.paint.node_caches.or_init().get(&cache_id).expect("cached layer entry");
         let paint_hash = match entry.phase {
             RasterPhase::Raster { paint_hash } => paint_hash,
             RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),

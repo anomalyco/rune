@@ -6,6 +6,7 @@
 //! out of line so the main `step_motion` body stays small for fast WebAssembly compilation.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 impl RuntimeCore {
     #[cold]
@@ -61,9 +62,11 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn invalidate_resident_cache_idle_cold(&mut self) {
-        if self.paint.node_caches.iter().any(|(id, c)| {
-            c.awaiting_elision
-                && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
+        if self.paint.node_caches.get().is_some_and(|m| {
+            m.iter().any(|(id, c)| {
+                c.awaiting_elision
+                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
+            })
         }) {
             if let Some(fast) = self.paint.fast_mut() {
                 fast.clear_idle_stamp();

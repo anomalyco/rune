@@ -351,7 +351,7 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
             (exact_off, None, None)
         };
         let content_start = self.instances.len();
-        let icon_start = self.paint.keep.cycles.icons.len();
+        let icon_start = self.paint.keep.or_init().cycles.icons.len();
         let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
             && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
             && focus_ring.is_none() && overlay == [0.0; 4] && !has_native_view;

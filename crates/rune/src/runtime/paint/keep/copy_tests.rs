@@ -1,6 +1,8 @@
 //! Strict `PaintKeep` parity tests for same-topology fast paths and contiguous sibling
 //! `keep_copy_siblings` coalescing under both `strict` verify and `force_copy` modes.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, el, row, text};
 
@@ -216,7 +218,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         });
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
 
     // Frames 2, 3, 4: steady-state mutations must keep `same_topo_known`, `fast_clean_own`,
     // and bulk sibling copies active across consecutive painted commits (not just Frame 2!).
@@ -237,11 +239,11 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
             "frame {step}: expected >= 100 clean grid cells absorbed, got {absorbed}"
         );
         assert!(
-            rt_copy.core().paint.keep.last_same_topo_fast,
+            rt_copy.core().paint.keep.or_init().last_same_topo_fast,
             "frame {step}: same_topo_known fast path must stay active after prior paint"
         );
         assert!(
-            rt_copy.core().paint.keep.last_clean_span_fast,
+            rt_copy.core().paint.keep.or_init().last_clean_span_fast,
             "frame {step}: fast_clean_own span path must stay active after prior paint"
         );
 
@@ -250,9 +252,9 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
             s.active = next_active;
         });
         rt_verify.frame(f64::from(step) / 60.0);
-        assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
         assert!(
-            rt_verify.core().paint.keep.last_same_topo_fast,
+            rt_verify.core().paint.keep.or_init().last_same_topo_fast,
             "frame {step}: verify runtime must keep same_topo_known active"
         );
     }
@@ -270,7 +272,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         });
         rt.frame(3.0 / 60.0);
     }
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_txt = Runtime::new(rt_copy.state.clone(), view, (640.0, 800.0), env);
     fresh_txt.frame(0.0);
     assert_paint_parity(&rt_copy, &fresh_txt, "grid-bulk-copy-text");
@@ -283,7 +285,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         });
         rt.frame(4.0 / 60.0);
     }
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_sz = Runtime::new(rt_copy.state.clone(), view, (640.0, 800.0), env);
     fresh_sz.frame(0.0);
     assert_paint_parity(&rt_copy, &fresh_sz, "grid-bulk-copy-size");
@@ -293,7 +295,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         rt.set_viewport((420.0, 360.0), 2.0);
         rt.frame(5.0 / 60.0);
     }
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
     settle_fresh_frames(&mut fresh_rsz);
     assert_paint_parity(&rt_copy, &fresh_rsz, "grid-bulk-copy-resize");
@@ -322,7 +324,7 @@ fn bulk_sibling_keep_copy_on_virtual_grid_matches_fresh_strict_and_force_copy() 
         });
         rt.frame(7.0 / 60.0);
     }
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rtl = Runtime::new(rt_copy.state.clone(), view, (420.0, 360.0), env);
     settle_fresh_frames(&mut fresh_rtl);
     assert_paint_parity(&rt_copy, &fresh_rtl, "grid-bulk-copy-rtl");
@@ -546,7 +548,7 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
                 0,
                 "{mode}/{label}: strict mismatches"
             );
-            let k = &rt.core().paint.keep;
+            let k = rt.core().paint.keep.or_init();
             assert_eq!(
                 k.recs.len(),
                 rt.tree.nodes.len(),
@@ -604,17 +606,17 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
     });
     rt.frame(1.0 / 60.0);
     let g0 = rt.core().tree.nodes_gen();
-    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g0));
-    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g0));
-    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g0));
+    assert!(rt.core().paint.keep.or_init().matches_cur_nodes_gen(g0));
+    assert_eq!(rt.core().paint.keep.or_init().end_nodes_gen, Some(g0));
+    assert!(rt.core().paint.keep.or_init().fits_stamp.is_some_and(|(g, ..)| g == g0));
 
     // Identity generation bump (measurement / retry restore) must keep PaintKeep & prev_summary chained.
     rt.core_mut().advance_measure_nodes_gen();
     let g1 = rt.core().tree.nodes_gen();
     assert!(g1 > g0);
-    assert!(rt.core().paint.keep.matches_cur_nodes_gen(g1));
-    assert_eq!(rt.core().paint.keep.end_nodes_gen, Some(g1));
-    assert!(rt.core().paint.keep.fits_stamp.is_some_and(|(g, ..)| g == g1));
+    assert!(rt.core().paint.keep.or_init().matches_cur_nodes_gen(g1));
+    assert_eq!(rt.core().paint.keep.or_init().end_nodes_gen, Some(g1));
+    assert!(rt.core().paint.keep.or_init().fits_stamp.is_some_and(|(g, ..)| g == g1));
     assert!(rt.core().commit.prev_summary_matches(
         g1,
         rt.core().commit.memo.present_len,
@@ -630,7 +632,7 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(
-        rt.core().paint.keep.last_same_topo_fast,
+        rt.core().paint.keep.or_init().last_same_topo_fast,
         "same_topo_known fast path must stay active after identity nodes_gen bump"
     );
 }
@@ -694,7 +696,7 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         rt.set_paint_keep_strict(true);
         rt.set_paint_keep_copies(force_copy);
         rt.frame(0.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(0.0);
 
         let pill_idx = rt
@@ -711,7 +713,7 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
             .iter()
             .position(|n| n.key.as_deref() == Some("nav"))
             .expect("nav node");
-        let nav_len = rt.core().paint.keep.recs[nav_idx].end as usize - nav_idx;
+        let nav_len = rt.core().paint.keep.or_init().recs[nav_idx].end as usize - nav_idx;
         assert!(nav_len >= 4, "{mode}: nav subtree must contain nav + tab-a + text + pill-a");
 
         // 1. Both hdr and spacer mutate; ONLY the passive El::matched `nav` subtree is clean.
@@ -722,21 +724,21 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
             });
         }
         rt.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: tick mismatches");
-        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: passive El::matched must record zero unfit nodes");
+        assert_eq!(rt.core().paint.keep.or_init().why[0], 0, "{mode}: passive El::matched must record zero unfit nodes");
         assert!(
-            (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_FITS) != 0
-                && (rt.core().paint.keep.scan_flags[pill_idx] & SCAN_KEEP) != 0,
+            (rt.core().paint.keep.or_init().scan_flags[pill_idx] & SCAN_FITS) != 0
+                && (rt.core().paint.keep.or_init().scan_flags[pill_idx] & SCAN_KEEP) != 0,
             "{mode}: passive El::matched pill-a must pass SCAN_FITS and SCAN_KEEP"
         );
         assert!(
-            rt.core().paint.keep.recs[nav_idx].keep() && rt.core().paint.keep.recs[pill_idx].keep(),
+            rt.core().paint.keep.or_init().recs[nav_idx].keep() && rt.core().paint.keep.or_init().recs[pill_idx].keep(),
             "{mode}: nav subtree and passive El::matched pill-a must remain keep-eligible"
         );
         assert_eq!(
-            rt.core().paint.keep.unshifted_kept,
+            rt.core().paint.keep.or_init().unshifted_kept,
             nav_len,
             "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must be reused via PaintKeep"
         );
@@ -744,7 +746,7 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
 
         // 2. Both hdr and spacer mutate and spacer widens; ONLY the passive El::matched `nav`
         //    subtree is eligible for horizontal LayoutShift.
-        let shifted_before = rt.core().paint.keep.stats.shifted_hits;
+        let shifted_before = rt.core().paint.keep.or_init().stats.shifted_hits;
         for r in [&mut rt, &mut fresh] {
             r.update(|s, tx| {
                 tx.instant();
@@ -753,17 +755,17 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
             });
         }
         rt.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0, "{mode}: layout shift mismatches");
-        assert_eq!(rt.core().paint.keep.why[0], 0, "{mode}: layout shift must record zero unfit nodes");
-        assert_eq!(rt.core().paint.keep.unshifted_kept, 0, "{mode}: no unrelated unshifted nodes on shift step");
+        assert_eq!(rt.core().paint.keep.or_init().why[0], 0, "{mode}: layout shift must record zero unfit nodes");
+        assert_eq!(rt.core().paint.keep.or_init().unshifted_kept, 0, "{mode}: no unrelated unshifted nodes on shift step");
         assert!(
-            rt.core().paint.keep.recs[pill_idx].keep(),
+            rt.core().paint.keep.or_init().recs[pill_idx].keep(),
             "{mode}: passive El::matched pill-a must stay keep-eligible across LayoutShift"
         );
         assert_eq!(
-            rt.core().paint.keep.stats.shifted_hits - shifted_before,
+            rt.core().paint.keep.or_init().stats.shifted_hits - shifted_before,
             nav_len as u64,
             "{mode}: exact passive El::matched nav subtree ({nav_len} nodes) must reuse via LayoutShift"
         );
@@ -777,7 +779,7 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         }
         for step in 0..8 {
             rt.frame(1.0 / 60.0);
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
             if step == 0 {
                 assert!(

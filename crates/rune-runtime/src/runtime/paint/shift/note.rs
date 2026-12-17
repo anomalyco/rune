@@ -2,6 +2,7 @@
 //! (`note_painted`).
 
 use crate::render::{KIND_BACKDROP_BLUR, KIND_LAYER, KIND_LAYER_END};
+use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
 
@@ -145,7 +146,7 @@ impl NotePainted {
     // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
     // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
     // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
-    let rec = rt.paint.keep.recs[i];
+    let rec = rt.paint.keep.or_init().recs[i];
     let start = rec.inst_start as usize;
     let capture_slot = rec.capture_slot();
     let unboxed_shape = shape_flags.unshiftable && rt.instances.len() > start;
@@ -183,9 +184,10 @@ impl NotePainted {
                     q.params[2] as u16,
                     (q.rect[2] * if q.radii[0] == 1.0 { 3.0 } else { 1.0 } * q.rect[3]) as u32,
                 );
-                match rt.paint.keep.pages[pages_from..].iter_mut().find(|p| p.0 == page) {
+                let pages = &mut rt.paint.keep.or_insert().pages;
+                match pages[pages_from..].iter_mut().find(|p| p.0 == page) {
                     Some(p) => p.1 += texels,
-                    None => rt.paint.keep.pages.push((page, texels)),
+                    None => pages.push((page, texels)),
                 }
             }
         }
@@ -239,8 +241,8 @@ impl NotePainted {
 
     let c = rt.paint.inh_cold_of(&rt.paint.inh_scratch[i]);
     let contain = contain::classify_node(rt, i, info, c);
-    rt.paint.keep.recs[i].set_sub_err(has_virtual_sub_err);
-    let sr = &mut rt.paint.keep.shift[i];
+    rt.paint.keep.or_insert().recs[i].set_sub_err(has_virtual_sub_err);
+    let sr = &mut rt.paint.keep.or_insert().shift[i];
     sr.bounds = bounds;
     sr.cull = cull;
     sr.flags = flags;

@@ -12,6 +12,7 @@
 #[doc(hidden)] pub use stamp::IdlePaintStamp;
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 /// Outcome of [`RuntimeCore::try_skip_idle_build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,7 +366,7 @@ impl RuntimeCore {
             let mut next_stamp = cur;
             next_stamp.active_shape_hash = self.active_shape_hash(true);
             self.paint.fast.idle_stamp = Some(next_stamp);
-            self.paint.keep.record_shape_splice();
+            self.paint.keep.or_insert().record_shape_splice();
             #[cfg(any(test, feature = "test-helpers"))]
             {
                 self.paint.fast.active_shape_splices += u64::from(active_only);
@@ -379,9 +380,11 @@ impl RuntimeCore {
             let Some(updated) = self.images.try_refresh_shown_in_place() else {
                 return IdleBuildSkip::Rebuild;
             };
-            for held in &mut self.paint.keep.images {
-                for &(id, generation) in &updated {
-                    held.refresh_generation(id, generation);
+            if let Some(keep) = self.paint.keep.get_mut() {
+                for held in &mut keep.images {
+                    for &(id, generation) in &updated {
+                        held.refresh_generation(id, generation);
+                    }
                 }
             }
             if let Some(after) = self.text.mask_cache_frame(false) {
@@ -396,7 +399,7 @@ impl RuntimeCore {
                 &self.tree.nodes,
                 &self.paint,
             );
-            self.paint.keep.record_idle_skip();
+            self.paint.keep.or_insert().record_idle_skip();
             #[cfg(any(test, feature = "test-helpers"))]
             {
                 self.paint.fast.pixels_build_skips += 1;
@@ -423,7 +426,7 @@ impl RuntimeCore {
             &self.tree.nodes,
             &self.paint,
         );
-        self.paint.keep.record_idle_skip();
+        self.paint.keep.or_insert().record_idle_skip();
         self.paint.fast.last_idle_quiet_skip = true;
         #[cfg(any(test, feature = "test-helpers"))]
         {
@@ -473,7 +476,7 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.or_insert().cycles.bump_paint();
         self.paint.fast.invalidate_upload_prefix();
         hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.nodes.len());
         self.motion.set_anim_sources(0);
@@ -487,7 +490,7 @@ impl RuntimeCore {
             && (self.idle_paint_eligible() || self.tooltip_fade_only_eligible());
         self.paint.fast.idle_stamp =
             next_eligible.then(|| self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix)));
-        self.paint.keep.record_idle_skip();
+        self.paint.keep.or_insert().record_idle_skip();
         #[cfg(any(test, feature = "test-helpers"))]
         {
             self.paint.fast.idle_build_skips += 1;
@@ -561,7 +564,7 @@ impl RuntimeCore {
         next_stamp.caret_blink_stamp = self.compute_caret_blink_stamp();
         next_stamp.active_shape_hash = self.active_shape_hash(true);
         self.paint.fast.idle_stamp = Some(next_stamp);
-        self.paint.keep.record_idle_skip();
+        self.paint.keep.or_insert().record_idle_skip();
         #[cfg(any(test, feature = "test-helpers"))]
         {
             self.paint.fast.quiet_loop_patches += 1;

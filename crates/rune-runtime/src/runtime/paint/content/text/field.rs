@@ -621,8 +621,8 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         if self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
             || self.edit.text_drag.drop_caret().is_some()
-            || self.paint.keep.cycles.open.is_some()
-            || self.paint.keep.cycles.has_open_cycle()
+            || self.paint.keep.or_init().cycles.open.is_some()
+            || self.paint.keep.or_init().cycles.has_open_cycle()
             || !opacity.is_finite()
             || opacity <= 0.0
         {
@@ -648,12 +648,12 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         {
             return;
         }
-        if self.paint.keep.cycles.caret_pulse.is_some() {
-            self.paint.keep.cycles.caret_pulse = None;
+        if self.paint.keep.or_init().cycles.caret_pulse.is_some() {
+            self.paint.keep.or_insert().cycles.caret_pulse = None;
             return;
         }
         let rects = inst_range.map(|at| (at, self.instances[at].rect)).collect();
-        self.paint.keep.cycles.caret_pulse = Some(crate::runtime::paint::keep::cycle::CaretPulseSlot {
+        self.paint.keep.or_insert().cycles.caret_pulse = Some(crate::runtime::paint::keep::cycle::CaretPulseSlot {
             node: i,
             node_id: n.id,
             target,

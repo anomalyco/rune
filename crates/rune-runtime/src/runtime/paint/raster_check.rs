@@ -22,7 +22,7 @@ impl PaintRasterCheckCoreExt for RuntimeCore {
     fn check_resting_raster(&mut self) {
         let settled = glyphs(&self.instances);
         self.text.forget_raster_state();
-        self.paint.keep.off_once = true;
+        self.paint.keep.or_insert().off_once = true;
         self.build();
         let fresh = glyphs(&self.instances);
         let differ: Vec<_> = settled.iter().zip(&fresh).filter(|(a, b)| a != b).collect();

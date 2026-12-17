@@ -1,6 +1,8 @@
 //! Unit and bit-exact parity tests for `shift::plan` under constant 1/64-quantized `rigid_corr`
 //! and high-velocity fallback `WheelEase` snapping.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
@@ -174,7 +176,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
     for step in 1..=60 {
         strict.frame(1.0 / 120.0);
         let moving = copy.frame(1.0 / 120.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 120.0);
 
         let label = format!("hold_corr step={step}");
@@ -200,13 +202,13 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
             let text_idx = strict.tree.nodes.iter().position(|n| n.named("text-card")).unwrap();
             let text_cold = strict.paint.inh_cold_of(&strict.paint.inh_scratch[text_idx]);
             if text_cold.rigid_gliding[1] && text_cold.rigid_corr[1] != 0.0 {
-                if let Some(plan) = strict.paint.keep.verify_shift[plain_idx]
+                if let Some(plan) = strict.paint.keep.or_init().verify_shift[plain_idx]
                     && plan.mode == ShiftMode::Visible
                     && (plan.flags & (HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH)) == 0
                 {
                     saw_plain_card_verify_shift = true;
                 }
-                if let Some(plan) = strict.paint.keep.verify_shift[text_idx]
+                if let Some(plan) = strict.paint.keep.or_init().verify_shift[text_idx]
                     && plan.mode == ShiftMode::Visible
                     && (plan.flags & HAS_OUTLINE_GLYPH) != 0
                 {
@@ -287,7 +289,7 @@ fn fallback_wheel_ease_snap_and_tail_transitions_keep_bit_exact_paint_keep_parit
         for step in 1..=90 {
             strict.frame(1.0 / 120.0);
             let moving = copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             let label = format!("wheel parity scale={scale} step={step}");

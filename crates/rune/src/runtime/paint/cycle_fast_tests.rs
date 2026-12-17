@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::time::Duration;
 
 use super::*;
@@ -764,7 +766,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     rt.frame(DT);
 
     let (paints1, scrolls_ptr1, scrolls_cap1, caps1) = {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(cyc.scrolls.len(), 1, "active non-pow2 scroll must record a ScrollSlot");
         assert!(cyc.scroll_pool.is_empty());
         assert!(cyc.retained_bytes() > 0);
@@ -787,7 +789,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
             tx.instant();
         });
         rt.frame(DT);
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(rt.core().paint_count(), paints1 + u64::from(pass));
         assert_eq!(cyc.scrolls.len(), 1, "pass {pass}: active scroll must keep 1 ScrollSlot");
         assert!(cyc.scroll_pool.is_empty(), "pass {pass}: recycled slot must be popped back into scrolls");
@@ -816,13 +818,13 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
         tx.instant();
     });
     rt.frame(DT);
-    assert!(rt.core().paint.keep.cycles.scrolls.is_empty());
-    assert_eq!(rt.core().paint.keep.cycles.scroll_pool.len(), 1);
+    assert!(rt.core().paint.keep.or_init().cycles.scrolls.is_empty());
+    assert_eq!(rt.core().paint.keep.or_init().cycles.scroll_pool.len(), 1);
 
     rt.update(|_, tx| tx.scroll_to("vp-b", 0.0, 40.0));
     rt.frame(DT);
     {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert_eq!(cyc.scrolls.len(), 1, "scrolling vp-b must record a ScrollSlot");
         assert!(cyc.scroll_pool.is_empty(), "vp-b must recycle vp-a's parked ScrollSlot");
         let cb = cyc.scrolls[0].pool_caps();
@@ -844,7 +846,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     rt.update(|t, _| *t += 1);
     rt.frame(DT);
     let pooled_bytes = {
-        let cyc = &rt.core().paint.keep.cycles;
+        let cyc = &rt.core().paint.keep.or_init().cycles;
         assert!(cyc.scrolls.is_empty(), "settled scroll must record 0 active ScrollSlots");
         assert_eq!(cyc.scroll_pool.len(), 1, "cleared ScrollSlot must stay parked in scroll_pool until rest");
         let b = cyc.retained_bytes();
@@ -853,7 +855,7 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
     };
 
     rt.core_mut().rest();
-    let cyc = &rt.core().paint.keep.cycles;
+    let cyc = &rt.core().paint.keep.or_init().cycles;
     assert!(cyc.scroll_pool.is_empty(), "rest() must clear scroll_pool");
     assert_eq!(cyc.scroll_pool.capacity(), 0, "rest() must release scroll_pool backing allocation");
     assert!(

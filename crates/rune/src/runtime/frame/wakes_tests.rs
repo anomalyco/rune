@@ -1,5 +1,7 @@
 //! Timer wake scheduling, keyed wake replacement/cancellation, and zero-drift no-op re-requests.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::time::Duration;
 
 use crate::{Cx, El, Env, ManualClock, Runtime, Tx, WakeKey};
@@ -536,7 +538,7 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     let entries_1x = rt.core().text.atlas.glyph_entries();
     let icons_1x = rt.core().text.atlas.icon_entries();
     assert!(entries_1x > 0 && icons_1x > 0, "1x frame populated glyph and icon masks");
-    assert!(rt.core().paint.text_quads.len() > 0);
+    assert!(rt.core().paint.text_quads.or_init().len() > 0);
     assert_eq!(rt.core().text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert_eq!(rt.core().text.atlas.resets(), 0);
 
@@ -566,8 +568,8 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert_eq!(rt.core().text.atlas.icon_entries(), 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.core().text.atlas.page_rows(0), 0);
-    assert_eq!(rt.core().paint.text_quads.len(), 0);
-    assert_eq!(rt.core().paint.gradient_glyphs.len(), 0);
+    assert_eq!(rt.core().paint.text_quads.or_init().len(), 0);
+    assert_eq!(rt.core().paint.gradient_glyphs.or_init().len(), 0);
     assert!(rt.core().text.atlas.resident_caches.is_empty());
     assert!(rt.core().text.atlas.clock() > clock_before);
     assert!(rt.core().text.atlas.outlines.generation() > outlines_before);

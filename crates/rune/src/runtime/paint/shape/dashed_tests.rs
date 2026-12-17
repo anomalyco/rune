@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::super::stroke::{clear_stroke_cache, stroke_cache_stats};
 use super::super::{RectSnap, push_expanded_stroke, push_shape};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
@@ -760,7 +762,7 @@ fn opaque_dashed_strokes_preserve_paint_keep_strict_scroll_shift_equivalence() {
         }
         let [mut strict, mut copy, mut fresh] = rts;
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         assert!(copy.instances.iter().any(|i| i.params[1] == KIND_SEGMENT));
         assert!(copy.instances.iter().any(|i| i.params[1] == KIND_TRIANGLE));
@@ -771,7 +773,7 @@ fn opaque_dashed_strokes_preserve_paint_keep_strict_scroll_shift_equivalence() {
             }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 120.0);
 
             assert_eq!(

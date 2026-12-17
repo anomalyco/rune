@@ -105,7 +105,7 @@ fn remap_kept_inh_cold_with_parent(
             for q in &mut rt.instances[b[0]..] { q.clip = intersect(q.clip, plan.outer_paint_clip); }
         }
     }
-    let k = &mut rt.paint.keep;
+    let k = rt.paint.keep.or_insert();
     let r_pages = r.pages(&k.prev_rec_extras);
     if r_pages[1] > r_pages[0] {
         let pages = r_pages[0] as usize..r_pages[1] as usize;
@@ -184,13 +184,13 @@ fn shifted_child_inh_keys(
     let shift_round = has_round && plan.mode == ShiftMode::Visible;
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
-    let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.inh_mods.is_empty(), rt.paint.row_dy.is_empty());
+    let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.or_init().inh_mods.is_empty(), rt.paint.row_dy.is_empty());
     let expected_gb_xor = if plan.growth_bottom_changed {
         let old_gb = root_parent
-            .and_then(|pr| rt.paint.keep.old.get(pr).copied())
-            .and_then(|po| rt.paint.keep.inh.get(po as usize))
+            .and_then(|pr| rt.paint.keep.or_init().old.get(pr).copied())
+            .and_then(|po| rt.paint.keep.or_init().inh.get(po as usize))
             .and_then(|ph| ph.cold.checked_sub(1))
-            .and_then(|c| rt.paint.keep.inh_cold.get(c as usize))
+            .and_then(|c| rt.paint.keep.or_init().inh_cold.get(c as usize))
             .and_then(|ic| ic.growth_bottom);
         contain::mix_growth_bottom(old_gb) ^ contain::mix_growth_bottom(plan.outer_growth_bottom)
     } else {
@@ -213,21 +213,21 @@ fn shifted_child_inh_keys(
     let fast_clean_child_key = !has_clip && !has_layer && !has_hover && !has_round
         && !plan.group_rect_moved && !plan.fade_origin_changed && plan.contain == 0
         && !plan.contain_x_shifted && plan.snap_layer == 0;
-    let prev_root_origin = resolve_shift_origin(&rt.paint.keep.prev_shift_origins, rt.paint.keep.prev_shift[o].origin_id);
+    let prev_root_origin = resolve_shift_origin(&rt.paint.keep.or_init().prev_shift_origins, rt.paint.keep.or_init().prev_shift[o].origin_id);
     let root_origin_new = [
         shift_offset(prev_root_origin[0], plan.ddx, s, pow2),
         if plan.has_scroll_err { plan.new_dy } else { shift_offset(prev_root_origin[1], plan.ddy, s, pow2) },
         shift_offset(prev_root_origin[2], plan.ddx, s, pow2),
         if plan.has_scroll_err { plan.new_rigid_y } else { shift_offset(prev_root_origin[3], plan.ddy, s, pow2) },
     ];
-    let root_origin_id = intern_shift_origin(&mut rt.paint.keep.shift_origins, root_origin_new);
+    let root_origin_id = intern_shift_origin(&mut rt.paint.keep.or_insert().shift_origins, root_origin_new);
     let (mut last_origin_bits, mut last_origin_id) = (root_origin_new.map(f32::to_bits), root_origin_id);
     let (mut last_cold, mut last_clip, mut last_mod, mut last_sticky) = ((0u32, 0u32), (0u16, 0u16), (0u32, 0u32), (0u16, 0u16));
     let (mut layer_end, mut round_end, mut self_contain_end, mut next_sib) = (0usize, 0usize, 0usize, i);
 
     let (paint, nodes, scene, sticky_frame, motion, virtuals) =
         (&mut rt.paint, &rt.tree.nodes, &rt.scene, &mut rt.scroll.sticky_frame, &rt.motion, &rt.commit.virtuals);
-    let k = &mut paint.keep;
+    let k = paint.keep.or_insert();
 
     for d in 0..len {
         let (idx, old_idx) = (i + d, o + d);
@@ -434,7 +434,7 @@ fn shifted_child_inh_keys(
                     cpinh.dy += row_dy;
                     cpinh.grow_rigid(row_dy);
                     let base_kept = !has_sticky && cp_cold.snap_layer == 0 && !(shift_round && cp_cold.rounded.is_some() && (plan.shift_x != 0.0 || plan.shift_y != 0.0));
-                    let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, &paint.pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept);
+                    let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, paint.pixel_snap.or_init(), &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept);
                     ps.inh_base = base;
                     full
                 };
@@ -454,7 +454,7 @@ fn shifted_child_inh_keys(
                     let base_kept = !has_sticky && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
                     let (o_new, full, base) = if base_kept {
                         let o_new = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                        let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, &paint.pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true);
+                        let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, paint.pixel_snap.or_init(), &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true);
                         (o_new, full, base)
                     } else {
                         let mut cp_cold = *cp_cold_ref;
@@ -468,7 +468,7 @@ fn shifted_child_inh_keys(
                             }
                         }
                         let o_new = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                        let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, &paint.pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, &cp_cold, ps.inh_base, false);
+                        let (full, base) = shifted_child_inh_keys(nodes, has_sticky, sticky_frame, paint.pixel_snap.or_init(), &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, &cp_cold, ps.inh_base, false);
                         (o_new, full, base)
                     };
                     ps.inh_base = base;
@@ -500,13 +500,13 @@ fn shifted_child_inh_keys(
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
         if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
             for j in i..end { if rt.tree.nodes[j].text().is_some() { rt.text.keep_outline_moving(rt.tree.nodes[j].id.0); } }
-            rt.paint.keep.has_outlines = true;
+            rt.paint.keep.or_insert().has_outlines = true;
         }
     }
     rt.paint.copy_kept_drawn_scale(i, o, len);
     rt.paint.copy_kept_seen(i, o, len);
     let root_parent = rt.tree.nodes[i].parent();
-    let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&rt.paint.keep.prev_rec_extras), bases, o, i);
+    let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&rt.paint.keep.or_init().prev_rec_extras), bases, o, i);
     rebase_shifted_metadata(rt, i, o, len, root_parent, &plan, &deltas, false);
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {
         recompute_shifted_hit_y(rt, i, root_parent, bases, &plan, s, false);

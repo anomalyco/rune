@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -234,7 +236,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
         (200.0, 80.0),
         Env::new(true, 1.0),
     );
-    rt.core_mut().paint.keep.strict_check = true;
+    rt.core_mut().paint.keep.or_insert().strict_check = true;
     rt.frame(0.0);
     let total_nodes = rt.core().tree.nodes.len();
     assert_eq!(total_nodes, 7);
@@ -246,15 +248,15 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
-    assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, total_nodes);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
 
     // Also test with force_copy enabled (mirrors release keep_copy behavior).
     rt.core_mut().set_paint_keep_force_copy(true);
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 1);
-    assert_eq!(rt.core().paint.keep.last_kept, total_nodes);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, total_nodes);
 
     // Bumping rev is strictly passive: no view dirty, no commit, no wake, no animating.
     let commits_before = rt.stats.commits;
@@ -269,7 +271,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits_before, "passive rev update must not trigger commit/layout");
     assert_eq!(calls.get(), 2);
-    assert_eq!(rt.core().paint.keep.last_kept, 4, "unchanged sibling subtree (4 nodes) must be reused");
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, 4, "unchanged sibling subtree (4 nodes) must be reused");
     assert!(rect_widths(&rt).contains(&25.0));
 
     // Re-enable debug verify pass and bump rev again: 0 strict PaintKeep mismatches.
@@ -278,8 +280,8 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     rt.core_mut().clear_idle_stamp_for_test();
     rt.frame(1.0 / 60.0);
     assert_eq!(calls.get(), 3);
-    assert_eq!(rt.core().paint.keep.last_kept, 4);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().last_kept, 4);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     assert!(rect_widths(&rt).contains(&40.0));
 }
 
@@ -362,7 +364,7 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     assert!(rect_widths(&rt).contains(&20.0));
     // Single-frame PaintKeep counts must not double-count both builds.
     let total_nodes = rt.core().tree.nodes.len() as u32;
-    let k = &rt.core().paint.keep;
+    let k = rt.core().paint.keep.or_init();
     assert_eq!(k.frame_hits + k.frame_misses, total_nodes);
 }
 
@@ -521,31 +523,31 @@ fn enclosing_cache_layer_invalidates_for_single_and_shared_rev_sibling_charts() 
     assert_eq!(ids, vec![3, 4]);
 
     let cache_id = rt.core().tree.nodes[0].id;
-    let sig0 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig0 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 
     // Unchanged rev: enclosing El::cache elides painting cleanly.
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (1, 1));
-    assert_eq!(rt.core().paint.node_caches[&cache_id].signature, sig0);
+    assert_eq!(rt.core().paint.node_caches.or_init()[&cache_id].signature, sig0);
 
     // rev 0 -> 1 must NOT cancel between sibling node IDs 3 and 4!
     rev.set(1);
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (2, 2));
-    let sig1 = rt.core().paint.node_caches[&cache_id].signature;
+    let sig1 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig1, sig0, "sibling shared-rev 0 -> 1 must invalidate enclosing El::cache");
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig1);
 
     // Flipping bit 63 (0 -> 1 << 63) must NOT cancel in additive sibling folding either!
     rev.set(0);
     rt.frame(1.0 / 60.0);
-    let sig_zero = rt.core().paint.node_caches[&cache_id].signature;
+    let sig_zero = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig_zero);
     rev.set(1u64 << 63);
     rt.frame(1.0 / 60.0);
     assert_eq!((calls_a.get(), calls_b.get()), (4, 4));
-    let sig_hi = rt.core().paint.node_caches[&cache_id].signature;
+    let sig_hi = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     assert_ne!(sig_hi, sig_zero, "sibling shared-rev 0 -> (1 << 63) must invalidate enclosing El::cache");
 }
 
