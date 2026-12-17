@@ -1,6 +1,7 @@
 use super::{
-    ComApartmentState, ComInit, Effect, Event, PaneVisibility, RPC_E_CHANGED_MODE_HR, ScreenRect,
-    State, classify_com_init_hr, dpi_to_scale, keyboard_inset_from_rects, run_com_guarded, step,
+    ComApartmentState, ComInit, Effect, Event, PaneVisibility, PreInitInputPane,
+    RPC_E_CHANGED_MODE_HR, ScreenRect, State, classify_com_init_hr, dpi_to_scale,
+    keyboard_inset_from_rects, run_com_guarded, step,
 };
 
 #[test]
@@ -532,4 +533,61 @@ fn com_apartment_classification_and_panic_guard() {
 
     assert!(run_com_guarded(|| {}));
     assert!(!run_com_guarded(|| panic!("synthetic COM callback panic")));
+}
+
+#[test]
+fn pre_init_hardware_key_replays_on_install_and_suppresses_touch_toggle() {
+    let client = ScreenRect::new(0, 0, 1280, 720);
+    let mut pre = PreInitInputPane::default();
+    pre.note_hardware_key();
+
+    let mut hidden_state = State::default();
+    pre.replay_into(&mut hidden_state);
+    assert!(hidden_state.hardware_keyboard_active);
+    let fx: Vec<_> = step(
+        &mut hidden_state,
+        Event::SyncFocus {
+            window_focused: true,
+            editable: true,
+            field_tap: true,
+            live_pane_rect: Some(ScreenRect::EMPTY),
+            client,
+            dpi_scale: 1.0,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(fx.is_empty(), "latched hardware key must suppress TogglePane on install");
+
+    // If the touch keyboard was already visible when installed, replaying preserves active touch mode.
+    let mut visible_state = State::default();
+    for _effect in step(&mut visible_state, Event::Showing(ScreenRect::new(0, 400, 1280, 720))) {}
+    pre.replay_into(&mut visible_state);
+    assert!(!visible_state.hardware_keyboard_active);
+}
+
+#[test]
+fn pre_init_tablet_mode_clears_latched_hardware_key_before_install() {
+    let client = ScreenRect::new(0, 0, 1280, 720);
+    let mut pre = PreInitInputPane::default();
+    pre.note_hardware_key();
+    pre.note_tablet_mode_entered();
+
+    let mut state = State::default();
+    pre.replay_into(&mut state);
+    assert!(!state.hardware_keyboard_active);
+    let fx: Vec<_> = step(
+        &mut state,
+        Event::SyncFocus {
+            window_focused: true,
+            editable: true,
+            field_tap: true,
+            live_pane_rect: Some(ScreenRect::EMPTY),
+            client,
+            dpi_scale: 1.0,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(fx, vec![Effect::TogglePane]);
 }

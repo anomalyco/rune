@@ -434,6 +434,40 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     effects
 }
 
+/// Latches early hardware-keyboard input observed before `IFrameworkInputPane` is installed
+/// (while deferred startup hooks yield across animated frames), clearing it if Windows enters
+/// tablet/slate posture before installation completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreInitInputPane {
+    saw_hardware_key: bool,
+}
+
+impl PreInitInputPane {
+    #[inline]
+    pub(crate) fn note_hardware_key(&mut self) {
+        self.saw_hardware_key = true;
+    }
+
+    #[inline]
+    pub(crate) fn note_tablet_mode_entered(&mut self) {
+        self.saw_hardware_key = false;
+    }
+
+    /// Consumes the latched flag when transitioning into an installed pane.
+    #[inline]
+    pub(crate) fn take_hardware_key(&mut self) -> bool {
+        std::mem::take(&mut self.saw_hardware_key)
+    }
+
+    /// Replays any latched hardware-keyboard press into a freshly initialized [`State`].
+    #[cfg(test)]
+    pub(crate) fn replay_into(mut self, state: &mut State) {
+        if self.take_hardware_key() {
+            for _effect in step(state, Event::HardwareKeyPressed) {}
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod native;
 

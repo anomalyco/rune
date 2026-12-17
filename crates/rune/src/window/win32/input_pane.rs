@@ -96,19 +96,15 @@ impl Host {
     /// Records a hardware key press so subsequent touch taps do not pop up the software keyboard
     /// while a physical keyboard is driving input.
     pub(in crate::window) fn note_windows_hardware_key(&mut self) {
-        if let Some(l) = self.win.as_ref()
-            && let Some(pane) = l.native.input_pane.active()
-        {
-            pane.note_hardware_key();
+        if let Some(l) = self.win.as_mut() {
+            l.native.input_pane.note_hardware_key();
         }
     }
 
     /// Clears hardware-keyboard suppression after `WM_SETTINGCHANGE` enters tablet/slate posture.
     pub(in crate::window) fn note_windows_tablet_mode(&mut self) {
-        if let Some(l) = self.win.as_ref()
-            && let Some(pane) = l.native.input_pane.active()
-        {
-            pane.note_tablet_mode_entered();
+        if let Some(l) = self.win.as_mut() {
+            l.native.input_pane.note_tablet_mode_entered();
         }
     }
 

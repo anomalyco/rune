@@ -113,6 +113,9 @@ mod win32_maximize_no_activate_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 pub(crate) mod win32_paint_wake;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "window/win32/post_frame_machine.rs"]
+pub(crate) mod win32_post_frame_machine;
 #[cfg(all(test, not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[path = "platform/win32/vblank_clock.rs"]
 pub(crate) mod win32_vblank_clock;
