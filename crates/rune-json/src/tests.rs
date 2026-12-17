@@ -1,11 +1,13 @@
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::{self, Write as _};
 
 use crate::{
     JsonErrorKind, ParseOptions, Tape, Value, json, parse_into_with, parse_owned_with, parse_with,
-    to_string_pretty,
+    to_string, to_string_pretty,
 };
 
 mod key_mod {
@@ -591,4 +593,294 @@ fn index_mut_usize_panics_on_object() {
 fn index_mut_usize_panics_on_string() {
     let mut v = Value::from("abc");
     let _ = &mut v[0];
+}
+
+#[test]
+fn display_formats_compact_json_and_maps_non_finite_to_null() {
+    let cases = [
+        (Value::Null, "null"),
+        (Value::Bool(true), "true"),
+        (Value::Bool(false), "false"),
+        (Value::Int(0), "0"),
+        (Value::Int(-42), "-42"),
+        (Value::Int(i64::MIN), "-9223372036854775808"),
+        (Value::Int(i64::MAX), "9223372036854775807"),
+        (Value::Uint(0), "0"),
+        (Value::Uint(u64::MAX), "18446744073709551615"),
+        (Value::Float(0.0), "0.0"),
+        (Value::Float(-0.0), "-0.0"),
+        (Value::Float(1.5), "1.5"),
+        (Value::Float(2.0), "2.0"),
+        (Value::from(""), r#""""#),
+        (Value::from("hi"), r#""hi""#),
+        (
+            Value::from("a\"b\\c\nd\te\u{0008}\u{000c}\r\u{0001}"),
+            r#""a\"b\\c\nd\te\b\f\r\u0001""#,
+        ),
+        (json!([]), "[]"),
+        (json!({}), "{}"),
+        (
+            json!({ "z": 1, "a\"k": [true, null, [], {}, "x\\y"] }),
+            r#"{"z":1,"a\"k":[true,null,[],{},"x\\y"]}"#,
+        ),
+    ];
+    for (value, expected) in &cases {
+        assert_eq!(value.to_string(), *expected);
+        assert_eq!(format!("{value}"), *expected);
+        assert_eq!(to_string(value).unwrap(), *expected);
+    }
+
+    // Scientific-notation floats match `to_string` exactly.
+    for value in [Value::Float(1e-6), Value::Float(1e22)] {
+        assert_eq!(value.to_string(), to_string(&value).unwrap());
+    }
+
+    // Non-finite floats format as `null` via `Display`, while `to_string` stays strict.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let scalar = Value::Float(bad);
+        assert_eq!(scalar.to_string(), "null");
+        assert_eq!(
+            to_string(&scalar).unwrap_err().kind,
+            JsonErrorKind::NonFiniteFloat
+        );
+        let wrapped = json!({ "bad": bad, "list": [1, bad] });
+        assert_eq!(wrapped.to_string(), r#"{"bad":null,"list":[1,null]}"#);
+        assert_eq!(
+            to_string(&wrapped).unwrap_err().kind,
+            JsonErrorKind::NonFiniteFloat
+        );
+    }
+
+    // Deep nesting formats iteratively without overflowing the call stack.
+    let mut deep = Value::Int(7);
+    for i in 0..250_usize {
+        deep = if i % 2 == 0 {
+            Value::Array(vec![deep])
+        } else {
+            Value::Object(vec![(String::from("k"), deep)])
+        };
+    }
+    assert_eq!(deep.to_string(), to_string(&deep).unwrap());
+
+    // Formatter errors propagate cleanly.
+    struct FailAfter(usize);
+    impl fmt::Write for FailAfter {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if s.len() > self.0 {
+                return Err(fmt::Error);
+            }
+            self.0 -= s.len();
+            Ok(())
+        }
+    }
+    let mut limited = FailAfter(3);
+    assert!(write!(&mut limited, "{}", json!({ "key": "value" })).is_err());
+}
+
+#[test]
+fn scalar_partial_eq_both_sides_and_cross_sign() {
+    let s = Value::from("button");
+    let slice: &str = "button";
+    let owned = String::from("button");
+    assert!(s == *slice && *slice == s);
+    assert!(s == "button" && "button" == s);
+    assert!(s == owned && owned == s);
+    let s_ref: &Value = &s;
+    assert!(s_ref == "button" && "button" == s_ref);
+    assert!(s != "link" && "link" != s);
+    assert!(Value::Null != "null" && "null" != Value::Null);
+
+    let t = Value::Bool(true);
+    assert!(t == true && true == t);
+    assert!(t != false && false != t);
+    assert!(Value::Int(1) != true && true != Value::Int(1));
+    assert!(Value::Null != false && false != Value::Null);
+
+    let one = Value::Int(1);
+    assert!(one == 1_i32 && 1_i32 == one);
+    assert!(one == 1_i64 && 1_i64 == one);
+    assert!(one == 1_isize && 1_isize == one);
+    assert!(one == 1_u32 && 1_u32 == one);
+    assert!(one == 1_u64 && 1_u64 == one);
+    assert!(one == 1_usize && 1_usize == one);
+
+    let neg = Value::Int(-1);
+    assert!(neg == -1_i32 && -1_i32 == neg);
+    assert!(neg == -1_i64 && -1_i64 == neg);
+    assert!(neg == -1_isize && -1_isize == neg);
+    assert!(neg != 1_u64 && 1_u64 != neg);
+    assert!(neg != u64::MAX && u64::MAX != neg);
+
+    let uint_one = Value::Uint(1);
+    assert!(uint_one == 1_i32 && 1_i32 == uint_one);
+    assert!(uint_one == 1_i64 && 1_i64 == uint_one);
+    assert!(uint_one == 1_isize && 1_isize == uint_one);
+    assert!(uint_one == 1_u32 && 1_u32 == uint_one);
+    assert!(uint_one == 1_u64 && 1_u64 == uint_one);
+    assert!(uint_one == 1_usize && 1_usize == uint_one);
+
+    let max_u = Value::Uint(u64::MAX);
+    assert!(max_u == u64::MAX && u64::MAX == max_u);
+    assert!(max_u != -1_i64 && -1_i64 != max_u);
+    assert!(max_u != i64::MAX && i64::MAX != max_u);
+
+    let max_i = Value::Int(i64::MAX);
+    let max_i_u64 = i64::MAX as u64;
+    assert!(max_i == max_i_u64 && max_i_u64 == max_i);
+
+    let flt = Value::Float(1.0);
+    assert!(flt == 1.0_f32 && 1.0_f32 == flt);
+    assert!(flt == 1.0_f64 && 1.0_f64 == flt);
+    assert!(flt != 1_i32 && 1_i32 != flt);
+    assert!(flt != 1_u64 && 1_u64 != flt);
+    assert!(one == 1.0_f32 && 1.0_f32 == one);
+    assert!(one == 1.0_f64 && 1.0_f64 == one);
+    assert!(uint_one == 1.0_f32 && 1.0_f32 == uint_one);
+    assert!(uint_one == 1.0_f64 && 1.0_f64 == uint_one);
+    assert!(Value::Float(0.1_f64) == 0.1_f32);
+    assert!(Value::Float(-0.0) == 0.0_f64 && 0.0_f64 == Value::Float(-0.0));
+    assert!(Value::Float(f64::NAN) != f64::NAN && f64::NAN != Value::Float(f64::NAN));
+    assert!(Value::Float(f64::NAN) != f32::NAN && f32::NAN != Value::Float(f64::NAN));
+    assert!(Value::Null != 0.0_f64 && Value::Null != 0_i32);
+
+    let obj = json!({ "role": "button", "position": 1, "open": true });
+    assert!(obj["role"] == "button" && obj["position"] == 1 && obj["open"] == true);
+}
+
+#[test]
+fn additional_from_conversions() {
+    assert_eq!(Value::from(1.5_f32), Value::Float(1.5));
+    let nan_f32 = Value::from(f32::NAN);
+    assert!(nan_f32.as_f64().is_some_and(f64::is_nan));
+    assert_eq!(
+        to_string(&nan_f32).unwrap_err().kind,
+        JsonErrorKind::NonFiniteFloat
+    );
+
+    assert_eq!(Value::from(i8::MIN), Value::Int(-128));
+    assert_eq!(Value::from(i16::MAX), Value::Int(32_767));
+    assert_eq!(Value::from(-3_isize), Value::Int(-3));
+    assert_eq!(Value::from(u8::MAX), Value::Int(255));
+    assert_eq!(Value::from(u16::MAX), Value::Int(65_535));
+
+    assert_eq!(
+        Value::from([1_i32, 2, 3]),
+        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+    );
+    assert_eq!(Value::from([0_u32; 0]), Value::Array(Vec::new()));
+    let slice: &[&str] = &["a", "b"];
+    assert_eq!(
+        Value::from(slice),
+        Value::Array(vec![Value::from("a"), Value::from("b")])
+    );
+    let vec_str = vec![String::from("x"), String::from("y")];
+    assert_eq!(
+        Value::from(&vec_str),
+        Value::Array(vec![Value::from("x"), Value::from("y")])
+    );
+    let owned = String::from("name");
+    let str_ref = "ref";
+    assert_eq!(Value::from(&owned), Value::from("name"));
+    assert_eq!(Value::from(&str_ref), Value::from("ref"));
+    assert_eq!(
+        Value::from(Cow::Borrowed("borrowed")),
+        Value::from("borrowed")
+    );
+    assert_eq!(
+        Value::from(Cow::Owned(String::from("owned"))),
+        Value::from("owned")
+    );
+    let orig = json!({ "a": [1, 2] });
+    assert_eq!(Value::from(&orig), orig);
+
+    let b = true;
+    let ri32 = -4_i32;
+    let ri64 = -5_i64;
+    let ru32 = 6_u32;
+    let ru64 = u64::MAX;
+    let rusize = 8_usize;
+    let rf32 = 2.5_f32;
+    let rf64 = 3.5_f64;
+    assert_eq!(Value::from(&b), Value::Bool(true));
+    assert_eq!(Value::from(&ri32), Value::Int(-4));
+    assert_eq!(Value::from(&ri64), Value::Int(-5));
+    assert_eq!(Value::from(&ru32), Value::Int(6));
+    assert_eq!(Value::from(&ru64), Value::Uint(u64::MAX));
+    assert_eq!(Value::from(&rusize), Value::Int(8));
+    assert_eq!(Value::from(&rf32), Value::Float(2.5));
+    assert_eq!(Value::from(&rf64), Value::Float(3.5));
+
+    let rect = [1.0_f64, 2.0];
+    let built = json!({ "name": &owned, "ext": &vec_str, "rect": rect, "scale": 2.0_f32 });
+    assert_eq!(built["name"], "name");
+    assert_eq!(built["ext"], json!(["x", "y"]));
+    assert_eq!(built["rect"], json!([1.0, 2.0]));
+    assert_eq!(built["scale"], 2.0_f32);
+}
+
+#[test]
+fn value_convenience_predicates_and_into_array() {
+    const fn check_const(v: &Value) -> bool {
+        v.is_string() || v.is_boolean() || v.is_f64()
+    }
+    assert!(!check_const(&Value::Null));
+    assert!(check_const(&Value::Bool(false)));
+    assert!(check_const(&Value::Float(1.0)));
+
+    let cases = [
+        // (value, is_string, is_boolean, is_i64, is_u64, is_f64)
+        (Value::Null, false, false, false, false, false),
+        (Value::Bool(true), false, true, false, false, false),
+        (Value::Bool(false), false, true, false, false, false),
+        (Value::Int(-1), false, false, true, false, false),
+        (Value::Int(0), false, false, true, true, false),
+        (Value::Int(i64::MAX), false, false, true, true, false),
+        (Value::Uint(0), false, false, true, true, false),
+        (
+            Value::Uint(i64::MAX as u64),
+            false,
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
+            Value::Uint(i64::MAX as u64 + 1),
+            false,
+            false,
+            false,
+            true,
+            false,
+        ),
+        (Value::Uint(u64::MAX), false, false, false, true, false),
+        (Value::Float(1.0), false, false, false, false, true),
+        (Value::Float(f64::NAN), false, false, false, false, true),
+        (Value::from("s"), true, false, false, false, false),
+        (json!([]), false, false, false, false, false),
+        (json!({}), false, false, false, false, false),
+    ];
+    for (value, is_s, is_b, is_i, is_u, is_f) in &cases {
+        assert_eq!(value.is_string(), *is_s, "{value:?}");
+        assert_eq!(value.is_boolean(), *is_b, "{value:?}");
+        assert_eq!(value.is_i64(), *is_i, "{value:?}");
+        assert_eq!(value.is_u64(), *is_u, "{value:?}");
+        assert_eq!(value.is_f64(), *is_f, "{value:?}");
+    }
+
+    assert_eq!(json!([]).into_array(), Some(Vec::new()));
+    assert_eq!(
+        json!([1, "two", null]).into_array(),
+        Some(vec![Value::Int(1), Value::from("two"), Value::Null])
+    );
+    for non_array in [
+        Value::Null,
+        Value::Bool(true),
+        Value::Int(1),
+        Value::Uint(1),
+        Value::Float(1.0),
+        Value::from("a"),
+        json!({ "a": 1 }),
+    ] {
+        assert_eq!(non_array.into_array(), None);
+    }
 }
