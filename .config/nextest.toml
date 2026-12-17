@@ -1,6 +1,9 @@
 # Nextest configuration for CI and local test runs.
 # Hung tests warn at 30 s and terminate at 60 s (2 periods) instead of burning a 90-minute job.
 
+[test-groups.heavy-gpu-burst]
+max-threads = 1
+
 [profile.default]
 retries = 0
 fail-fast = false
@@ -15,6 +18,11 @@ final-status-level = "flaky"
 filter = 'binary(macos_harness)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Serialize heavy GPU burst tests so concurrent Metal submissions do not hit watchdog hangs.
+[[profile.default.overrides]]
+filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'
+test-group = 'heavy-gpu-burst'
+
 [profile.ci]
 retries = 0
 fail-fast = false
@@ -23,3 +31,7 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 leak-timeout = "1s"
 status-level = "skip"
 final-status-level = "slow"
+
+[[profile.ci.overrides]]
+filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'
+test-group = 'heavy-gpu-burst'

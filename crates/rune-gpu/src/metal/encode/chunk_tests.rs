@@ -47,8 +47,8 @@ fn record_pass(encoder: &MetalEncoder, shared: &Shared) -> usize {
 
 #[test]
 fn chunk_constants_match_contract() {
-    assert_eq!(MAX_PASSES_PER_CB, 256);
-    assert_eq!(MAX_PRIOR_CBS, 31);
+    assert_eq!(MAX_PASSES_PER_CB, 64);
+    assert_eq!(MAX_PRIOR_CBS, 47);
 }
 
 #[test]
@@ -349,7 +349,7 @@ fn clear_subresources_accumulates_passes_across_calls_and_flushes_held_on_rotate
     assert!(shared.lock().held.as_ref().is_some_and(|h| h.value == held_val));
 
     // Two smaller calls filling `MAX_PASSES_PER_CB` exactly share one clears buffer without flushing.
-    let first_batch = 150u32;
+    let first_batch = 40u32;
     let second_batch = MAX_PASSES_PER_CB - first_batch;
     shared.clear_subresources(&tex_a.raw, repeat_sub(first_batch));
     let cb1 = {

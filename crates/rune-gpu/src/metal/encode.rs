@@ -28,8 +28,13 @@ use super::submit::Keep;
 use super::write_check::{BufferSide, Span, WriteError};
 use super::{Obj, Shared, send_sync};
 
-pub(in crate::metal) const MAX_PASSES_PER_CB: u32 = 256;
-const MAX_PRIOR_CBS: usize = 31;
+/// Maximum render or compute passes recorded into one `MTLCommandBuffer` before rotating to a
+/// fresh buffer (also bounds pre-submit `clear_subresources` bursts).
+pub(in crate::metal) const MAX_PASSES_PER_CB: u32 = 64;
+/// Maximum rotated prior command buffers kept per encoder (`48` buffers total including the
+/// active buffer), staying within Metal's default 64-buffer `MTLCommandQueue` cap and covering
+/// up to `3,072` passes per encoder before rotation stops.
+const MAX_PRIOR_CBS: usize = 47;
 const REC_SCRATCH_TRIM_CAP: usize = 256;
 
 fn trim_scratch_vec<T>(vec: &mut Vec<T>) {
