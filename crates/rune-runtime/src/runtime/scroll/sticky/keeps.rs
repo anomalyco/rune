@@ -109,6 +109,24 @@ fn sync_touch_keep_shift(
     (drawn[i][1] - drawn[s][1]) / scale
 }
 
+/// Minimum vertical keep displacement (in viewport points) treated as real motion.
+///
+/// `rune_motion::snap::grid` and `scroll::drawn::grid_f64` quantize drawn coordinates to
+/// `1 / (64 * scale)` points (`1/64` device pixel). When `env_scale > 1.0`, scales the deadband
+/// to `7/8` of one quantum (`0.875 / (64.0 * scale)`) so a genuine single-quantum step is never
+/// dropped by an unscaled `1/64 pt` cutoff or by `f32` subtraction rounding in `keep_y - k.was`
+/// at non-zero insets or viewport origins, while staying strictly above the `1/128 px`
+/// half-quantum midpoint to suppress sub-quantum oscillation on continuous targets. Preserves the
+/// exact `1/64 pt` deadband at `env_scale <= 1.0` and for non-finite scales.
+#[inline]
+#[doc(hidden)]
+pub fn keep_deadband_pt(env_scale: f32) -> f32 {
+    if !env_scale.is_finite() || env_scale <= 1.0 {
+        return 1.0 / 64.0;
+    }
+    0.875 / (64.0 * env_scale.min(1e6))
+}
+
 impl RuntimeCore {
     #[doc(hidden)] pub fn keep_virtual_row(&self, i: usize, s: usize) -> Option<(String, String, f32)> {
         std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
@@ -285,6 +303,7 @@ impl RuntimeCore {
     #[inline(never)]
     fn follow_keeps_cold(&mut self) -> bool {
         self.end_takes_over();
+        let deadband = keep_deadband_pt(self.env.scale);
         let mut moved = false;
         for k in self.scroll.requests.keeps() {
             let Some(i) = self.live_index(&k.path) else { continue };
@@ -297,18 +316,18 @@ impl RuntimeCore {
                     if h.just_finished_shut_frames >= 2 {
                         delta.abs() <= 1.0 / 32.0
                             || self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
+                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
                             })
                     } else if h.just_finished_shut_frames == 1 {
                         delta.abs() <= 1.0 / 32.0
                     } else {
                         self.fold_header_shut(&h.path)
                             && self.live_index(&h.path).is_some_and(|hi| {
-                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - 1.0 / 64.0
+                                keep_y(&self.paint.drawn, &self.paint.drawn_scale, hi, s) <= h.inset - deadband
                             })
                     }
                 });
-            if delta.abs() < 1.0 / 64.0 {
+            if delta.abs() < deadband {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
                 // `offset` onto `st.max` (setting `let_down`) right at `k.was`.

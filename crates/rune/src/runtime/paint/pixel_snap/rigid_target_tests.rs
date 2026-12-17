@@ -881,3 +881,57 @@ fn glides_under_subpixel_rigid_shift_stay_bit_exact_without_double_phase_ease() 
         assert_eq!(out[3], 70.0, "fallback step={step} by_y={by_y}: bottom edge drifted to {}", out[3]);
     }
 }
+
+#[test]
+fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
+    use crate::runtime::scroll::sticky::keeps::keep_deadband_pt;
+
+    let unit = 1.0_f32 / 64.0;
+    for scale in [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        -1.0,
+        0.0,
+        0.5,
+        0.75,
+        1.0,
+        f32::INFINITY,
+    ] {
+        assert_eq!(
+            keep_deadband_pt(scale).to_bits(),
+            unit.to_bits(),
+            "scale={scale}"
+        );
+    }
+    let max_db = keep_deadband_pt(f32::MAX);
+    assert!(
+        max_db.is_finite() && max_db > 0.0,
+        "max scale deadband must be finite positive: {max_db}"
+    );
+
+    for scale in [
+        1.1_f32, 1.25, 1.333, 1.5, 1.667, 1.75, 1.8, 1.8125, 2.0, 3.0,
+    ] {
+        let db = keep_deadband_pt(scale);
+        let q = 64.0 * scale;
+        assert!(
+            db > 0.5 / q && db < 1.0 / q,
+            "scale={scale}: db={db} outside (0.5/q, 1/q)"
+        );
+        for vp in [0.0_f32, 54.0] {
+            let vp_drawn = (vp * q).round() / 64.0 / scale;
+            for inset in [0.0_f32, 28.0, 100.0] {
+                let base_q = ((vp + inset) * q).round();
+                let was = base_q / 64.0 / scale - vp_drawn;
+                for step in [-1.0_f32, 1.0] {
+                    let next_drawn = (base_q + step) / 64.0 / scale;
+                    let delta = (next_drawn - vp_drawn - was).abs();
+                    assert!(
+                        delta >= db,
+                        "scale={scale} vp={vp} inset={inset} step={step}: {delta} < {db}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -202,7 +202,8 @@ impl RuntimeCore {
     /// Resting vertical scroll offset for a fold header held on viewport `i` when `RigidGlide`
     /// should target-lock onto that offset during the collapse: `st.laid().unwrap_or(st.max)` for
     /// `give_way` descent, or `(hdr_doc_y - h.inset)` clamped to `[0.0, end]` while a shutting
-    /// fold's shrinking bottom edge clamps its held header (`hdr_doc_y - st.offset <= h.inset - 1/64`).
+    /// fold's shrinking bottom edge clamps its held header
+    /// (`hdr_doc_y - st.offset <= h.inset - keep_deadband_pt(env.scale)`).
     #[inline]
     #[doc(hidden)] pub fn viewport_fold_hold_target_y(&self, i: usize, st: &ScrollState) -> Option<f64> {
         if !self.scroll.requests.has_keeps() {
@@ -228,7 +229,8 @@ impl RuntimeCore {
             let Some(g) = self.motion.grows.get(&self.tree.nodes[fi].id) else { continue };
             let hdr_doc_y = f64::from(self.tree.nodes[hi].target[1] - self.tree.nodes[i].target[1])
                 + self.virtual_layout_origin_between(hi, i);
-            if hdr_doc_y - st.offset > f64::from(h.inset) - 1.0 / 64.0 {
+            let deadband = f64::from(sticky::keeps::keep_deadband_pt(self.env.scale));
+            if hdr_doc_y - st.offset > f64::from(h.inset) - deadband {
                 continue;
             }
             let fold_doc_y = f64::from(self.tree.nodes[fi].target[1] - self.tree.nodes[i].target[1])
