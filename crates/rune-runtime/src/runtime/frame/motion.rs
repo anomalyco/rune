@@ -723,8 +723,10 @@ impl RuntimeCore {
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
+        let scroll_tell_pending = self.scroll.tell_followups & SCROLL_TELL_PENDING != 0;
         let animating = ((motion_anim || extra) && self.time_scale > 0.0)
-            || self.text.has_retired_paragraphs();
+            || self.text.has_retired_paragraphs()
+            || scroll_tell_pending;
         self.animating |= animating;
         animating
     }

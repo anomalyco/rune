@@ -545,16 +545,21 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
     }
 
     // Part B & C: Exhausted layout feedback budget defers a follow-up commit to the next frame
-    // so content does not stall blank, and a runaway observer terminates in finite frames.
-    {
+    // so content does not stall blank, and a runaway observer terminates in finite frames
+    // (both at normal speed and when paused with `time_scale == 0.0`).
+    for paused in [false, true] {
         struct BudgetState {
+            paused: bool,
             custom_h: Live<f32>,
             scroll_y: Rc<RefCell<Tracked<f32>>>,
             oscillate: Rc<Cell<bool>>,
             views: Rc<Cell<usize>>,
             bump: u32,
         }
-        fn view(s: &BudgetState, _: &mut Cx<BudgetState>) -> El {
+        fn view(s: &BudgetState, cx: &mut Cx<BudgetState>) -> El {
+            if s.paused {
+                cx.time_scale(0.0);
+            }
             let _ = s.bump;
             s.views.set(s.views.get() + 1);
             let h = s.custom_h.get();
@@ -585,6 +590,7 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
         }
         let mut rt = Runtime::new(
             BudgetState {
+                paused,
                 custom_h: Live::new(4000.0),
                 scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))),
                 oscillate: Rc::new(Cell::new(false)),
@@ -601,6 +607,7 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
         for _ in 0..4 {
             let _ = rt.frame(1.0 / 60.0);
         }
+        assert_eq!(rt.core().time_scale(), if paused { 0.0 } else { 1.0 });
         assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
 
         // Exhaust layout feedback budget while keeping `other == false` via an in-place live_height shrink.
