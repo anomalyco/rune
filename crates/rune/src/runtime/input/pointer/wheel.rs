@@ -698,12 +698,13 @@ impl RuntimeCore {
         let scale = f64::from(self.env.scale);
         let curve_cfg = self.scroll.wheel_curve();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
+        let offset_bad = !st.offset.is_finite();
         let max = fold_slack_sanitized(st);
         let easing = st.mode.wheel().is_some();
         let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
-        curve.follow(st.offset);
+        if !offset_bad { curve.follow(st.offset); }
         let base = scroll_snap::clean_intended(curve.target(), max);
-        if !st.offset.is_finite() { st.offset = base; }
+        if offset_bad { st.offset = base; curve = scroll_wheel::WheelEase::still(base, curve_cfg); }
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
         let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {

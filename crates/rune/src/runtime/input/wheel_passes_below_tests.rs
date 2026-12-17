@@ -531,9 +531,16 @@ fn non_finite_wheel_inputs_and_bounds_are_ignored_and_sanitized() {
     let st = rt_n.scroll.scrolls.get_mut(&id_n).expect("state");
     st.max = 600.0;
     st.offset = f64::NAN;
-    rt_n.core_mut().wheel_notch(50.0, 50.0, -10.0, Mods::default(), false, WheelStart::Unknown);
-    assert!(scroll_offset(&rt_n, "vp").0.is_finite());
-    assert!(matches!(rt_n.scroll.scrolls[&id_n].mode, ScrollMode::Wheel { curve, .. } if curve.target().is_finite()));
+    rt_n.core_mut().wheel_notch(50.0, 50.0, -100.0, Mods::default(), false, WheelStart::Unknown);
+    assert_eq!(scroll_offset(&rt_n, "vp").0, 0.0);
+    assert!(matches!(rt_n.scroll.scrolls[&id_n].mode, ScrollMode::Wheel { curve, .. } if curve.target() == 100.0));
+
+    // Active glide with nonzero target repairs NaN st.offset to base without shifting the curve back.
+    rt_n.frame(1.0 / 60.0);
+    rt_n.scroll.scrolls.get_mut(&id_n).expect("state").offset = f64::NAN;
+    rt_n.core_mut().wheel_notch(50.0, 50.0, -15.0, Mods::default(), false, WheelStart::Unknown);
+    assert_eq!(scroll_offset(&rt_n, "vp").0, 100.0);
+    assert!(matches!(rt_n.scroll.scrolls[&id_n].mode, ScrollMode::Wheel { curve, .. } if curve.target() == 115.0));
 }
 
 #[test]
