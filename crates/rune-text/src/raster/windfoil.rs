@@ -9,7 +9,7 @@ use rune_font::{FontRef, tags};
 use super::synthetic_bold;
 use crate::*;
 use crate::atlas::fill::{Fill, Residency};
-use crate::atlas::glyph_emit::{GLIDE_PHASES, Placed};
+use crate::atlas::place::{GLIDE_PHASES, Placed};
 
 /// What a face is, for drawing it from outlines.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -677,7 +677,7 @@ fn reconstruct_gpu_mask_inner(
     };
     if lcd {
         fill.pen[0] *= 3.0;
-        fill.coverage = if key.apple() & crate::atlas::glyph_emit::SUBPIXEL_BGR_KEY != 0 {
+        fill.coverage = if key.apple() & crate::atlas::place::SUBPIXEL_BGR_KEY != 0 {
             crate::atlas::fill::COVERAGE_LCD_BGR
         } else {
             crate::atlas::fill::COVERAGE_LCD_RGB
@@ -691,7 +691,7 @@ fn reconstruct_gpu_mask_inner(
 
 /// Recovers the Windfoil [`FontSmoothing`] mode from `GlyphKey::apple`.
 fn smoothing_from_key_tag(tag: u8) -> Option<FontSmoothing> {
-    use crate::atlas::glyph_emit::{DIRECT_WRITE_KEY, SUBPIXEL_BGR_KEY, WINDFOIL_KEY};
+    use crate::atlas::place::{DIRECT_WRITE_KEY, SUBPIXEL_BGR_KEY, WINDFOIL_KEY};
     if tag & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY {
         return None;
     }

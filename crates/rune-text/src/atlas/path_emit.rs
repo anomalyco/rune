@@ -1,6 +1,6 @@
 //! Single-line glyph emission with ligature-atom midpoints for text-on-a-path (`El::text_path`).
 
-use super::glyph_emit::Face;
+use super::place::Face;
 use crate::*;
 
 /// One shaped glyph emitted for text-on-a-path placement.

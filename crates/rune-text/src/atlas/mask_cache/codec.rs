@@ -73,7 +73,7 @@ pub(super) fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     if offset != data.len() {
         return None;
     }
-    let mut gauge = crate::layout::cache::CacheLease::default();
+    let mut gauge = crate::atlas::cache_gauge::CacheLease::default();
     let held = entries.capacity().saturating_mul(std::mem::size_of::<(StableKey, Entry)>())
         .saturating_add(data.capacity());
     gauge.set(held);

@@ -8,9 +8,8 @@ use super::{
     StableKey, build_stamp, font_identity, is_poisoned_zero_mask,
 };
 use crate::atlas::fill::{QueuedFill, Residency};
-use crate::{
-    Face, FxHashMap, FxHashSet, GlyphKey, Icon, IconKey, Rasterized, TextSystem, glyph_emit, outline,
-};
+use crate::atlas::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
+use crate::{FxHashMap, FxHashSet, GlyphKey, Icon, IconKey, Rasterized, TextSystem, outline};
 
 impl TextSystem {
     /// The cached mask for `key` (a Windfoil mask's), placed in the atlas as one the CPU drew;
@@ -183,7 +182,7 @@ impl TextSystem {
         let mut gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>> = FxHashMap::default();
         let mut apple_pipeline = None;
         for (key, residency) in self.atlas.map.iter() {
-            if key.apple() & (glyph_emit::WINDFOIL_KEY | glyph_emit::DIRECT_WRITE_KEY) != glyph_emit::WINDFOIL_KEY || !self.masks.font_hashes.contains_key(&key.font) { continue; }
+            if key.apple() & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY || !self.masks.font_hashes.contains_key(&key.font) { continue; }
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
