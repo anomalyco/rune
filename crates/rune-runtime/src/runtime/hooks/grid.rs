@@ -63,11 +63,6 @@ static GRID_PAINT_HOOK: OnceLock<GridPaintHooks> = OnceLock::new();
 static GRID_PAINT_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 static GRID_A11Y_HOOK: OnceLock<GridA11yHooks> = OnceLock::new();
 static GRID_A11Y_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
-static DEFAULT_GRID_A11Y: GridA11yHooks = GridA11yHooks {
-    a11y_grid_rows: |_, _, _, _, _| {},
-    a11y_hash_grid_node: |_, _| {},
-    a11y_grid_sub_print: |_, _, _, _| 0,
-};
 static GRID_HOOK: HookSlot<GridHooks> = HookSlot::new();
 
 /// Registers the terminal grid paint sub-table; the first registration wins.
@@ -147,20 +142,21 @@ fn register_grid_cold() {
 
 #[cold]
 #[inline(never)]
-fn grid_a11y_cold() -> &'static GridA11yHooks {
+fn grid_a11y_cold() -> Option<&'static GridA11yHooks> {
     ensure_grid_a11y();
-    GRID_A11Y_HOOK.get().unwrap_or(&DEFAULT_GRID_A11Y)
+    GRID_A11Y_HOOK.get()
 }
 
 #[inline(always)]
 fn grid_a11y() -> Option<&'static GridA11yHooks> {
+    // Guard strictly behind `grid()?` first so Thin LTO strips the companion lookup when no
+    // grid widget is used; once active, retry a missing companion slot without poisoning it and
+    // preserve `None` if still unset.
+    grid()?;
     if let Some(h) = GRID_A11Y_HOOK.get() {
         return Some(h);
     }
-    // `GRID_HOOK` only guards whether a grid widget exists; if it was published before
-    // `GRID_A11Y_BOOTSTRAP` was registered, retry the companion slot without poisoning it.
-    grid()?;
-    Some(grid_a11y_cold())
+    grid_a11y_cold()
 }
 
 /// Returns the registered terminal grid marker, or `None` if no grid element has been constructed

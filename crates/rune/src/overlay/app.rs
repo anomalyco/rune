@@ -307,8 +307,6 @@ impl<T: 'static> Drop for AfterCommittedSlot<T> {
 }
 
 fn run_setup_hook<T: 'static>(rt: &mut Runtime<T>, setup: fn(&mut T, Waker), waker: Waker) {
-    #[cfg(target_arch = "wasm32")]
-    let rt: &mut rune_runtime::Runtime<T> = rt;
     #[cfg(feature = "hot")]
     {
         rt.hooks.setup = Some((setup, waker.clone()));
