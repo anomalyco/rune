@@ -244,6 +244,11 @@ pub enum VirtualFill {
     #[doc(hidden)] pub keys_gen: u64,
     #[doc(hidden)] pub layout_gen: u64,
     #[doc(hidden)] pub last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
+    /// Normalized offset recorded by the latest committing `select_with`, promoted to
+    /// `last_committed_offset` in `commit_mounted` so stationary `VirtualFill::Lazy` commits do
+    /// not mistake a retry pass or a non-landing commit for an active scroll.
+    #[doc(hidden)] pub pending_select_offset: Option<u64>,
+    #[doc(hidden)] pub last_committed_offset: Option<u64>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full

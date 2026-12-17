@@ -150,6 +150,8 @@ impl VirtualListUndo {
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u64, u64, u32, u32, u32)>,
+    pending_select_offset: Option<u64>,
+    last_committed_offset: Option<u64>,
     row_reads: crate::memo::Reads,
     #[cfg(debug_assertions)]
     append_only_fast: bool,
@@ -229,6 +231,8 @@ impl VirtualListDelta {
             keys_gen: v.keys_gen,
             layout_gen: v.layout_gen,
             last_committed_geom: v.last_committed_geom,
+            pending_select_offset: v.pending_select_offset,
+            last_committed_offset: v.last_committed_offset,
             row_reads: v.row_reads.clone(),
             #[cfg(debug_assertions)]
             append_only_fast: v.append_only_fast,
@@ -376,6 +380,8 @@ impl VirtualListDelta {
         v.keys_gen = self.keys_gen;
         v.layout_gen = self.layout_gen;
         v.last_committed_geom = self.last_committed_geom;
+        v.pending_select_offset = self.pending_select_offset;
+        v.last_committed_offset = self.last_committed_offset;
         v.row_reads = self.row_reads;
         #[cfg(debug_assertions)]
         {

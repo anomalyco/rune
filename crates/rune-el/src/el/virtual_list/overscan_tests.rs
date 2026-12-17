@@ -808,6 +808,14 @@ fn lazy_overscan_promotion_on_stationary_commit_keeps_mounted_bounded_without_id
         ),
         SelectBudget::LazyStationary(_)
     ));
+    // Non-landing stationary commits (e.g. Commit::Unprompted overscan promotion) stay LazyStationary.
+    assert!(matches!(
+        SelectBudget::for_window(
+            true, true, false, false, false, false, false, false, true, false, false, false,
+            VirtualFill::Lazy, &empty
+        ),
+        SelectBudget::LazyStationary(_)
+    ));
     // Fresh/replacement commits (fresh_window = true) still return UnpinnedFirst (preserving guard).
     assert!(matches!(
         SelectBudget::for_window(
@@ -816,13 +824,18 @@ fn lazy_overscan_promotion_on_stationary_commit_keeps_mounted_bounded_without_id
         ),
         SelectBudget::UnpinnedFirst(_)
     ));
-    assert!(matches!(
-        SelectBudget::for_window(
-            true, true, false, false, false, false, false, true, true, false, false, true,
-            VirtualFill::Lazy, &empty
-        ),
-        SelectBudget::Scroll(_)
-    ));
+    // Armed OverscanFill::Deferred (e.g. after Frame-0 prefix bootstrap) must also keep stationary
+    // Lazy commits on LazyStationary for both landing and non-landing commits; active scrolls
+    // upgrade to Scroll in Measurement::window.
+    for lands in [true, false] {
+        assert!(matches!(
+            SelectBudget::for_window(
+                true, true, false, false, false, false, false, lands, true, false, false, true,
+                VirtualFill::Lazy, &empty
+            ),
+            SelectBudget::LazyStationary(_)
+        ));
+    }
 
     // Stationary Lazy promotion with already-visible rows keeps budget at 0 px (no extra offscreen mount).
     let mut lazy = VirtualList { viewport: 720.0, indexed: true, fill_mode: VirtualFill::Lazy, ..Default::default() };
