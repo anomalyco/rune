@@ -197,7 +197,7 @@ impl Shutter {
     not(any(feature = "tooling", feature = "devtools", test)),
     allow(dead_code)
 )]
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct Args {
     #[cfg(feature = "hot")]
     pub(crate) snap_on_patch: Option<PathBuf>,
@@ -322,15 +322,101 @@ pub struct Args {
     pub(crate) cpu_boot_threads: usize,
 }
 
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "hot")]
+            snap_on_patch: None,
+            #[cfg(feature = "hot")]
+            hot_control: None,
+            snap: None,
+            plan: None,
+            scene: None,
+            at: None,
+            size: None,
+            stage: None,
+            scale: None,
+            theme: None,
+            prefer: PreferPrefs::default(),
+            text_scale: None,
+            scroll_bars: None,
+            font_smoothing: None,
+            script: None,
+            frames: None,
+            start: 0.0,
+            fps: 60.0,
+            shutter: None,
+            video_fps: None,
+            seekable: false,
+            until_idle: None,
+            max_duration: None,
+            clip_out: None,
+            stage_only: false,
+            json: false,
+            list_stories: None,
+            out: None,
+            tree: None,
+            tree_at: Vec::new(),
+            trace: None,
+            native: false,
+            trace_all: false,
+            strip: None,
+            crops: Vec::new(),
+            every: 1,
+            cols: 10,
+            list_scenes: false,
+            first_pixels: false,
+            window: None,
+            list_windows: false,
+            chrome_overlay: false,
+            video: None,
+            video_codec: None,
+            prores: None,
+            crf: None,
+            bitrate: None,
+            duration: None,
+            at_mark: None,
+            start_mark: None,
+            keys: None,
+            keys_theme: None,
+            pointer: false,
+            desktop: None,
+            playground: None,
+            variant: None,
+            crop_key: None,
+            whole_window: false,
+            settle: false,
+            html: None,
+            html_widths: Vec::new(),
+            html_template: None,
+            realtime: false,
+            window_script: None,
+            inspect_socket: None,
+            inspect_background: false,
+            cpu_boot: None,
+            cpu_boot_threads: 6,
+        }
+    }
+}
+
 impl Args {
     /// Default tooling arguments, with no flags active.
     pub(crate) fn defaults() -> Args {
-        Args {
-            fps: 60.0,
-            every: 1,
-            cols: 10,
-            cpu_boot_threads: 6,
-            ..Default::default()
-        }
+        Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    #[test]
+    fn default_matches_defaults_and_validates() {
+        let a = Args::default();
+        let b = Args::defaults();
+        assert_eq!((a.fps, a.every, a.cols, a.cpu_boot_threads), (60.0, 1, 10, 6));
+        assert_eq!((b.fps, b.every, b.cols, b.cpu_boot_threads), (60.0, 1, 10, 6));
+        assert_eq!((a.start, a.at, a.frames), (0.0, None, None));
+        assert!(a.validate().is_ok());
     }
 }
