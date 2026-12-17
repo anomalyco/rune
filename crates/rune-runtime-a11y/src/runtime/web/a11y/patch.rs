@@ -17,11 +17,9 @@ use rune_json::{Value, json};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 mod origins;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use self::origins::{ScrollOrigin, shift_scroll};
+use self::origins::{ScrollOrigin, shift_scroll, shifted_coord};
 
 use super::A11yItem;
-#[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use super::round1;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use crate::runtime::HashMap;
 
@@ -116,11 +114,12 @@ impl SentItem {
     #[doc(hidden)] pub fn from_owned(
         mut item: A11yItem,
         parent_origin: [f32; 2],
-        scroll_base: [f32; 2],
+        parent_base: [f64; 2],
+        scroll_base: [f64; 2],
     ) -> Self {
         item.rect = [
-            clean_zero(round1(item.rect[0] - parent_origin[0])),
-            clean_zero(round1(item.rect[1] - parent_origin[1])),
+            shifted_coord(item.rect[0], parent_origin[0], parent_base[0]),
+            shifted_coord(item.rect[1], parent_origin[1], parent_base[1]),
             clean_zero(item.rect[2]),
             clean_zero(item.rect[3]),
         ];
@@ -145,11 +144,12 @@ impl SentItem {
         &self,
         raw: &A11yItem,
         parent_origin: [f32; 2],
-        scroll_base: [f32; 2],
+        parent_base: [f64; 2],
+        scroll_base: [f64; 2],
     ) -> bool {
         let expected_rect = [
-            clean_zero(round1(raw.rect[0] - parent_origin[0])),
-            clean_zero(round1(raw.rect[1] - parent_origin[1])),
+            shifted_coord(raw.rect[0], parent_origin[0], parent_base[0]),
+            shifted_coord(raw.rect[1], parent_origin[1], parent_base[1]),
             raw.rect[2],
             raw.rect[3],
         ];
@@ -306,11 +306,13 @@ impl SentItem {
     #[doc(hidden)] pub tier: u8,
     #[doc(hidden)] pub sent_compared: usize,
     #[doc(hidden)] pub orders_rebuilt: usize,
+    #[doc(hidden)] pub origin_children_probed: usize,
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 struct SentEntry {
     #[doc(hidden)] pub item: SentItem,
+    parent_key: Rc<str>,
     seen_epoch: u64,
     dirty_epoch: u64,
     drop_epoch: u64,
@@ -435,7 +437,7 @@ impl PatchState {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn scroll_origin(&self, key: &str) -> Option<[f32; 2]> {
+    #[doc(hidden)] pub fn scroll_origin(&self, key: &str) -> Option<[f64; 2]> {
         self.scroll_origins.get(key).map(|o| o.base)
     }
 
@@ -523,6 +525,8 @@ impl PatchState {
         self.synced_build_id = None;
         let item_count = items.len();
         let epoch = self.prepare_scratch(&items);
+        let empty = self.scratch.empty_key();
+        self.last_stats.origin_children_probed = 0;
         let has_dup = {
             let DiffScratch {
                 key_arena, key_spans, origins: raw_origins, parent_spans, is_final,
@@ -586,12 +590,13 @@ impl PatchState {
                         [items[idx].rect[0], items[idx].rect[1]],
                         items[idx].scroll,
                         &self.sent,
-                        &self.orders,
                         &mut self.scroll_origins,
                         children.iter().map(|&c| {
                             let (cs, ce) = key_spans[c];
                             (&key_arena[cs..ce], items[c].rect)
                         }),
+                        || 0,
+                        &mut self.last_stats.origin_children_probed,
                     );
                 }
             }
@@ -603,19 +608,23 @@ impl PatchState {
                 let key = &key_arena[ks..ke];
                 let (ps, pe) = parent_spans[idx];
                 let parent_key = &key_arena[ps..pe];
-                let origin = origins::effective_origin(&self.scroll_origins, parent_key, raw_origins[idx]);
+                let parent_base = origins::base_of(&self.scroll_origins, parent_key);
                 let scroll_base = origins::base_of(&self.scroll_origins, key);
-                let normalized = SentItem::from_owned(item, origin, scroll_base);
+                let normalized = SentItem::from_owned(item, raw_origins[idx], parent_base, scroll_base);
                 if let Some(entry) = self.sent.get_mut(key) {
                     entry.seen_epoch = epoch;
+                    if entry.parent_key.as_ref() != parent_key {
+                        entry.parent_key = if parent_key.is_empty() { Rc::clone(&empty) } else { Rc::from(parent_key) };
+                    }
                     if entry.item != normalized {
                         entry.item = normalized;
                         entry.dirty_epoch = epoch;
                     }
                 } else {
+                    let pk = if parent_key.is_empty() { Rc::clone(&empty) } else { Rc::from(parent_key) };
                     self.sent.insert(
                         key.to_owned(),
-                        SentEntry { item: normalized, seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
+                        SentEntry { item: normalized, parent_key: pk, seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
                     );
                 }
             }

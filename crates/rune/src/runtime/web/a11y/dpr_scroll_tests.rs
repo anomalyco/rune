@@ -777,7 +777,7 @@ fn retained_scroll_layer_without_el_scroll_applies_presenter_scroll_delta() {
         assert!((got1[1] - round1(r1[1] - snapped_y)).abs() <= 0.1, "{label}: r-1 {got1:?} vs {}", r1[1] - snapped_y);
         assert!((got0[1] - drawn0[1]).abs() <= 0.2, "{label}: r-0 mirror {got0:?} vs drawn {drawn0:?}");
         assert!((got1[1] - drawn1[1]).abs() <= 0.2, "{label}: r-1 mirror {got1:?} vs drawn {drawn1:?}");
-        model.assert_canonical_eq(&MirrorModel::from_full(&after, rt.core().web_a11y_root_dir()), label);
+        model.assert_canonical_eq(&MirrorModel::from_full(&after, rt.core().web_a11y_root_dir()), &label);
         assert!(!rt.core().web_a11y_needs_sync_for_test(&mirror));
         assert!(rt.core().web_a11y_patch(&mut mirror).is_none());
     }

@@ -103,7 +103,8 @@ impl MirrorModel {
             let (bn, bxy, bsc) = strip(b_val, b_sc);
             assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
             assert_eq!(an, bn, "{label}: node mismatch on {key}");
-            let tol = if a_sc.is_some() { 0.15 } else { 0.0 };
+            // `0.11` allows a single `0.1 px` `round1` sign-crossing midpoint; non-scrollers are exact.
+            let tol = if a_sc.is_some() { 0.11 } else { 0.0 };
             assert!(
                 (axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol,
                 "{label}: position mismatch on {key}: {axy:?} vs {bxy:?}",
@@ -890,4 +891,93 @@ fn scroll_origin_rebase_nested_grandchildren_sticky_simultaneous_and_cleanup() {
     assert_eq!(state.scroll_origin("div:#0/outer"), None);
     model.apply_patch(&p6);
     model.assert_canonical_eq(&MirrorModel::from_full(&[]), "f6");
+}
+
+#[test]
+fn scroll_origin_normal_scroll_skips_reused_rows_and_sticky_pairs() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col()
+            .key("list")
+            .w_full()
+            .child(crate::row().key("h1").w_full().h(30.0).sticky_top(0.0).child(crate::text("H1").h(30.0)))
+            .child(crate::row().key("h2").w_full().h(30.0).sticky_top(30.0).child(crate::text("H2").h(30.0)));
+        for i in 0..80 {
+            list = list.child(crate::text(format!("Row {i}")).key(format!("r{i}")).w_full().h(40.0));
+        }
+        crate::col().w_full().h_full().child(
+            crate::col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("init");
+    let pane_key = item_key(rt.web_a11y_items().iter().find(|it| it.scroll.is_some()).unwrap());
+
+    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.0));
+    rt.frame(0.0);
+    let _ = rt.core().web_a11y_patch(&mut mirror).expect("scroll");
+    let ps = mirror.patch.last_stats();
+    assert!(ps.origin_children_probed <= 4, "must skip reused rows on normal scroll: {ps:?}");
+    assert_eq!(mirror.patch.scroll_origin(&pane_key), None, "2 sticky headers must not rebase 80 rows");
+
+    // Pure scroll without sticky headers probes zero direct children.
+    fn plain_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut list = crate::col().key("list").w_full();
+        for i in 0..80 { list = list.child(crate::text(format!("P{i}")).key(format!("p{i}")).w_full().h(40.0)); }
+        crate::col().w_full().h_full().child(crate::col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list))
+    }
+    let mut prt = Runtime::new((), plain_view, (400.0, 240.0), Env::new(true, 1.0));
+    prt.frame(0.0);
+    let mut pm = A11yMirror::default();
+    let _ = prt.core().web_a11y_patch(&mut pm);
+    prt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.0));
+    prt.frame(0.0);
+    let _ = prt.core().web_a11y_patch(&mut pm);
+    assert_eq!(pm.patch.last_stats().origin_children_probed, 0);
+}
+
+#[test]
+fn scroll_origin_f64_precision_and_candidate_overcount() {
+    let make = |py: f32, sy: f32, ys: &[f32]| {
+        let mut items = Vec::with_capacity(ys.len() + 1);
+        let mut p = make_item("group", "#0/p", [0.0, py, 400.0, 200.0]);
+        p.tag = Some("div");
+        p.scroll = Some([0.0, sy]);
+        items.push(p);
+        for (i, &y) in ys.iter().enumerate() {
+            let mut c = make_item("text", &format!("#0/p/r{i}"), [0.0, y, 400.0, 20.0]);
+            c.text = format!("R{i}");
+            c.parent = Some(0);
+            items.push(c);
+        }
+        items
+    };
+
+    // High-magnitude counterexample: py=0.1, cy=500040.2, sy=500000.2 -> base=-600000 rejected
+    // (|sy - base| > 524_288), while base=+500000.0 keeps exact 40.0 screen Y.
+    let (mut st, mut m) = (PatchState::default(), MirrorModel::default());
+    let f0 = make(0.1, 1_100_000.2, &[1_100_040.2, 1_100_080.2, 1_100_120.2]);
+    m.apply_patch(&st.diff(&f0).unwrap());
+    let f1 = make(0.1, 500_000.2, &[500_040.2, 500_080.2, 500_120.2]);
+    if let Some(p) = st.diff(&f1) { m.apply_patch(&p); }
+    assert_eq!(st.scroll_origin("div:#0/p"), None);
+    assert!((m.screen_bounds()["p:#0/p/r0"][1] - 40.0).abs() <= 0.11);
+
+    let (mut st2, mut m2) = (PatchState::default(), MirrorModel::default());
+    let g0 = make(0.1, 0.2, &[40.2, 80.2, 120.2]);
+    m2.apply_patch(&st2.diff(&g0).unwrap());
+    let g1 = make(0.1, 500_000.2, &[500_040.2, 500_080.2, 500_120.2]);
+    if let Some(p) = st2.diff(&g1) { m2.apply_patch(&p); }
+    assert_eq!(st2.scroll_origin("div:#0/p"), Some([0.0, 500_000.0]));
+    assert!((m2.screen_bounds()["p:#0/p/r0"][1] - 40.0).abs() <= 0.01);
+
+    // Overcount guard: prev_y=40.2 -> cy=600040.1 (single mismatched child among 1 shifted + 2 same).
+    let (mut st3, mut m3) = (PatchState::default(), MirrorModel::default());
+    let h0 = make(0.0, 0.0, &[40.2, 80.0, 120.0]);
+    m3.apply_patch(&st3.diff(&h0).unwrap());
+    let h1 = make(0.0, 100.0, &[600_040.1, 80.0, 120.0]);
+    if let Some(p) = st3.diff(&h1) { m3.apply_patch(&p); }
+    assert_eq!(st3.scroll_origin("div:#0/p"), None);
+    m3.assert_canonical_eq(&MirrorModel::from_full(&h1), "overcount");
 }

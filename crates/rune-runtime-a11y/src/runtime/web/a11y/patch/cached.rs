@@ -7,7 +7,7 @@ use rune_json::{Value, json};
 
 use super::super::tree::cache::{CachedBuf, CachedItem, MirrorTreeCache, ReusedItemSpan};
 use super::origins::{
-    ScrollOrigin, base_of, cached_direct_children, effective_origin, evaluate_scroller,
+    ScrollOrigin, base_of, cached_gap_direct_children, effective_origin_f64, evaluate_scroller,
     prune_scroll_origins,
 };
 use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
@@ -48,14 +48,14 @@ fn origins_match(
     scroll_origins: &HashMap<String, ScrollOrigin>,
 ) -> bool {
     let oa = match op {
-        None => [0.0f32, 0.0],
+        None => [0.0f64, 0.0],
         Some(p) => match cache.prev_item_meta(p) {
-            Some((ok, origin)) => effective_origin(scroll_origins, ok, origin),
+            Some((ok, origin)) => effective_origin_f64(scroll_origins, ok, origin),
             None => return false,
         },
     };
-    let na = np.map_or([0.0f32, 0.0], |p| {
-        effective_origin(scroll_origins, &next[p].key, [next[p].item.rect[0], next[p].item.rect[1]])
+    let na = np.map_or([0.0f64, 0.0], |p| {
+        effective_origin_f64(scroll_origins, &next[p].key, [next[p].item.rect[0], next[p].item.rect[1]])
     });
     oa[0].to_bits() == na[0].to_bits() && oa[1].to_bits() == na[1].to_bits()
 }
@@ -90,28 +90,34 @@ fn for_each_old_gap(len: usize, spans: &[(usize, usize)], mut f: impl FnMut(usiz
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_one(
     sent: &mut HashMap<String, SentEntry>,
     scroll_origins: &HashMap<String, ScrollOrigin>,
     items: &[CachedItem],
     idx: usize,
+    pk_rc: &Rc<str>,
     upserts: &mut Vec<Value>,
     #[cfg(any(test, feature = "test-helpers"))] sent_compared: &mut usize,
 ) {
     let ci = &items[idx];
-    let origin = effective_origin(scroll_origins, parent_key(items, idx), parent_origin(items, idx));
+    let origin = parent_origin(items, idx);
+    let parent_base = base_of(scroll_origins, pk_rc);
     let key: &str = &ci.key;
     let scroll_base = base_of(scroll_origins, key);
     #[cfg(any(test, feature = "test-helpers"))] { *sent_compared += 1; }
     if let Some(entry) = sent.get_mut(key) {
-        if !entry.item.matches_ref(&ci.item, origin, scroll_base) {
-            entry.item = SentItem::from_owned((*ci.item).clone(), origin, scroll_base);
+        if entry.parent_key != *pk_rc {
+            entry.parent_key = Rc::clone(pk_rc);
+        }
+        if !entry.item.matches_ref(&ci.item, origin, parent_base, scroll_base) {
+            entry.item = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
             upserts.push(entry.item.to_patch_json());
         }
     } else {
-        let normalized = SentItem::from_owned((*ci.item).clone(), origin, scroll_base);
+        let normalized = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
         upserts.push(normalized.to_patch_json());
-        sent.insert(key.to_owned(), SentEntry { item: normalized, seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0 });
+        sent.insert(key.to_owned(), SentEntry { item: normalized, parent_key: Rc::clone(pk_rc), seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0 });
     }
 }
 
@@ -189,6 +195,7 @@ impl PatchState {
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
             return build_patch_value(Vec::new(), Vec::new(), Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
+        let prev_gaps = cache.prev_gaps();
         if !self.sent.is_empty() {
             let mut origins_changed = false;
             let items = &next.items;
@@ -198,14 +205,21 @@ impl PatchState {
                 if ci.item.scroll.is_some()
                     || (!self.scroll_origins.is_empty() && self.scroll_origins.contains_key(key))
                 {
+                    let orders = &self.orders;
                     origins_changed |= evaluate_scroller(
                         key,
                         [ci.item.rect[0], ci.item.rect[1]],
                         ci.item.scroll,
                         &self.sent,
-                        &self.orders,
                         &mut self.scroll_origins,
-                        cached_direct_children(items, idx),
+                        cached_gap_direct_children(items, spans, idx),
+                        || {
+                            let prev_len = orders.get(key).map_or(0, |o| o.children.len());
+                            let prev_gap_direct = prev_gaps.iter().filter(|g| g.parent_key.as_ref() == key).count();
+                            prev_len.saturating_sub(prev_gap_direct)
+                        },
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        &mut self.last_stats.origin_children_probed,
                     );
                 }
                 true
@@ -214,7 +228,6 @@ impl PatchState {
                 return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
             }
         }
-        let prev_gaps = cache.prev_gaps();
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
         // at every non-reused index -> zero order scans and zero `sent.retain` scans.
         if prev.items_len == next.items.len()
@@ -231,13 +244,15 @@ impl PatchState {
                 }) && gc == prev_gaps.len()
             }
         {
+            let empty = self.scratch.empty_key();
             let mut upserts = Vec::new();
             #[cfg(any(test, feature = "test-helpers"))] let mut sent_compared = 0usize;
             for_each_new_gap(next.items.len(), spans, |idx| {
-                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, idx, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                let pk = parent_rc(&next.items, idx, &empty);
+                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, idx, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
                 true
             });
-            #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0 }; }
+            #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0, origin_children_probed: self.last_stats.origin_children_probed }; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
             return build_patch_value(Vec::new(), upserts, Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
         }
@@ -304,27 +319,36 @@ impl PatchState {
             return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
         }
 
+        let empty = self.scratch.empty_key();
         let mut upserts = Vec::new();
         #[cfg(any(test, feature = "test-helpers"))] let mut sent_compared = 0usize;
         let mut cur = 0usize;
         for sp in spans {
             for ni in cur..sp.new_start {
-                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                let pk = parent_rc(&next.items, ni, &empty);
+                upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
             }
-            if !sp.parent_same && !origins_match(cache, &next.items, sp.old_outer_parent, sp.new_outer_parent, &self.scroll_origins) {
+            if !sp.parent_same {
+                let new_pk = opt_parent_rc(&next.items, sp.new_outer_parent, &empty);
+                let need_upsert = !origins_match(cache, &next.items, sp.old_outer_parent, sp.new_outer_parent, &self.scroll_origins);
                 for ni in sp.new_start..sp.new_start + sp.len {
                     if next.items[ni].parent == sp.new_outer_parent {
-                        upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                        if need_upsert {
+                            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, new_pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+                        } else if let Some(entry) = self.sent.get_mut(&*next.items[ni].key)
+                            && entry.parent_key != *new_pk
+                        {
+                            entry.parent_key = Rc::clone(new_pk);
+                        }
                     }
                 }
             }
             cur = sp.new_start + sp.len;
         }
         for ni in cur..next.items.len() {
-            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
+            let pk = parent_rc(&next.items, ni, &empty);
+            upsert_one(&mut self.sent, &self.scroll_origins, &next.items, ni, pk, &mut upserts, #[cfg(any(test, feature = "test-helpers"))] &mut sent_compared);
         }
-
-        let empty = self.scratch.empty_key();
         let DiffScratch { key_seen, parent_slot, order_parents_rc, order_lists, .. } = &mut self.scratch;
         parent_slot.clear();
         order_parents_rc.clear();
@@ -409,7 +433,7 @@ impl PatchState {
                 }
             }
         }
-        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 3, sent_compared, orders_rebuilt: order_parents_rc.len() }; }
+        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 3, sent_compared, orders_rebuilt: order_parents_rc.len(), origin_children_probed: self.last_stats.origin_children_probed }; }
         self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = false;
         let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
@@ -477,29 +501,36 @@ impl PatchState {
                     [ci.item.rect[0], ci.item.rect[1]],
                     ci.item.scroll,
                     &self.sent,
-                    &self.orders,
                     &mut self.scroll_origins,
                     children.iter().map(|&c| (&*items[c].key, items[c].item.rect)),
+                    || 0,
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    &mut self.last_stats.origin_children_probed,
                 );
             }
         }
         #[cfg(any(test, feature = "test-helpers"))] let mut sent_compared = 0usize;
         for (idx, ci) in items.iter().enumerate() {
             if !is_final[idx] { continue; }
-            let origin = effective_origin(&self.scroll_origins, parent_key(items, idx), parent_origin(items, idx));
+            let pk_rc = parent_rc(items, idx, &empty);
+            let origin = parent_origin(items, idx);
+            let parent_base = base_of(&self.scroll_origins, pk_rc);
             let ks: &str = &ci.key;
             let scroll_base = base_of(&self.scroll_origins, ks);
             #[cfg(any(test, feature = "test-helpers"))] { sent_compared += 1; }
             if let Some(entry) = self.sent.get_mut(ks) {
                 entry.seen_epoch = epoch;
-                if !entry.item.matches_ref(&ci.item, origin, scroll_base) {
-                    entry.item = SentItem::from_owned((*ci.item).clone(), origin, scroll_base);
+                if entry.parent_key != *pk_rc {
+                    entry.parent_key = Rc::clone(pk_rc);
+                }
+                if !entry.item.matches_ref(&ci.item, origin, parent_base, scroll_base) {
+                    entry.item = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
                     entry.dirty_epoch = epoch;
                 }
             } else {
                 self.sent.insert(
                     ks.to_owned(),
-                    SentEntry { item: SentItem::from_owned((*ci.item).clone(), origin, scroll_base), seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
+                    SentEntry { item: SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base), parent_key: Rc::clone(pk_rc), seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
                 );
             }
         }
@@ -521,7 +552,7 @@ impl PatchState {
             sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
         }
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
-        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 0, sent_compared, orders_rebuilt: order_parents_rc.len() }; }
+        #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 0, sent_compared, orders_rebuilt: order_parents_rc.len(), origin_children_probed: self.last_stats.origin_children_probed }; }
         self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = has_dup;
         let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
