@@ -20,6 +20,7 @@ use super::adapter::init_uia;
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::node::PlatformNode;
+use super::document::is_text_boundary;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
 use super::wrapper::NodeWrapper;
 
@@ -279,15 +280,37 @@ impl<'a> AdapterChangeHandler<'a> {
         });
     }
 
+    fn bubble_text_change_to_document(&mut self, start: NodeRef<'_>) {
+        // Stop at text-range boundaries (`is_text_input()`, `Role::Document`, `Role::Terminal`) so
+        // nested inputs or inner documents never leak `TextChanged` into an outer `Role::Document`.
+        if is_text_boundary(&start) {
+            return;
+        }
+        let mut cur = start.parent();
+        while let Some(ancestor) = cur {
+            if ancestor.role() == Role::Document {
+                self.insert_text_change_if_needed_parent(ancestor);
+                return;
+            }
+            if is_text_boundary(&ancestor) {
+                return;
+            }
+            cur = ancestor.parent();
+        }
+    }
+
     fn insert_text_change_if_needed(&mut self, node: &NodeRef<'_>) {
         if long_text(node).is_some() {
-            return self.insert_text_change_if_needed_parent(*node);
+            self.insert_text_change_if_needed_parent(*node);
+            self.bubble_text_change_to_document(*node);
+            return;
         }
         if node.role() != Role::TextRun {
             return;
         }
         if let Some(parent) = node.filtered_parent(&filter) {
             self.insert_text_change_if_needed_parent(parent);
+            self.bubble_text_change_to_document(parent);
         }
     }
 

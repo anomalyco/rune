@@ -21,7 +21,7 @@ use super::table_scroll::{
 };
 use super::util::{
     QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, not_supported, safe_array_from_com_slice,
+    not_supported, safe_array_from_com_slice,
 };
 use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
 
@@ -488,17 +488,26 @@ unsafe extern "system" fn text_get_visible_ranges(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`.
+        unsafe { node_at_slot::<11>(&this) }.text_get_visible_ranges()
+    };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Ok(ptr::null_mut())) }
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_range_from_child(
     this: *mut c_void,
-    _child: *mut c_void,
+    child: *mut c_void,
     ret_val: *mut *mut c_void,
 ) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 11 of a live `PlatformNodeCom`, and `child` is null or a
+        // live `IRawElementProviderSimple` pointer for the duration of this call.
+        Ok(unsafe { node_at_slot::<11>(&this).text_range_from_child(child) }?.into_raw())
+    };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || Err(not_implemented())) }
+    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
 
 unsafe extern "system" fn text_range_from_point(
