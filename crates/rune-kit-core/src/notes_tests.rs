@@ -69,3 +69,59 @@ fn note_mounts_and_lays_out_all_primitives_headlessly() {
         assert_eq!(opacity, 1.0);
     }
 }
+
+#[test]
+fn note_gap_parse_grouped_and_draw_size_guard_invalid_and_extreme_values() {
+    use super::{SizeBar, draw_size, parse_grouped};
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(Note::new("").gap(bad).gap, 12.0);
+    }
+    assert_eq!(Note::new("").gap(-8.0).gap, 0.0);
+    assert_eq!(Note::new("").gap(20.0).gap, 20.0);
+
+    assert_eq!(parse_grouped("0"), 0);
+    assert_eq!(parse_grouped("1,234,567"), 1_234_567);
+    for invalid in ["+5", "-5", ",+5", ",-5", "", ",", "abc"] {
+        assert_eq!(parse_grouped(invalid), 0, "expected 0 for {invalid:?}");
+    }
+    assert_eq!(parse_grouped("9,223,372,036,854,775,808"), i64::MAX);
+    assert_eq!(parse_grouped("18,446,744,073,709,551,615"), i64::MAX);
+    assert_eq!(parse_grouped("99,999,999,999,999,999,999"), i64::MAX);
+
+    let pieces = cut("```size\napp +-5 −-3 · tests ++9 −+2 · 1 file\n```");
+    assert_eq!(
+        pieces,
+        vec![Piece::Size(SizeBar {
+            parts: vec![("app".to_owned(), 0, 0), ("tests".to_owned(), 0, 0)],
+            files: Some("1 file".to_owned()),
+        })]
+    );
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            let k = Kit::neutral(true);
+            let extreme = SizeBar {
+                parts: vec![
+                    ("app".to_owned(), i64::MAX, i64::MAX),
+                    ("tests".to_owned(), i64::MIN, i64::MIN),
+                    ("docs".to_owned(), i64::MAX, 0),
+                ],
+                files: None,
+            };
+            let many = SizeBar {
+                parts: (0..12).map(|i| (format!("p{i}"), 1, 0)).collect(),
+                files: None,
+            };
+            col().w(400.0).child(draw_size("sz", &extreme, &k)).child(draw_size("many", &many, &k))
+        },
+        (400.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let blocks: Vec<_> =
+        rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("b-"))).collect();
+    assert!(!blocks.is_empty());
+    assert!(blocks.iter().all(|b| b.rect.iter().all(|x| x.is_finite())));
+}

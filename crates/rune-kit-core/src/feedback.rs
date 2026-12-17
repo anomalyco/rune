@@ -179,7 +179,7 @@ impl Default for Loader {
 
 /// Clamps a progress fraction into `0.0..=1.0`, normalizing `NaN` to `0.0`.
 fn unit_progress(v: f32) -> f32 {
-    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+    if v.is_nan() || v == 0.0 { 0.0 } else { v.clamp(0.0, 1.0) }
 }
 
 /// A progress indicator's value for assistive technology: the fraction done, read as a percentage
@@ -264,6 +264,7 @@ impl Progress {
     }
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
+        let value = self.value.map(unit_progress);
         let mut root = col().role("progressbar").w_full().gap(4.0);
         if self.label.is_some() || self.show_value {
             let mut header = row().key("header").gap(8.0).center_y();
@@ -273,7 +274,7 @@ impl Progress {
             }
             header = header.child(spacer());
             if self.show_value {
-                let shown = match (&self.value_text, self.value) {
+                let shown = match (&self.value_text, value) {
                     (Some(vt), _) => Some(vt.clone()),
                     (None, Some(v)) => Some(format!("{}%", (v * 100.0).round())),
                     (None, None) => None,
@@ -286,7 +287,7 @@ impl Progress {
             }
             root = root.child(header.a11y_hidden());
         }
-        root = report(root, self.value, self.value_text);
+        root = report(root, value, self.value_text);
         let m = k.progress_metrics();
         let height = self.height.unwrap_or(m.height);
         let track_fill = self.track_color.unwrap_or(c.surface_base);
@@ -312,8 +313,8 @@ impl Progress {
             track.clip_soft(0.0)
         };
         let fill = el().key("fill").h_full().radius(fill_radius).fill(indicator_fill);
-        track = track.child(match self.value {
-            Some(v) => fill.w_frac(v.clamp(0.0, 1.0)),
+        track = track.child(match value {
+            Some(v) => fill.w_frac(v),
             // A quarter-width segment crosses the whole track, then wraps from the left.
             None => fill.w_frac(0.25).looping(rune_motion::LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(self.essential)),
         });

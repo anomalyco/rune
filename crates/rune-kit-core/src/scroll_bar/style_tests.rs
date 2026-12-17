@@ -601,3 +601,106 @@ fn hold_fade_and_min_thumb_ratio_builders_sanitize_and_resolve_timings() {
     let scrolled = es.iter().find(|c| c.parent == Some(vp)).expect("scroller child").scrolled[1];
     assert!((scrolled - 300.0).abs() < 0.5, "full drag along ratio-sized thumb reaches max scroll (300): {scrolled}");
 }
+
+#[test]
+fn non_finite_style_metrics_and_visibility_clocks_are_guarded() {
+    use std::time::Duration;
+
+    use rune::Anim;
+
+    use super::visibility::{BarState, Effect, Event, Follow, Glide, Opacity, Phase, step};
+
+    let k = Kit::neutral(true);
+    let base = ScrollBarStyle::from_kit(&k);
+
+    let max_delay = base.fade(Anim::INSTANT, Anim { delay: f32::MAX, ..Anim::INSTANT });
+    assert_eq!(max_delay.track.leave_delay, Duration::MAX);
+    assert_eq!(max_delay.track.effective_hold(), Duration::MAX);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let off = base.track_offset(bad, bad);
+        assert_eq!((off.track.top, off.track.end), (0.0, 0.0));
+        assert_eq!(base.track_inset(bad).track.inset, base.track.inset);
+        assert_eq!(base.width(bad).width, base.width);
+        assert_eq!(base.hover_width(bad).hover_width, base.hover_width);
+        assert_eq!(base.min_thumb(bad).track.min_thumb, base.track.min_thumb);
+        assert_eq!(base.device_pixels(2.0).device_pixels(bad).track.pixels, 0.0);
+        let wk = base.webkit_parts(bad, bad, bad);
+        assert_eq!(
+            (wk.track.strip, wk.track.border, wk.track.edge, wk.track.inset),
+            (base.track.strip, base.track.border, base.track.border, base.track.inset)
+        );
+        assert!(wk.width.is_finite() && wk.hover_width.is_finite());
+    }
+    let signed = base.track_offset(-4.0, -6.5);
+    assert_eq!((signed.track.top, signed.track.end), (0.0, -6.5));
+    let finite = base.track_offset(12.0, 3.5);
+    assert_eq!((finite.track.top, finite.track.end), (12.0, 3.5));
+
+    for hold_until in [f64::INFINITY, 1.0e30] {
+        let mut st = BarState::Overlay { phase: Phase::HeldScrolled { hold_until }, glide: Glide::Idle };
+        let fx = step(
+            &mut st,
+            Event::LetGo {
+                pressed: false,
+                revealed: false,
+                area_reveals: true,
+                now: 0.0,
+                hold: Duration::from_millis(500),
+                fade_tail: 0.2,
+            },
+        );
+        assert!(fx.into_iter().any(|e| e == Effect::Opacity(Opacity::Pulse { hold: Duration::MAX })));
+    }
+    for bad_now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut st = BarState::Overlay { phase: Phase::Held, glide: Glide::Idle };
+        step(
+            &mut st,
+            Event::LetGo {
+                pressed: false,
+                revealed: false,
+                area_reveals: false,
+                now: bad_now,
+                hold: Duration::from_secs(1),
+                fade_tail: 0.5,
+            },
+        );
+        assert_eq!(st, BarState::Overlay { phase: Phase::Pulsing { hold_until: 1.0, until: 1.5 }, glide: Glide::Idle });
+        let mut fst = BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle };
+        step(
+            &mut fst,
+            Event::Follow(Follow {
+                shows: true,
+                overlay: true,
+                scrolled: true,
+                instant: false,
+                resized: false,
+                lengthened: false,
+                extent_changed: false,
+                pressed: false,
+                revealed: false,
+                now: bad_now,
+                hold: Duration::from_secs(1),
+                fade_tail: 0.5,
+            }),
+        );
+        assert_eq!(
+            fst,
+            BarState::Overlay { phase: Phase::Pulsing { hold_until: 1.0, until: 1.5 }, glide: Glide::Idle }
+        );
+    }
+    let mut nan_st = BarState::Overlay { phase: Phase::HeldScrolled { hold_until: f64::NAN }, glide: Glide::Idle };
+    let fx = step(
+        &mut nan_st,
+        Event::LetGo {
+            pressed: false,
+            revealed: false,
+            area_reveals: true,
+            now: 0.0,
+            hold: Duration::from_secs(1),
+            fade_tail: 0.2,
+        },
+    );
+    assert_eq!(nan_st, BarState::Overlay { phase: Phase::Hidden, glide: Glide::Idle });
+    assert!(fx.into_iter().any(|e| e == Effect::Opacity(Opacity::Set(0.0))));
+}

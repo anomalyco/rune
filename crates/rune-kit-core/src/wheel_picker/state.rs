@@ -642,10 +642,18 @@ impl WheelPickerState {
         let e = (-w * dt).exp();
         let d = e * (1.0 + w * dt) * x0 + e * dt * v0;
         let vel = -e * w * w * dt * x0 + e * (1.0 - w * dt) * v0;
+        let next_offset = self.target_offset + d;
 
-        if d.abs() < SETTLE_POS_EPS && vel.abs() < SETTLE_VEL_EPS {
-            let target = self.pending_settle.take().or_else(|| {
-                if self.len == 0 {
+        let non_finite = !self.offset.is_finite()
+            || !self.target_offset.is_finite()
+            || !v0.is_finite()
+            || !dt.is_finite()
+            || !d.is_finite()
+            || !vel.is_finite()
+            || !next_offset.is_finite();
+        if non_finite || (d.abs() < SETTLE_POS_EPS && vel.abs() < SETTLE_VEL_EPS) {
+            let target = self.pending_settle.take().filter(|&i| i < self.len).or_else(|| {
+                if self.len == 0 || !self.target_offset.is_finite() {
                     None
                 } else if self.looping {
                     Some(wrap_offset(self.target_offset.round(), self.len) as usize % self.len)
@@ -660,7 +668,9 @@ impl WheelPickerState {
                 self.selected = Some(idx);
                 self.last_tick_index = Some(idx);
             } else {
-                self.offset = self.target_offset;
+                let fallback = if !non_finite && self.target_offset.is_finite() { self.target_offset } else { 0.0 };
+                self.offset = fallback;
+                self.target_offset = fallback;
             }
             self.velocity = 0.0;
             self.phase = WheelPhase::Idle;
@@ -668,7 +678,7 @@ impl WheelPickerState {
             return (false, crossed, target);
         }
 
-        self.offset = self.target_offset + d;
+        self.offset = next_offset;
         self.velocity = vel;
         let live_row = if self.len == 0 {
             None

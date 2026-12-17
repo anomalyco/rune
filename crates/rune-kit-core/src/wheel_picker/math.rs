@@ -154,15 +154,15 @@ fn step_enabled_index_inner(
         return snap_nearest_index_inner(current.unwrap_or(0) as f64, len, looping, is_disabled);
     }
 
-    let dir: isize = if delta > 0 { 1 } else { -1 };
-    let steps = delta.unsigned_abs() as isize;
+    let dir: i128 = if delta > 0 { 1 } else { -1 };
+    let steps = i128::from(delta.unsigned_abs());
     let base = match current {
-        Some(c) if c < len => c as isize,
+        Some(c) if c < len => c as i128,
         _ => return edge_enabled_index(dir < 0, len, is_disabled),
     };
 
     if looping {
-        let n = len as isize;
+        let n = len as i128;
         let raw = (base + dir * steps).rem_euclid(n);
         for probe in 0..n {
             let idx = (raw + dir * probe).rem_euclid(n) as usize;
@@ -173,7 +173,7 @@ fn step_enabled_index_inner(
         return None;
     }
 
-    let max = (len - 1) as isize;
+    let max = (len - 1) as i128;
     let mut target = (base + dir * steps).clamp(0, max);
     // Scan outward in movement direction first when jumping onto a disabled row.
     while target >= 0 && target <= max {
@@ -196,7 +196,7 @@ fn rubber_band(overshoot: f64) -> f64 {
 }
 
 pub(crate) fn apply_bounds(offset: f64, len: usize, looping: bool, allow_rubber_band: bool) -> f64 {
-    if len == 0 {
+    if len == 0 || !offset.is_finite() {
         return 0.0;
     }
     if looping {

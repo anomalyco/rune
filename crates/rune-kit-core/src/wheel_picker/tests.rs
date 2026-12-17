@@ -676,3 +676,63 @@ fn wheel_picker_shared_reuses_rc_options_and_steps_selection() {
     send_key(&mut rt, Key::Down);
     assert_eq!(rt.state.selected, 20);
 }
+
+#[test]
+fn wheel_picker_math_and_picker_guard_extreme_deltas_and_non_finite_offsets() {
+    use super::math::apply_bounds;
+
+    assert_eq!(step_enabled_index(Some(0), i32::MIN, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(0), i32::MAX, 5, true, |_| false), Some(2));
+    assert_eq!(step_enabled_index(Some(2), i32::MIN, 5, false, |_| false), Some(0));
+    assert_eq!(step_enabled_index(Some(2), i32::MAX, 5, false, |_| false), Some(4));
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for looping in [false, true] {
+            for rubber in [false, true] {
+                assert_eq!(apply_bounds(bad, 5, looping, rubber), 0.0);
+                assert_eq!(apply_bounds(bad, 0, looping, rubber), 0.0);
+            }
+        }
+    }
+
+    let k = Kit::neutral(true);
+    let items = [WheelOption::new(0, "Zero"), WheelOption::new(1, "One"), WheelOption::new(2, "Two")];
+    let mut st = WheelPickerState::new();
+    st.set_offset(1.0e308);
+    st.scroll_to_index(0, items.len(), false, true);
+    let (moving, _, settled) = st.step_motion(0.0);
+    assert!(!moving);
+    assert_eq!(settled, Some(0));
+    assert_eq!(st.phase(), WheelPhase::Idle);
+    assert_eq!(st.offset(), 0.0);
+    assert_eq!(st.step_motion(1.0 / 60.0), (false, false, None));
+
+    let mut poll_rt = Runtime::new(
+        WheelPickerState::new(),
+        |_: &WheelPickerState, _: &mut Cx<WheelPickerState>| col(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    poll_rt.frame(0.0);
+    poll_rt.update(|s, tx| {
+        s.set_offset(1.0e308);
+        s.scroll_to_index(0, items.len(), false, true);
+        assert_eq!(s.poll(0.0, tx), Some(0));
+    });
+    assert_eq!(poll_rt.state.phase(), WheelPhase::Idle);
+    assert_eq!(poll_rt.state.offset(), 0.0);
+
+    for extreme in [1.0e30, -1.0e30, f64::MAX, f64::MIN] {
+        for looping in [false, true] {
+            let mut drag_st = WheelPickerState::new();
+            drag_st.begin_drag(extreme, Some(0));
+            let (sel, off) = WheelPicker::new(&drag_st, &items).looping(looping).resolve_selection_and_offset();
+            assert!(sel.is_some());
+            assert!(off.is_finite());
+            if looping {
+                assert!(0.0 <= off && off < items.len() as f64);
+            }
+            drop(WheelPicker::new(&drag_st, &items).looping(looping).build(&k));
+        }
+    }
+}
