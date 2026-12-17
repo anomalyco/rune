@@ -11,12 +11,15 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::Dx12PipelineLayout;
+use crate::dx12::command::pass_state::MAX_VERTEX_BUFFERS;
 use crate::dx12::shader::{Dx12ShaderModule, ShaderStageKind};
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_blend_factor, map_blend_op, map_compare_function,
     map_stencil_op, map_texture_format, map_topology, map_vertex_format, set_debug_name,
 };
 use crate::types;
+
+const MAX_COLOR_TARGETS: usize = 8;
 
 /// Process-wide serialization lock around raw `ID3D12Device::CreateGraphicsPipelineState` and
 /// `CreateComputePipelineState` FFI calls.
@@ -92,6 +95,12 @@ impl Dx12RenderPipeline {
             None => None,
         };
 
+        if desc.vertex.buffers.len() > MAX_VERTEX_BUFFERS {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "render pipeline has {} vertex buffers (maximum {MAX_VERTEX_BUFFERS})",
+                desc.vertex.buffers.len()
+            )));
+        }
         let mut input_elements = Vec::new();
         let mut vertex_strides = Vec::with_capacity(desc.vertex.buffers.len());
         for (slot, opt_buf) in desc.vertex.buffers.iter().enumerate() {
@@ -99,7 +108,13 @@ impl Dx12RenderPipeline {
                 vertex_strides.push(0);
                 continue;
             };
-            vertex_strides.push(vbuf.array_stride as u32);
+            let stride = u32::try_from(vbuf.array_stride).map_err(|_| {
+                Dx12Error::InvalidArgument(format!(
+                    "vertex buffer slot {slot} array_stride {} exceeds u32::MAX",
+                    vbuf.array_stride
+                ))
+            })?;
+            vertex_strides.push(stride);
             let (slot_class, step_rate) = match vbuf.step_mode {
                 types::VertexStepMode::Vertex => {
                     (D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0)
@@ -109,24 +124,50 @@ impl Dx12RenderPipeline {
                 }
             };
             for attr in vbuf.attributes {
+                let offset = u32::try_from(attr.offset).map_err(|_| {
+                    Dx12Error::InvalidArgument(format!(
+                        "vertex attribute at slot {slot} location {} offset {} exceeds u32::MAX",
+                        attr.shader_location, attr.offset
+                    ))
+                })?;
+                let format = map_vertex_format(attr.format);
+                if format == DXGI_FORMAT_UNKNOWN {
+                    return Err(Dx12Error::InvalidArgument(format!(
+                        "unsupported vertex attribute format {:?} at slot {slot} location {}",
+                        attr.format, attr.shader_location
+                    )));
+                }
                 input_elements.push(D3D12_INPUT_ELEMENT_DESC {
                     SemanticName: c"LOC".as_ptr().cast(),
                     SemanticIndex: attr.shader_location,
-                    Format: map_vertex_format(attr.format),
+                    Format: format,
                     InputSlot: slot as u32,
-                    AlignedByteOffset: attr.offset as u32,
+                    AlignedByteOffset: offset,
                     InputSlotClass: slot_class,
                     InstanceDataStepRate: step_rate,
                 });
             }
         }
 
-        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
-        let mut rt_blends = [D3D12_RENDER_TARGET_BLEND_DESC::default(); 8];
+        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; MAX_COLOR_TARGETS];
+        let mut rt_blends = [D3D12_RENDER_TARGET_BLEND_DESC::default(); MAX_COLOR_TARGETS];
         let num_rtvs = if let Some(ref frag) = desc.fragment {
-            for (i, opt_ct) in frag.targets.iter().enumerate().take(8) {
+            if frag.targets.len() > MAX_COLOR_TARGETS {
+                return Err(Dx12Error::InvalidArgument(format!(
+                    "render pipeline has {} color targets (maximum {MAX_COLOR_TARGETS})",
+                    frag.targets.len()
+                )));
+            }
+            for (i, opt_ct) in frag.targets.iter().enumerate() {
                 let Some(ct) = opt_ct else { continue };
-                rtv_formats[i] = map_texture_format(ct.format);
+                let format = map_texture_format(ct.format);
+                if format == DXGI_FORMAT_UNKNOWN {
+                    return Err(Dx12Error::InvalidArgument(format!(
+                        "unsupported color target format {:?} at slot {i}",
+                        ct.format
+                    )));
+                }
+                rtv_formats[i] = format;
                 let mut bd = D3D12_RENDER_TARGET_BLEND_DESC {
                     RenderTargetWriteMask: ct.write_mask.bits() as u8,
                     ..Default::default()
@@ -142,7 +183,7 @@ impl Dx12RenderPipeline {
                 }
                 rt_blends[i] = bd;
             }
-            frag.targets.len().min(8) as u32
+            frag.targets.len() as u32
         } else {
             0
         };
@@ -176,6 +217,13 @@ impl Dx12RenderPipeline {
 
         let (ds_state, dsv_format): (D3D12_DEPTH_STENCIL_DESC, DXGI_FORMAT) =
             if let Some(ref ds) = desc.depth_stencil {
+                let dsv_format = map_texture_format(ds.format);
+                if dsv_format == DXGI_FORMAT_UNKNOWN {
+                    return Err(Dx12Error::InvalidArgument(format!(
+                        "unsupported depth-stencil format {:?}",
+                        ds.format
+                    )));
+                }
                 let map_face = |f: types::StencilFaceState| D3D12_DEPTH_STENCILOP_DESC {
                     StencilFailOp: map_stencil_op(f.fail_op),
                     StencilDepthFailOp: map_stencil_op(f.depth_fail_op),
@@ -199,7 +247,7 @@ impl Dx12RenderPipeline {
                         FrontFace: map_face(ds.stencil.front),
                         BackFace: map_face(ds.stencil.back),
                     },
-                    map_texture_format(ds.format),
+                    dsv_format,
                 )
             } else {
                 (D3D12_DEPTH_STENCIL_DESC::default(), DXGI_FORMAT_UNKNOWN)

@@ -434,7 +434,9 @@ impl<'a> Dx12RenderPass<'a> {
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        self.encoder.graphics_state.set_immediates(offset, data);
+        if let Err(err) = self.encoder.graphics_state.try_set_immediates(offset, data) {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+        }
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &Dx12Buffer, offset: u64, size: u64) {
@@ -704,7 +706,9 @@ impl<'a> Dx12ComputePass<'a> {
     }
 
     pub fn set_immediates(&mut self, offset: u32, data: &[u8]) {
-        self.encoder.compute_state.set_immediates(offset, data);
+        if let Err(err) = self.encoder.compute_state.try_set_immediates(offset, data) {
+            report_pass_error(&self.encoder.device.error_hub, &err);
+        }
     }
 
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {

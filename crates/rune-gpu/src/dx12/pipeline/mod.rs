@@ -5,6 +5,8 @@
 
 mod bind_group;
 mod pso;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use bind_group::DynamicBufferEntry;
 pub use bind_group::{
@@ -85,12 +87,84 @@ fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE
     }
 }
 
+const MAX_ROOT_SIGNATURE_DWORDS: u32 = 64;
+const SPECIAL_CONSTANTS_DWORDS: u32 = 3;
+
+fn checked_root_signature_dwords(desc: &Dx12PipelineLayoutDescriptor<'_>) -> Result<u32, Dx12Error> {
+    if desc.bind_group_layouts.len() > MAX_BIND_GROUPS {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "pipeline layout has {} bind group layouts (maximum {MAX_BIND_GROUPS})",
+            desc.bind_group_layouts.len()
+        )));
+    }
+    if desc.immediate_size % types::IMMEDIATE_DATA_ALIGNMENT != 0 {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "pipeline layout immediate_size {} must be a multiple of {}",
+            desc.immediate_size,
+            types::IMMEDIATE_DATA_ALIGNMENT
+        )));
+    }
+    let overflow = || {
+        Dx12Error::InvalidArgument(format!(
+            "pipeline layout root signature cost exceeds {MAX_ROOT_SIGNATURE_DWORDS} DWORDs"
+        ))
+    };
+    let mut cost = desc.immediate_size / types::IMMEDIATE_DATA_ALIGNMENT;
+    let mut sampler_in_any_group = false;
+    for bgl in desc.bind_group_layouts.iter().flatten() {
+        let mut has_view_table = false;
+        let mut dyn_storage_count = 0u32;
+        for entry in &bgl.entries {
+            let count = entry.count.map_or(1, NonZeroU32::get);
+            match entry.ty {
+                types::BindingType::Buffer {
+                    ty: types::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    ..
+                } => {
+                    let cbv_cost = count.checked_mul(2).ok_or_else(overflow)?;
+                    cost = cost.checked_add(cbv_cost).ok_or_else(overflow)?;
+                }
+                types::BindingType::Buffer {
+                    ty: types::BufferBindingType::Storage { .. },
+                    has_dynamic_offset: true,
+                    ..
+                } => {
+                    has_view_table = true;
+                    dyn_storage_count = dyn_storage_count.checked_add(count).ok_or_else(overflow)?;
+                }
+                types::BindingType::Sampler(_) => {
+                    has_view_table = true;
+                    sampler_in_any_group = true;
+                }
+                _ => has_view_table = true,
+            }
+        }
+        if has_view_table {
+            cost = cost.checked_add(1).ok_or_else(overflow)?;
+        }
+        cost = cost.checked_add(dyn_storage_count).ok_or_else(overflow)?;
+    }
+    if sampler_in_any_group {
+        cost = cost.checked_add(1).ok_or_else(overflow)?;
+    }
+    cost = cost.checked_add(SPECIAL_CONSTANTS_DWORDS).ok_or_else(overflow)?;
+    if cost > MAX_ROOT_SIGNATURE_DWORDS {
+        return Err(Dx12Error::InvalidArgument(format!(
+            "pipeline layout root signature cost {cost} exceeds {MAX_ROOT_SIGNATURE_DWORDS} DWORDs"
+        )));
+    }
+    Ok(cost)
+}
+
 impl Dx12PipelineLayout {
     pub(crate) fn new(
         device: &ID3D12Device,
         lib: &D3d12Lib,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
+        let validated_cost = checked_root_signature_dwords(desc)?;
+        let mut emitted_cost = 0u32;
         let mut cbv = (0u32, 0u32);
         let mut srv = (0u32, 0u32);
         let mut uav = (0u32, 0u32);
@@ -100,7 +174,8 @@ impl Dx12PipelineLayout {
         // 1. Immediates at (b0, space0) -> advances bind_cbv to (space 1, register 1).
         let immediates_root = if desc.immediate_size > 0 {
             let root_idx = parameters.len() as u32;
-            let dwords = desc.immediate_size / 4;
+            let dwords = desc.immediate_size / types::IMMEDIATE_DATA_ALIGNMENT;
+            emitted_cost += dwords;
             parameters.push(D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -150,8 +225,7 @@ impl Dx12PipelineLayout {
             core::array::from_fn(|_| None);
 
         // 2. Bind groups 0..4 in exact wgpu/Naga HLSL register-cursor order.
-        for (group_idx, opt_bgl) in desc.bind_group_layouts.iter().enumerate().take(MAX_BIND_GROUPS)
-        {
+        for (group_idx, opt_bgl) in desc.bind_group_layouts.iter().enumerate() {
             let Some(bgl) = opt_bgl else { continue };
             let mut vis_static = types::ShaderStages::empty();
             let mut vis_dyn_ubo = types::ShaderStages::empty();
@@ -262,6 +336,7 @@ impl Dx12PipelineLayout {
                     },
                     ShaderVisibility: map_shader_visibility(vis_static),
                 });
+                emitted_cost += 1;
                 Some(idx)
             } else {
                 None
@@ -296,6 +371,7 @@ impl Dx12PipelineLayout {
                     });
                     cbv.1 += 1;
                     dynamic_uniform_count += 1;
+                    emitted_cost += 2;
                 }
             }
 
@@ -313,6 +389,7 @@ impl Dx12PipelineLayout {
                     ShaderVisibility: map_shader_visibility(vis_dyn_storage),
                 });
                 cbv.1 += 1;
+                emitted_cost += dyn_storage_count;
                 Some((idx, dyn_storage_count))
             } else {
                 None
@@ -356,6 +433,7 @@ impl Dx12PipelineLayout {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
+            emitted_cost += 1;
             Some(idx)
         } else {
             None
@@ -370,11 +448,13 @@ impl Dx12PipelineLayout {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: cbv.1,
                     RegisterSpace: cbv.0,
-                    Num32BitValues: 3,
+                    Num32BitValues: SPECIAL_CONSTANTS_DWORDS,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
+        emitted_cost += SPECIAL_CONSTANTS_DWORDS;
+        debug_assert_eq!(emitted_cost, validated_cost);
         bindings.special_constants = Some(cbv);
 
         let root_desc = D3D12_ROOT_SIGNATURE_DESC {

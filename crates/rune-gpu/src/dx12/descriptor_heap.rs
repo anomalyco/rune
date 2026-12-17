@@ -684,19 +684,25 @@ impl DescriptorHeaps {
             Some(types::SamplerBorderColor::OpaqueWhite) => [1.0, 1.0, 1.0, 1.0],
             Some(types::SamplerBorderColor::Zero) => [0.0, 0.0, 0.0, 0.0],
         };
+        let max_anisotropy = super::effective_anisotropy(
+            desc.min_filter,
+            desc.mag_filter,
+            desc.mipmap_filter,
+            desc.anisotropy_clamp,
+        );
         D3D12_SAMPLER_DESC {
             Filter: super::map_filter(
                 desc.min_filter,
                 desc.mag_filter,
                 desc.mipmap_filter,
                 desc.compare.is_some(),
-                desc.anisotropy_clamp,
+                max_anisotropy as u16,
             ),
             AddressU: super::map_address_mode(desc.address_mode_u),
             AddressV: super::map_address_mode(desc.address_mode_v),
             AddressW: super::map_address_mode(desc.address_mode_w),
             MipLODBias: 0.0,
-            MaxAnisotropy: u32::from(desc.anisotropy_clamp.max(1)),
+            MaxAnisotropy: max_anisotropy,
             ComparisonFunc: desc
                 .compare
                 .map_or(D3D12_COMPARISON_FUNC_NEVER, super::map_compare_function),
