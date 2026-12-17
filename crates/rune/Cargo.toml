@@ -370,13 +370,12 @@ dbus = ["dep:rune-dbus", "rune-el?/dbus", "rune-runtime?/dbus", "rune-host?/dbus
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
 x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer?/x11", "rune-host?/x11", "rune-shell?/x11"]
-# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency; implies `uber-shaders`
-# until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`). Enabled by `default`;
+# macOS and iOS: Rune's direct native Metal backend (no wgpu dependency). Enabled by `default`;
 # `default-features = false` leaves it off so library crates stay backend-neutral, so Apple GPU
 # apps must enable `metal-backend` (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`,
 # and `naga`; `wgpu-metal-fallback` below is a deprecated no-op compatibility alias). No effect on
 # other platforms.
-metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core?/metal-backend", "rune-render-fx?/metal-backend", "rune-host?/metal-backend", "uber-shaders"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core?/metal-backend", "rune-render-fx?/metal-backend", "rune-host?/metal-backend"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
 direct-metal = ["metal-backend", "rune-render-core?/direct-metal", "rune-render-fx?/direct-metal"]
@@ -547,7 +546,7 @@ required-features = ["full-runtime", "test-gpu-counters"]
 
 [[example]]
 name = "metal_dispatch"
-required-features = ["metal-backend"]
+required-features = ["full-runtime", "metal-backend"]
 
 [[example]]
 name = "tree_swap"
