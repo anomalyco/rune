@@ -206,19 +206,10 @@ fn preflight_zip_entries(
                 format!("ZIP entry {raw_name:?} payload extends past Central Directory")
             })?;
 
-        if is_dir {
-            planned.push(PlannedZipEntry {
-                raw_name,
-                rel,
-                is_dir: true,
-                method,
-                expected_crc,
-                uncomp_size: 0,
-                compressed: &[],
-                #[cfg(unix)]
-                executable: false,
-            });
-            continue;
+        if is_dir && uncomp_size != 0 {
+            return Err(format!(
+                "ZIP directory entry {raw_name:?} has non-zero uncompressed size ({uncomp_size} bytes)"
+            ));
         }
 
         if uncomp_size > MAX_ZIP_ENTRY_BYTES {
@@ -254,13 +245,15 @@ fn preflight_zip_entries(
         planned.push(PlannedZipEntry {
             raw_name,
             rel,
-            is_dir: false,
+            is_dir,
             method,
             expected_crc,
             uncomp_size,
             compressed: &data[payload_start..payload_end],
             #[cfg(unix)]
-            executable: (version_made_by >> 8) == 3 && ((external_attrs >> 16) & 0o111) != 0,
+            executable: !is_dir
+                && (version_made_by >> 8) == 3
+                && ((external_attrs >> 16) & 0o111) != 0,
         });
     }
 
@@ -343,9 +336,7 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
     // Verify each entry's inflate stream, uncompressed length, and CRC-32 before creating
     // `dest_dir`, dropping each buffer immediately so peak memory stays bounded by one entry.
     for entry in &planned {
-        if !entry.is_dir {
-            drop(inflate_and_verify_entry(entry)?);
-        }
+        drop(inflate_and_verify_entry(entry)?);
     }
 
     fs::create_dir_all(dest_dir)

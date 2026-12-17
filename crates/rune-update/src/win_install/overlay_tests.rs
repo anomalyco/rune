@@ -527,5 +527,16 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
     bad_deflate[lfh_d1 + 30 + "second.bin".len()] = 0x06; // reserved invalid DEFLATE BTYPE=11
     assert_rejected_clean(&bad_deflate, "inflating", "late entry corrupt deflate stream");
 
+    assert_rejected_clean(
+        &build_test_zip(&[("first.txt", b"ok"), ("dir/", b"payload")]),
+        "non-zero uncompressed size",
+        "directory entry with payload",
+    );
+
+    let mut bad_dir_crc = build_test_zip(&[("first.txt", b"ok"), ("dir/", b"")]);
+    let (dir_cd, _) = locate_test_zip_headers(&bad_dir_crc, 1);
+    bad_dir_crc[dir_cd + 16] ^= 0xFF;
+    assert_rejected_clean(&bad_dir_crc, "CRC-32", "directory entry CRC-32 mismatch");
+
     std::fs::remove_dir_all(&sb).ok();
 }
