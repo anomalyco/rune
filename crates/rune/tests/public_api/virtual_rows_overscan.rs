@@ -797,13 +797,16 @@ fn pinned_region_memo_and_default_floor_follow_sibling_resize_in_same_commit() {
                         |_: &MemoApp, _| el().w_full().h(20.0),
                     )
                     .virtual_overscan(0.5, 0.25);
-                col()
-                    .key("viewport")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .shrink()
-                    .scroll(ScrollSpec::stick_bottom())
-                    .child(rows)
+                col().w_full().grow(1.0).min_h(0.0).shrink().child(
+                    col()
+                        .key("viewport")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .shrink()
+                        .scroll(ScrollSpec::stick_bottom())
+                        .child(rows),
+                )
             }))
             .child(region("footer", || el().w_full().h(*s.footer)))
     }

@@ -51,6 +51,7 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
     let growth_rows = include_str!("../motion/growth_rows.rs");
     let cache_layer = include_str!("../paint/cache_layer.rs");
     let retained_fb = include_str!("../paint/retained/fallback/fresh_paint.rs");
+    let retained_latch = include_str!("../paint/retained/latch.rs");
     let retained_cov = include_str!("../paint/retained/coverage.rs");
     let shadow = include_str!("../paint/shadow.rs");
     let slots = include_str!("../paint/slots.rs");
@@ -68,6 +69,7 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
     assert_outlined_never("finish/frame.rs", frame, "fn finish_paint_frame(");
     assert_not_inline_always("finish.rs", finish, "fn finish_node_paint(");
     assert_not_inline_always("snapshot.rs", snapshot, "fn paint_or_snapshot_node_box(");
+    assert_not_inline_always("retained/latch.rs", retained_latch, "fn maybe_prepare_retained_fallback_paint(");
 
     for (label, src, fns) in [
         (
@@ -152,7 +154,7 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
         (
             "retained/fallback/fresh_paint.rs",
             retained_fb,
-            &["fn maybe_prepare_retained_fallback_paint("][..],
+            &["fn maybe_prepare_retained_fallback_paint_impl("][..],
         ),
         (
             "retained/coverage.rs",

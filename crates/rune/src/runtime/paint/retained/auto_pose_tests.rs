@@ -707,17 +707,17 @@ fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_bou
     let _plan = rt
         .present_arm_pose_headless([320, 300])
         .expect("partial-overscan Deferred list must certify VirtualWindowCertificate");
-    let armed_root = {
+    {
         let armed = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed");
         let cert = armed.virtual_window.as_ref().expect("virtual_window certificate");
         assert_eq!(cert.edge_pt, 0.0, "Deferred partial-overscan certificate must certify up to mounted bounds");
-        armed.root_node
-    };
+    }
 
     // Step inside mounted rows -> PoseOnly admitted.
     let inside_y = (mounted_end_y - 300.0 - 20.0).max(130.0) as f32;
-    rt.update(|_, tx| tx.scroll_to_y("scroll", inside_y));
-    rt.core_mut().route_programmatic_scroll_to_retained_pose(armed_root, rune_motion::Vec2::new(0.0, inside_y), true, true);
+    rt.update(|_, tx| { tx.live_only(); tx.scroll_to_y("scroll", inside_y); });
+    let routed = { let (core, mut app) = rt.split_mut(); core.try_route_pending_pose_scroll(&mut app) };
+    assert!(routed, "in-certificate scroll_to_y must route via PoseOnly");
     assert!(rt.present_step_pose_headless([320, 300]).is_ok());
 
     // Step past mounted rows -> fail-closed OutsidePaintedCoverage.
@@ -733,7 +733,7 @@ fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_bou
 
 #[test]
 fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
-    use crate::present::{PoseRejectReason, PresentBridge};
+    use crate::present::PresentBridge;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -765,20 +765,15 @@ fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
 
     // Up to MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS large jumps exceeding mounted half-span stay
     // exempt; further consecutive zero-yield large jumps resume normal lockout accounting.
-    let mut y = 0.0_f32;
+    let mut y = 600.0_f32;
+    rt.update(|_, tx| { tx.live_only(); tx.scroll_to_y("scroll", y); });
+    rt.frame(1.0 / 60.0);
     for step in 0..=PresentBridge::MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS {
-        y += 600.0;
-        rt.update(|_, tx| tx.scroll_to_y("scroll", y));
-        rt.frame(1.0 / 60.0);
-        while rt.frame(1.0 / 60.0) {}
         let _ = rt.present_arm_pose_headless([320, 300]).expect("re-arm after large jump");
-        let bridge = rt.core_mut().paint.present.as_deref_mut().unwrap();
-        let next_y = y + 600.0;
-        let _ = bridge.invalidate_pose(
-            PoseRejectReason::OutsidePaintedCoverage,
-            Some(rune_motion::Vec2::new(0.0, next_y)),
-            rune_motion::Vec2::ZERO,
-        );
+        y += 600.0;
+        rt.update(|_, tx| { tx.live_only(); tx.scroll_to_y("scroll", y); });
+        rt.frame(1.0 / 60.0);
+        let bridge = rt.core().paint.present.as_deref().unwrap();
         if step < PresentBridge::MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS {
             assert_eq!(
                 bridge.consecutive_zero_pose_arms(),
@@ -823,10 +818,9 @@ fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
     let mut rt = Runtime::new((), view, (320.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
     while rt.frame(1.0 / 60.0) {}
-    // Initiate a scroll step so auto-pose captures and arms the retained virtual scrollport.
-    rt.update(|_, tx| tx.scroll_to_y("scroll", 10.0));
+    // Initiate a scroll step so auto-pose captures the retained virtual scrollport, then arm before it settles stationary.
+    rt.update(|_, tx| { tx.live_only(); tx.scroll_to_y("scroll", 10.0); });
     rt.frame(1.0 / 60.0);
-    while rt.frame(1.0 / 60.0) {}
     let _ = rt.present_arm_pose_headless([320, 300]).expect("arm pose");
 
     // Enqueue only an unchanged after_presented callback (HoldQuiet) with zero scroll delta:
