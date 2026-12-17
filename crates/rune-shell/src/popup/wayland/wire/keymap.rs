@@ -8,7 +8,6 @@
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileExt;
 
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
@@ -318,7 +317,7 @@ impl PopupComposeSlot {
 /// open file description offset used by compositors such as Hyprland and niri.
 #[doc(hidden)] pub fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
     let file = std::fs::File::from(fd);
-    decode_keymap(size, |buf, offset| file.read_exact_at(buf, offset))
+    decode_keymap(size, |buf, offset| winit::unix::xkb::read_keymap_fd_at(&file, buf, offset))
 }
 
 /// Decoded Wayland `wl_keyboard.key` payload ready to emit as a `WirePopupEvent::KeyboardKey`.

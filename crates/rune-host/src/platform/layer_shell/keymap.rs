@@ -85,9 +85,10 @@ thread_local! {
 /// description across clients and binds, so sequential `read()` advances the shared offset and
 /// leaves later readers at EOF.
 #[doc(hidden)] pub fn read_keymap_fd(fd: OwnedFd, size: u32) -> Option<String> {
-    use std::os::unix::fs::FileExt;
     let file = std::fs::File::from(fd);
-    keyboard::decode_keymap(size, |buf, offset| file.read_exact_at(buf, offset))
+    keyboard::decode_keymap(size, |buf, offset| {
+        winit::unix::xkb::read_keymap_fd_at(&file, buf, offset)
+    })
 }
 
 #[doc(hidden)] pub fn key_mods(state: &xkb::State, masks: ResolvedModMasks) -> crate::Mods {

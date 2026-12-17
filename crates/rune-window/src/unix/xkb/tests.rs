@@ -284,3 +284,55 @@ fn dead_key_escape_backspace_chained_dead_key_and_repeats_keep_compose_clean() {
     assert_eq!(release(&mut ctx, KC_SLASH).text.as_deref(), Some("/"));
     assert_eq!(press(&mut ctx, KC_A).text.as_deref(), Some("a"));
 }
+
+#[test]
+fn should_fallback_to_mmap_matches_only_non_readable_or_non_seekable_errnos() {
+    for errno in [
+        libc::ESPIPE,
+        libc::EINVAL,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        libc::EACCES,
+        libc::EPERM,
+    ] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(super::keymap::should_fallback_to_mmap(&err), "errno {errno} must fall back");
+    }
+    for errno in [libc::ENOENT, libc::EBADF, libc::ENOMEM, libc::EAGAIN] {
+        let err = std::io::Error::from_raw_os_error(errno);
+        assert!(!super::keymap::should_fallback_to_mmap(&err), "errno {errno} must not fall back");
+    }
+    let eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read");
+    assert!(!super::keymap::should_fallback_to_mmap(&eof));
+}
+
+#[cfg(any(feature = "wayland", feature = "wayland-core"))]
+#[test]
+fn keymap_fd_failure_preserves_existing_keymap_and_default_keymap_is_safe() {
+    let dev_null = std::fs::File::open("/dev/null").expect("/dev/null");
+    let mut small = [0u8; 4];
+    let err = super::read_keymap_fd_at(&dev_null, &mut small, 0).expect_err("short /dev/null");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(super::read_keymap_fd_at(&dev_null, &mut [], 0).is_ok());
+
+    if let Ok(dev_zero) = std::fs::File::open("/dev/zero") {
+        let mut zeros = [0xFFu8; 8];
+        super::read_keymap_fd_at(&dev_zero, &mut zeros, 0).expect("/dev/zero read");
+        assert_eq!(zeros, [0u8; 8]);
+    }
+
+    if let Some((mut ctx, _)) = abnt2_context() {
+        let zero_fd = dev_null.try_clone().expect("clone /dev/null").into();
+        ctx.set_keymap_from_fd(zero_fd, 0);
+        assert!(ctx.key_context().is_some(), "invalid size must preserve previous keymap");
+        let eof_fd = dev_null.try_clone().expect("clone /dev/null").into();
+        ctx.set_keymap_from_fd(eof_fd, 16);
+        assert!(ctx.key_context().is_some(), "short fd must preserve previous keymap");
+    }
+
+    if let Ok(mut fresh) = KeyboardContext::new() {
+        if fresh.set_default_keymap() {
+            assert!(fresh.key_context().is_some());
+        }
+    }
+}
