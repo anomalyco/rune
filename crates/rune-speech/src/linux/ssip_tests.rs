@@ -283,13 +283,13 @@ mod linux_hardening {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::num::NonZeroU64;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
     use std::thread;
     use std::time::Duration;
 
     use crate::linux::LinuxBackend;
-    use crate::linux::client::{Cmd, detach_conn, new_test_conn, try_send_on_slot};
+    use crate::linux::client::{Cmd, ConnSlot, detach_conn, new_test_conn, try_send_on_slot};
     use crate::model::UtteranceId;
     use crate::linux::ssip::SsipEndpoint;
     use crate::machine::SpeechEngine;
@@ -633,7 +633,7 @@ mod linux_hardening {
         // alive and tx is still owned by `removed`) fails and leaves rx untouched.
         let (s1, _p1) = UnixStream::pair().expect("pair 1");
         let (conn1, rx1, disc1) = new_test_conn(s1);
-        let slot = Mutex::new(Some(conn1));
+        let slot = Mutex::new(ConnSlot { active: Some(conn1), retired: Vec::new() });
         assert!(
             try_send_on_slot(
                 &slot,
@@ -644,7 +644,7 @@ mod linux_hardening {
         let removed = detach_conn(&slot, &disc1);
         assert!(removed.is_some());
         assert!(disc1.load(Ordering::Acquire));
-        assert!(slot.lock().expect("slot lock").is_none());
+        assert!(slot.lock().expect("slot lock").active.is_none());
         let late_speak = try_send_on_slot(
             &slot,
             Cmd::Speak { id: id2, text: "late".into(), options: SpeechOptions::new() },
@@ -661,7 +661,7 @@ mod linux_hardening {
         let (s_eof, _p_eof) = UnixStream::pair().expect("pair eof");
         let (conn_eof, rx_eof, disc_eof) = new_test_conn(s_eof);
         disc_eof.store(true, Ordering::Release);
-        let slot_eof = Mutex::new(Some(conn_eof));
+        let slot_eof = Mutex::new(ConnSlot { active: Some(conn_eof), retired: Vec::new() });
         assert!(try_send_on_slot(&slot_eof, Cmd::Pause).is_err());
         assert!(matches!(rx_eof.try_recv(), Err(mpsc::TryRecvError::Empty)));
 
@@ -669,7 +669,7 @@ mod linux_hardening {
         let (s_dead, _p_dead) = UnixStream::pair().expect("pair dead");
         let (conn_dead, rx_dead, disc_dead) = new_test_conn(s_dead);
         drop(rx_dead);
-        let slot_dead = Mutex::new(Some(conn_dead));
+        let slot_dead = Mutex::new(ConnSlot { active: Some(conn_dead), retired: Vec::new() });
         assert!(try_send_on_slot(&slot_dead, Cmd::Pause).is_err());
         assert!(disc_dead.load(Ordering::Acquire));
 
@@ -679,7 +679,7 @@ mod linux_hardening {
         drop(conn_a);
         let (s_b, _p_b) = UnixStream::pair().expect("pair b");
         let (conn_b, rx_b, disc_b) = new_test_conn(s_b);
-        let slot_rep = Mutex::new(Some(conn_b));
+        let slot_rep = Mutex::new(ConnSlot { active: Some(conn_b), retired: Vec::new() });
         assert!(detach_conn(&slot_rep, &disc_a).is_none());
         assert!(disc_a.load(Ordering::Acquire));
         assert!(!disc_b.load(Ordering::Acquire));
@@ -687,6 +687,7 @@ mod linux_hardening {
             slot_rep
                 .lock()
                 .expect("slot lock")
+                .active
                 .as_ref()
                 .is_some_and(|c| Arc::ptr_eq(&c.disconnected, &disc_b))
         );
@@ -700,7 +701,7 @@ mod linux_hardening {
         for _ in 0..64 {
             let (s, _p) = UnixStream::pair().expect("pair race");
             let (conn, rx, disc) = new_test_conn(s);
-            let shared_slot = Arc::new(Mutex::new(Some(conn)));
+            let shared_slot = Arc::new(Mutex::new(ConnSlot { active: Some(conn), retired: Vec::new() }));
             let barrier = Arc::new(Barrier::new(2));
             let s_slot = shared_slot.clone();
             let s_bar = barrier.clone();
@@ -795,6 +796,152 @@ mod linux_hardening {
         });
         assert!(ev2.iter().any(|e| matches!(e, SpeechEvent::Finished { id } if *id == id2)));
         assert_eq!(engine.state(), SpeechState::Idle);
+
+        engine.shutdown();
+        let _ok = server.join().is_ok();
+        let _ok = std::fs::remove_file(&sock_path).is_ok();
+    }
+
+    #[test]
+    fn linux_detach_conn_retires_handles_and_shutdown_joins_them() {
+        let sock_path = temp_sock_path("unused-shutdown-retired");
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let backend_cell = Arc::new(OnceLock::new());
+        let cell_clone = backend_cell.clone();
+        let engine = SpeechEngine::new(None, move |sink| {
+            let backend = LinuxBackend::with_endpoint_and_timeout_arc(
+                SsipEndpoint::Unix(sock_str),
+                Duration::from_millis(100),
+                sink,
+            );
+            let _ok = cell_clone.set(backend.clone()).is_ok();
+            backend as Arc<dyn crate::machine::SpeechBackend>
+        });
+        let backend = backend_cell.get().expect("backend stored");
+
+        let (w_tx, w_rx) = mpsc::channel::<()>();
+        let (r_tx, r_rx) = mpsc::channel::<()>();
+        let w_done = Arc::new(AtomicBool::new(false));
+        let r_done = Arc::new(AtomicBool::new(false));
+        let wd = w_done.clone();
+        let rd = r_done.clone();
+        let w_handle = thread::spawn(move || {
+            let _ok = w_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            wd.store(true, Ordering::Release);
+        });
+        let r_handle = thread::spawn(move || {
+            let _ok = r_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            rd.store(true, Ordering::Release);
+        });
+        let (w_id, r_id) = (w_handle.thread().id(), r_handle.thread().id());
+
+        let (s, _p) = UnixStream::pair().expect("pair");
+        let (mut conn, _rx, disc) = new_test_conn(s);
+        conn.writer = Some(w_handle);
+        conn.reader = Some(r_handle);
+        backend.conn_slot().lock().expect("slot lock").active = Some(conn);
+
+        let detached = detach_conn(backend.conn_slot(), &disc).expect("detached");
+        assert!(detached.writer.is_none());
+        assert!(detached.reader.is_none());
+        drop(detached);
+        {
+            let guard = backend.conn_slot().lock().expect("slot lock");
+            assert!(guard.active.is_none());
+            assert_eq!(guard.retired.len(), 2);
+            assert_eq!(guard.retired[0].thread().id(), w_id);
+            assert_eq!(guard.retired[1].thread().id(), r_id);
+        }
+
+        let shut_bar = Arc::new(Barrier::new(2));
+        let shut_done = Arc::new(AtomicBool::new(false));
+        let sb = shut_bar.clone();
+        let sd = shut_done.clone();
+        let eng = engine.clone();
+        let shut_thread = thread::spawn(move || {
+            sb.wait();
+            eng.shutdown();
+            sd.store(true, Ordering::Release);
+        });
+        shut_bar.wait();
+        thread::sleep(Duration::from_millis(20));
+        assert!(!shut_done.load(Ordering::Acquire), "shutdown must wait for retired writer");
+
+        let _ok = w_tx.send(()).is_ok();
+        let deadline = rune_core::time::now() + Duration::from_secs(3);
+        while !w_done.load(Ordering::Acquire) && rune_core::time::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(w_done.load(Ordering::Acquire));
+        assert!(!shut_done.load(Ordering::Acquire), "shutdown must wait for retired reader");
+
+        let _ok = r_tx.send(()).is_ok();
+        shut_thread.join().expect("join shutdown");
+        assert!(r_done.load(Ordering::Acquire));
+        assert!(shut_done.load(Ordering::Acquire));
+        assert!(backend.conn_slot().lock().expect("slot lock").retired.is_empty());
+    }
+
+    #[test]
+    fn linux_ensure_connected_drains_and_joins_retired_handles() {
+        let sock_path = temp_sock_path("ensure-retired");
+        let _ok = std::fs::remove_file(&sock_path).is_ok();
+        let listener = UnixListener::bind(&sock_path).expect("bind mock socket");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            serve_normal_conn(stream, 77, true, None);
+        });
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        let backend_cell = Arc::new(OnceLock::new());
+        let cell_clone = backend_cell.clone();
+        let engine = SpeechEngine::new(None, move |sink| {
+            let backend = LinuxBackend::with_endpoint_and_timeout_arc(
+                SsipEndpoint::Unix(sock_str),
+                Duration::from_millis(200),
+                sink,
+            );
+            let _ok = cell_clone.set(backend.clone()).is_ok();
+            backend as Arc<dyn crate::machine::SpeechBackend>
+        });
+        let backend = backend_cell.get().expect("backend stored");
+
+        let (rel_tx, rel_rx) = mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = done.clone();
+        backend.conn_slot().lock().expect("slot lock").retired.push(thread::spawn(move || {
+            let _ok = rel_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            d.store(true, Ordering::Release);
+        }));
+
+        let bar = Arc::new(Barrier::new(2));
+        let avail_done = Arc::new(AtomicBool::new(false));
+        let b = bar.clone();
+        let ad = avail_done.clone();
+        let eng = engine.clone();
+        let t = thread::spawn(move || {
+            b.wait();
+            assert!(eng.is_available());
+            ad.store(true, Ordering::Release);
+        });
+        bar.wait();
+        thread::sleep(Duration::from_millis(20));
+        assert!(!avail_done.load(Ordering::Acquire), "ensure_connected must join retired handle");
+
+        let _ok = rel_tx.send(()).is_ok();
+        t.join().expect("join is_available");
+        assert!(done.load(Ordering::Acquire));
+        assert!(backend.conn_slot().lock().expect("slot lock").retired.is_empty());
+
+        // Fast path (already live) also drains newly retired handles.
+        let done2 = Arc::new(AtomicBool::new(false));
+        let d2 = done2.clone();
+        backend.conn_slot().lock().expect("slot lock").retired.push(thread::spawn(move || {
+            d2.store(true, Ordering::Release);
+        }));
+        assert!(engine.is_available());
+        assert!(done2.load(Ordering::Acquire));
+        assert!(backend.conn_slot().lock().expect("slot lock").retired.is_empty());
 
         engine.shutdown();
         let _ok = server.join().is_ok();
