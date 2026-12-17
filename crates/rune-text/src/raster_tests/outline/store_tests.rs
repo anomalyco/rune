@@ -3,6 +3,22 @@
 use crate::outline::store::*;
 use crate::outline::build::Built;
 
+fn bytes_to_texels(bytes: &[u8]) -> Vec<[u32; 4]> {
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    assert!(rem.is_empty());
+    chunks
+        .iter()
+        .map(|c| {
+            [
+                u32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                u32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                u32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+            ]
+        })
+        .collect()
+}
+
 fn key(glyph: u32) -> Key {
     Key { font: 1, index: 0, glyph, coords: 0, skew: 0, hinted: 0 }
 }
@@ -242,7 +258,7 @@ fn drain_dirty_rects_uploads_exact_sub_row_and_multi_row_deltas() {
     let mut store = OutlineStore::default();
     let mut gpu = vec![[0u32; 4]; WIDTH as usize * 4];
     fn apply(gpu: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
-        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        let src = bytes_to_texels(bytes);
         assert_eq!(src.len(), (w * h) as usize);
         for row in 0..h as usize {
             let dst = (y as usize + row) * WIDTH as usize + x as usize;
@@ -309,7 +325,7 @@ fn gpu_backing_retains_only_pending_tail_and_drops_gauge_to_zero_after_drain() {
     let mut gpu = OutlineStore::default();
     let mut vram = vec![[0u32; 4]; WIDTH as usize * 4];
     fn apply(vram: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
-        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        let src = bytes_to_texels(bytes);
         assert_eq!(src.len(), (w * h) as usize);
         for row in 0..h as usize {
             let dst = (y as usize + row) * WIDTH as usize + x as usize;
@@ -372,7 +388,7 @@ fn gpu_backing_growth_copy_rows_and_delta_upload_match_cpu_reference_bit_for_bit
     let mut vram = vec![[0u32; 4]; WIDTH as usize * tex_rows as usize];
 
     fn apply(vram: &mut [[u32; 4]], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
-        let src: &[[u32; 4]] = bytemuck::cast_slice(bytes);
+        let src = bytes_to_texels(bytes);
         assert_eq!(src.len(), (w * h) as usize);
         for row in 0..h as usize {
             let dst = (y as usize + row) * WIDTH as usize + x as usize;

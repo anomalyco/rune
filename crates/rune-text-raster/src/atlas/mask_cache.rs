@@ -103,8 +103,8 @@ impl Entry {
         if color { flags |= ENTRY_COLOR; }
         Self { at, w, h, left, top, flags }
     }
-    #[inline] const fn lcd(self) -> bool { self.flags & ENTRY_LCD != 0 }
-    #[inline] const fn color(self) -> bool { self.flags & ENTRY_COLOR != 0 }
+    #[doc(hidden)] #[inline] pub const fn lcd(self) -> bool { self.flags & ENTRY_LCD != 0 }
+    #[doc(hidden)] #[inline] pub const fn color(self) -> bool { self.flags & ENTRY_COLOR != 0 }
     #[inline]
     pub fn len(&self) -> usize {
         usize::from(self.w).saturating_mul(usize::from(self.h)).saturating_mul(if self.color() { 4 } else { 1 })

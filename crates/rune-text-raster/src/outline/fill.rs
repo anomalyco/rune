@@ -32,16 +32,20 @@ use crate::atlas::fill::{Fill, QueuedFill};
     });
 }
 
-type RowKey = [u32; 7];
+#[doc(hidden)]
+pub type RowKey = [u32; 7];
 
 /// Reusable CSR scratch buffers for [`share_rows_into`], holding contiguous index slices for each
 /// row-sharing group without per-group `Vec` allocations or a hash map.
 #[doc(hidden)]
 #[derive(Clone, Debug, Default)]
 pub struct RowGroupsScratch {
-    entries: Vec<(RowKey, u32)>,
-    ranges: Vec<(u32, u32)>,
-    indices: Vec<u32>,
+    #[doc(hidden)]
+    pub entries: Vec<(RowKey, u32)>,
+    #[doc(hidden)]
+    pub ranges: Vec<(u32, u32)>,
+    #[doc(hidden)]
+    pub indices: Vec<u32>,
 }
 
 impl RowGroupsScratch {

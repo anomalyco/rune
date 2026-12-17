@@ -54,7 +54,8 @@ pub enum Cmd {
 pub type Path = Vec<Cmd>;
 
 impl Cmd {
-    fn map(self, f: impl Fn(Point) -> Point) -> Cmd {
+    #[doc(hidden)]
+    pub fn map(self, f: impl Fn(Point) -> Point) -> Cmd {
         match self {
             Cmd::Move(a) => Cmd::Move(f(a)),
             Cmd::Line(a) => Cmd::Line(f(a)),
@@ -64,7 +65,8 @@ impl Cmd {
         }
     }
 
-    fn end(self) -> Option<Point> {
+    #[doc(hidden)]
+    pub fn end(self) -> Option<Point> {
         match self {
             Cmd::Move(p) | Cmd::Line(p) | Cmd::Quad(_, p) | Cmd::Cubic(_, _, p) => Some(p),
             Cmd::Close => None,
