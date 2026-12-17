@@ -11,7 +11,8 @@ use super::drop_shadow::{
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
+    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
+    RendererFxAccessExt as _, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
