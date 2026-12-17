@@ -174,12 +174,12 @@ pub(super) fn dispatch_headless_input(
         if let Some(i) = hovered_idx {
             drag.finish_without_drop(
                 Some(pool.windows[i].app.rt_mut()),
-                crate::DragOutcome::Cancelled,
+                rune_transfer::drag_out::DragOutcome::Cancelled,
             );
             pool.windows[i].inspect.redraw = true;
             mark_outcome(&mut res, &pool.windows[i].key);
         } else {
-            drag.finish_without_drop(None, crate::DragOutcome::Cancelled);
+            drag.finish_without_drop(None, rune_transfer::drag_out::DragOutcome::Cancelled);
         }
     }
     if res.is_err() {

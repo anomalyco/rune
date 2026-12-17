@@ -27,7 +27,7 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().enable_key_warnings(); }
-    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+    fn use_clipboard(&mut self, clipboard: &rune_transfer::clipboard::MemoryClipboard) {
         let rt = self.app.rt_mut();
         if !rt.has_memory_clipboard() {
             rt.use_clipboard(clipboard);
@@ -270,7 +270,7 @@ impl Member for Window {
         let zoom = rt.zoom();
         rt.pointer().map(|(x, y)| (x * zoom, y * zoom))
     }
-    fn shortcut(&self, shortcut: &crate::Shortcut) -> Result<(), crate::ShortcutError> { self.shortcuts_core.fire(shortcut) }
+    fn shortcut(&self, shortcut: &rune_el::shortcuts::Shortcut) -> Result<(), rune_el::shortcuts::ShortcutError> { self.shortcuts_core.fire(shortcut) }
 
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
         crate::platform::reopen::Candidate {
@@ -288,7 +288,7 @@ impl Member for Window {
         self.app.run_on_reopen(has_visible_windows)
     }
 
-    fn power_hook(&mut self, event: crate::PowerEvent) {
+    fn power_hook(&mut self, event: rune_host::app::shell_hooks::PowerEvent) {
         if self.life.finished() { return; }
         self.app.run_on_power(event);
     }
@@ -313,13 +313,13 @@ impl Member for Window {
         if self.life.finished() { return None; }
         self.app.run_on_quit_request(reason)
     }
-    fn menu(&self, item: &str) -> Result<(), crate::MenuError> { self.menus.fire(item) }
+    fn menu(&self, item: &str) -> Result<(), rune_host::app::shell_hooks::MenuError> { self.menus.fire(item) }
     fn popup_open(&self) -> bool { self.app.rt().popup_menu().is_some() }
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> { self.app.resolve_popup(picked) }
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> { self.app.resolve_popup(picked) }
     fn file_dialog_open(&self) -> bool { self.app.rt().file_dialog().is_some() }
-    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
-    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
-    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> { self.app.rt_mut().resolve_file_dialog_choice(choice) }
+    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), rune_el::file_dialog::FileDialogError> { self.app.rt_mut().resolve_file_dialog(path) }
+    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), rune_el::file_dialog::FileDialogError> { self.app.rt_mut().resolve_file_dialog_files(paths) }
+    fn resolve_file_dialog_choice(&mut self, choice: Option<rune_el::file_dialog::FileDialogChoice>) -> Result<(), rune_el::file_dialog::FileDialogError> { self.app.rt_mut().resolve_file_dialog_choice(choice) }
     fn user_presence_open(&self) -> bool { self.app.rt().user_presence().is_some() }
     fn resolve_user_presence(&mut self, result: crate::UserPresenceResult) -> Result<(), crate::UserPresenceError> { self.app.rt_mut().resolve_user_presence(result) }
 

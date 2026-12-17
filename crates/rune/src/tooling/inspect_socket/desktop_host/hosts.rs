@@ -262,7 +262,7 @@ pub(crate) fn overlay_inspect_dispatch_event(
             last_down,
             drag_target,
             active_drag_out,
-            |_| Err(crate::MenuError::NotRunning),
+            |_| Err(rune_host::app::shell_hooks::MenuError::NotRunning),
             |dismiss| match dismiss {
                 InspectDismiss::FileDialog => file_dialog.dismiss(),
                 InspectDismiss::PopupMenu => popup.dismiss(),
@@ -356,7 +356,7 @@ pub(super) fn request_inspect_redraws(
 /// already have a memory clipboard installed.
 pub(super) fn attach_live_inspect_clipboard(
     hosts: &mut [Option<Box<dyn AnyHost>>],
-    board: &crate::clipboard::MemoryClipboard,
+    board: &rune_transfer::clipboard::MemoryClipboard,
 ) {
     for slot in hosts.iter_mut().flatten() {
         if let Some(h) = slot.as_inspect_host()
@@ -373,10 +373,10 @@ pub(super) fn attach_live_inspect_clipboard(
 pub(super) fn seed_live_inspect_clipboard(
     hosts: &mut [Option<Box<dyn AnyHost>>],
     target_idx: Option<usize>,
-    slot: &mut Option<crate::clipboard::MemoryClipboard>,
-    content: &crate::ClipboardContent,
+    slot: &mut Option<rune_transfer::clipboard::MemoryClipboard>,
+    content: &rune_transfer::clipboard::ClipboardContent,
 ) {
-    let board = slot.get_or_insert_with(crate::clipboard::memory);
+    let board = slot.get_or_insert_with(rune_transfer::clipboard::memory);
     attach_live_inspect_clipboard(hosts, board);
     if let Some(idx) = target_idx {
         crate::tooling::seed_script_clipboard(
@@ -385,8 +385,8 @@ pub(super) fn seed_live_inspect_clipboard(
             content,
         );
     } else {
-        crate::clipboard::register_clipboard();
-        board.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+        rune_runtime::runtime::host_hooks::register_clipboard();
+        board.set_offer(rune_transfer::clipboard::ClipboardOffer::from_content(&content.clone().untrusted()));
     }
 }
 
@@ -503,7 +503,7 @@ pub(super) fn run_inspect_offscreen_fallback(
 
 pub(super) struct HostWindowSet<'a> {
     pub(super) hosts: &'a mut [Option<Box<dyn AnyHost>>],
-    pub(super) inspect_clipboard: &'a mut Option<crate::clipboard::MemoryClipboard>,
+    pub(super) inspect_clipboard: &'a mut Option<rune_transfer::clipboard::MemoryClipboard>,
 }
 
 impl InspectWindowSet for HostWindowSet<'_> {

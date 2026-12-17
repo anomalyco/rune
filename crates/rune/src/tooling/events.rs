@@ -33,11 +33,11 @@ pub(crate) enum Kind {
     /// The app reopened (macOS: its Dock icon clicked).
     Reopen,
     /// A system power or session-lock transition (`App::on_power`).
-    Power(crate::PowerEvent),
+    Power(rune_host::app::shell_hooks::PowerEvent),
     /// An OS clipboard change notification (`App::on_clipboard_change`).
     ClipboardChange,
     /// Seeds the in-memory clipboard (`{"clipboard": ...}` / `{"type": "clipboard", ...}`).
-    Clipboard(crate::ClipboardContent),
+    Clipboard(rune_transfer::clipboard::ClipboardContent),
     /// A user-initiated close request (`App::on_close_request`).
     CloseRequest,
     /// An OS-initiated application quit request (`App::on_quit_request` /
@@ -51,7 +51,7 @@ pub(crate) enum Kind {
     /// A macOS `NSServices` invocation (`App::on_service`).
     Service { message: String, input: crate::ServiceInput },
     /// Shared content delivered to `App::on_share`.
-    Share(crate::SharedContent),
+    Share(rune_host::app::shell_hooks::SharedContent),
     /// `{"prefer": {...}}`: updates host accessibility preferences mid-run across every open window.
     Prefer(PreferPrefs),
     /// `{"text_scale": <f32>}`: updates the host system text-size scale factor mid-run.
@@ -64,12 +64,12 @@ pub(crate) enum Kind {
     /// Answers the open file dialog with multiple chosen paths (`{"type": "file-dialog", "paths": [...]}`).
     FileDialogFiles(Vec<PathBuf>),
     /// Answers the open file dialog with chosen path(s) and checked checkbox IDs (`{"type": "file-dialog", ..., "checked": [...]}`).
-    FileDialogChoice(crate::FileDialogChoice),
+    FileDialogChoice(rune_el::file_dialog::FileDialogChoice),
     /// Answers the open user-presence request (`{"type": "user-presence", "status": …}`).
     UserPresence(crate::UserPresenceResult),
     Physical(crate::PhysicalInput),
     /// A registered global shortcut, delivered only to its handler.
-    Shortcut(crate::Shortcut),
+    Shortcut(rune_el::shortcuts::Shortcut),
     Move,
     /// The pointer left the window (`{"type": "pointer-leave"}`).
     PointerLeave,
@@ -83,7 +83,7 @@ pub(crate) enum Kind {
     Key(KeyEvent, bool),
     /// A key press with its physical code (`{"type": "key", "code": …}`), as a native host sends it.
     PhysicalKey(crate::PhysicalInput, KeyEvent, Option<char>),
-    Paste(crate::ClipboardContent),
+    Paste(rune_transfer::clipboard::ClipboardContent),
     /// An input method's composition or commit.
     Ime(crate::Ime),
     /// A wheel delta (dx, dy) in points.
@@ -412,18 +412,18 @@ pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
 /// attaching `board` (or a fresh memory clipboard) only when `!rt.has_memory_clipboard()`.
 pub(crate) fn seed_script_clipboard(
     rt: &mut crate::runtime::RuntimeCore,
-    board: Option<&crate::clipboard::MemoryClipboard>,
-    content: &crate::ClipboardContent,
+    board: Option<&rune_transfer::clipboard::MemoryClipboard>,
+    content: &rune_transfer::clipboard::ClipboardContent,
 ) {
     let target = if let Some(existing) = rt.memory_clipboard().cloned() {
         existing
     } else {
-        let next = board.cloned().unwrap_or_else(crate::clipboard::memory);
+        let next = board.cloned().unwrap_or_else(rune_transfer::clipboard::memory);
         rt.use_clipboard(&next);
         next
     };
-    crate::clipboard::register_clipboard();
-    target.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+    rune_runtime::runtime::host_hooks::register_clipboard();
+    target.set_offer(rune_transfer::clipboard::ClipboardOffer::from_content(&content.clone().untrusted()));
 }
 
 /// Feeds a script's file drag step to `rt`, at `at` in window points.
@@ -441,7 +441,7 @@ pub(super) fn feed_keycap_overlay(ov: &mut crate::input::keycaps::Overlay, e: &E
         Kind::Key(key, _) | Kind::PhysicalKey(_, key, _) => ov.key(e.t, key),
         Kind::Shortcut(chord) => ov.chord(e.t, chord),
         &Kind::Physical(crate::PhysicalInput::Key { key, mods, pressed: true, .. }) => {
-            if let Ok(chord) = crate::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord); }
+            if let Ok(chord) = rune_el::shortcuts::Shortcut::from_physical_key(key, mods) { ov.chord(e.t, &chord); }
         }
         Kind::Down => ov.press(e.t, x, y),
         _ => {}

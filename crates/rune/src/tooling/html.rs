@@ -51,7 +51,7 @@ pub(crate) fn export<S: 'static>(mut app: crate::app::App<S>, window_key: &str, 
     {
         return Err(StartError::Headless("--playground requires an enabled App::playground".into()));
     }
-    crate::credentials::note_headless_runtime();
+    rune_host::app::headless_run::note_headless_runtime();
     let (spec, state, _shared, mut runtime) = app.try_into_parts(args.scene.as_deref()).map_err(StartError::Headless)?;
     runtime.respect_user_font_smoothing = false;
     let mut rt = runtime_for_configured(&spec, state, (plan.widths[0], plan.height), Env::new(plan.dark, plan.scale), std::sync::Arc::new(|| {}), Some(runtime));

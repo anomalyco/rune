@@ -149,13 +149,13 @@ impl LiveCore {
             .child(text(current).key("playground-time-scale-label").font(type_::LABEL).color(if slowed { t.text } else { t.text_secondary }))
             .role("button").label("Animation speed").help(format!("Animation speed ({current})"))
             .on_press(move |_: &mut Controls, tx: &mut Tx| {
-                if !crate::popup_menu_supported() {
+                if !rune_runtime::runtime::host_hooks::popup_menu_supported() {
                     tx.cold_mut().playground.push(Request::TimeScale((scale + 1) % TIME_SCALES.len()));
                     return;
                 }
-                let mut menu = crate::PopupMenu::picker(options.clone(), &scale.to_string());
+                let mut menu = rune_el::popup_menu::PopupMenu::picker(options.clone(), &scale.to_string());
                 if !is_default {
-                    menu = menu.separator().item(crate::PopupItem::new("reset", "Reset to 1×"));
+                    menu = menu.separator().item(rune_el::popup_menu::PopupItem::new("reset", "Reset to 1×"));
                 }
                 tx.popup_menu(menu, "playground-time-scale", |_: &mut Controls, picked, tx| {
                     let Some(id) = picked else { return };

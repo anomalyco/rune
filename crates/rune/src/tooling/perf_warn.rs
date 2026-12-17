@@ -52,7 +52,7 @@ fn enabled() -> bool {
     if let Some(on) = FAKE_ENABLED.get() { return on; }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        crate::ensure_el_hooks();
+        rune_host::app::ensure_host_hooks();
         enabled_for(rune_core::env::var_os("RUNE_PERF_WARN").as_deref())
     })
 }
@@ -63,7 +63,7 @@ fn enabled() -> bool {
 #[cfg(debug_assertions)]
 #[inline(always)]
 pub(crate) fn warm() {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     #[cfg(debug_assertions)]
     {
         let _ = enabled();
@@ -103,7 +103,7 @@ thread_local! {
 /// The warnings this thread printed since the last call.
 #[cfg(all(test, debug_assertions))]
 pub(crate) fn take_log() -> Vec<String> {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     LOG.take()
 }
 
@@ -122,7 +122,7 @@ pub(super) struct FakeEnabled {
 #[cfg(all(test, debug_assertions))]
 impl FakeEnabled {
     pub(super) fn new(on: bool) -> Self {
-        crate::ensure_el_hooks();
+        rune_host::app::ensure_host_hooks();
         Self { previous: FAKE_ENABLED.replace(Some(on)) }
     }
 }
@@ -158,7 +158,7 @@ pub(super) struct FakeStallClock {
 #[cfg(all(test, debug_assertions))]
 impl FakeStallClock {
     pub(super) fn new() -> Self {
-        crate::ensure_el_hooks();
+        rune_host::app::ensure_host_hooks();
         let previous = FAKE_STALL.replace(Some(FakeSample {
             wall_ms: 0.0,
             cpu_ms: Some(0.0),

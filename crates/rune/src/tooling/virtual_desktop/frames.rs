@@ -226,8 +226,8 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::Power(event) => for member in &mut desk.members { member.power_hook(*event); },
                 Kind::ClipboardChange => for member in &mut desk.members { member.clipboard_change_hook(); },
                 Kind::Clipboard(content) => {
-                    crate::clipboard::register_clipboard();
-                    desk.clipboard.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+                    rune_runtime::runtime::host_hooks::register_clipboard();
+                    desk.clipboard.set_offer(rune_transfer::clipboard::ClipboardOffer::from_content(&content.clone().untrusted()));
                 }
                 Kind::Prefer(p) => { let patch = crate::tooling::LivePrefs::from_prefer(*p); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::TextScale(s) => { let patch = crate::tooling::LivePrefs::from_text_scale(*s); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }

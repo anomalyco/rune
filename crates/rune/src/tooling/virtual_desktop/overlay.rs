@@ -33,7 +33,7 @@ impl DesktopOverlay {
         selected: bool,
         scale: f32,
     ) -> Result<Self, StartError> {
-        crate::credentials::note_headless_runtime();
+        rune_host::app::headless_run::note_headless_runtime();
         let dark = args.theme.as_deref() != Some("light");
         let start_shown = selected && args.window.is_some() && args.scene.is_some();
         let overlay = HeadlessOverlay::prepare(
@@ -81,7 +81,7 @@ impl Member for DesktopOverlay {
     fn visible(&self) -> bool { self.overlay.drawing() }
     fn finished(&self) -> bool { self.overlay.finished() }
     fn enable_key_warnings(&mut self) { self.overlay.rt_mut().commit.enable_key_warnings(); }
-    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+    fn use_clipboard(&mut self, clipboard: &rune_transfer::clipboard::MemoryClipboard) {
         let rt = self.overlay.rt_mut();
         if !rt.has_memory_clipboard() {
             rt.use_clipboard(clipboard);
@@ -169,8 +169,8 @@ impl Member for DesktopOverlay {
         rt.pointer().map(|(x, y)| (x * zoom, y * zoom))
     }
 
-    fn shortcut(&self, _shortcut: &crate::Shortcut) -> Result<(), crate::ShortcutError> {
-        Err(crate::ShortcutError::UnknownId)
+    fn shortcut(&self, _shortcut: &rune_el::shortcuts::Shortcut) -> Result<(), rune_el::shortcuts::ShortcutError> {
+        Err(rune_el::shortcuts::ShortcutError::UnknownId)
     }
 
     fn reopen_candidate(&self) -> crate::platform::reopen::Candidate {
@@ -193,13 +193,13 @@ impl Member for DesktopOverlay {
 
     fn reopen(&mut self) -> Changes { Changes::default() }
 
-    fn menu(&self, item: &str) -> Result<(), crate::MenuError> {
-        Err(crate::MenuError::UnknownItem(item.to_owned()))
+    fn menu(&self, item: &str) -> Result<(), rune_host::app::shell_hooks::MenuError> {
+        Err(rune_host::app::shell_hooks::MenuError::UnknownItem(item.to_owned()))
     }
 
     fn popup_open(&self) -> bool { self.overlay.rt().popup_menu().is_some() }
 
-    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), rune_el::popup_menu::PopupMenuError> {
         let mut out = None;
         self.overlay.with_driver(&mut |rt, app| {
             out = Some(rt.resolve_popup(app, picked));
@@ -209,14 +209,14 @@ impl Member for DesktopOverlay {
 
     fn file_dialog_open(&self) -> bool { self.overlay.rt().file_dialog().is_some() }
 
-    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), crate::FileDialogError> {
+    fn resolve_file_dialog(&mut self, path: Option<std::path::PathBuf>) -> Result<(), rune_el::file_dialog::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog(path)
     }
 
-    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), crate::FileDialogError> {
+    fn resolve_file_dialog_files(&mut self, paths: Option<Vec<std::path::PathBuf>>) -> Result<(), rune_el::file_dialog::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_files(paths)
     }
-    fn resolve_file_dialog_choice(&mut self, choice: Option<crate::FileDialogChoice>) -> Result<(), crate::FileDialogError> {
+    fn resolve_file_dialog_choice(&mut self, choice: Option<rune_el::file_dialog::FileDialogChoice>) -> Result<(), rune_el::file_dialog::FileDialogError> {
         self.overlay.rt_mut().resolve_file_dialog_choice(choice)
     }
 

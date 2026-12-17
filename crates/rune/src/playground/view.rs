@@ -235,11 +235,11 @@ impl LiveCore {
             .child(icon(&CHEVRON_DOWN, 16.0).color(t.text_secondary))
             .role("button").label("Stage size")
             .on_press(move |_: &mut Controls, tx: &mut Tx| {
-                if !crate::popup_menu_supported() {
+                if !rune_runtime::runtime::host_hooks::popup_menu_supported() {
                     tx.cold_mut().playground.push(Request::Size((size + 1) % count));
                     return;
                 }
-                let menu = crate::PopupMenu::picker(options.clone(), &size.to_string());
+                let menu = rune_el::popup_menu::PopupMenu::picker(options.clone(), &size.to_string());
                 tx.popup_menu(menu, "playground-size", |_: &mut Controls, picked, tx| {
                     if let Some(i) = picked.and_then(|id| id.parse().ok()) { tx.cold_mut().playground.push(Request::Size(i)); }
                 });
