@@ -4,6 +4,8 @@
 
 use rune::machine::Effects;
 
+use super::math::{clamp_f32, finite_point};
+
 /// The press under way. A `BackdropPress` began on the backdrop around the image and stayed put,
 /// so the click that ends it closes the preview. A pan's click lands where it began, so
 /// `on_backdrop` says whether that was the backdrop, and `moved` whether it has moved: the click
@@ -73,6 +75,7 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let pan = matches!(gesture, Gesture::Panning { .. });
     match event {
         Event::PointerDown { on_body, on_backdrop, zoomed, at } => {
+            if !finite_point(at) { return Effects::none(); }
             if zoomed && on_body {
                 set(state, Gesture::Panning { on_backdrop, moved: false, cursor: at });
             } else {
@@ -82,7 +85,11 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::PointerMoved { at } => {
             let Gesture::Panning { cursor, .. } = gesture else { return Effects::none() };
-            let delta = [at[0] - cursor[0], at[1] - cursor[1]];
+            if !finite_point(at) || !finite_point(cursor) { return Effects::none(); }
+            let delta = [
+                clamp_f32(f64::from(at[0]) - f64::from(cursor[0])),
+                clamp_f32(f64::from(at[1]) - f64::from(cursor[1])),
+            ];
             if delta == [0.0, 0.0] { return Effects::none(); }
             set(state, Gesture::Panning { on_backdrop: false, moved: true, cursor: at });
             Effects::one(Effect::Pan(delta))
@@ -106,7 +113,9 @@ pub fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::GlideStart { now } => {
             let gesture = if pan { Gesture::Idle } else { gesture };
             let started = gliding.is_none();
-            *state = State::Gliding { gesture, last: gliding.unwrap_or(now) };
+            let now = if now.is_finite() { now } else { 0.0 };
+            let last = gliding.filter(|t| t.is_finite()).unwrap_or(now);
+            *state = State::Gliding { gesture, last };
             if started { Effects::one(Effect::Frames) } else { Effects::none() }
         }
         // The hand takes over from an eased zoom; a pan ends once the image is back at fit.

@@ -2,10 +2,24 @@
 //! an exact analytic step), so the point under the pointer stays put while they glide and a new
 //! target mid-glide keeps the velocity it has.
 
-use super::math::{ZoomBounds, ZoomView};
+use super::math::{ZoomBounds, ZoomView, axis_range_f64, non_neg_f64, sanitize_max_scale};
 
 /// `FLIGHT_SPRING` (`image-flight.ts`): 0.3 s, no bounce.
 const DURATION: f64 = 0.3;
+const POS_EPS: f64 = 0.005;
+const VEL_EPS: f64 = 0.02;
+const REL_POS_EPS: f64 = 1.0e-4;
+const REL_VEL_EPS: f64 = 4.0e-4;
+const STALL_REL_EPS: f64 = 1.0e-3;
+
+fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn tolerances(value: f64, target: f64) -> (f64, f64) {
+    let scale = value.abs().max(target.abs()).max(1.0);
+    (POS_EPS.max(scale * REL_POS_EPS), VEL_EPS.max(scale * REL_VEL_EPS))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Spring {
@@ -15,25 +29,49 @@ pub(super) struct Spring {
 }
 
 impl Spring {
-    fn at(value: f64) -> Spring { Spring { value, target: value, velocity: 0.0 } }
+    pub(super) fn at(value: f64) -> Spring {
+        let value = finite_or(value, 0.0);
+        Spring { value, target: value, velocity: 0.0 }
+    }
 
-    fn resting(&self) -> bool { (self.value - self.target).abs() < 0.005 && self.velocity.abs() < 0.02 }
+    fn resting(&self) -> bool {
+        let (pos_tol, vel_tol) = tolerances(self.value, self.target);
+        (self.value - self.target).abs() < pos_tol && self.velocity.abs() < vel_tol
+    }
 
-    fn step(&mut self, dt: f64) {
-        let (x0, v0) = (self.value - self.target, self.velocity);
-        if x0 == 0.0 && v0 == 0.0 { return; }
-        let t = dt.clamp(0.0, 0.1);
-        if t == 0.0 { return; }
+    pub(super) fn step(&mut self, dt: f64, fallback: f64) {
+        if !self.value.is_finite() || !self.target.is_finite() || !self.velocity.is_finite() {
+            *self = Spring::at(finite_or(self.target, fallback));
+            return;
+        }
+        if self.resting() {
+            *self = Spring::at(self.target);
+            return;
+        }
+        if !dt.is_finite() || dt <= 0.0 { return; }
+        let (prev, x0, v0) = (self.value, self.value - self.target, self.velocity);
+        if !x0.is_finite() {
+            *self = Spring::at(self.target);
+            return;
+        }
+        let t = dt.min(0.1);
         // Critically damped: omega = 2π / duration, zeta = 1.
         let w = std::f64::consts::TAU / DURATION;
         let e = (-w * t).exp();
         let d = e * (1.0 + w * t) * x0 + e * t * v0;
         let velocity = -e * w * w * t * x0 + e * (1.0 - w * t) * v0;
-        if d.abs() < 0.005 && velocity.abs() < 0.02 {
+        let next = self.target + d;
+        let (pos_tol, vel_tol) = tolerances(next, self.target);
+        let scale = prev.abs().max(self.target.abs()).max(1.0);
+        let settled = (next - self.target).abs() < pos_tol && velocity.abs() < vel_tol;
+        let stalled = next == prev
+            && (self.target - prev).abs() <= POS_EPS.max(scale * STALL_REL_EPS)
+            && velocity.abs() <= vel_tol;
+        if !next.is_finite() || !velocity.is_finite() || settled || stalled {
             *self = Spring::at(self.target);
             return;
         }
-        self.value = self.target + d;
+        self.value = next;
         self.velocity = velocity;
     }
 }
@@ -54,7 +92,11 @@ impl Default for Glide {
 impl Glide {
     /// Pinch, wheel and drag follow the hand directly.
     pub fn snap(view: ZoomView) -> Glide {
-        Glide { scale: Spring::at(view.scale.into()), x: Spring::at(view.x.into()), y: Spring::at(view.y.into()) }
+        Glide {
+            scale: Spring::at(finite_or(f64::from(view.scale), 1.0)),
+            x: Spring::at(finite_or(f64::from(view.x), 0.0)),
+            y: Spring::at(finite_or(f64::from(view.y), 0.0)),
+        }
     }
 
     pub fn shown(&self) -> ZoomView {
@@ -66,67 +108,50 @@ impl Glide {
     }
 
     pub fn set(&mut self, to: ZoomView) {
-        self.scale.target = to.scale.into();
-        self.x.target = to.x.into();
-        self.y.target = to.y.into();
+        self.scale.target = finite_or(f64::from(to.scale), 1.0);
+        self.x.target = finite_or(f64::from(to.x), 0.0);
+        self.y.target = finite_or(f64::from(to.y), 0.0);
     }
 
     /// Steps `dt` seconds; true while any spring still moves.
     pub fn step(&mut self, dt: f64) -> bool {
-        for s in [&mut self.scale, &mut self.x, &mut self.y] { s.step(dt); }
+        self.scale.step(dt, 1.0);
+        self.x.step(dt, 0.0);
+        self.y.step(dt, 0.0);
         !(self.scale.resting() && self.x.resting() && self.y.resting())
     }
 
     /// Clamps scale (both displayed value and target) to `[1.0, bounds.max_scale]` and re-clamps
     /// pan offsets to the new viewport bounds without disturbing in-bounds springs.
     pub fn clamp(&mut self, bounds: &ZoomBounds) {
-        let max = f64::from(bounds.max_scale.max(1.0));
-        if self.scale.value > max {
-            self.scale.value = max;
-            self.scale.velocity = 0.0;
-        } else if self.scale.value < 1.0 {
-            self.scale.value = 1.0;
-            self.scale.velocity = 0.0;
-        }
-        if self.scale.target > max {
-            self.scale.target = max;
-        } else if self.scale.target < 1.0 {
-            self.scale.target = 1.0;
-        }
-        let shown_scale = self.scale.value as f32;
-        let goal_scale = self.scale.target as f32;
-        clamp_spring_axis(&mut self.x, shown_scale, goal_scale, bounds.width, bounds.viewport_width, bounds.fit_bias[0]);
-        clamp_spring_axis(&mut self.y, shown_scale, goal_scale, bounds.height, bounds.viewport_height, bounds.fit_bias[1]);
+        let max = sanitize_max_scale(bounds.max_scale);
+        clamp_spring(&mut self.scale, (1.0, max), (1.0, max), 1.0);
+        let (shown_scale, goal_scale) = (self.scale.value, self.scale.target);
+        let (w, vw) = (non_neg_f64(bounds.width), non_neg_f64(bounds.viewport_width));
+        let (h, vh) = (non_neg_f64(bounds.height), non_neg_f64(bounds.viewport_height));
+        clamp_spring(
+            &mut self.x,
+            axis_range_f64(w * shown_scale, vw, bounds.fit_bias[0]),
+            axis_range_f64(w * goal_scale, vw, bounds.fit_bias[0]),
+            0.0,
+        );
+        clamp_spring(
+            &mut self.y,
+            axis_range_f64(h * shown_scale, vh, bounds.fit_bias[1]),
+            axis_range_f64(h * goal_scale, vh, bounds.fit_bias[1]),
+            0.0,
+        );
     }
 }
 
-fn axis_range(size: f32, viewport: f32, bias: f32) -> (f64, f64) {
-    if size > viewport {
-        let lim = f64::from((size - viewport) / 2.0);
-        (-lim, lim)
-    } else {
-        let slack = (viewport - size) / 2.0;
-        let bias = if bias.is_finite() { bias } else { 0.0 };
-        let rest = f64::from(bias.clamp(-slack, slack) + 0.0);
-        (rest, rest)
-    }
-}
-
-fn clamp_spring_axis(
-    s: &mut Spring,
-    shown_scale: f32,
-    goal_scale: f32,
-    size: f32,
-    viewport: f32,
-    bias: f32,
-) {
-    let (shown_lo, shown_hi) = axis_range(size * shown_scale, viewport, bias);
-    if s.value < shown_lo || s.value > shown_hi {
-        s.value = s.value.clamp(shown_lo, shown_hi) + 0.0;
+fn clamp_spring(s: &mut Spring, shown: (f64, f64), goal: (f64, f64), fallback: f64) {
+    if !s.value.is_finite() || s.value < shown.0 || s.value > shown.1 {
+        s.value = finite_or(s.value, fallback).clamp(shown.0, shown.1) + 0.0;
+        s.velocity = 0.0;
+    } else if !s.velocity.is_finite() {
         s.velocity = 0.0;
     }
-    let (goal_lo, goal_hi) = axis_range(size * goal_scale, viewport, bias);
-    if s.target < goal_lo || s.target > goal_hi {
-        s.target = s.target.clamp(goal_lo, goal_hi) + 0.0;
+    if !s.target.is_finite() || s.target < goal.0 || s.target > goal.1 {
+        s.target = finite_or(s.target, fallback).clamp(goal.0, goal.1) + 0.0;
     }
 }

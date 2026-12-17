@@ -685,3 +685,134 @@ fn stage_new_opt_preview_controls_and_build_auto_layout_reports() {
     assert_eq!(rt.state.fallback.measured_size(), None);
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
+
+fn make_stage_drag(phase: Phase, x: f32, y: f32, dx: f32, dy: f32) -> Drag {
+    Drag {
+        phase,
+        x,
+        y,
+        w: 100.0,
+        h: 100.0,
+        start_x: x,
+        start_y: y,
+        dx,
+        dy,
+        data: 0.0,
+        data_xy: [0.0; 2],
+        data_rect: [0.0; 4],
+        clicks: 1,
+        cancelled: false,
+        escaped: false,
+        rtl: false,
+        touch: false,
+        window: [x, y],
+        screen: None,
+        edge: None,
+        press_mods: Mods::default(),
+        velocity: [0.0; 2],
+        time: 0.0,
+        frame_id: 0,
+        telemetry: Default::default(),
+    }
+}
+
+#[test]
+fn stage_gesture_and_drag_ignore_non_finite_coords_and_release_cleanly() {
+    let mut g = StageGesture::Idle;
+    assert!(stage_step(&mut g, StageEvent::PointerDown { zoomed: true, at: [f32::NAN, 10.0] }).is_empty());
+    assert_eq!(g, StageGesture::Idle);
+
+    assert!(stage_step(&mut g, StageEvent::PointerDown { zoomed: true, at: [-f32::MAX, 0.0] }).is_empty());
+    let saved = g;
+    assert!(stage_step(&mut g, StageEvent::PointerMoved { at: [10.0, f32::INFINITY] }).is_empty());
+    assert_eq!(g, saved);
+    assert_eq!(
+        stage_step(&mut g, StageEvent::PointerMoved { at: [f32::MAX, 0.0] }),
+        Effects::one(StageEffect::Pan([f32::MAX, 0.0]))
+    );
+
+    let mut z = stage();
+    let mut tx = Tx::default();
+    z.zoom_by(2.0, &mut tx);
+    for bad in [
+        make_stage_drag(Phase::Down, f32::NAN, 50.0, 0.0, 0.0),
+        make_stage_drag(Phase::Down, 50.0, 50.0, f32::INFINITY, 0.0),
+    ] {
+        tx.live_only = false;
+        z.drag(&bad, &mut tx);
+        assert!(tx.live_only && !z.pressed && !z.panning());
+    }
+
+    z.drag(&make_stage_drag(Phase::Down, 50.0, 50.0, 0.0, 0.0), &mut tx);
+    assert!(z.pressed && z.panning());
+    z.drag(&make_stage_drag(Phase::Move, 70.0, 40.0, 20.0, -10.0), &mut tx);
+    let off = z.offset();
+    for bad in [
+        make_stage_drag(Phase::Move, 70.0, f32::NAN, 20.0, -10.0),
+        make_stage_drag(Phase::Move, 70.0, 40.0, f32::NEG_INFINITY, -10.0),
+        make_stage_drag(Phase::Move, 70.0, 40.0, 20.0, f32::INFINITY),
+    ] {
+        tx.live_only = false;
+        z.drag(&bad, &mut tx);
+        assert!(tx.live_only && z.panning() && z.offset() == off);
+    }
+
+    z.drag(&make_stage_drag(Phase::Up, f32::NAN, f32::INFINITY, f32::NAN, 0.0), &mut tx);
+    assert!(!z.pressed && !z.panning() && z.offset() == off && z.scale() == 2.0);
+
+    z.drag(&make_stage_drag(Phase::Down, 50.0, 50.0, 0.0, 0.0), &mut tx);
+    let mut cancel = make_stage_drag(Phase::Up, f32::NAN, 0.0, f32::INFINITY, 0.0);
+    cancel.cancelled = true;
+    z.drag(&cancel, &mut tx);
+    assert!(!z.pressed && !z.panning());
+
+    z.reset(&mut tx);
+    z.drag(&make_stage_drag(Phase::Down, 50.0, 50.0, 0.0, 0.0), &mut tx);
+    z.drag(&make_stage_drag(Phase::Up, f32::NAN, 50.0, 0.0, 0.0), &mut tx);
+    assert!(!z.pressed && z.scale() == 1.0);
+}
+
+#[test]
+fn stage_zoom_guards_overflow_and_non_finite_zoom_by_factor() {
+    let mut z = stage();
+    let mut tx = Tx::default();
+    z.zoom_by(2.0, &mut tx);
+    z.pan_by([25.0, -15.0], &mut tx);
+    let (saved_scale, saved_off) = (z.scale(), z.offset());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        z.zoom_by(bad, &mut tx);
+        assert_eq!((z.scale(), z.offset()), (saved_scale, saved_off));
+    }
+
+    z.measure([f32::MAX, f32::MAX], [f32::MAX, f32::MAX], false);
+    z.zoom_at(8.0, [0.0, 0.0], &mut tx);
+    assert_eq!(z.scale(), 8.0);
+    assert_eq!(z.level(), 800);
+    assert!(z.base_rect().iter().all(|v| v.is_finite()));
+    z.pan_by([f32::MAX, -f32::MAX], &mut tx);
+    assert!(z.offset().iter().all(|v| v.is_finite()));
+    assert!(z.rect().iter().all(|v| v.is_finite()));
+
+    z.geom.set(Geom { fit: 1.0, size: [400.0, 300.0], natural: [f32::MAX, f32::MAX] });
+    z.zoom.set(f32::MAX);
+    assert_eq!(z.level(), u32::MAX);
+    assert!(z.base_rect().iter().all(|v| v.is_finite()));
+    assert!(z.rect().iter().all(|v| v.is_finite()));
+
+    z.geom.set(Geom { fit: f32::INFINITY, size: [f32::NAN, -10.0], natural: [f32::INFINITY, f32::NAN] });
+    assert!(z.min_zoom().is_finite() && z.min_zoom() > 0.0 && z.max_zoom().is_finite());
+    assert_eq!(z.level(), 0);
+    assert!(z.base_rect().iter().all(|v| v.is_finite()));
+    assert!(z.offset().iter().all(|v| v.is_finite()));
+
+    z.geom.set(Geom { fit: 0.5, size: [400.0, 300.0], natural: [1600.0, 1200.0] });
+    z.zoom.set(0.0);
+    z.zoom_at(2.0, [200.0, 150.0], &mut tx);
+    assert_eq!(z.scale(), 2.0);
+    assert!(z.offset().iter().all(|v| v.is_finite()));
+
+    z.zoom.set(f32::NAN);
+    z.measure([400.0, 300.0], [1600.0, 1200.0], false);
+    assert_eq!(z.scale(), 1.0);
+    assert!(z.offset().iter().all(|v| v.is_finite()));
+}

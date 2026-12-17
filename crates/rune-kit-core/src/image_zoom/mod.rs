@@ -94,7 +94,7 @@ impl ImageZoom {
     pub fn view(&self) -> ZoomView { self.glide.get().shown() }
 
     /// The zoom as a percentage of the image's natural size, as the zoom bar shows it.
-    pub fn level(&self) -> u32 { (self.view().scale * self.fit_ratio.get().max(0.0) * 100.0).round() as u32 }
+    pub fn level(&self) -> u32 { math::level_percent(self.view().scale, self.fit_ratio.get()) }
 
     /// Whether the image shows above fit.
     pub fn zoomed(&self) -> bool { self.view().scale > 1.0 }
@@ -115,7 +115,9 @@ impl ImageZoom {
     /// same frame still flies or fades it out.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let State::Gliding { gesture, last } = self.state else { return false };
-        let moving = self.glide.get_mut().step(now - last);
+        if !now.is_finite() { return false; }
+        let dt = if last.is_finite() { (now - last).min(0.1) } else { 0.0 };
+        let moving = self.glide.get_mut().step(dt);
         self.sync_pan();
         self.state = State::Gliding { gesture, last: now };
         if moving {
@@ -354,16 +356,25 @@ impl ImageZoom {
     /// syncing the live offset to the clamped pan.
     pub fn image_base_rect(&self, body: [f32; 4], fitted: [f32; 2]) -> [f32; 4] {
         let v = self.sync_pan();
-        let (w, h) = (fitted[0] * v.scale, fitted[1] * v.scale);
-        [(body[2] - w) / 2.0, (body[3] - h) / 2.0, w, h]
+        let scale = math::sanitize_scale(v.scale);
+        let w = math::clamp_f32(math::non_neg_f64(fitted[0]) * scale);
+        let h = math::clamp_f32(math::non_neg_f64(fitted[1]) * scale);
+        let x = math::clamp_f32((math::non_neg_f64(body[2]) - f64::from(w)) * 0.5);
+        let y = math::clamp_f32((math::non_neg_f64(body[3]) - f64::from(h)) * 0.5);
+        [x, y, w, h]
     }
 
     /// Whether body-local point `at` lands on the displayed image rather than the backdrop.
     pub fn hits_image(&self, at: [f32; 2]) -> bool {
+        if !math::finite_point(at) { return false; }
         let b = self.bounds.get();
         let v = math::clamp_view(self.view(), &b);
-        let [x, y] = [at[0] - b.viewport_width / 2.0 - v.x, at[1] - b.viewport_height / 2.0 - v.y];
-        x.abs() <= b.width * v.scale / 2.0 && y.abs() <= b.height * v.scale / 2.0
+        let scale = math::sanitize_scale(v.scale);
+        let x = f64::from(at[0]) - math::non_neg_f64(b.viewport_width) * 0.5 - f64::from(v.x);
+        let y = f64::from(at[1]) - math::non_neg_f64(b.viewport_height) * 0.5 - f64::from(v.y);
+        let hw = f64::from(math::clamp_f32(math::non_neg_f64(b.width) * scale)) * 0.5;
+        let hh = f64::from(math::clamp_f32(math::non_neg_f64(b.height) * scale)) * 0.5;
+        x.abs() <= hw && y.abs() <= hh
     }
 
     fn centred(&self, at: [f32; 2]) -> [f32; 2] {
@@ -465,6 +476,10 @@ impl ImageZoom {
         tx: &mut Tx,
     ) -> bool {
         let at = [d.x, d.y];
+        if matches!(d.phase, Phase::Down | Phase::Move) && !math::finite_point(at) {
+            tx.live_only();
+            return false;
+        }
         match d.phase {
             Phase::Down => {
                 tx.focus(focus_key, false);
@@ -483,9 +498,10 @@ impl ImageZoom {
             Phase::Up if d.cancelled() => { self.run(Event::PointerCancel, tx); }
             Phase::Up => {
                 self.run(Event::PointerUp, tx);
-                let on_backdrop = allow_backdrop_close && (!on_body || !self.hits_image(at));
+                let finite = math::finite_point(at);
+                let on_backdrop = finite && allow_backdrop_close && (!on_body || !self.hits_image(at));
                 if self.run(Event::Click { on_backdrop }, tx) { return true; }
-                if on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
+                if finite && on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
             }
         }
         if matches!(self.state, State::Still(Gesture::Panning { .. })) { tx.instant(); }
