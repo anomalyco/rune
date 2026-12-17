@@ -93,6 +93,7 @@ impl PostProcess {
         if let Some(i) = self.alpha_pipelines.iter().position(|(f, _)| *f == format) {
             return i;
         }
+        crate::native_surface::spv::register_builtin_library();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("dmabuf alpha fill"),
             source: rune_gpu::ShaderSource::Wgsl(ALPHA_FILL_WGSL.into()),
@@ -135,6 +136,7 @@ impl PostProcess {
         if self.swizzle.is_some() {
             return;
         }
+        crate::native_surface::spv::register_builtin_library();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("dmabuf swap rb"),
             source: rune_gpu::ShaderSource::Wgsl(SWAP_RB_WGSL.into()),

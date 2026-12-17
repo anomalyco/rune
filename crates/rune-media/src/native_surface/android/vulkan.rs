@@ -452,6 +452,7 @@ impl AlphaFill {
         if let Some(i) = self.pipelines.iter().position(|(f, _)| *f == format) {
             return i;
         }
+        crate::native_surface::spv::register_builtin_library();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("ahb alpha fill"),
             source: rune_gpu::ShaderSource::Wgsl(ALPHA_FILL_WGSL.into()),
