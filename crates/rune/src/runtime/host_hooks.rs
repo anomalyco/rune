@@ -21,6 +21,8 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use rune_core::system_prefs::SystemScrollBars;
+use rune_el::QuitReason;
+use rune_el::el::SharedWindowRequest;
 #[cfg(feature = "desktop-shell")]
 use rune_el::open_path::{OpenPathError, OpenWithRequest, PathRequest};
 
@@ -135,6 +137,8 @@ pub(crate) struct WindowRuntimeHooks {
     pub(crate) install_text_profile_hook: fn(),
     #[cfg(feature = "frame-profile")]
     pub(crate) live_log_waker: fn(&'static std::panic::Location<'static>, std::time::Duration),
+    pub(crate) with_scoped_quitting: fn(QuitReason, &mut dyn FnMut()),
+    pub(crate) reject_shared_window_requests: fn(&[SharedWindowRequest], &str),
 }
 
 /// Lazy CPU subtree-capture callback supplied by the host crate on first use.
@@ -585,6 +589,24 @@ pub(crate) fn live_log_waker(
     wait: std::time::Duration,
 ) {
     (window().live_log_waker)(at, wait);
+}
+
+/// Runs `f` with the host thread-local quit scope set to `Quitting(reason)`, restoring the
+/// previous scope on return or unwind.
+#[inline]
+pub(crate) fn with_scoped_quitting(reason: QuitReason, f: impl FnOnce()) {
+    let mut f = Some(f);
+    (window().with_scoped_quitting)(reason, &mut || {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+}
+
+/// Consumes and closes the handle of every pending [`SharedWindowRequest`] with `reason`.
+#[inline]
+pub(crate) fn reject_shared_window_requests(requests: &[SharedWindowRequest], reason: &str) {
+    (window().reject_shared_window_requests)(requests, reason);
 }
 
 #[inline]

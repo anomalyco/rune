@@ -581,6 +581,14 @@ fn wind_down_standalone_runtime<S: 'static>(rt: &mut Runtime<S>) {
     });
 }
 
+fn reject_pending_shared_window_opens<S: 'static>(rt: &mut Runtime<S>) {
+    if rt.core().host.pending_shared_windows.is_empty() {
+        return;
+    }
+    let pending = std::mem::take(&mut rt.core_mut().host.pending_shared_windows);
+    crate::runtime::host_hooks::reject_shared_window_requests(&pending, "parent window is closed");
+}
+
 impl<S: 'static> HeadlessLifecycleDriver<S> for StandaloneHeadlessLifecycle {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -637,23 +645,28 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for StandaloneHeadlessLifecycle {
     fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse {
         rt.hooks.headless_lifecycle = Some(self);
         rt.drain_headless_shared_windows();
-        let Some(state) = rt
-            .hooks
-            .headless_lifecycle
-            .as_deref_mut()
-            .and_then(|d| d.as_any_mut().downcast_mut::<Self>())
-        else {
-            return QuitResponse::Quit;
+        let was_closed = {
+            let Some(state) = rt
+                .hooks
+                .headless_lifecycle
+                .as_deref_mut()
+                .and_then(|d| d.as_any_mut().downcast_mut::<Self>())
+            else {
+                return QuitResponse::Quit;
+            };
+            if state.quit_reason.is_some() {
+                return QuitResponse::Quit;
+            }
+            state.quit_reason = Some(reason);
+            std::mem::replace(&mut state.closed, true)
         };
-        if state.quit_reason.is_some() {
-            return QuitResponse::Quit;
-        }
-        state.quit_reason = Some(reason);
-        let was_closed = state.closed;
-        state.closed = true;
-        if !was_closed {
-            wind_down_standalone_runtime(rt);
-        }
+        crate::runtime::host_hooks::with_scoped_quitting(reason, || {
+            if !was_closed {
+                wind_down_standalone_runtime(rt);
+            }
+            rt.drain_headless_shared_windows();
+            reject_pending_shared_window_opens(rt);
+        });
         QuitResponse::Quit
     }
 

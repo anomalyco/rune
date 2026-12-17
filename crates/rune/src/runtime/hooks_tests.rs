@@ -879,19 +879,27 @@ fn plain_text_runtime_frame_shell_hooks_child() {
     client.connect(wake.clone());
     client.flush_core(rt.core_mut());
     assert!(!client.receive_core(rt.core_mut()));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let mut popup = crate::popup_menu::Presenter::new(wake.clone());
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let mut file_dialog = crate::file_dialog::Presenter::new(wake.clone());
     let mut menus = crate::native_menu::MenuGuard::attach(&app.shared, true);
     let shortcuts = crate::shortcuts::Guard::attach(&app.shared, wake.clone(), true, false);
     menus.drain();
     shortcuts.drain();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(!file_dialog.answer_core(rt.core_mut()));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(!crate::share::show_in_window(rt.core_mut(), None, || wake.clone()));
-    drop((popup.dismiss(), file_dialog, menus, shortcuts));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    drop((popup.dismiss(), file_dialog));
+    drop((menus, shortcuts));
 
     assert!(!crate::clipboard::clipboard_hook_registered(), "plain text frame must not register CLIPBOARD_HOOK");
     assert!(!crate::clipboard::watch::clipboard_watch_hook_registered(), "plain text frame must not register CLIPBOARD_WATCH_HOOK");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(!crate::popup_menu::popup_menu_hook_registered(), "plain text frame must not register POPUP_MENU_HOOK");
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(!crate::file_dialog::file_dialog_hook_registered(), "plain text frame must not register FILE_DIALOG_HOOK");
     assert!(!crate::native_menu::native_menu_hook_registered(), "plain text frame must not register NATIVE_MENU_HOOK");
     assert!(!crate::shortcuts::shortcuts_hook_registered(), "plain text frame must not register SHORTCUTS_HOOK");
@@ -951,6 +959,6 @@ fn shell_service_builders_and_tx_apis_register_hooks() {
     });
     assert!(share_registered(), "Share::new / Tx::share must register SHARE_HOOK");
     assert!(user_presence_registered(), "UserPresenceOptions / Tx::request_user_presence must register USER_PRESENCE_HOOK");
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert!(crate::file_dialog::file_dialog_hook_registered(), "FileDialogs::scripted / Tx::pick_photos must register FILE_DIALOG_HOOK");
 }

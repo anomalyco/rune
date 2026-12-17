@@ -185,6 +185,18 @@ pub(super) fn ensure_platform() -> &'static PlatformRuntimeHooks {
     })
 }
 
+fn with_scoped_quitting(reason: rune_el::QuitReason, f: &mut dyn FnMut()) {
+    crate::quit::with_scoped_quit(crate::quit::ScopedQuit::Quitting(reason), f);
+}
+
+fn reject_shared_window_requests(requests: &[rune_el::el::SharedWindowRequest], reason: &str) {
+    for req in requests {
+        if let Some((_, handle)) = crate::window::spec::take_shared_window_request(req) {
+            handle.mark_closed(Some(reason.to_owned()));
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
@@ -196,6 +208,8 @@ pub(super) fn ensure_window() -> &'static WindowRuntimeHooks {
         install_text_profile_hook: crate::frame::profile::install_text_hook,
         #[cfg(feature = "frame-profile")]
         live_log_waker: crate::frame::live_log::waker,
+        with_scoped_quitting,
+        reject_shared_window_requests,
     })
 }
 
