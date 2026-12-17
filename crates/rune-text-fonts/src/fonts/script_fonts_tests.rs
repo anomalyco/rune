@@ -154,6 +154,15 @@ fn script_runs_include_cjk_common_punctuation_and_preserve_neighboring_cjk_scrip
     assert_eq!(slice_runs("안녕？", &multi), vec![("안녕？", *b"Hang")]);
     assert_eq!(slice_runs("שָׁלוֹם？", &multi), vec![("שָׁלוֹם", *b"Hebr"), ("？", *b"Hani")]);
 
+    assert_eq!(slice_runs("（（（あ", &multi), vec![("（（（あ", *b"Hira")]);
+    assert_eq!(slice_runs("（（A（（い）", &multi), vec![("（（", *b"Hani"), ("（（い）", *b"Hira")]);
+
+    let many_q = "？".repeat(2_048);
+    assert_eq!(script_runs(&many_q, &hani_only), vec![(0..many_q.len(), *b"Hani")]);
+    let mut many_then_hira = many_q.clone();
+    many_then_hira.push('あ');
+    assert_eq!(script_runs(&many_then_hira, &multi), vec![(0..many_then_hira.len(), *b"Hira")]);
+
     // Without a `Hani` entry, standalone `？` stays unmapped while `あ？` still inherits `Hira`.
     let hira_only = build_script_map([(b"Hira", "UserHira")]);
     assert!(script_runs("？", &hira_only).is_empty());

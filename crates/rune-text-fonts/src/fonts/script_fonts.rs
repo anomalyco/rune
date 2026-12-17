@@ -305,18 +305,14 @@ pub const fn is_cjk_common_char(ch: char, uscript: UScript) -> bool {
         )
 }
 
-fn following_cjk_tag(rest: &str, registered: &ScriptFallbackMap) -> Option<[u8; 4]> {
-    for ch in rest.chars() {
+fn next_strong_script(text: &str, from: usize) -> (usize, Option<UScript>) {
+    for (rel, ch) in text[from..].char_indices() {
         let sc = script(ch);
-        if sc.is_neutral() {
-            continue;
+        if !sc.is_neutral() {
+            return (from + rel + ch.len_utf8(), Some(sc));
         }
-        return sc
-            .is_cjk()
-            .then(|| script_iso_tag(sc).filter(|tag| registered.contains_key(tag)))
-            .flatten();
     }
-    None
+    (text.len(), None)
 }
 
 /// Returns the registered ISO 15924 script tag for `ch` when `registered` contains an entry
@@ -356,6 +352,8 @@ pub fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Range<usi
 
     let mut out: Vec<(Range<usize>, [u8; 4])> = Vec::new();
     let mut active: Option<(UScript, [u8; 4])> = None;
+    // Cached `(end_byte, script)` of the next non-neutral char so consecutive CJK punctuation is O(N).
+    let mut next_strong: (usize, Option<UScript>) = (0, None);
 
     let mut push = |range: Range<usize>, tag: [u8; 4]| match out.last_mut() {
         Some((last, t)) if *t == tag && last.end == range.start => last.end = range.end,
@@ -392,7 +390,13 @@ pub fn script_runs(text: &str, registered: &ScriptFallbackMap) -> Vec<(Range<usi
                     continue;
                 }
                 if cjk_common {
-                    if let Some(tag) = following_cjk_tag(&text[end..], registered) {
+                    if i >= next_strong.0 {
+                        next_strong = next_strong_script(text, end);
+                    }
+                    if let Some(sc) = next_strong.1
+                        && sc.is_cjk()
+                        && let Some(tag) = script_iso_tag(sc).filter(|tag| registered.contains_key(tag))
+                    {
                         active = None;
                         push(i..end, tag);
                         continue;
