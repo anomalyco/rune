@@ -219,7 +219,7 @@ row().h(38.0).child(el().px(2.0).child(slider_16pt.self_center()));
 ```
 
 - **Fluid-width slider knob:** for standard sliders, use
-  `rune_kit::Slider::new("volume", value).fill().build(k)` (`rune-kit`), which provides pointer
+  `rune_kit::Slider::new("volume", value).fill().on_change(|s: &mut S, v: f32, _done: bool| s.volume = v).build(k)` (`rune-kit`), which provides pointer
   drag, keyboard stepping, and accessibility. For a custom fluid-width track whose knob follows the
   laid-out width, split the track into three CSS Grid columns (`GridTrack::new(0.0, share)` is
   `minmax(0, share fr)`, so the side tracks can collapse to `0 pt`), scaling `frac` (`0.0..=1.0`)
