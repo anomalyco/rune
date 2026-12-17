@@ -706,14 +706,30 @@ fn non_finite_and_invalid_spring_blur_and_edge_fade_are_guarded() {
 
 #[test]
 fn wheel_track_position_retarget_and_span_guard_non_finite_and_extreme_values() {
+    // Test `position_of` directly because `Live::set` drops `NaN` and clamps `±Inf`.
+    for (top, y, h, height) in [
+        (50.0, 40.0, 1e-6, 20.0),
+        (50.0, 40.0, 0.49, 20.0),
+        (50.0, 40.0, 20.0, 0.25),
+        (f32::NAN, 40.0, 20.0, 20.0),
+        (50.0, f32::NAN, 20.0, 20.0),
+        (50.0, 40.0, f32::NAN, 20.0),
+        (50.0, 40.0, 20.0, f32::NAN),
+        (f32::INFINITY, 40.0, 20.0, 20.0),
+        (50.0, f32::NEG_INFINITY, 20.0, 20.0),
+        (50.0, 40.0, f32::INFINITY, 20.0),
+        (50.0, 40.0, 20.0, f32::NEG_INFINITY),
+        (f32::MAX, -f32::MAX, 1.0, 1.0),
+    ] {
+        assert!(memory::position_of(top, y, h, height).is_none(), "({top}, {y}, {h}, {height})");
+    }
+    assert_eq!(memory::position_of(50.0, 40.0, 20.0, 20.0), Some(0.5));
+
     let mut w = memory::Wheel::new(1).retarget(2, 1, 0.0, false);
     let track = w.track.as_ref().unwrap();
     for (slot, reel) in [
         ([0.0, 50.0, 10.0, 0.49], [0.0, 40.0, 10.0, 20.0]),
         ([0.0, 50.0, 10.0, 20.0], [0.0, 40.0, 10.0, 0.25]),
-        ([0.0, f32::NAN, 10.0, 20.0], [0.0, 40.0, 10.0, 20.0]),
-        ([0.0, 50.0, 10.0, 20.0], [0.0, f32::INFINITY, 10.0, 20.0]),
-        ([0.0, 50.0, 10.0, f32::INFINITY], [0.0, 40.0, 10.0, 20.0]),
         ([0.0, f32::MAX, 10.0, 1.0], [0.0, -f32::MAX, 10.0, 1.0]),
     ] {
         track.slot.set(slot);
@@ -746,11 +762,25 @@ fn wheel_track_position_retarget_and_span_guard_non_finite_and_extreme_values() 
     assert_eq!((lo, hi), (w.target - 32, w.target + 32));
     assert!(hi.saturating_sub(lo) <= 64);
 
+    assert_eq!(roll_target(i64::MIN, 0, -1), i64::MIN);
+    assert_eq!(roll_target(i64::MIN, 0, 1), i64::MIN + 8);
+    assert_eq!(roll_target(i64::MIN, 5, 1), i64::MIN + 3);
+    assert_eq!(roll_target(i64::MAX, 9, 1), i64::MAX);
+    assert_eq!(roll_target(i64::MAX, 9, -1), i64::MAX - 8);
+    assert_eq!(roll_target(i64::MAX, 5, -1), i64::MAX - 2);
+
     let mut extreme = w.clone().with_test_state(1e20, (i64::MIN, i64::MAX));
     extreme.base = i64::MAX;
     extreme.target = i64::MAX;
     assert_eq!(extreme.span(), (i64::MAX - 32, i64::MAX));
+    let at_max = extreme.clone().with_test_state(0.0, (i64::MAX, i64::MAX));
+    assert_eq!(at_max.retarget(9, 1, 0.0, false).target, i64::MAX);
+    assert_eq!(at_max.retarget(9, -1, 0.0, false).target, i64::MAX - 8);
     extreme.base = i64::MIN;
     extreme.target = i64::MIN;
-    assert_eq!(extreme.with_test_state(-1e20, (i64::MIN, i64::MAX)).span(), (i64::MIN, i64::MIN + 32));
+    let extreme_min = extreme.with_test_state(-1e20, (i64::MIN, i64::MAX));
+    assert_eq!(extreme_min.span(), (i64::MIN, i64::MIN + 32));
+    let at_min = extreme_min.with_test_state(0.0, (i64::MIN, i64::MIN));
+    assert_eq!(at_min.retarget(0, -1, 0.0, false).target, i64::MIN);
+    assert_eq!(at_min.retarget(0, 1, 0.0, false).target, i64::MIN + 8);
 }

@@ -26,16 +26,17 @@ pub(crate) fn duration_of(spring: Spring) -> f32 {
 /// The nearest wheel position showing `index` from `position`, rolling only the way `trend`
 /// points (up for `1`, down for `-1`, the short way for `0`).
 pub(crate) fn roll_target(position: i64, index: i64, trend: i32) -> i64 {
-    let mut target = position.div_euclid(10) * 10 + index;
-    if trend > 0 && target < position {
+    let pos = i128::from(position);
+    let mut target = pos.div_euclid(10) * 10 + i128::from(index);
+    if trend > 0 && target < pos {
         target += 10;
-    } else if trend < 0 && target > position {
+    } else if trend < 0 && target > pos {
         target -= 10;
     } else if trend == 0 {
-        let d = position - target;
-        target += (d as f64 / 10.0).round() as i64 * 10;
+        let d = pos - target;
+        target += (d as f64 / 10.0).round() as i128 * 10;
     }
-    target
+    target.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 /// Nominal speed of a continuously retargeted wheel, in faces per second.

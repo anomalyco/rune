@@ -55,13 +55,17 @@ pub(crate) struct Track {
     pub reel: rune::Live<[f32; 4]>,
 }
 
+pub(super) fn position_of(top: f32, y: f32, h: f32, height: f32) -> Option<f32> {
+    (top.is_finite() && y.is_finite() && h.is_finite() && height.is_finite() && h >= 0.5 && height >= 0.5)
+        .then(|| (top - y) / h)
+        .filter(|pos| pos.is_finite())
+}
+
 impl Track {
     pub(super) fn position(&self) -> Option<f32> {
         let [_, top, _, h] = self.slot.get();
         let [_, y, _, height] = self.reel.get();
-        (top.is_finite() && y.is_finite() && h.is_finite() && height.is_finite() && h >= 0.5 && height >= 0.5)
-            .then(|| (top - y) / h)
-            .filter(|pos| pos.is_finite())
+        position_of(top, y, h, height)
     }
 }
 
