@@ -418,19 +418,19 @@ impl Knobs {
                         }
                     }
                     Key::Enter => {
-                        self.change(&d, cur as f32);
+                        self.change(&d, d.choice_value(cur));
                         self.close_menu();
                         Outcome { handled: true, scroll_to: None }
                     }
                     Key::Text(t) if t == " " => {
-                        self.change(&d, cur as f32);
+                        self.change(&d, d.choice_value(cur));
                         self.close_menu();
                         Outcome { handled: true, scroll_to: None }
                     }
                     Key::Text(t) if t.len() == 1 && matches!(t.as_bytes()[0], b'1'..=b'9') => {
                         let pick = (t.as_bytes()[0] - b'1') as usize;
                         if pick < n {
-                            self.change(&d, pick as f32);
+                            self.change(&d, d.choice_value(pick));
                             self.close_menu();
                         }
                         Outcome { handled: true, scroll_to: None }

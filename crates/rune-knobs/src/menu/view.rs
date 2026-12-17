@@ -380,12 +380,12 @@ fn choice_overlay<S: 'static>(
         return Vec::new();
     }
     let anchor = choice_anchor_key(gi, ki);
-    let at = k.get(&d).round() as usize;
+    let at = d.choice_index(k.get(&d));
     let settled = k
         .settled
         .as_ref()
         .and_then(|m| m.get(d.name))
-        .map(|v| d.clamp(*v).round() as usize);
+        .map(|v| d.choice_index(d.clamp(*v)));
     let cur = cursor.min(d.labels.len().saturating_sub(1));
 
     let backdrop = backdrop_el("knobs-choice-backdrop", &anchor, full_window, lens);
@@ -429,7 +429,7 @@ fn choice_overlay<S: 'static>(
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 tx.instant();
                 let k = lens(s);
-                k.change(&d, j as f32);
+                k.change(&d, d.choice_value(j));
                 if k.group.as_deref() != Some(gname) {
                     k.group = Some(gname.to_owned());
                 }

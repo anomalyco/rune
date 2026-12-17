@@ -283,8 +283,8 @@ fn choice<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
 fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
     let i = id.i;
     let (k, st, lens, w) = (cx.k, cx.st, cx.lens, cx.w);
-    let at = k.get(&d).round() as usize;
-    let settled = k.settled.as_ref().and_then(|m| m.get(d.name)).map(|v| d.clamp(*v).round() as usize);
+    let at = d.choice_index(k.get(&d));
+    let settled = k.settled.as_ref().and_then(|m| m.get(d.name)).map(|v| d.choice_index(d.clamp(*v)));
     let shape = shape(&d, w, settled.is_some());
     let open = k.choice_open(id.group, d.name);
     let title = text(d.title()).font(LABEL).color(st.fg2).truncate_fade().shrink().min_w(0.0);
@@ -320,7 +320,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                         tx.instant();
                         let k = lens(s);
                         k.close_menu();
-                        k.change(&d, j as f32);
+                        k.change(&d, d.choice_value(j));
                         touch(k, id);
                     })
                     .child(text(label).font(CHIP).color(if on { st.fg } else { st.fg2 }).truncate_fade().shrink())
@@ -372,7 +372,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     tx.instant();
                     let k = lens(s);
-                    let cur = k.get(&d).round() as usize;
+                    let cur = d.choice_index(k.get(&d));
                     touch(k, id);
                     k.step_menu(MenuEvent::ToggleChoice {
                         group: id.group,

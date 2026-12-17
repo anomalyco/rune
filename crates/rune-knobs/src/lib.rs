@@ -104,8 +104,9 @@ pub struct Knob {
     pub name: &'static str,
     /// What the panel calls it, in plain words, when that differs from `name`.
     pub label: &'static str,
-    /// Lower bound. When `min >= max` or `max` is NaN, the range collapses to `min` (falling
-    /// back to `max`, `default`, or `0.0` if `min` is NaN). A NaN value clamps to `min`.
+    /// Lower bound. When `min >= max` or either bound is NaN, the range collapses to the first
+    /// finite value among `min`, `max`, `default`, and `0.0`; ordered infinite bounds clamp to
+    /// `[-f32::MAX, f32::MAX]`. A NaN value clamps to the effective lower bound.
     pub min: f32,
     /// Upper bound; see [`Self::min`] when bounds are inverted or NaN.
     pub max: f32,
@@ -200,24 +201,53 @@ impl Knob {
     pub const fn choice(name: &'static str, labels: &'static [&'static str], default: usize) -> Self {
         Self { name, label: "", min: 0.0, max: (labels.len().saturating_sub(1)) as f32, default: default as f32, step: 1.0, labels, about: "", hints: &[] }
     }
-    fn clamp(&self, v: f32) -> f32 {
-        // `!(min < max)` was this test: an inverted or NaN pair has no range to clamp into.
+    /// Zero-based index into [`Self::labels`] for stored value `v` (relative to [`Self::min`]),
+    /// clamped to the valid option range.
+    pub(crate) fn choice_index(&self, v: f32) -> usize {
+        let last = self.labels.len().saturating_sub(1);
+        if last == 0 || !v.is_finite() || !self.min.is_finite() {
+            return 0;
+        }
+        let offset = (v as f64 - self.min as f64).round();
+        if !offset.is_finite() || offset <= 0.0 {
+            return 0;
+        }
+        (offset as usize).min(last)
+    }
+    /// Stored value for zero-based option `idx` of a choice (relative to [`Self::min`]).
+    pub(crate) fn choice_value(&self, idx: usize) -> f32 {
+        if !self.min.is_finite() {
+            return self.clamp(self.min);
+        }
+        let idx = idx.min(self.labels.len().saturating_sub(1));
+        self.min + idx as f32
+    }
+    /// Finite `(lo, hi)` bounds (`lo <= hi`). NaN or inverted bounds collapse to the first finite
+    /// value among `min`, `max`, `default`, and `0.0`; ordered infinite bounds clamp to
+    /// `[-f32::MAX, f32::MAX]`.
+    pub(crate) fn bounds(&self) -> (f32, f32) {
         if self.min.is_nan() || self.max.is_nan() || self.min >= self.max {
-            return if !self.min.is_nan() {
+            let v = if self.min.is_finite() {
                 self.min
-            } else if !self.max.is_nan() {
+            } else if self.max.is_finite() {
                 self.max
-            } else if !self.default.is_nan() {
+            } else if self.default.is_finite() {
                 self.default
             } else {
                 0.0
             };
+            return (v, v);
         }
-        let v = if v.is_nan() { self.min } else { v.clamp(self.min, self.max) };
-        if self.step > 0.0 && self.step.is_finite() {
-            let snapped = self.min + ((v - self.min) / self.step).round() * self.step;
+        (self.min.clamp(-f32::MAX, f32::MAX), self.max.clamp(-f32::MAX, f32::MAX))
+    }
+    fn clamp(&self, v: f32) -> f32 {
+        let (lo, hi) = self.bounds();
+        let v = if v.is_nan() { lo } else { v.clamp(lo, hi) };
+        if self.min.is_finite() && self.step > 0.0 && self.step.is_finite() {
+            let (lo64, hi64, step64) = (lo as f64, hi as f64, self.step as f64);
+            let snapped = lo64 + ((v as f64 - lo64) / step64).round() * step64;
             if snapped.is_finite() {
-                return snapped.min(self.max);
+                return snapped.clamp(lo64, hi64) as f32;
             }
         }
         v
