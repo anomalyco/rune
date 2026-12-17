@@ -274,6 +274,100 @@ fn validate_plist_key_rejects_malformed_and_injection_keys() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn xml_plist_handles_dtd_pi_attributes_comments_and_cdata() {
+    let root = tmp_dir("xml-lexical");
+    let plist = root.join("Info.plist");
+    std::fs::write(
+        &plist,
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<?custom pi > <key>CFBundleVersion</key><string>from-pi</string> ?>\n",
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+            "\"http://example.com/a>b.dtd\" [\n",
+            "  <!ENTITY quoted \"]> <!-- caf\u{00e9}\">\n",
+            "  <!-- comment with ]> \" and \u{65e5}\u{672c}\u{8a9e} ",
+            "<key>CFBundleVersion</key><string>from-dtd</string> -->\n",
+            "  <?dtpi ]> ?>\n",
+            "  <!ELEMENT plist ANY>\n",
+            "]>\n",
+            "<plist version=\"1.0\" note=\"1 > 0\"><dict label='a>b'>",
+            "<key>CFBundle<!-- split -->Version</key>",
+            "<string attr=\"x>y\">1<!-- ignore </string> -->.2.3</string>",
+            "<key><![CDATA[CdataKey]]></key>",
+            "<string><![CDATA[&lt;raw&gt; &amp; </string><b>x</b>]]></string>",
+            "<key>Mixed</key>",
+            "<string>a &amp; b <![CDATA[&amp;]]> c</string>",
+            "<key>Empty</key><string/>",
+            "<key>SkippedScalar</key>",
+            "<string><![CDATA[</dict><key>Target</key><string>inside-cdata</string><dict>]]></string>",
+            "<key>SkippedData</key>",
+            "<data><!-- </data> -->AAAA<![CDATA[<key>Target</key><string>inside-data</string>]]></data>",
+            "<key>SkippedPi</key><string>x<?leaf </string> > ?>y</string>",
+            "<key>LeafPi</key><string>1.0<?leaf ignored?>.2</string>",
+            "<key>SkippedInt</key><integer>42</integer>",
+            "<key>Target</key><string>real-value</string >",
+            "<key>Nested</key><dict>",
+            "<key>Note</key>",
+            "<string><![CDATA[</dict><key>AfterNested</key><string>inside-nested</string><dict>]]></string>",
+            "</dict>",
+            "<key>AfterNested</key><string>outer-value</string>",
+            "</dict></plist>\n",
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(read_plist_string(&plist, "CFBundleVersion").unwrap(), "1.2.3");
+    assert_eq!(
+        read_plist_string(&plist, "CdataKey").unwrap(),
+        "&lt;raw&gt; &amp; </string><b>x</b>"
+    );
+    assert_eq!(read_plist_string(&plist, "Mixed").unwrap(), "a & b &amp; c");
+    assert_eq!(read_plist_string(&plist, "Empty").unwrap(), "");
+    assert_eq!(read_plist_string(&plist, "LeafPi").unwrap(), "1.0.2");
+    assert_eq!(read_plist_string(&plist, "Target").unwrap(), "real-value");
+    assert_eq!(
+        read_plist_string(&plist, "AfterNested").unwrap(),
+        "outer-value"
+    );
+    assert!(read_plist_string(&plist, "SkippedInt").is_err());
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn xml_plist_rejects_unterminated_constructs_and_nested_leaf_tags() {
+    let root = tmp_dir("xml-malformed");
+    let plist = root.join("Info.plist");
+
+    for bad in [
+        "<!-- unterminated <plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<![CDATA[ unterminated",
+        "<?xml version=\"1.0\" <plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<!DOCTYPE plist [ <!ENTITY x \"ok\"><plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<!DOCTYPE plist PUBLIC \"unclosed><plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<!DOCTYPE plist [ <!-- unclosed ]><plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<!DOCTYPE plist ]><plist><dict><key>V</key><string>1</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string attr=\"unclosed>1</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1<b>2</b></string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V<x/></key><string>1</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>Other</key><string><key>V</key><string>shadow</string></string><key>V</key><string>real</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1</integer></string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1<!-- unterminated</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1<?unterminated</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1<![CDATA[unterminated</string></dict></plist>",
+        "<plist version=\"1.0\"><dict><key>V</key><string>1</dict></plist>",
+    ] {
+        std::fs::write(&plist, bad).unwrap();
+        assert!(
+            read_plist_string(&plist, "V").is_err(),
+            "expected malformed plist to be rejected: {bad:?}"
+        );
+    }
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[cfg(all(target_os = "macos", feature = "in-app"))]
 mod macos_roundtrip {
     use std::os::unix::fs::PermissionsExt as _;

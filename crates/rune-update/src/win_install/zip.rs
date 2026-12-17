@@ -20,46 +20,93 @@ const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_METHOD_STORED: u16 = 0;
 const ZIP_METHOD_DEFLATED: u16 = 8;
 
-/// Strictly extracts a `.zip` byte slice into `dest_dir` using `rune_deflate`, verifying CRC-32,
-/// entry/total byte caps, path safety, duplicate rejection, and symlink/reparse-point refusal.
-pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
-    if data.len() < 22 {
-        return Err("ZIP archive too small".to_owned());
-    }
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("creating extract dir {}: {e}", dest_dir.display()))?;
-    reject_reparse_or_symlink(dest_dir)?;
+struct PlannedZipEntry<'a> {
+    raw_name: &'a str,
+    rel: PathBuf,
+    is_dir: bool,
+    method: u16,
+    expected_crc: u32,
+    uncomp_size: u64,
+    compressed: &'a [u8],
+    #[cfg(unix)]
+    executable: bool,
+}
 
-    let eocd_pos =
-        find_zip_eocd(data).ok_or_else(|| "ZIP End of Central Directory not found".to_owned())?;
-    let disk_no = read_u16(data, eocd_pos + 4)?;
-    let cd_disk = read_u16(data, eocd_pos + 6)?;
-    if disk_no != 0 || cd_disk != 0 {
-        return Err("multi-disk ZIP archives are unsupported".to_owned());
+/// Maps `trimmed` using 1-to-1 simple Unicode uppercasing (matching Windows NTFS `$UpCase`
+/// ordinal semantics so multi-char expansions like `İ` -> `I\u{0307}` and `ß` -> `SS` stay
+/// distinct while single-char pairs like `Café` and `CAFÉ` collide).
+fn simple_uppercase_path(trimmed: &str) -> String {
+    if trimmed.is_ascii() {
+        return trimmed.to_ascii_uppercase();
     }
-    let entry_count = usize::from(read_u16(data, eocd_pos + 10)?);
-    let cd_size_u32 = read_u32(data, eocd_pos + 12)?;
-    let cd_offset_u32 = read_u32(data, eocd_pos + 16)?;
-    if entry_count == 0xFFFF || cd_size_u32 == 0xFFFF_FFFF || cd_offset_u32 == 0xFFFF_FFFF {
-        return Err("ZIP64 archives are unsupported in overlay extractor".to_owned());
+    trimmed
+        .chars()
+        .map(|c| {
+            let mut u = c.to_uppercase();
+            match (u.next(), u.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+fn record_unique_path(
+    raw_name: &str,
+    trimmed: &str,
+    is_dir: bool,
+    seen_entries: &mut HashSet<String>,
+    seen_files: &mut HashSet<String>,
+    seen_dirs: &mut HashSet<String>,
+) -> Result<(), String> {
+    let folded = simple_uppercase_path(trimmed);
+    for (idx, b) in folded.bytes().enumerate() {
+        if b == b'/' && seen_files.contains(&folded[..idx]) {
+            return Err(format!(
+                "ZIP entry {raw_name:?} collides with non-directory ancestor"
+            ));
+        }
     }
-    let cd_size = usize::try_from(cd_size_u32)
-        .map_err(|_| "ZIP Central Directory size exceeds addressable memory".to_owned())?;
-    let cd_offset = usize::try_from(cd_offset_u32)
-        .map_err(|_| "ZIP Central Directory offset exceeds addressable memory".to_owned())?;
-    if entry_count > MAX_ZIP_ENTRIES {
+    if is_dir {
+        if seen_files.contains(&folded) {
+            return Err(format!(
+                "ZIP directory entry {raw_name:?} collides with file entry"
+            ));
+        }
+    } else if seen_dirs.contains(&folded) {
         return Err(format!(
-            "ZIP entry count {entry_count} exceeds limit {MAX_ZIP_ENTRIES}"
+            "ZIP file entry {raw_name:?} collides with directory entry"
         ));
     }
-    let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&end| end <= eocd_pos)
-        .ok_or_else(|| "ZIP Central Directory extends past EOCD".to_owned())?;
+    if !seen_entries.insert(folded.clone()) {
+        return Err(format!("duplicate ZIP entry path {raw_name:?}"));
+    }
+    for (idx, b) in folded.bytes().enumerate() {
+        if b == b'/' && !seen_dirs.contains(&folded[..idx]) {
+            seen_dirs.insert(folded[..idx].to_owned());
+        }
+    }
+    if is_dir {
+        seen_dirs.insert(folded);
+    } else {
+        seen_files.insert(folded);
+    }
+    Ok(())
+}
 
-    let mut seen_paths = HashSet::new();
+fn preflight_zip_entries(
+    data: &[u8],
+    cd_offset: usize,
+    cd_end: usize,
+    entry_count: usize,
+) -> Result<Vec<PlannedZipEntry<'_>>, String> {
+    let mut planned = Vec::with_capacity(entry_count.min(1024));
+    let mut seen_entries = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     let mut total_bytes: u64 = 0;
     let mut pos = cd_offset;
+
     for _ in 0..entry_count {
         let name_start = pos
             .checked_add(46)
@@ -106,14 +153,63 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
 
         let is_dir = raw_name.ends_with('/');
         let rel = validate_archive_rel_path(raw_name, is_dir)?;
-        let dedup_key = rel.to_string_lossy().to_ascii_lowercase();
-        if !is_dir && !seen_paths.insert(dedup_key) {
-            return Err(format!("duplicate ZIP entry path {raw_name:?}"));
-        }
+        let trimmed = if is_dir {
+            raw_name.trim_end_matches('/')
+        } else {
+            raw_name
+        };
+        record_unique_path(
+            raw_name,
+            trimmed,
+            is_dir,
+            &mut seen_entries,
+            &mut seen_files,
+            &mut seen_dirs,
+        )?;
 
-        if is_dir {
-            ensure_safe_dir_chain(dest_dir, &rel)?;
-            continue;
+        let lfh_name_start = lfh_offset
+            .checked_add(30)
+            .filter(|&end| end <= cd_offset)
+            .ok_or_else(|| format!("corrupt ZIP local file header for {raw_name:?}"))?;
+        if read_u32(data, lfh_offset)? != ZIP_LFH_SIG {
+            return Err(format!("corrupt ZIP local file header for {raw_name:?}"));
+        }
+        let lfh_flags = read_u16(data, lfh_offset + 6)?;
+        let lfh_method = read_u16(data, lfh_offset + 8)?;
+        if lfh_flags & 0x0001 != 0 {
+            return Err(format!("refusing encrypted ZIP entry {raw_name:?}"));
+        }
+        if lfh_method != method {
+            return Err(format!(
+                "ZIP compression method mismatch between headers for {raw_name:?}"
+            ));
+        }
+        let lfh_name_len = usize::from(read_u16(data, lfh_offset + 26)?);
+        let lfh_extra_len = usize::from(read_u16(data, lfh_offset + 28)?);
+        let lfh_name_end = lfh_name_start
+            .checked_add(lfh_name_len)
+            .filter(|&end| end <= cd_offset)
+            .ok_or_else(|| format!("corrupt ZIP local file header for {raw_name:?}"))?;
+        if &data[lfh_name_start..lfh_name_end] != raw_name.as_bytes() {
+            return Err(format!(
+                "ZIP filename mismatch between headers for {raw_name:?}"
+            ));
+        }
+        let payload_start = lfh_name_end
+            .checked_add(lfh_extra_len)
+            .filter(|&end| end <= cd_offset)
+            .ok_or_else(|| "ZIP local header offset overflow".to_owned())?;
+        let payload_end = payload_start
+            .checked_add(comp_size)
+            .filter(|&e| e <= cd_offset)
+            .ok_or_else(|| {
+                format!("ZIP entry {raw_name:?} payload extends past Central Directory")
+            })?;
+
+        if is_dir && uncomp_size != 0 {
+            return Err(format!(
+                "ZIP directory entry {raw_name:?} has non-zero uncompressed size ({uncomp_size} bytes)"
+            ));
         }
 
         if uncomp_size > MAX_ZIP_ENTRY_BYTES {
@@ -126,66 +222,148 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
             .filter(|&t| t <= MAX_ZIP_TOTAL_BYTES)
             .ok_or_else(|| "ZIP archive exceeds maximum total extracted size".to_owned())?;
 
-        if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset)
-            || read_u32(data, lfh_offset)? != ZIP_LFH_SIG
-        {
-            return Err(format!("corrupt ZIP local file header for {raw_name:?}"));
-        }
-        let lfh_name_len = usize::from(read_u16(data, lfh_offset + 26)?);
-        let lfh_extra_len = usize::from(read_u16(data, lfh_offset + 28)?);
-        let payload_start = lfh_offset
-            .checked_add(30)
-            .and_then(|v| v.checked_add(lfh_name_len))
-            .and_then(|v| v.checked_add(lfh_extra_len))
-            .ok_or_else(|| "ZIP local header offset overflow".to_owned())?;
-        let payload_end = payload_start
-            .checked_add(comp_size)
-            .filter(|&e| e <= cd_offset)
-            .ok_or_else(|| format!("ZIP entry {raw_name:?} payload extends past Central Directory"))?;
-        let compressed = &data[payload_start..payload_end];
-
-        let inflated: std::borrow::Cow<'_, [u8]> = match method {
+        match method {
             ZIP_METHOD_STORED => {
                 if comp_size as u64 != uncomp_size {
                     return Err(format!(
                         "ZIP stored entry {raw_name:?} size mismatch ({comp_size} != {uncomp_size})"
                     ));
                 }
-                std::borrow::Cow::Borrowed(compressed)
             }
             ZIP_METHOD_DEFLATED => {
-                let limit = usize::try_from(uncomp_size)
-                    .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
-                let buf = rune_deflate::decompress_raw_limit(compressed, limit)
-                    .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
-                std::borrow::Cow::Owned(buf)
+                if usize::try_from(uncomp_size).is_err() {
+                    return Err(format!("ZIP entry {raw_name:?} size overflow"));
+                }
             }
             other => {
                 return Err(format!(
                     "unsupported ZIP compression method {other} for {raw_name:?}"
                 ));
             }
-        };
-
-        if inflated.len() as u64 != uncomp_size {
-            return Err(format!(
-                "ZIP entry {raw_name:?} inflated size mismatch: expected {uncomp_size}, got {}",
-                inflated.len()
-            ));
-        }
-        let actual_crc = rune_deflate::crc32(&inflated);
-        if actual_crc != expected_crc {
-            return Err(format!(
-                "ZIP entry {raw_name:?} CRC-32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-            ));
         }
 
-        if let Some(parent) = rel.parent()
+        planned.push(PlannedZipEntry {
+            raw_name,
+            rel,
+            is_dir,
+            method,
+            expected_crc,
+            uncomp_size,
+            compressed: &data[payload_start..payload_end],
+            #[cfg(unix)]
+            executable: !is_dir
+                && (version_made_by >> 8) == 3
+                && ((external_attrs >> 16) & 0o111) != 0,
+        });
+    }
+
+    Ok(planned)
+}
+
+fn inflate_and_verify_entry<'a>(
+    entry: &PlannedZipEntry<'a>,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    let raw_name = entry.raw_name;
+    let inflated = match entry.method {
+        ZIP_METHOD_STORED => std::borrow::Cow::Borrowed(entry.compressed),
+        ZIP_METHOD_DEFLATED => {
+            let limit = usize::try_from(entry.uncomp_size)
+                .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
+            let mut buf = Vec::new();
+            let consumed = rune_deflate::decompress_raw_into(entry.compressed, &mut buf, limit)
+                .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
+            if consumed != entry.compressed.len() {
+                return Err(format!(
+                    "ZIP entry {raw_name:?} has trailing compressed bytes ({consumed} != {})",
+                    entry.compressed.len()
+                ));
+            }
+            std::borrow::Cow::Owned(buf)
+        }
+        other => {
+            return Err(format!(
+                "unsupported ZIP compression method {other} for {raw_name:?}"
+            ));
+        }
+    };
+    if inflated.len() as u64 != entry.uncomp_size {
+        return Err(format!(
+            "ZIP entry {raw_name:?} inflated size mismatch: expected {}, got {}",
+            entry.uncomp_size,
+            inflated.len()
+        ));
+    }
+    let actual_crc = rune_deflate::crc32(&inflated);
+    if actual_crc != entry.expected_crc {
+        return Err(format!(
+            "ZIP entry {raw_name:?} CRC-32 mismatch: expected {:#010x}, got {actual_crc:#010x}",
+            entry.expected_crc
+        ));
+    }
+    Ok(inflated)
+}
+
+/// Strictly extracts a `.zip` byte slice into `dest_dir` using `rune_deflate`, running a
+/// side-effect-free preflight pass over all headers, inflated payloads, uncompressed lengths, and
+/// CRC-32 checksums before creating `dest_dir`, then verifying symlink/reparse-point safety while
+/// writing entries.
+pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
+    if data.len() < 22 {
+        return Err("ZIP archive too small".to_owned());
+    }
+
+    let eocd_pos =
+        find_zip_eocd(data).ok_or_else(|| "ZIP End of Central Directory not found".to_owned())?;
+    let disk_no = read_u16(data, eocd_pos + 4)?;
+    let cd_disk = read_u16(data, eocd_pos + 6)?;
+    if disk_no != 0 || cd_disk != 0 {
+        return Err("multi-disk ZIP archives are unsupported".to_owned());
+    }
+    let entry_count = usize::from(read_u16(data, eocd_pos + 10)?);
+    let cd_size_u32 = read_u32(data, eocd_pos + 12)?;
+    let cd_offset_u32 = read_u32(data, eocd_pos + 16)?;
+    if entry_count == 0xFFFF || cd_size_u32 == 0xFFFF_FFFF || cd_offset_u32 == 0xFFFF_FFFF {
+        return Err("ZIP64 archives are unsupported in overlay extractor".to_owned());
+    }
+    let cd_size = usize::try_from(cd_size_u32)
+        .map_err(|_| "ZIP Central Directory size exceeds addressable memory".to_owned())?;
+    let cd_offset = usize::try_from(cd_offset_u32)
+        .map_err(|_| "ZIP Central Directory offset exceeds addressable memory".to_owned())?;
+    if entry_count > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP entry count {entry_count} exceeds limit {MAX_ZIP_ENTRIES}"
+        ));
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd_pos)
+        .ok_or_else(|| "ZIP Central Directory extends past EOCD".to_owned())?;
+
+    let planned = preflight_zip_entries(data, cd_offset, cd_end, entry_count)?;
+    // Verify each entry's inflate stream, uncompressed length, and CRC-32 before creating
+    // `dest_dir`, dropping each buffer immediately so peak memory stays bounded by one entry.
+    for entry in &planned {
+        drop(inflate_and_verify_entry(entry)?);
+    }
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("creating extract dir {}: {e}", dest_dir.display()))?;
+    reject_reparse_or_symlink(dest_dir)?;
+
+    for entry in planned {
+        if entry.is_dir {
+            ensure_safe_dir_chain(dest_dir, &entry.rel)?;
+            continue;
+        }
+
+        let inflated = inflate_and_verify_entry(&entry)?;
+
+        if let Some(parent) = entry.rel.parent()
             && !parent.as_os_str().is_empty()
         {
             ensure_safe_dir_chain(dest_dir, parent)?;
         }
-        let target = dest_dir.join(&rel);
+        let target = dest_dir.join(&entry.rel);
         if fs::symlink_metadata(&target).is_ok() {
             return Err(format!(
                 "refusing to overwrite existing path or symlink {}",
@@ -201,17 +379,14 @@ pub fn extract_zip_bytes(data: &[u8], dest_dir: &Path) -> Result<(), String> {
             .write_all(&inflated)
             .map_err(|e| format!("writing {}: {e}", target.display()))?;
         #[cfg(unix)]
-        {
+        if entry.executable {
             use std::os::unix::fs::PermissionsExt as _;
-            let unix_mode = (external_attrs >> 16) & 0o777;
-            if (version_made_by >> 8) == 3 && (unix_mode & 0o111) != 0 {
-                let mut perms = out_file
-                    .metadata()
-                    .map_err(|e| format!("stat {}: {e}", target.display()))?
-                    .permissions();
-                perms.set_mode(0o755);
-                fs::set_permissions(&target, perms).ok();
-            }
+            let mut perms = out_file
+                .metadata()
+                .map_err(|e| format!("stat {}: {e}", target.display()))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&target, perms).ok();
         }
     }
     Ok(())
@@ -289,9 +464,8 @@ fn validate_archive_rel_path(raw: &str, is_dir: bool) -> Result<PathBuf, String>
             || seg == "."
             || seg == ".."
             || seg.ends_with(['.', ' '])
-            || seg
-                .bytes()
-                .any(|b| b < 0x20 || matches!(b, b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
+            || seg.chars().any(char::is_control)
+            || seg.contains([':', '<', '>', '"', '|', '?', '*'])
             || is_reserved_win_name(seg)
         {
             return Err(format!(
@@ -304,32 +478,18 @@ fn validate_archive_rel_path(raw: &str, is_dir: bool) -> Result<PathBuf, String>
 }
 
 fn is_reserved_win_name(seg: &str) -> bool {
-    let head = seg.split('.').next().unwrap_or(seg);
-    matches!(
-        head.to_ascii_uppercase().as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|r| stem.eq_ignore_ascii_case(r))
+    {
+        return true;
+    }
+    let port = stem
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"))
+        .map(|_| &stem[3..]);
+    port.is_some_and(|n| matches!(n.as_bytes(), [b'0'..=b'9']) || matches!(n, "¹" | "²" | "³"))
 }
 
 fn ensure_safe_dir_chain(root: &Path, rel: &Path) -> Result<(), String> {
