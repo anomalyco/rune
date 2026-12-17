@@ -818,3 +818,59 @@ fn kit_custom_chip_renderers_receive_effective_read_only_and_remove_is_disabled(
         );
     }
 }
+
+#[test]
+fn kit_chip_backspace_delete_without_remove_handler_keeps_focus_and_is_silent() {
+    struct NoRemoveApp {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        selected: Vec<String>,
+    }
+    fn view(s: &NoRemoveApp, _cx: &mut Cx<NoRemoveApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let cb = Combobox::new("tags", &s.combo, &s.options, |s: &mut NoRemoveApp| &mut s.combo)
+            .label("Tags")
+            .width(260.0)
+            .multiple(true)
+            .selected(&s.selected);
+        root(cb.build(&k, &mut layer), layer)
+    }
+
+    let app = NoRemoveApp {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("alpha", "Alpha"),
+            ComboboxOption::new("beta", "Beta"),
+            ComboboxOption::new("gamma", "Gamma"),
+        ],
+        selected: vec!["alpha".into(), "beta".into(), "gamma".into()],
+    };
+    let mut rt = Runtime::new(app, view, (480.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+
+    let before_ann = polite_announcements(&rt);
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    assert_eq!(rt.state.selected, ["alpha", "beta", "gamma"]);
+    assert_eq!(polite_announcements(&rt), before_ann);
+
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-beta"));
+    press(&mut rt, Key::Home, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    press(&mut rt, Key::Backspace, Mods::default());
+    press(&mut rt, Key::Delete, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-alpha"));
+    assert_eq!(polite_announcements(&rt), before_ann);
+    press(&mut rt, Key::End, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    press(&mut rt, Key::Right, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+}

@@ -367,7 +367,7 @@ impl ErasedCombobox {
                                 ))
                                 .chain_on_key_handler(KeyHandler::from_erased(
                                     move |mut s, ev, tx| {
-                                        if read_only
+                                        if (read_only || key_remove.is_none())
                                             && ev.mods == Mods::default()
                                             && matches!(ev.key, Key::Backspace | Key::Delete)
                                         {

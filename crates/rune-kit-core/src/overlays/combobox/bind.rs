@@ -124,7 +124,7 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             focus_access(s).sync_focused_chip(&focus_id, focused);
         })
         .chain_on_key(move |s: &mut S, ev, tx| {
-            if read_only
+            if (read_only || remove.is_none())
                 && ev.mods == rune::Mods::default()
                 && matches!(ev.key, rune::Key::Backspace | rune::Key::Delete)
             {
