@@ -1,0 +1,1 @@
+- Reuse the immediately preceding plain nonempty `Rc<BrokenParagraph>` layout across adjacent identical rows during fresh paragraph layout passes, avoiding redundant shaping when opening multiline editors with repeated lines.
