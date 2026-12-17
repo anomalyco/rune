@@ -212,7 +212,8 @@ static POPUP_MENU_HOST: OnceLock<fn(Waker)> = OnceLock::new();
 /// loop. The first registration wins for the slot.
 pub(crate) fn register_popup_menu_host(start: fn(Waker)) {
     POPUP_MENU_HOST.set(start).ok();
-    if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN).clone() {
+    let pending_turn = crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN).clone();
+    if let Some(turn) = pending_turn {
         start(turn);
     }
 }

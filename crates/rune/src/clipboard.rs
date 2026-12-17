@@ -188,6 +188,8 @@ fn register_clipboard_cold() {
     crate::ensure_el_hooks();
     #[cfg(target_os = "macos")]
     register_tiff_to_png();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(shutdown_impl);
     CLIPBOARD_HOOK.register(ClipboardHooks {
         flush_memory: flush_memory_impl,
         #[cfg(not(target_arch = "wasm32"))]
@@ -199,8 +201,6 @@ fn register_clipboard_cold() {
         #[cfg(target_os = "windows")]
         clear_secret_now: rune_transfer::clipboard::clear_secret_now,
     });
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(shutdown_impl);
 }
 
 #[inline(always)]

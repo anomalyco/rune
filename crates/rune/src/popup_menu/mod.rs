@@ -113,7 +113,9 @@ pub(crate) fn register_popup_menu() {
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
-    rune_render::layers::register_layer_isolation(); POPUP_MENU_HOOK.register(PopupMenuHooks {
+    rune_render::layers::register_layer_isolation();
+    crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(host::start);
+    POPUP_MENU_HOOK.register(PopupMenuHooks {
         answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
         #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
@@ -121,7 +123,6 @@ fn register_popup_menu_cold() {
         #[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
         will_suppress_left_mouse_down: |_| false,
     });
-    crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(host::start);
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
