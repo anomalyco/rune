@@ -17,7 +17,7 @@ use super::super::{
     OP_F_UNORD_NOT_EQUAL, OP_FUNCTION_CALL, OP_FUNCTION_PARAMETER, OP_I_ADD, OP_I_EQUAL, OP_I_MUL, OP_I_NOT_EQUAL,
     OP_I_SUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_NOT, OP_S_DIV, OP_S_GREATER_THAN,
     OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL, OP_S_NEGATE, OP_S_REM,
-    OP_SELECT, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_BOOL,
+    OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_BOOL,
     OP_TYPE_FLOAT, OP_TYPE_INT,
     OP_TYPE_POINTER, OP_TYPE_VECTOR,
     OP_U_DIV, OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL,
@@ -206,22 +206,9 @@ fn cs_main() {
         OP_EXT_INST if inst.len() >= 5 && inst[3] == 1 => {
             ext_ops.insert(inst[4]);
         }
-        OP_I_ADD
-        | OP_I_SUB
-        | OP_I_MUL
-        | OP_S_DIV
-        | OP_U_DIV
-        | OP_S_REM
-        | OP_U_MOD
-        | OP_I_EQUAL
-        | OP_I_NOT_EQUAL
-        | OP_S_LESS_THAN
-        | OP_U_LESS_THAN
-        | OP_S_LESS_THAN_EQUAL
-        | OP_U_LESS_THAN_EQUAL
-        | OP_S_GREATER_THAN
-        | OP_U_GREATER_THAN
-        | OP_S_GREATER_THAN_EQUAL
+        OP_I_ADD | OP_I_SUB | OP_I_MUL | OP_S_DIV | OP_U_DIV | OP_S_REM | OP_U_MOD
+        | OP_I_EQUAL | OP_I_NOT_EQUAL | OP_S_LESS_THAN | OP_U_LESS_THAN | OP_S_LESS_THAN_EQUAL
+        | OP_U_LESS_THAN_EQUAL | OP_S_GREATER_THAN | OP_U_GREATER_THAN | OP_S_GREATER_THAN_EQUAL
         | OP_U_GREATER_THAN_EQUAL => {
             bad_ops += 1;
         }
@@ -232,17 +219,8 @@ fn cs_main() {
     }
     assert_eq!(bad_ops, 0, "widened f16 ops must not emit integer opcodes");
     for req in [
-        OP_F_ADD,
-        OP_F_SUB,
-        OP_F_MUL,
-        OP_F_DIV,
-        OP_F_REM,
-        OP_F_ORD_EQUAL,
-        OP_F_UNORD_NOT_EQUAL,
-        OP_F_ORD_LESS_THAN,
-        OP_F_ORD_LESS_THAN_EQUAL,
-        OP_F_ORD_GREATER_THAN,
-        OP_F_ORD_GREATER_THAN_EQUAL,
+        OP_F_ADD, OP_F_SUB, OP_F_MUL, OP_F_DIV, OP_F_REM, OP_F_ORD_EQUAL, OP_F_UNORD_NOT_EQUAL,
+        OP_F_ORD_LESS_THAN, OP_F_ORD_LESS_THAN_EQUAL, OP_F_ORD_GREATER_THAN, OP_F_ORD_GREATER_THAN_EQUAL,
     ] {
         assert!(float_ops.contains(&req), "missing float opcode {req} for widened f16");
     }
@@ -612,22 +590,9 @@ fn cs_main() {
             ext_ops.entry(inst[4]).or_default().push((inst[1], arg_tys));
             val_ty.insert(inst[2], inst[1]);
         }
-        OP_CONSTANT
-        | OP_LOAD
-        | OP_COMPOSITE_CONSTRUCT
-        | OP_CONVERT_S_TO_F
-        | OP_CONVERT_U_TO_F
-        | OP_CONVERT_F_TO_S
-        | OP_CONVERT_F_TO_U
-        | OP_BITCAST
-        | OP_VECTOR_SHUFFLE
-        | OP_F_ADD
-        | OP_F_SUB
-        | OP_F_MUL
-        | OP_F_DIV
-        | OP_F_NEGATE
-        | OP_S_NEGATE
-        | OP_SELECT
+        OP_CONSTANT | OP_LOAD | OP_COMPOSITE_CONSTRUCT | OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F
+        | OP_CONVERT_F_TO_S | OP_CONVERT_F_TO_U | OP_BITCAST | OP_VECTOR_SHUFFLE | OP_F_ADD
+        | OP_F_SUB | OP_F_MUL | OP_F_DIV | OP_F_NEGATE | OP_S_NEGATE | OP_SELECT
             if inst.len() >= 3 =>
         {
             val_ty.insert(inst[2], inst[1]);
@@ -642,38 +607,14 @@ fn cs_main() {
     assert!(vec_elem_stores >= 15, "expected scalar stores via vector OpAccessChain");
 
     for req in [
-        GLSL_LENGTH,
-        GLSL_FLOOR,
-        GLSL_CEIL,
-        GLSL_FRACT,
-        GLSL_SIN,
-        GLSL_COS,
-        GLSL_EXP,
-        GLSL_LOG,
-        GLSL_SQRT,
-        GLSL_INV_SQRT,
-        GLSL_NORMALIZE,
-        GLSL_F_MIX,
-        GLSL_F_CLAMP,
-        GLSL_S_CLAMP,
-        GLSL_F_MIN,
-        GLSL_U_MAX,
+        GLSL_LENGTH, GLSL_FLOOR, GLSL_CEIL, GLSL_FRACT, GLSL_SIN, GLSL_COS, GLSL_EXP, GLSL_LOG,
+        GLSL_SQRT, GLSL_INV_SQRT, GLSL_NORMALIZE, GLSL_F_MIX, GLSL_F_CLAMP, GLSL_S_CLAMP, GLSL_F_MIN, GLSL_U_MAX,
     ] {
         assert!(ext_ops.contains_key(&req), "missing GLSL.std.450 opcode {req}");
     }
     for req in [
-        GLSL_LENGTH,
-        GLSL_FLOOR,
-        GLSL_CEIL,
-        GLSL_FRACT,
-        GLSL_SIN,
-        GLSL_COS,
-        GLSL_EXP,
-        GLSL_LOG,
-        GLSL_SQRT,
-        GLSL_INV_SQRT,
-        GLSL_NORMALIZE,
-        GLSL_F_MIX,
+        GLSL_LENGTH, GLSL_FLOOR, GLSL_CEIL, GLSL_FRACT, GLSL_SIN, GLSL_COS, GLSL_EXP, GLSL_LOG,
+        GLSL_SQRT, GLSL_INV_SQRT, GLSL_NORMALIZE, GLSL_F_MIX,
     ] {
         for (res_ty, arg_tys) in &ext_ops[&req] {
             assert!(float_types.contains(res_ty), "float builtin {req} must return float type");
@@ -997,4 +938,60 @@ fn aa_helper(d: f32) -> f32 { return fwidth(d); }
         assert_eq!((caps, ops.get(&op).copied()), (1, Some(1)), "{name}");
     }
     verify_spirv_with_spirv_val("fragment_derivatives_fine_coarse", &ctrl_spv);
+}
+
+#[test]
+fn int_shifts_masked_and_div_rem_guarded_for_scalars_and_vectors() {
+    let src = "struct In { si: i32, di: i32, su: u32, du: u32, vi: vec2<i32>, vdi: vec2<i32>, vu: vec2<u32>, vdu: vec2<u32>, sh: u32, _p0: u32, vsh: vec2<u32> }
+@group(0) @binding(0) var<uniform> u: In; @group(0) @binding(1) var<storage, read_write> out: vec4<i32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let a = (u.si / u.di) + (u.si % u.di) + (u.si << u.sh) + (u.si >> u.sh) + (u.si >> 2);
+    let b = (u.su / u.du) + (u.su % u.du) + (u.su << u.sh) + (u.su >> u.sh);
+    let va = (u.vi / u.vdi) + (u.vi % u.vdi) + (u.vi << u.vsh) + (u.vi >> u.vsh);
+    let vb = (u.vu / u.vdu) + (u.vu % u.vdu) + (u.vu << u.vsh) + (u.vu >> u.vsh);
+    out = vec4<i32>(a, i32(b), va.x + va.y, i32(vb.x + vb.y)); }";
+    let spv = compile_to_spv(src, &SpvOptions::default()).expect("guarded shift/div/rem compiles");
+    let (mut b_t, mut i_t, mut u_t, mut vb_t, mut vi_t, mut vu_t) = (None, None, None, None, None, None);
+    let (mut val_ty, mut def_op, mut consts) = (HashMap::<u32, u32>::new(), HashMap::<u32, u16>::new(), HashSet::<u32>::new());
+    let (mut shifts, mut divs, mut selects, mut land, mut lor) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for_each_spv_inst(&spv, |op, inst| {
+        match op {
+            OP_TYPE_BOOL if inst.len() >= 2 => b_t = Some(inst[1]),
+            OP_TYPE_INT if inst.len() >= 4 && inst[2] == 32 && inst[3] == 1 => i_t = Some(inst[1]),
+            OP_TYPE_INT if inst.len() >= 4 && inst[2] == 32 && inst[3] == 0 => u_t = Some(inst[1]),
+            OP_TYPE_VECTOR if inst.len() >= 4 && inst[3] == 2 => {
+                if Some(inst[2]) == b_t { vb_t = Some(inst[1]); }
+                else if Some(inst[2]) == i_t { vi_t = Some(inst[1]); }
+                else if Some(inst[2]) == u_t { vu_t = Some(inst[1]); }
+            }
+            OP_CONSTANT if inst.len() >= 4 && (Some(inst[1]) == i_t || Some(inst[1]) == u_t) => { consts.insert(inst[3]); }
+            OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC if inst.len() == 5 => {
+                let want_u = if Some(inst[1]) == i_t || Some(inst[1]) == u_t { u_t } else { vu_t };
+                assert_eq!(def_op.get(&inst[4]), Some(&OP_BITWISE_AND), "shift RHS must be masked");
+                assert_eq!(val_ty.get(&inst[4]).copied(), want_u, "shift RHS must be unsigned");
+                shifts += 1;
+            }
+            OP_S_DIV | OP_U_DIV | OP_S_REM | OP_U_MOD if inst.len() == 5 => {
+                assert_eq!(def_op.get(&inst[4]), Some(&OP_SELECT), "divisor must be guarded by OpSelect");
+                assert_eq!(val_ty.get(&inst[4]), Some(&inst[1]), "guarded divisor type mismatch");
+                divs += 1;
+            }
+            OP_SELECT if inst.len() == 6 => {
+                let want_b = if Some(inst[1]) == i_t || Some(inst[1]) == u_t { b_t } else { vb_t };
+                assert_eq!(val_ty.get(&inst[3]).copied(), want_b, "OpSelect cond bool shape mismatch");
+                assert_eq!((val_ty.get(&inst[4]), val_ty.get(&inst[5])), (Some(&inst[1]), Some(&inst[1])));
+                selects += 1;
+            }
+            OP_LOGICAL_AND => land += 1,
+            OP_LOGICAL_OR => lor += 1,
+            _ => {}
+        }
+        if inst.len() >= 3 && matches!(op, OP_CONSTANT | OP_LOAD | OP_COMPOSITE_CONSTRUCT | OP_BITCAST | OP_BITWISE_AND | OP_I_EQUAL | OP_LOGICAL_AND | OP_LOGICAL_OR | OP_SELECT | OP_I_ADD | OP_S_DIV | OP_U_DIV | OP_S_REM | OP_U_MOD | OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC) {
+            val_ty.insert(inst[2], inst[1]);
+            def_op.insert(inst[2], op);
+        }
+    });
+    assert_eq!((shifts, divs, selects, land, lor), (9, 8, 8, 4, 4));
+    assert!(consts.contains(&31) && consts.contains(&(i32::MIN as u32)) && consts.contains(&u32::MAX));
+    verify_spirv_with_spirv_val("int_shifts_masked_and_div_rem_guarded", &spv);
 }

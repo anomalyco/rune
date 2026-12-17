@@ -12,6 +12,7 @@ use super::helpers::{
     hlsl_type_from_resolved, is_abstract_literal,
 };
 use super::io::hlsl_field_io;
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::{AddressSpace, AssignOp, BinOp, ConstDecl, Expr, StructDecl};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
@@ -214,14 +215,21 @@ pub(super) fn topo_sorted_consts(consts: &[ConstDecl]) -> Vec<&ConstDecl> {
     order
 }
 
+const HLSL_MAX_CBUFFER_BYTES: u32 = 65_536;
+const HLSL_CBUFFER_LIMIT_ERR: &str = "HLSL: constant buffer exceeds SM 5.1 65536-byte limit";
+
 pub(super) fn emit_cbuffer_global(
     out: &mut String,
+    module: &ValidatedModule,
     prefix: &str,
     name: &str,
     ty: &Type,
     reg: u32,
     sp: u32,
-) {
+) -> Result<(), WgslError> {
+    if hlsl_emitted_type_size(ty, module) > HLSL_MAX_CBUFFER_BYTES {
+        return Err(WgslError::msg(HLSL_CBUFFER_LIMIT_ERR));
+    }
     match ty {
         Type::Mat(c, 2, s) => emit_cbuffer_mat_cx2(out, prefix, name, reg, sp, *c, *s),
         Type::Array { elem, len: Some(n), .. } => {
@@ -247,6 +255,7 @@ pub(super) fn emit_cbuffer_global(
             .ok();
         }
     }
+    Ok(())
 }
 
 fn record_array_mat_cx2(ty: &Type, needed: &mut BTreeSet<(u8, bool)>) {
@@ -318,29 +327,32 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
-    pub(super) fn write_struct(&mut self, s: &StructDecl) {
+    pub(super) fn write_struct(&mut self, s: &StructDecl) -> Result<(), WgslError> {
         let io_kind = self.io_struct_kinds.get(&s.name).copied();
         let is_buf = self.buffer_structs.contains(&s.name);
         let layout = self.module.struct_layout_for(&s.name, is_buf);
         if layout.is_some_and(|sl| sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. })))
         {
-            return;
+            return Ok(());
+        }
+        if is_buf && layout.is_some_and(|sl| sl.size > HLSL_MAX_CBUFFER_BYTES) {
+            return Err(WgslError::msg(HLSL_CBUFFER_LIMIT_ERR));
         }
         let mut has_array_field = false;
         let sid = hlsl_ident(&s.name);
         let mut split_mats: Vec<(String, u8, Scalar)> = Vec::new();
         writeln!(self.out, "struct {sid} {{").ok();
-        let mut cursor = 0u32;
+        let mut cursor = 0u64;
         let mut pad_idx = 0u32;
         for (idx, f) in s.fields.iter().enumerate() {
             let fl = layout.and_then(|sl| sl.fields.get(idx));
             if is_buf && let Some(fl) = fl {
-                while cursor + 4 <= fl.offset {
+                while cursor + 4 <= u64::from(fl.offset) {
                     writeln!(self.out, "    uint _pad_{pad_idx};").ok();
                     pad_idx += 1;
                     cursor += 4;
                 }
-                cursor = fl.offset + hlsl_emitted_type_size(&fl.ty, self.module);
+                cursor = u64::from(fl.offset) + u64::from(hlsl_emitted_type_size(&fl.ty, self.module));
             }
             if is_buf && let Some(fl) = fl && let Type::Mat(c, 2, sc) = fl.ty {
                 let fid = hlsl_ident(&f.name);
@@ -349,14 +361,19 @@ impl<'a> HlslWriter<'a> {
                     writeln!(self.out, "    {sty}2 {fid}_col{i};").ok();
                 }
                 split_mats.push((fid, c, sc));
-            } else if let Some(fl) = fl && let Type::Array { elem, len: Some(n), .. } = &fl.ty {
+            } else if let Some(fl) = fl && let Type::Array { len: Some(_), .. } = &fl.ty {
                 has_array_field = true;
-                let ety = if is_buf && let Type::Mat(c, 2, sc) = **elem {
+                let (mut cur, mut dims) = (&fl.ty, String::new());
+                while let Type::Array { elem, len: Some(n), .. } = cur {
+                    write!(dims, "[{n}]").ok();
+                    cur = elem;
+                }
+                let ety = if is_buf && let Type::Mat(c, 2, sc) = *cur {
                     mat_elem_struct_name(c, sc)
                 } else {
-                    hlsl_type_from_resolved(elem)
+                    hlsl_type_from_resolved(cur)
                 };
-                writeln!(self.out, "    {ety} {}[{n}];", hlsl_ident(&f.name)).ok();
+                writeln!(self.out, "    {ety} {}{dims};", hlsl_ident(&f.name)).ok();
             } else {
                 let ty = self.hlsl_type_expr(&f.ty);
                 let (mods, sem) =
@@ -365,7 +382,7 @@ impl<'a> HlslWriter<'a> {
             }
         }
         if is_buf && let Some(sl) = layout {
-            while cursor + 4 <= sl.size {
+            while cursor + 4 <= u64::from(sl.size) {
                 writeln!(self.out, "    uint _pad_{pad_idx};").ok();
                 pad_idx += 1;
                 cursor += 4;
@@ -407,6 +424,7 @@ impl<'a> HlslWriter<'a> {
         } else {
             self.out.push('\n');
         }
+        Ok(())
     }
 
     fn rhs_needs_short_circuit(&self, expr: &Expr) -> bool {

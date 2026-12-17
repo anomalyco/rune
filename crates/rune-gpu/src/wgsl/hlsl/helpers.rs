@@ -152,10 +152,12 @@ pub(super) fn assign_to_bin_op(op: AssignOp) -> BinOp {
 }
 
 pub(super) fn format_hlsl_f32(v: f64) -> String {
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "0.0".to_owned()
-        } else if v.is_sign_positive() {
+    if v.is_nan() {
+        return "0.0".to_owned();
+    }
+    let f = v as f32;
+    if !v.is_finite() || !f.is_finite() {
+        return if v.is_sign_positive() {
             "asfloat(0x7f800000u)".to_owned()
         } else {
             "asfloat(0xff800000u)".to_owned()
@@ -247,8 +249,8 @@ impl<'a> HlslWriter<'a> {
 
     pub(super) fn eval_array_len_arg(&self, arg: Option<&TemplateArg>) -> Option<u32> {
         match arg? {
-            TemplateArg::Expr(e) => self.module.eval_const_u32(e).filter(|&n| n > 0),
-            TemplateArg::Type(TypeExpr::Named(c)) => self.module.const_u32(c).filter(|&n| n > 0),
+            TemplateArg::Expr(e) => self.eval_const_u32_scoped(e).filter(|&n| n > 0),
+            TemplateArg::Type(TypeExpr::Named(c)) => self.lookup_scoped_const(c)?.as_u32().filter(|&n| n > 0),
             _ => None,
         }
     }
