@@ -209,7 +209,7 @@ fn nested_targets_bound_ancestor_support_without_losing_halos() {
 
 #[test]
 fn unchanged_blur_reuses_uniforms_and_changed_inputs_refresh_them() {
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = Gpu::test_headless().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let mut writes = 0;
@@ -477,7 +477,7 @@ fn work_target_size_buckets_tightly_grows_geometrically_and_shrinks() {
 
 #[test]
 fn reduced_layer_blur_sizes_scratch_to_reduced_bucket_and_drops_work_in_direct() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = Gpu::test_headless_or_noop().filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info())) else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let viewport = (1024, 512);

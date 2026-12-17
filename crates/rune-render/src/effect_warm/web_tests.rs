@@ -70,6 +70,7 @@ fn resolve_web_prewarm_effects_honors_default_explicit_opt_out_and_subsets() {
 #[test]
 fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas() {
     let Some((adapter, device)) = test_adapter_and_device() else { return };
+    crate::register_wgsl_compiler();
     let _guard = DevicePipelineGuard::register(&adapter, &device);
     let Some(device_cache) = cache::for_device(&device) else { return };
 
@@ -230,6 +231,52 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
             classic_cached.get_blur(classic_layer_fmt),
             cached_blur_atlas.get_blur(layer_fmt),
             "Classic and Windfoil BlurAtlasPipelines entries must remain isolated",
+        );
+    }
+}
+
+#[test]
+fn web_effect_warm_context_prewarms_blur_atlas_for_windfoil_and_classic_without_errors() {
+    let Some((adapter, device)) = test_adapter_and_device() else { return };
+    crate::register_wgsl_compiler();
+    let _guard = DevicePipelineGuard::register(&adapter, &device);
+    let Some(device_cache) = cache::for_device(&device) else { return };
+
+    let warm_and_check = |ctx: &super::WebEffectWarmContext, label: &str| {
+        let ((), errors) = rune_gpu::health::with_error_scopes(&device, || {
+            ctx.prewarm_blur_atlas(&device);
+        });
+        assert!(errors.validation.is_none(), "{label} validation error: {:?}", errors.validation);
+        assert!(errors.internal.is_none(), "{label} internal error: {:?}", errors.internal);
+        assert!(errors.memory.is_none(), "{label} memory error: {:?}", errors.memory);
+        let cached = device_cache
+            .get_blur_atlas(ctx.uber_key(), ctx.layer_format(), ctx.format())
+            .unwrap_or_else(|| panic!("{label} must populate BlurAtlasPipelines"));
+        assert!(cached.get_blur(ctx.layer_format()).is_some(), "{label} missing blur pipeline");
+        assert!(cached.get_composite(ctx.format()).is_some(), "{label} missing composite pipeline");
+        if ctx.layer_format() != ctx.format() {
+            assert!(
+                cached.get_composite(ctx.layer_format()).is_some(),
+                "{label} missing layer-format composite pipeline",
+            );
+        }
+        cached
+    };
+
+    let windfoil = Renderer::try_new(&device, OFFSCREEN_FORMAT).expect("create Windfoil renderer");
+    let windfoil_ctx = windfoil.web_effect_warm_context();
+    let wf_cached = warm_and_check(&windfoil_ctx, "Windfoil WebEffectWarmContext");
+
+    let classic = Renderer::try_create(&device, OFFSCREEN_FORMAT, true).expect("create Classic renderer");
+    let classic_ctx = classic.web_effect_warm_context();
+    assert!(matches!(classic_ctx.uber_key(), UberKey::Classic { .. }));
+    let classic_cached = warm_and_check(&classic_ctx, "Classic WebEffectWarmContext");
+
+    if classic_ctx.uber_key() != windfoil_ctx.uber_key() {
+        assert_ne!(
+            classic_cached.get_composite(classic_ctx.format()),
+            wf_cached.get_composite(windfoil_ctx.format()),
+            "Classic and Windfoil BlurAtlasPipelines composite entries must remain distinct",
         );
     }
 }

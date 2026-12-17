@@ -329,7 +329,7 @@ impl Renderer {
             .layers
             .blur_atlas
             .pipelines
-            .get_or_insert_with(|| super::layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout));
+            .get_or_insert_with(|| super::layers::blur_atlas::BlurAtlasPipelines::new_with_key(device, &self.bind_layout, self.uber_key));
         cache.ensure_blur(device, blur_fmt);
         cache.ensure_for_format(device, comp_main);
         cache.ensure_for_format(device, blur_fmt);

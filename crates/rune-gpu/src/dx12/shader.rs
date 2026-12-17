@@ -208,6 +208,29 @@ impl Dx12ShaderModule {
         }
     }
 
+    /// Returns a compatible precompiled DXBC/DXIL slice for `entry_point` and `constants`, or
+    /// `None` when a WGSL module has no matching archive entry (or its `RDEF` conflicts with
+    /// `bindings.sampler_index_buffers`) and must compile via [`wgsl_compiler`].
+    pub(crate) fn try_resolve_precompiled<'a>(
+        &'a self,
+        entry_point: &str,
+        bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
+    ) -> Option<&'a [u8]> {
+        match &self.binary {
+            Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => Some(bytes.as_slice()),
+            Dx12ShaderBinary::Wgsl(src) => {
+                crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
+                    .filter(|precompiled| {
+                        dxbc_matches_sampler_index_buffers(
+                            precompiled,
+                            &bindings.sampler_index_buffers,
+                        )
+                    })
+            }
+        }
+    }
+
     /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point,
     /// pipeline layout, and optional pipeline override `constants`.
     pub(crate) fn resolve_bytecode<'a>(
@@ -217,15 +240,27 @@ impl Dx12ShaderModule {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
+        let precompiled = self.try_resolve_precompiled(entry_point, bindings, constants);
+        self.resolve_bytecode_with_precompiled(entry_point, stage, bindings, constants, precompiled)
+    }
+
+    /// Like [`Self::resolve_bytecode`], reusing caller-validated `precompiled` bytes when
+    /// `Some` and compiling WGSL via [`wgsl_compiler`] when `None`.
+    pub(crate) fn resolve_bytecode_with_precompiled<'a>(
+        &'a self,
+        entry_point: &str,
+        stage: ShaderStageKind,
+        bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
+        precompiled: Option<&'a [u8]>,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
                 Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
             }
             Dx12ShaderBinary::Wgsl(src) => {
-                if let Some(precompiled) =
-                    crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
-                {
-                    return Ok(std::borrow::Cow::Borrowed(precompiled));
+                if let Some(bytes) = precompiled {
+                    return Ok(std::borrow::Cow::Borrowed(bytes));
                 }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
                 let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
@@ -235,6 +270,175 @@ impl Dx12ShaderModule {
             }
         }
     }
+}
+
+/// FourCC identifier for the DXBC resource-definition reflection chunk (`"RDEF"`).
+const RDEF_FOURCC: &[u8; 4] = b"RDEF";
+const RDEF_MIN_LEN: usize = 28;
+const RDEF_BIND_STRIDE_SM50: usize = 32;
+const RDEF_BIND_STRIDE_SM51: usize = 40;
+/// `D3D_SHADER_INPUT_TYPE` discriminants that consume SRV (`t#`) registers.
+const D3D_SIT_TBUFFER: u32 = 1;
+const D3D_SIT_TEXTURE: u32 = 2;
+const D3D_SIT_STRUCTURED: u32 = 5;
+const D3D_SIT_BYTEADDRESS: u32 = 7;
+
+#[inline]
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parses the bind-group index from a synthesized DX12 sampler-index SRV name
+/// (`nagaGroup<G>SamplerIndexArray` or `_SamplerIdx_<G>`).
+fn parse_sampler_index_group(name: &[u8]) -> Option<u32> {
+    let digits = name
+        .strip_prefix(b"nagaGroup")
+        .and_then(|rest| rest.strip_suffix(b"SamplerIndexArray"))
+        .or_else(|| name.strip_prefix(b"_SamplerIdx_"))?;
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse::<u32>().ok()
+}
+
+/// Returns `true` when `bytes`'s DXBC `RDEF` chunk (if present) agrees with `sampler_index_buffers`.
+///
+/// Built-in DXBC lookups are keyed only by WGSL hash and entry point, so a WGSL shader shared
+/// across distinct root signatures (for example Windfoil with group 0's sampler-index SRV at
+/// `(space 0, t4)` versus Classic at `(space 0, t3)`) can hit bytecode compiled for the wrong
+/// layout. Returns `false` on any mismatched sampler-index SRV, any other SRV overlapping a
+/// reserved sampler-index slot, or any malformed `RDEF`/container offset so
+/// [`Dx12ShaderModule::resolve_bytecode`] falls through to [`wgsl_compiler`].
+fn dxbc_matches_sampler_index_buffers(
+    bytes: &[u8],
+    sampler_index_buffers: &[(u32, (u32, u32))],
+) -> bool {
+    if bytes.len() < DXBC_MIN_LEN || &bytes[..4] != DXBC_MAGIC {
+        return false;
+    }
+    let Some(chunk_count) = read_u32_le(bytes, 28).and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    let Some(table_end) = chunk_count.checked_mul(4).and_then(|n| DXBC_MIN_LEN.checked_add(n)) else {
+        return false;
+    };
+    if table_end > bytes.len() {
+        return false;
+    }
+    for i in 0..chunk_count {
+        let Some(chunk_off) =
+            read_u32_le(bytes, DXBC_MIN_LEN + i * 4).and_then(|n| usize::try_from(n).ok())
+        else {
+            return false;
+        };
+        let Some(header_end) = chunk_off.checked_add(8) else {
+            return false;
+        };
+        let Some(fourcc) = bytes.get(chunk_off..chunk_off + 4) else {
+            return false;
+        };
+        let Some(chunk_len) =
+            read_u32_le(bytes, chunk_off + 4).and_then(|n| usize::try_from(n).ok())
+        else {
+            return false;
+        };
+        let Some(chunk_end) = header_end.checked_add(chunk_len) else {
+            return false;
+        };
+        let Some(payload) = bytes.get(header_end..chunk_end) else {
+            return false;
+        };
+        if fourcc == RDEF_FOURCC {
+            return rdef_matches_sampler_index_buffers(payload, sampler_index_buffers);
+        }
+    }
+    true
+}
+
+fn rdef_matches_sampler_index_buffers(
+    rdef: &[u8],
+    sampler_index_buffers: &[(u32, (u32, u32))],
+) -> bool {
+    if rdef.len() < RDEF_MIN_LEN {
+        return false;
+    }
+    let Some(rb_count) = read_u32_le(rdef, 8).and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    if rb_count == 0 {
+        return true;
+    }
+    let Some(rb_off) = read_u32_le(rdef, 12).and_then(|n| usize::try_from(n).ok()) else {
+        return false;
+    };
+    let minor = rdef[16];
+    let major = rdef[17];
+    let is_sm51 = major > 5 || (major == 5 && minor >= 1);
+    let stride = if is_sm51 { RDEF_BIND_STRIDE_SM51 } else { RDEF_BIND_STRIDE_SM50 };
+    let Some(rb_end) = rb_count.checked_mul(stride).and_then(|n| rb_off.checked_add(n)) else {
+        return false;
+    };
+    if rb_end > rdef.len() {
+        return false;
+    }
+    for i in 0..rb_count {
+        let entry_off = rb_off + i * stride;
+        let Some(name_off) = read_u32_le(rdef, entry_off).and_then(|n| usize::try_from(n).ok()) else {
+            return false;
+        };
+        let Some(name_tail) = rdef.get(name_off..) else {
+            return false;
+        };
+        let Some(nul_pos) = name_tail.iter().position(|&b| b == 0) else {
+            return false;
+        };
+        let name = &name_tail[..nul_pos];
+        let Some(res_type) = read_u32_le(rdef, entry_off + 4) else {
+            return false;
+        };
+        let Some(bind_point) = read_u32_le(rdef, entry_off + 20) else {
+            return false;
+        };
+        let Some(bind_count) = read_u32_le(rdef, entry_off + 24) else {
+            return false;
+        };
+        let space = if is_sm51 {
+            let Some(sp) = read_u32_le(rdef, entry_off + 32) else {
+                return false;
+            };
+            sp
+        } else {
+            0
+        };
+        if res_type == D3D_SIT_STRUCTURED
+            && let Some(group) = parse_sampler_index_group(name)
+        {
+            let matches = sampler_index_buffers
+                .iter()
+                .find(|&&(g, _)| g == group)
+                .is_some_and(|&(_, expected)| expected == (space, bind_point) && bind_count == 1);
+            if !matches {
+                return false;
+            }
+            continue;
+        }
+        if matches!(
+            res_type,
+            D3D_SIT_TBUFFER | D3D_SIT_TEXTURE | D3D_SIT_STRUCTURED | D3D_SIT_BYTEADDRESS
+        ) {
+            let overlaps = sampler_index_buffers.iter().any(|&(_, (sp, reg))| {
+                sp == space
+                    && reg >= bind_point
+                    && (bind_count == 0 || reg - bind_point < bind_count)
+            });
+            if overlaps {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Validates minimal DXBC/DXIL container framing (`"DXBC"` magic + 32-byte header).
@@ -353,4 +557,109 @@ pub fn compile_hlsl_fxc(
     .to_vec();
     validate_dxbc_container(&bytes)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dxbc_with_rdef(
+        major: u8,
+        minor: u8,
+        entries: &[(&[u8], u32, u32, u32, u32)],
+    ) -> Vec<u8> {
+        let is_sm51 = major > 5 || (major == 5 && minor >= 1);
+        let stride = if is_sm51 { RDEF_BIND_STRIDE_SM51 } else { RDEF_BIND_STRIDE_SM50 };
+        let rb_off = RDEF_MIN_LEN;
+        let names_base = rb_off + entries.len() * stride;
+        let mut names = Vec::new();
+        let mut rdef = Vec::new();
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_count
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // cb_off
+        rdef.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        rdef.extend_from_slice(&(rb_off as u32).to_le_bytes());
+        rdef.push(minor);
+        rdef.push(major);
+        rdef.extend_from_slice(&0xffffu16.to_le_bytes()); // pixel shader
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // flags
+        rdef.extend_from_slice(&0u32.to_le_bytes()); // creator_off
+        for &(name, res_type, space, bind_point, bind_count) in entries {
+            let name_off = (names_base + names.len()) as u32;
+            names.extend_from_slice(name);
+            names.push(0);
+            rdef.extend_from_slice(&name_off.to_le_bytes());
+            rdef.extend_from_slice(&res_type.to_le_bytes());
+            rdef.extend_from_slice(&0u32.to_le_bytes()); // return_type
+            rdef.extend_from_slice(&1u32.to_le_bytes()); // dimension
+            rdef.extend_from_slice(&0u32.to_le_bytes()); // num_samples
+            rdef.extend_from_slice(&bind_point.to_le_bytes());
+            rdef.extend_from_slice(&bind_count.to_le_bytes());
+            rdef.extend_from_slice(&0u32.to_le_bytes()); // flags
+            if is_sm51 {
+                rdef.extend_from_slice(&space.to_le_bytes());
+                rdef.extend_from_slice(&0u32.to_le_bytes()); // id
+            }
+        }
+        rdef.extend_from_slice(&names);
+
+        let chunk_off = (DXBC_MIN_LEN + 4) as u32;
+        let total_len = (chunk_off as usize + 8 + rdef.len()) as u32;
+        let mut blob = Vec::with_capacity(total_len as usize);
+        blob.extend_from_slice(DXBC_MAGIC);
+        blob.extend_from_slice(&[0u8; 16]); // digest
+        blob.extend_from_slice(&1u32.to_le_bytes()); // version
+        blob.extend_from_slice(&total_len.to_le_bytes());
+        blob.extend_from_slice(&1u32.to_le_bytes()); // chunk_count
+        blob.extend_from_slice(&chunk_off.to_le_bytes());
+        blob.extend_from_slice(RDEF_FOURCC);
+        blob.extend_from_slice(&(rdef.len() as u32).to_le_bytes());
+        blob.extend_from_slice(&rdef);
+        blob
+    }
+
+    #[test]
+    fn rdef_guard_checks_sampler_index_buffers_and_srv_overlaps() {
+        let windfoil = make_dxbc_with_rdef(
+            5,
+            1,
+            &[
+                (b"images", D3D_SIT_TEXTURE, 0, 1, 1),
+                (b"nagaGroup0SamplerIndexArray", D3D_SIT_STRUCTURED, 0, 4, 1),
+            ],
+        );
+        assert!(dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (0, 4))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (0, 3))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[(0, (1, 4))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&windfoil, &[]));
+
+        let wgsl_idx = make_dxbc_with_rdef(5, 1, &[(b"_SamplerIdx_1", D3D_SIT_STRUCTURED, 2, 6, 1)]);
+        assert!(dxbc_matches_sampler_index_buffers(&wgsl_idx, &[(0, (0, 3)), (1, (2, 6))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&wgsl_idx, &[(0, (0, 3)), (1, (2, 5))]));
+
+        // Regular SRV overlapping the sampler-index slot is rejected; CBV (type 0) is not.
+        let srv_overlap = make_dxbc_with_rdef(5, 1, &[(b"tex", D3D_SIT_TEXTURE, 0, 3, 1)]);
+        assert!(!dxbc_matches_sampler_index_buffers(&srv_overlap, &[(0, (0, 3))]));
+        let cbv_same_reg = make_dxbc_with_rdef(5, 1, &[(b"g", 0, 0, 3, 1)]);
+        assert!(dxbc_matches_sampler_index_buffers(&cbv_same_reg, &[(0, (0, 3))]));
+
+        // SM 5.0 (32-byte entries, implicit space 0) and malformed/empty containers.
+        let sm50 = make_dxbc_with_rdef(5, 0, &[(b"nagaGroup0SamplerIndexArray", D3D_SIT_STRUCTURED, 9, 3, 1)]);
+        assert!(dxbc_matches_sampler_index_buffers(&sm50, &[(0, (0, 3))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&sm50, &[(0, (0, 4))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&windfoil[..windfoil.len() - 4], &[(0, (0, 4))]));
+        assert!(!dxbc_matches_sampler_index_buffers(&windfoil[..16], &[]));
+
+        let mut no_rdef = vec![0u8; DXBC_MIN_LEN];
+        no_rdef[..4].copy_from_slice(DXBC_MAGIC);
+        assert!(dxbc_matches_sampler_index_buffers(&no_rdef, &[(0, (0, 3))]));
+
+        let dxbc_mod = Dx12ShaderModule::from_dxbc(None, &windfoil).unwrap();
+        let bindings = RootSignatureBindings { sampler_index_buffers: vec![(0, (0, 3))], ..Default::default() };
+        assert_eq!(dxbc_mod.try_resolve_precompiled("fs", &bindings, &[]), Some(windfoil.as_slice()));
+        let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
+        assert!(matches!(
+            wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil)),
+            Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
+        ));
+    }
 }

@@ -182,6 +182,15 @@ impl Renderer {
         if !isolate
             || self.layers.blur.is_none()
             || !self.breakers.blur_atlas.working()
+            // `Renderer` retains no `Device` handle; `is_dx12_warp` is cached from
+            // `rune_gpu::present_policy::is_dx12_warp(&device.adapter_info())` on
+            // `BlurAtlasPipelines` so `Backend::Noop` (`DeviceType::Cpu`) still plans normally.
+            || self
+                .layers
+                .blur_atlas
+                .pipelines
+                .as_ref()
+                .is_some_and(super::BlurAtlasPipelines::is_dx12_warp)
             || !self.layers.blur_atlas.has_pipelines_for(
                 self.layer_format(),
                 self.format,
