@@ -478,7 +478,7 @@ serde_json = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
-rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "text-helpers", "text-selection", "virtual-list"] }
+rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
 # Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
 rune-font = { workspace = true }
 rune-svg = { workspace = true }
