@@ -1,3 +1,14 @@
+use rune_image::{BlockFormat, TailPageMeta};
+
+use crate::upload::tail_pool::{
+    checked_tail_page_dims, expected_tail_mip_dims, validate_tail_decoded_fallback,
+    validate_tail_write_layout,
+};
+
+use super::encode::{
+    checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_rgba_levels,
+    validate_block_mip_level, validate_rgba_mip_chain_header, validate_rgba_mip_level,
+};
 use super::{UploadJob, UploadJobQueue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,4 +153,170 @@ fn lifo_queue_keeps_generation_map_bounded_under_sustained_scroll() {
     q.finish_keys(batch.iter().map(UploadJob::dedup_key));
     assert!(q.is_empty());
     assert_eq!(q.tracked_len(), 0);
+}
+
+#[test]
+fn encode_layout_validators_reject_invalid_formats_dims_mips_and_short_slices() {
+    assert_eq!(expected_mip_dims(10, 5, 0), (10, 5));
+    assert_eq!(expected_mip_dims(10, 5, 1), (5, 2));
+    assert_eq!(expected_mip_dims(10, 5, 2), (2, 1));
+    assert_eq!(expected_mip_dims(10, 5, 32), (1, 1));
+    assert_eq!(expected_mip_dims(10, 5, u32::MAX), (1, 1));
+
+    assert!(validate_rgba_mip_chain_header(8, 4, 4, 8));
+    assert!(!validate_rgba_mip_chain_header(0, 4, 1, 8));
+    assert!(!validate_rgba_mip_chain_header(8, 0, 1, 8));
+    assert!(!validate_rgba_mip_chain_header(8, 4, 1, 0));
+    assert!(!validate_rgba_mip_chain_header(8, 4, 1, 7));
+    assert!(!validate_rgba_mip_chain_header(8, 4, 0, 8));
+    assert!(!validate_rgba_mip_chain_header(8, 4, 5, 8));
+
+    let m0 = [1u8; 64];
+    let m1 = [2u8; 16];
+    let m1_extra = [3u8; 20];
+    let planned = plan_rgba_levels(4, 4, 2, 4096, |lv| match lv {
+        0 => Some((4, 4, &m0[..])),
+        1 => Some((2, 2, &m1_extra[..])),
+        _ => None,
+    })
+    .expect("valid 2-mip RGBA plan");
+    assert_eq!(planned.len(), 2);
+    assert_eq!((planned[0].0, planned[0].1, planned[0].2, planned[0].3), (0, 4, 4, 16));
+    assert_eq!((planned[1].0, planned[1].1, planned[1].2, planned[1].3), (1, 2, 2, 8));
+
+    let mut calls = 0usize;
+    assert!(plan_rgba_levels(4, 4, 4, 4096, |_| {
+        calls += 1;
+        Some((4, 4, &m0[..]))
+    })
+    .is_none());
+    assert_eq!(calls, 0, "header check must reject excessive mip_count before reading mips");
+
+    assert!(plan_rgba_levels(4, 4, 2, 4096, |lv| (lv == 0).then_some((4, 4, &m0[..]))).is_none());
+    assert!(plan_rgba_levels(4, 4, 2, 4096, |lv| match lv {
+        0 => Some((4, 4, &m0[..])),
+        1 => Some((2, 2, &m1[..15])),
+        _ => None,
+    })
+    .is_none());
+    let m1_wide = [0u8; 32];
+    assert!(plan_rgba_levels(4, 4, 2, 4096, |lv| match lv {
+        0 => Some((4, 4, &m0[..])),
+        1 => Some((4, 2, &m1_wide[..])),
+        _ => None,
+    })
+    .is_none());
+    assert_eq!(validate_rgba_mip_level(4, 4, 0, 4, 4, 4096, 64), Some(16));
+    assert_eq!(validate_rgba_mip_level(u32::MAX, 1, 0, u32::MAX, 1, u32::MAX, usize::MAX), None);
+
+    assert_eq!(checked_rgba_half_split(4, 4, 64), Some((2, 32)));
+    assert_eq!(checked_rgba_half_split(4, 3, 48), Some((1, 16)));
+    assert_eq!(checked_rgba_half_split(4, 1, 16), None);
+    assert_eq!(checked_rgba_half_split(0, 4, 64), None);
+    assert_eq!(checked_rgba_half_split(4, 4, 63), None);
+    assert_eq!(checked_rgba_half_split(4, 4, 32), None);
+    assert_eq!(checked_rgba_half_split(u32::MAX, 2, usize::MAX), None);
+
+    // Block validators reject invalid footprints (including zero) without panicking.
+    for bad in [
+        BlockFormat::Astc { w: 0, h: 0 },
+        BlockFormat::Astc { w: 0, h: 4 },
+        BlockFormat::Astc { w: 4, h: 0 },
+        BlockFormat::Astc { w: 7, h: 7 },
+    ] {
+        assert!(plan_block_levels(bad, 4, 4, 1, 4096, |_| Some((4, 4, &m1[..]))).is_none());
+        assert_eq!(validate_block_mip_level(bad, 4, 4, 0, 4, 4, 4096, 16), None);
+    }
+
+    let b0 = [4u8; 144]; // 10x10 virtual -> 12x12 physical (3x3 BC7 blocks)
+    let b1 = [5u8; 64]; // 5x5 virtual -> 8x8 physical (2x2 BC7 blocks, matching 6x6 mip of 12x12)
+    let blk = plan_block_levels(BlockFormat::Bc7, 12, 12, 2, 4096, |lv| match lv {
+        0 => Some((10, 10, &b0[..])),
+        1 => Some((5, 5, &b1[..])),
+        _ => None,
+    })
+    .expect("valid 2-mip non-multiple BC7 plan");
+    assert_eq!(blk.len(), 2);
+    assert_eq!((blk[0].0, blk[0].1, blk[0].2, blk[0].3, blk[0].4), (0, 12, 12, 48, 3));
+    assert_eq!((blk[1].0, blk[1].1, blk[1].2, blk[1].3, blk[1].4), (1, 8, 8, 32, 2));
+
+    assert!(plan_block_levels(BlockFormat::Bc7, 5, 4, 1, 4096, |_| Some((5, 4, &b1[..]))).is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 0, 4096, |_| Some((10, 10, &b0[..]))).is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 5, 4096, |_| Some((10, 10, &b0[..]))).is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 1, 8, |_| Some((10, 10, &b0[..]))).is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 2, 4096, |lv| {
+        (lv == 0).then_some((10, 10, &b0[..]))
+    })
+    .is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 2, 4096, |lv| match lv {
+        0 => Some((10, 10, &b0[..])),
+        1 => Some((5, 5, &b1[..63])),
+        _ => None,
+    })
+    .is_none());
+    assert!(plan_block_levels(BlockFormat::Bc7, 12, 12, 2, 4096, |lv| match lv {
+        0 => Some((10, 10, &b0[..])),
+        1 => Some((4, 4, &b1[..])),
+        _ => None,
+    })
+    .is_none());
+    assert_eq!(
+        validate_block_mip_level(BlockFormat::Bc7, 4, 4, 0, u32::MAX, 4, u32::MAX, usize::MAX),
+        None,
+    );
+}
+
+#[test]
+fn tail_pool_layout_validators_reject_invalid_formats_overflow_and_oversized_tails() {
+    assert_eq!(expected_tail_mip_dims([128, 64], 1), (64, 32));
+    assert_eq!(expected_tail_mip_dims([128, 64], 40), (1, 1));
+
+    for bad in [
+        BlockFormat::Astc { w: 0, h: 0 },
+        BlockFormat::Astc { w: 4, h: 0 },
+        BlockFormat::Astc { w: 3, h: 5 },
+    ] {
+        let meta = TailPageMeta::Block { format: bad, srgb: true, premultiplied: false };
+        assert_eq!(checked_tail_page_dims(meta, 4096), None);
+        assert_eq!(validate_tail_write_layout(meta, true, 4, 4, 512, 512, 4096, 16), None);
+        assert_eq!(validate_tail_decoded_fallback(meta, 4, 4, 4, 4, 512, 512, 4096, 64), None);
+    }
+
+    let bc7 = TailPageMeta::Block { format: BlockFormat::Bc7, srgb: true, premultiplied: false };
+    let astc12 = TailPageMeta::Block {
+        format: BlockFormat::Astc { w: 12, h: 12 },
+        srgb: false,
+        premultiplied: true,
+    };
+    assert_eq!(checked_tail_page_dims(bc7, 512), Some((512, 512)));
+    assert_eq!(checked_tail_page_dims(bc7, 256), None);
+    assert_eq!(checked_tail_page_dims(astc12, 512), Some((504, 504)));
+    assert_eq!(checked_tail_page_dims(TailPageMeta::Rgba8, 256), Some((256, 256)));
+    assert_eq!(checked_tail_page_dims(TailPageMeta::Rgba8, 128), None);
+
+    assert_eq!(
+        validate_tail_write_layout(TailPageMeta::Rgba8, false, 16, 12, 256, 256, 512, 768),
+        Some((16, 12, 64, 12)),
+    );
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, true, 16, 12, 256, 256, 512, 768), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 16, 12, 256, 256, 512, 767), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 0, 12, 256, 256, 512, 768), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 16, 12, 0, 256, 512, 768), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 65, 64, 256, 256, 512, 65 * 64 * 4), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 32, 32, 16, 16, 512, 32 * 32 * 4), None);
+    assert_eq!(validate_tail_write_layout(TailPageMeta::Rgba8, false, 16, 12, 256, 256, 128, 768), None);
+
+    assert_eq!(validate_tail_write_layout(bc7, true, 10, 6, 512, 512, 512, 96), Some((12, 8, 48, 2)));
+    assert_eq!(validate_tail_write_layout(bc7, true, 10, 6, 512, 512, 512, 95), None);
+    assert_eq!(validate_tail_write_layout(bc7, true, 10, 6, 250, 250, 512, 96), None);
+    assert_eq!(validate_tail_write_layout(bc7, false, 10, 6, 512, 512, 512, 240), Some((10, 6, 40, 6)));
+    // Decoded fallback on a block tail page still checks block-rounded shelf dimensions against page bounds.
+    assert_eq!(validate_tail_write_layout(astc12, false, 13, 13, 24, 16, 512, 13 * 13 * 4), None);
+
+    assert_eq!(validate_tail_decoded_fallback(bc7, 10, 6, 10, 6, 512, 512, 512, 240), Some((10, 6, 40, 6)));
+    assert_eq!(validate_tail_decoded_fallback(bc7, 10, 6, 12, 6, 512, 512, 512, 288), None);
+    assert_eq!(validate_tail_decoded_fallback(bc7, 10, 6, 0, 6, 512, 512, 512, 240), None);
+    assert_eq!(validate_tail_decoded_fallback(bc7, 64, 64, 65, 64, 512, 512, 512, 65 * 64 * 4), None);
+    assert_eq!(validate_tail_decoded_fallback(bc7, 10, 6, 10, 6, 512, 512, 512, 239), None);
+    assert_eq!(validate_tail_decoded_fallback(bc7, 32, 32, 32, 32, 16, 16, 512, 32 * 32 * 4), None);
 }

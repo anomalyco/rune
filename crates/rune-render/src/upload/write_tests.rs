@@ -7,6 +7,7 @@ use crate::upload::image_fast::{SpanImageScan, is_promotable_unit_image};
 use crate::{Instance, KIND_IMAGE, KIND_RECT, NO_CLIP, shader_consts};
 
 use super::flush::{WideWriteStats, flush_wide_with_compact};
+use super::spans::{push_dirty_bytes, push_dirty_bytes_with_stride};
 use super::super::{
     NATIVE_WIDE_HOLE_COALESCE_MAX, WASM_WIDE_COALESCE_MAX_SKIPPED, WASM_WIDE_HOLE_COALESCE_MAX,
     WIDE_COALESCE_MAX_SKIPPED, WIDE_HOLE_COALESCE_MAX, for_each_excluding_coalesced,
@@ -429,4 +430,40 @@ fn flush_wide_with_compact_tracks_actual_writes_across_skip_coalesce_repair_imag
     assert_eq!(rec.writes.len(), 4);
     assert_eq!(rec.writes.iter().map(|(_, b)| b.len() as u64).sum::<u64>(), 35 * stride);
     assert_eq!(rec.stats, WideWriteStats::default());
+}
+
+#[test]
+fn push_dirty_bytes_guards_zero_stride_truncation_and_overflow() {
+    let stride = std::mem::size_of::<Instance>();
+    let mut dirty = vec![(0..1, SpanImageScan::ProvenNone)];
+
+    // Adjacent write coalesces and resets scan state to Unknown; sub-stride writes are ignored.
+    push_dirty_bytes(&mut dirty, stride as u64, 2 * stride);
+    push_dirty_bytes(&mut dirty, 3 * stride as u64, stride - 1);
+    assert_eq!(dirty, vec![(0..3, SpanImageScan::Unknown)]);
+
+    // Disjoint write appends a new span.
+    push_dirty_bytes(&mut dirty, 10 * stride as u64, stride);
+    assert_eq!(dirty, vec![(0..3, SpanImageScan::Unknown), (10..11, SpanImageScan::Unknown)]);
+    let snapshot = dirty.clone();
+
+    // Zero stride and overflowing start + count must return without panicking or mutating `dirty`.
+    push_dirty_bytes_with_stride(&mut dirty, 0, 128, 0);
+    push_dirty_bytes_with_stride(&mut dirty, u64::MAX, 1, 1);
+    push_dirty_bytes_with_stride(&mut dirty, u64::MAX - 1, 2, 1);
+    assert_eq!(dirty, snapshot);
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        // Offsets whose instance index exceeds `u32::MAX` must not truncate back to slot 0.
+        push_dirty_bytes(&mut dirty, (u64::from(u32::MAX) + 1) * (stride as u64), stride);
+        push_dirty_bytes(&mut dirty, u64::from(u32::MAX) * (stride as u64), stride);
+        assert_eq!(dirty, snapshot);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        push_dirty_bytes_with_stride(&mut dirty, u64::MAX - 1, 1, 1);
+        assert_eq!(dirty.last(), Some(&((usize::MAX - 1)..usize::MAX, SpanImageScan::Unknown)));
+    }
 }
