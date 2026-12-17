@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::frame::stage::{FrameStage, StageGuard};
+use crate::frame::stage::{FrameStage, FrameStageScope, StageGuard};
 use crate::tooling::headless::timings::{PassTimings, sanitize_ms};
 
 use super::HeadlessStepper;
@@ -158,8 +158,8 @@ impl<S: 'static> HeadlessStepper<S> {
         }
         self.inner.stage_acc.borrow_mut().reset();
         let frame_start = crate::time::now();
-        let mut frame_scope = self.inner.observability.enter_frame(&mut self.inner.reports);
-        let saved_attempt = frame_scope.saved_attempt();
+        let mut frame_scope = record.then(|| self.inner.observability.enter_frame(&mut self.inner.reports));
+        let saved_attempt = frame_scope.as_ref().map(FrameStageScope::saved_attempt);
 
         let (settle_passes, settled) = {
             let _runtime = StageGuard::enter(FrameStage::Runtime);
@@ -182,8 +182,7 @@ impl<S: 'static> HeadlessStepper<S> {
             self.inner.hp,
         ) {
             self.fail_pending_captures(None, &err);
-            frame_scope.end();
-            self.inner.reports.end_attempt(saved_attempt);
+            end_frame_attempt(&mut self.inner.reports, &mut frame_scope, saved_attempt);
             return Err(err);
         }
         let update_ms = sanitize_ms(frame_start.elapsed().as_secs_f64() * 1000.0);
@@ -216,8 +215,7 @@ impl<S: 'static> HeadlessStepper<S> {
             Ok(frame) => frame,
             Err(err) => {
                 self.fail_pending_captures(None, &err);
-                frame_scope.end();
-                self.inner.reports.end_attempt(saved_attempt);
+                end_frame_attempt(&mut self.inner.reports, &mut frame_scope, saved_attempt);
                 return Err(err);
             }
         };
@@ -344,13 +342,14 @@ impl<S: 'static> HeadlessStepper<S> {
                 if err.fail_captures {
                     self.fail_pending_captures(err.batch, &err.message);
                 }
-                frame_scope.end();
-                self.inner.reports.end_attempt(saved_attempt);
+                end_frame_attempt(&mut self.inner.reports, &mut frame_scope, saved_attempt);
                 return Err(err.message);
             }
         };
 
-        frame_scope.end();
+        if let Some(scope) = frame_scope.as_mut() {
+            scope.end();
+        }
         Ok(finish_timings_core(
             self.inner.rt.core(),
             &self.inner.renderer,
@@ -409,5 +408,18 @@ impl<S: 'static> HeadlessStepper<S> {
             &mut self.inner.sink_frame_index,
             time_s,
         )
+    }
+}
+
+fn end_frame_attempt(
+    reports: &mut crate::frame::encoded::FrameReports,
+    frame_scope: &mut Option<FrameStageScope>,
+    saved_attempt: Option<rune_present::timing::encoded::SavedAttempt>,
+) {
+    if let Some(scope) = frame_scope.as_mut() {
+        scope.end();
+    }
+    if let Some(saved) = saved_attempt {
+        reports.end_attempt(saved);
     }
 }

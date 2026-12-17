@@ -298,8 +298,8 @@ impl HeadlessStepperConfig {
 
     /// Validates that `fps`, `scale`, any explicit `size`, and any `shutter` are valid.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.fps.is_finite() || self.fps <= 0.0 {
-            return Err(not_finite_positive_err("fps", &self.fps));
+        if !self.fps.is_finite() || !(1e-4..=100_000.0).contains(&self.fps) {
+            return Err(fps_range_err(self.fps));
         }
         if !self.scale.is_finite() || self.scale <= 0.0 {
             return Err(not_finite_positive_err("scale", &self.scale));
@@ -314,6 +314,12 @@ impl HeadlessStepperConfig {
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn fps_range_err(got: f64) -> String {
+    format!("HeadlessStepperConfig::fps must be finite and in 1e-4..=100000, got {got}")
 }
 
 /// One message for every `HeadlessStepperConfig::validate` range failure; `got` keeps each

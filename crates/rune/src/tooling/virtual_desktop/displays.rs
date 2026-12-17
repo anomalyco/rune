@@ -40,15 +40,33 @@ impl VirtualDesktop {
         if let Some(list) = script.get("displays") {
             let Value::Array(list) = list else { return Err("script: \"displays\" must be an array".into()) };
             desktop.displays = list.iter().enumerate().map(|(i, d)| {
+                let finite_f32 = |v: f64| v.is_finite() && (v as f32).is_finite();
                 let frame = d["frame"].as_array().filter(|f| f.len() == 4)
                     .and_then(|f| Some([f[0].as_f64()?, f[1].as_f64()?, f[2].as_f64()?, f[3].as_f64()?]))
-                    .filter(|f| f[2] > 0.0 && f[3] > 0.0)
+                    .filter(|f| {
+                        f.iter().copied().all(finite_f32)
+                            && f[2] > 0.0
+                            && f[3] > 0.0
+                            && finite_f32(f[0] + f[2])
+                            && finite_f32(f[1] + f[3])
+                    })
                     .ok_or_else(|| script_err(format_args!("script: display {i} needs \"frame\": [x, y, width, height]")))?;
                 let scale = match &d["scale"] {
-                    Value::Null => scale,
+                    Value::Null if scale.is_finite() && scale > 0.0 => scale,
+                    Value::Null => return Err(script_err(format_args!("script: display {i} \"scale\" must be a number above 0"))),
                     s => s.as_f64().filter(|s| s.is_finite() && *s > 0.0)
                         .ok_or_else(|| script_err(format_args!("script: display {i} \"scale\" must be a number above 0")))?,
                 };
+                let valid_px = |v: f64| {
+                    let px = v * scale;
+                    finite_f32(px) && (1.0..=f64::from(i32::MAX)).contains(&px.round())
+                };
+                if !valid_px(frame[2]) || !valid_px(frame[3]) {
+                    return Err(script_err(format_args!(
+                        "script: display {i} scaled pixel dimensions must fit in 1..={}",
+                        i32::MAX
+                    )));
+                }
                 Ok(VirtualDisplay {
                     id: d["id"].as_u64().map_or(i as u32 + 1, |id| id as u32), frame, scale,
                     primary: d["primary"].as_bool().unwrap_or(false),
@@ -57,8 +75,14 @@ impl VirtualDesktop {
             if desktop.displays.is_empty() { return Err("script: \"displays\" is empty".into()); }
         }
         if let Some(p) = script.get("pointer") {
-            desktop.pointer = Some(p.as_array().filter(|p| p.len() == 2).and_then(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
-                .ok_or("script: \"pointer\" must be [x, y]")?);
+            let finite_f32 = |v: f64| v.is_finite() && (v as f32).is_finite();
+            desktop.pointer = Some(
+                p.as_array()
+                    .filter(|p| p.len() == 2)
+                    .and_then(|p| Some((p[0].as_f64()?, p[1].as_f64()?)))
+                    .filter(|&(x, y)| finite_f32(x) && finite_f32(y))
+                    .ok_or("script: \"pointer\" must be [x, y]")?,
+            );
         }
         Ok(desktop)
     }
@@ -198,5 +222,34 @@ mod tests {
         let on = |p: (i32, i32)| (desktop.display_at(Some(p)).id, desktop.to_points(p));
         assert_eq!(on((3840 + 200, 1500)), (2, (2020.0, 750.0)));
         assert_eq!(on((100, 100)), (1, (100.0, 100.0)));
+    }
+
+    #[test]
+    fn from_script_rejects_non_finite_f32_frames_overflowing_pixels_and_pointer() {
+        let cases = [
+            json!({"displays": [{"frame": [1e40, 0, 100, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, -1e40, 100, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 1e40, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 100, 1e40], "scale": 1}]}),
+            json!({"displays": [{"frame": [3.4e38, 0, 1e37, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 3.4e38, 100, 1e37], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 100, 100], "scale": 1e40}]}),
+            json!({"displays": [{"frame": [0, 0, 0.4, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 100, 0.4], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 2_147_483_648.0, 100], "scale": 1}]}),
+            json!({"displays": [{"frame": [0, 0, 1_500_000_000.0, 100], "scale": 2}]}),
+            json!({"pointer": [1e40, 0]}),
+            json!({"pointer": [0, -1e40]}),
+        ];
+        for bad in cases {
+            let Err(err) = VirtualDesktop::from_script(Some(&bad), 1.0) else {
+                panic!("expected Err for {bad}");
+            };
+            assert!(err.starts_with("script: "), "{err}");
+        }
+        let err = VirtualDesktop::from_script(Some(&json!({"displays": [{"frame": [0, 0, 100, 100]}]})), 0.0).unwrap_err();
+        assert!(err.starts_with("script: "), "{err}");
+        assert!(VirtualDesktop::from_script(Some(&json!({"displays": [{"frame": [0, 0, i32::MAX, 1], "scale": 1}]})), 1.0).is_ok());
+        assert!(VirtualDesktop::from_script(Some(&json!({"displays": [{"frame": [0, 0, 1, 1], "scale": 1}]})), 1.0).is_ok());
     }
 }

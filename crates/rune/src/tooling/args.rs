@@ -201,7 +201,7 @@ impl ArgsParseExt for Args {
                 Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
-                Some(FlagId::Frames) => a.frames = Some(num_val(&val(&mut i)?)? as usize),
+                Some(FlagId::Frames) => a.frames = Some(values::parse_usize_flag("--frames", &val(&mut i)?, 0).map_err(StartError::Headless)?),
                 Some(FlagId::Start) => {
                     let v = val(&mut i)?;
                     a.start_mark = mark_time(&v);
@@ -265,15 +265,15 @@ impl ArgsParseExt for Args {
                         _ => a.crop_key = Some(v),
                     }
                 }
-                Some(FlagId::Cols) => a.cols = (num_val(&val(&mut i)?)? as usize).max(1),
-                Some(FlagId::Every) => a.every = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::Cols) => a.cols = values::parse_usize_flag("--cols", &val(&mut i)?, 1).map_err(StartError::Headless)?,
+                Some(FlagId::Every) => a.every = values::parse_usize_flag("--every", &val(&mut i)?, 1).map_err(StartError::Headless)?,
                 Some(FlagId::ListScenes) => a.list_scenes = true,
                 Some(FlagId::FirstPixels) => a.first_pixels = true,
                 Some(FlagId::Window) => a.window = Some(val(&mut i)?),
                 Some(FlagId::ListWindows) => a.list_windows = true,
                 Some(FlagId::Chrome) => a.chrome_overlay = true,
                 Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i)?.into()),
-                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = (num_val(&val(&mut i)?)? as usize).max(1),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = values::parse_usize_flag("--cpu-boot-threads", &val(&mut i)?, 1).map_err(StartError::Headless)?,
                 Some(FlagId::Help) => return Err(StartError::Help),
                 None => {
                     #[cfg(not(feature = "hot"))]

@@ -279,7 +279,7 @@ impl Trace {
         let mut line = line.to_string();
         line.pop(); // Append scalar fields to the same frame object.
         self.channels.write_json(&mut line);
-        if let Some(target) = timing.target_ms {
+        if let Some(target) = timing.target_ms.filter(|t| t.is_finite()) {
             write!(line, r#","target_ms":{target}"#).ok();
         }
         if let Some(hz) = timing.hz.filter(|hz| hz.is_finite() && *hz > 0.0).map(r2_f64).filter(|&hz| hz > 0.0 && hz != self.hz) {

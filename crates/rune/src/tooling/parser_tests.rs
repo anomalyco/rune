@@ -753,3 +753,61 @@ fn clipboard_and_custom_paste_formats_parse_validate_and_seed() {
     assert_eq!(board.text().as_deref().map(String::as_str), Some("plain-copy"));
     assert!(other.content().is_none(), "must keep runtime's existing memory clipboard");
 }
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[test]
+fn cli_numeric_and_usize_flags_reject_invalid_values() {
+    let parse = |argv: &[&str]| Args::try_parse_from(argv.iter().map(|s| (*s).to_owned()).collect());
+    let (ok, _) = parse(&["--frames", "0", "--cols", "1", "--every", "1", "--cpu-boot-threads", "1"]).unwrap();
+    assert_eq!((ok.frames, ok.cols, ok.every, ok.cpu_boot_threads), (Some(0), 1, 1, 1));
+    assert!(parse(&["--fps", "abc"]).unwrap_err().message().contains("not a number"));
+    for bad_f in ["NaN", "inf", "-inf", "Infinity"] {
+        for flag in ["--fps", "--at", "--start", "--duration"] {
+            assert!(parse(&[flag, bad_f]).is_err(), "{flag} {bad_f}");
+        }
+    }
+    for bad_u in ["-1", "2.5", "NaN", "inf", "999999999999999999999999999999"] {
+        assert!(parse(&["--frames", bad_u]).is_err(), "--frames {bad_u}");
+    }
+    for flag in ["--cols", "--every", "--cpu-boot-threads"] {
+        for bad_u in ["0", "-1", "2.5", "NaN", "inf", "999999999999999999999999999999"] {
+            assert!(parse(&[flag, bad_u]).is_err(), "{flag} {bad_u}");
+        }
+    }
+    for bad in [&["--start", "-0.1"][..], &["--at", "-0.5"], &["--duration", "0"], &["--duration", "-2"]] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn timeline_validates_args_and_rejects_frame_overflow() {
+    let bad_args = [
+        Args { start: -1.0, ..Args::defaults() },
+        Args { start: f64::NAN, ..Args::defaults() },
+        Args { at: Some(-0.5), ..Args::defaults() },
+        Args { at: Some(f64::INFINITY), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(0.0)), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(-1.0)), ..Args::defaults() },
+        Args { duration: Some(Length::Seconds(1e12)), ..Args::defaults() },
+        Args { fps: 0.0, ..Args::defaults() },
+        Args { fps: 1e-320, ..Args::defaults() },
+        Args { at: Some(1e12), ..Args::defaults() },
+        Args { start: 1e12, ..Args::defaults() },
+        Args { max_duration: Some(1e12), ..Args::defaults() },
+        Args { until_idle: Some(0.0), fps: 1e8, ..Args::defaults() },
+        Args { frames: Some(usize::MAX), ..Args::defaults() },
+        Args { frames: Some(usize::MAX), start: 1.0, ..Args::defaults() },
+        Args { frames: Some(100_000_001), ..Args::defaults() },
+        Args { start: 100_000_000.0, frames: Some(2), fps: 1.0, ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(1e12)], ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(-1.0)], ..Args::defaults() },
+        Args { tree: Some("t.json".into()), tree_at: vec![TreeTime::Seconds(f64::NAN)], ..Args::defaults() },
+    ];
+    for args in bad_args {
+        assert!(Timeline::of(&args, &[]).is_err(), "expected Err for {args:?}");
+    }
+    let zero = Timeline::of(&Args { frames: Some(0), ..Args::defaults() }, &[]).unwrap();
+    assert_eq!(zero.frames, 0);
+    let ok = Timeline::of(&Args { frames: Some(100), start: 1.0, fps: 10.0, ..Args::defaults() }, &[]).unwrap();
+    assert_eq!((ok.start_frame, ok.frames, ok.last_frame), (10, 100, 109));
+}

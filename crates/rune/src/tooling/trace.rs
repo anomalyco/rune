@@ -191,8 +191,9 @@ impl Trace {
 
     pub(crate) fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {
         if let (Some(header), Some(rect)) = (&mut self.header, rect) {
+            let s = if scale.is_finite() && scale > 0.0 { f64::from(scale) } else { 1.0 };
             header["cropPx"] = json!(rect);
-            header["cropOriginPt"] = json!([rect[0] as f64 / f64::from(scale), rect[1] as f64 / f64::from(scale)]);
+            header["cropOriginPt"] = json!([f64::from(rect[0]) / s, f64::from(rect[1]) / s]);
         }
     }
 
