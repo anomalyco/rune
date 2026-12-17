@@ -103,31 +103,31 @@ mod client {
         pub(super) reader: Option<JoinHandle<()>>,
     }
 
-    fn join_if_not_current(handle: Option<JoinHandle<()>>) {
-        if let Some(h) = handle {
-            if h.thread().id() != thread::current().id() {
-                let _ok = h.join().is_ok();
-            }
-        }
-    }
+    fn join_if_not_current(handle: Option<JoinHandle<()>>) { if let Some(h) = handle && h.thread().id() != thread::current().id() { let _ok = h.join().is_ok(); } }
 
-    /// Shuts down and joins a `Connection` without setting `shutting_down` (reserved for
-    /// intentional `shutdown()`), so `reader_loop`'s EOF path still delivers `on_failed` for any
-    /// outstanding in-flight utterances. Must be called without holding `LinuxBackend::conn` so a
-    /// re-entrant `sink.on_failed` reconnect cannot deadlock.
+    /// Shuts down and joins `dead` without setting `shutting_down` so `reader_loop` EOF still
+    /// reports `on_failed`. Must be called unlocked; drops `tx` before joining `writer`.
     fn teardown_connection(mut dead: Connection) {
-        // Drop `tx` BEFORE joining `writer` so it exits `cmd_rx.recv()` if handshake completed
-        // right as `recv_timeout` expired.
-        drop(dead.tx);
-        dead.stream.shutdown_both();
-        join_if_not_current(dead.writer.take());
-        join_if_not_current(dead.reader.take());
+        drop(dead.tx); dead.stream.shutdown_both();
+        join_if_not_current(dead.writer.take()); join_if_not_current(dead.reader.take());
     }
 
     #[derive(Default)]
     pub(super) struct ConnSlot { pub(super) active: Option<Connection>, pub(super) retired: Vec<JoinHandle<()>> }
-
     fn join_all(handles: Vec<JoinHandle<()>>) { for h in handles { join_if_not_current(Some(h)); } }
+
+    /// Removes non-current handles from `retired`, keeping self-handles for a later external join.
+    pub(super) fn take_joinable(retired: &mut Vec<JoinHandle<()>>) -> Vec<JoinHandle<()>> {
+        let me = thread::current().id();
+        let (keep, joinable): (Vec<_>, Vec<_>) = std::mem::take(retired).into_iter().partition(|h| h.thread().id() == me);
+        *retired = keep;
+        joinable
+    }
+
+    fn stash_self_handles(dead: &mut Connection, retired: &mut Vec<JoinHandle<()>>) {
+        let me = thread::current().id();
+        retired.extend([&mut dead.writer, &mut dead.reader].into_iter().filter_map(|s| s.take_if(|h| h.thread().id() == me)));
+    }
 
     /// Marks `disconnected`, removes the matching active `Connection` (`Arc::ptr_eq`), and stashes
     /// its `writer` then `reader` handles into `retired` so teardown runs unlocked.
@@ -206,11 +206,13 @@ mod client {
             loop {
                 let (live, dead, retired) = {
                     let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                    let retired = std::mem::take(&mut guard.retired);
+                    let retired = take_joinable(&mut guard.retired);
                     if guard.active.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
                         (true, None, retired)
                     } else {
-                        (false, guard.active.take(), retired)
+                        let mut dead = guard.active.take();
+                        if let Some(d) = dead.as_mut() { stash_self_handles(d, &mut guard.retired); }
+                        (false, dead, retired)
                     }
                 };
                 join_all(retired);
@@ -273,12 +275,13 @@ mod client {
                 Ok(Ok(())) => {
                     let (obsolete, retired) = {
                         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        let retired = std::mem::take(&mut guard.retired);
-                        let obsolete = if guard.active.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
+                        let retired = take_joinable(&mut guard.retired);
+                        let mut obsolete = if guard.active.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
                             Some(new_conn)
                         } else {
                             guard.active.replace(new_conn)
                         };
+                        if let Some(d) = obsolete.as_mut() { stash_self_handles(d, &mut guard.retired); }
                         (obsolete, retired)
                     };
                     join_all(retired);
@@ -384,29 +387,22 @@ mod client {
         }
 
         fn shutdown(&self) {
-            // Enqueue `Cmd::Shutdown` and drain `retired` under `self.conn` before unlocking so
-            // a concurrent `writer_loop` cannot detach and drain before the send lands.
+            // Enqueue `Cmd::Shutdown` and partition `retired` under `self.conn` before unlocking.
             let (taken, retired) = {
                 let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-                let retired = std::mem::take(&mut guard.retired);
-                let taken = guard.active.take().map(|conn| {
+                let retired = take_joinable(&mut guard.retired);
+                let mut taken = guard.active.take().map(|conn| {
+                    let on_writer = conn.writer.as_ref().is_some_and(|w| w.thread().id() == thread::current().id());
                     conn.shutting_down.store(true, Ordering::Release);
-                    let done_rx = if !conn.disconnected.load(Ordering::Acquire) {
-                        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-                        conn.tx.send(Cmd::Shutdown(done_tx)).ok().map(|()| done_rx)
-                    } else {
-                        None
-                    };
-                    (conn, done_rx)
+                    let done_rx = (!conn.disconnected.load(Ordering::Acquire)).then(|| mpsc::sync_channel::<()>(1))
+                        .and_then(|(tx, rx)| conn.tx.send(Cmd::Shutdown(tx)).ok().map(|()| rx));
+                    (conn, done_rx, on_writer)
                 });
+                if let Some((conn, _, _)) = taken.as_mut() { stash_self_handles(conn, &mut guard.retired); }
                 (taken, retired)
             };
-            if let Some((conn, done_rx)) = taken {
-                let on_writer = conn.writer.as_ref().is_some_and(|w| w.thread().id() == thread::current().id());
-                // Allow `writer_loop` to send and flush `CANCEL SELF` + `QUIT` before closing socket.
-                if let Some(done_rx) = done_rx && !on_writer {
-                    let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok();
-                }
+            if let Some((conn, done_rx, on_writer)) = taken {
+                if let Some(done_rx) = done_rx && !on_writer { let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok(); }
                 teardown_connection(conn);
             }
             join_all(retired);

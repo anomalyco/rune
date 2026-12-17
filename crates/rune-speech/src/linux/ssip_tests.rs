@@ -289,7 +289,7 @@ mod linux_hardening {
     use std::time::Duration;
 
     use crate::linux::LinuxBackend;
-    use crate::linux::client::{Cmd, ConnSlot, detach_conn, new_test_conn, try_send_on_slot};
+    use crate::linux::client::{Cmd, ConnSlot, detach_conn, new_test_conn, take_joinable, try_send_on_slot};
     use crate::model::UtteranceId;
     use crate::linux::ssip::SsipEndpoint;
     use crate::machine::SpeechEngine;
@@ -946,5 +946,50 @@ mod linux_hardening {
         engine.shutdown();
         let _ok = server.join().is_ok();
         let _ok = std::fs::remove_file(&sock_path).is_ok();
+    }
+
+    #[test]
+    fn linux_reentrant_call_retains_self_handle_for_external_shutdown() {
+        let sock_str = temp_sock_path("unused-reentrant-self").to_string_lossy().into_owned();
+        let backend_cell = Arc::new(OnceLock::new());
+        let cc = backend_cell.clone();
+        let engine = SpeechEngine::new(None, move |sink| {
+            let b = LinuxBackend::with_endpoint_and_timeout_arc(SsipEndpoint::Unix(sock_str), Duration::from_millis(100), sink);
+            let _ok = cc.set(b.clone()).is_ok();
+            b as Arc<dyn crate::machine::SpeechBackend>
+        });
+        let backend = backend_cell.get().expect("backend stored").clone();
+        let ((armed_tx, armed_rx), (checked_tx, checked_rx), (release_tx, release_rx)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let (wd, bw, ew) = (worker_done.clone(), backend.clone(), engine.clone());
+        let worker = thread::spawn(move || {
+            let _ok = armed_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            assert!(!ew.is_available()); // stashes self reader handle from disconnected active conn
+            assert!(bw.conn_slot().lock().expect("slot lock").active.is_none());
+            assert!(take_joinable(&mut bw.conn_slot().lock().expect("slot lock").retired).is_empty());
+            assert!(!ew.is_available());
+            assert_eq!(bw.conn_slot().lock().expect("slot lock").retired.len(), 1);
+            let _ok = checked_tx.send(()).is_ok();
+            let _ok = release_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+            wd.store(true, Ordering::Release);
+        });
+        let worker_id = worker.thread().id();
+        let (s, _p) = UnixStream::pair().expect("pair");
+        let (mut conn, _rx, disc) = new_test_conn(s);
+        disc.store(true, Ordering::Release);
+        conn.reader = Some(worker);
+        backend.conn_slot().lock().expect("slot lock").active = Some(conn);
+        let _ok = armed_tx.send(()).is_ok();
+        assert!(checked_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        assert_eq!(backend.conn_slot().lock().expect("slot lock").retired[0].thread().id(), worker_id);
+        let (bar, shut_done) = (Arc::new(Barrier::new(2)), Arc::new(AtomicBool::new(false)));
+        let (sb, sd, es) = (bar.clone(), shut_done.clone(), engine.clone());
+        let shut = thread::spawn(move || { sb.wait(); es.shutdown(); sd.store(true, Ordering::Release); });
+        bar.wait();
+        thread::sleep(Duration::from_millis(20));
+        assert!(!shut_done.load(Ordering::Acquire), "external shutdown must join retained self-handle");
+        let _ok = release_tx.send(()).is_ok();
+        shut.join().expect("join shutdown");
+        assert!(worker_done.load(Ordering::Acquire) && backend.conn_slot().lock().expect("slot lock").retired.is_empty());
     }
 }
