@@ -292,7 +292,7 @@ fn wait_until(ready: impl Fn() -> bool) {
 #[test]
 fn a_call_that_reaches_the_new_engine_wakes_its_host_and_lets_the_old_one_go() {
     let app = app("Rerouted");
-    let control = app.shared.shortcuts.control.clone();
+    let control = app.shared.shortcuts.hub().control.clone();
     // The first host's wake is the only thing that keeps it alive, so a Weak sees it dropped.
     let alive = Arc::new(());
     let old = Arc::downgrade(&alive);
@@ -346,7 +346,7 @@ fn a_call_parked_on_a_replaced_engine_still_runs_on_it_and_wakes_its_host() {
     let guard = Guard::attach_with(&app.shared, Arc::new(|| { FIRST_WAKES.fetch_add(1, Ordering::Relaxed); }), false, false, connect_exclusive);
     let id = handle.register_shortcut(chord, |_, _| {}).unwrap();
     let wakes_before = FIRST_WAKES.load(Ordering::Relaxed);
-    let control = app.shared.shortcuts.control.clone();
+    let control = app.shared.shortcuts.hub().control.clone();
 
     // Holding the engine's lock parks the call on it. Its own clone of the Arc shows it got there.
     let old = control.engine.lock().unwrap().as_ref().map(|slot| slot.engine.clone()).unwrap();

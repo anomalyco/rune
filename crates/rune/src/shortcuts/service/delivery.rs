@@ -1,6 +1,6 @@
 //! Per-host shortcut event queue, handler dispatch, and hold-state tracking.
 
-use super::{Hub, RECEIVING, super::{GlobalShortcutEvent, ShortcutId, ShortcutPhase, Sink, hold::HoldTracker}};
+use super::{Hub, RECEIVING, ShortcutsCoreExt, super::{GlobalShortcutEvent, ShortcutId, ShortcutPhase, Sink, hold::HoldTracker}};
 use crate::app::shell_hooks::{ErasedShortcutHandler, ErasedStateUpdate, QueueStateUpdate};
 use crate::{Tx, runtime::Waker};
 use std::{any::Any, collections::VecDeque, sync::{Arc, Mutex, Weak}};
@@ -94,7 +94,7 @@ fn deliver(delivery: Arc<Delivery>) -> ErasedStateUpdate {
         // Once stale, a host's transitions all are, so which one goes doesn't matter.
         let discard = || { delivery.pressed.lock().unwrap().pop_front(); false };
         let Some(hub) = delivery.hub.upgrade() else { return discard() };
-        if !hub.core.control.current(delivery.generation) { return discard(); }
+        if !hub.core.inner().control.current(delivery.generation) { return discard(); }
         if RECEIVING.with(|receiving| receiving.get()) != Some(delivery.generation) {
             if delivery.live.strong_count() == 0 { return discard(); }
             let wake = delivery.wake.clone();
@@ -126,7 +126,7 @@ fn deliver_synthetic_release(
 ) -> ErasedStateUpdate {
     Box::new(move |state, tx| {
         let Some(hub) = delivery.hub.upgrade() else { return false };
-        if !hub.core.control.current(delivery.generation) { return false; }
+        if !hub.core.inner().control.current(delivery.generation) { return false; }
         if RECEIVING.with(|receiving| receiving.get()) != Some(delivery.generation) {
             if delivery.live.strong_count() == 0 { return false; }
             let wake = delivery.wake.clone();

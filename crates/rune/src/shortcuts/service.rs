@@ -28,7 +28,7 @@ mod hub;
 mod machine;
 
 pub(super) use delivery::Handler as ShortcutHandler;
-pub(crate) use hub::{Hub, HubCore};
+pub(crate) use hub::{Hub, HubCore, ShortcutsCoreExt, ShortcutsHubExt};
 
 /// The host routing handed a registration to (0 until then), so a close clears only the hosts it ends.
 type Stamp = Arc<AtomicU64>;
@@ -373,7 +373,7 @@ impl Guard {
     fn install(hub: &Arc<Hub>, queue_update: QueueStateUpdate, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Attaching {
         let active_delivery = hub.active_delivery.clone();
         let weak_hub = Arc::downgrade(hub);
-        Self::install_core(&hub.core, wake, headless, wayland, connect, &mut |generation, wake, live| {
+        Self::install_core(hub.core.inner(), wake, headless, wayland, connect, &mut |generation, wake, live| {
             let delivery = Arc::new(Delivery {
                 hub: weak_hub.clone(),
                 queue_update: queue_update.clone(),

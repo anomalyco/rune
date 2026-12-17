@@ -48,11 +48,11 @@ fn a_closing_host_leaves_a_later_hosts_handlers_alone() {
     resume.send(()).unwrap();
     first.join().unwrap();
 
-    assert_eq!(app.shared.shortcuts.handlers.lock().unwrap().len(), 1, "only A's handler went");
-    app.shared.shortcuts.fire(&chord("ctrl+alt+h")).unwrap();
+    assert_eq!(app.shared.shortcuts.hub().handlers.lock().unwrap().len(), 1, "only A's handler went");
+    app.shared.shortcuts.hub().fire(&chord("ctrl+alt+h")).unwrap();
     assert_eq!(deliver(&app, Some(&guard)), 1, "B's shortcut still reaches its handler");
     drop(guard);
-    assert!(app.shared.shortcuts.handlers.lock().unwrap().is_empty());
+    assert!(app.shared.shortcuts.hub().handlers.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn closing_a_later_host_ends_the_handlers_of_the_host_it_replaced() {
         std::thread::spawn(move || {
             let guard = Guard::attach(&shared, Arc::new(|| {}), true, false);
             handle.register_shortcut(chord("ctrl+alt+r"), |state, _| *state += 1).unwrap();
-            shared.shortcuts.fire(&chord("ctrl+alt+r")).unwrap();
+            shared.shortcuts.hub().fire(&chord("ctrl+alt+r")).unwrap();
             queued.send(()).unwrap();
             finishes.recv().unwrap();
             drop(guard);
@@ -74,7 +74,7 @@ fn closing_a_later_host_ends_the_handlers_of_the_host_it_replaced() {
     is_queued.recv().unwrap();
     // B replaces A without A closing, then closes: the service is closed, as on dev.
     drop(Guard::attach(&app.shared, Arc::new(|| {}), true, false));
-    assert!(app.shared.shortcuts.handlers.lock().unwrap().is_empty());
+    assert!(app.shared.shortcuts.hub().handlers.lock().unwrap().is_empty());
     assert_eq!(deliver(&app, None), 0, "A's queued activation runs nothing");
     finish.send(()).unwrap();
     first.join().unwrap();

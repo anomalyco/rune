@@ -81,7 +81,7 @@ pub(crate) mod guard {
     use std::sync::{Arc, Weak};
 
     use crate::app::Shared;
-    use crate::native_menu::hub::{HubCore, Presence, enqueue_core};
+    use crate::native_menu::hub::{HubCore, MenusHubExt, Presence, enqueue_core};
     use crate::native_menu::MenuError;
 
     use super::hooks;
@@ -93,10 +93,10 @@ pub(crate) mod guard {
 
     impl MenuGuard {
         pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> Self {
-            crate::sync::lock_unpoisoned(&shared.menus.core.state).presence =
+            crate::sync::lock_unpoisoned(&shared.menus.hub().core.state).presence =
                 Presence::Running { headless };
             Self {
-                core: Arc::downgrade(&shared.menus.core),
+                core: Arc::downgrade(&shared.menus.hub().core),
                 synced_app_menu_title_gen: 0,
             }
         }
