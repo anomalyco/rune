@@ -39,7 +39,7 @@ retained-paint = ["full-runtime"]
 # `rune-render/test-hooks`); disable with `default-features = false` so lean builds omit those
 # modules and redraw whole swap-chain frames via thin stubs while keeping all public APIs intact.
 partial-damage = ["full-runtime", "rune-render/partial-damage"]
-# Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
+# Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
 text-full = ["full-runtime", "rune-text/text-full"]
@@ -155,8 +155,8 @@ windows-system-material = ["desktop-shell"]
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
 media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
-# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
+# WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio`. Off by default so minimal windows avoid
+# compiling the audio codec crate; uncompressed WAV and raw PCM stay available.
 audio-decode = ["media", "rune-media?/audio-decode"]
 # macOS: video playback (`Player`), media probing (`probe_media`), thumbnail extraction
 # (`Thumbnails`), and microphone recording (`Recorder`) via AVFoundation and CoreMedia. Off
@@ -181,8 +181,8 @@ macos-standard-menus = ["desktop-shell"]
 # off Windows.
 windows-media = ["media", "rune-media?/windows-media"]
 # Opt-in macOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation
-# can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the PCM. Off by
-# default so minimal builds avoid compiling symphonia and opuscule; those clips fail at once with
+# can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM. Off by default
+# so minimal builds avoid compiling `rune-audio`; those clips fail at once with
 # a clear message until enabled.
 ogg-audio = ["macos-media", "rune-media?/ogg-audio"]
 # Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli` in
@@ -461,9 +461,9 @@ serde_json = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
-# Experimental skrifa + rune-svg oracle in `examples/text_quality.rs`.
+# Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
+rune-font = { workspace = true }
 rune-svg = { workspace = true }
-skrifa = { workspace = true }
 
 # Test fixtures and snapshot assertions when running `--no-default-features --tests`.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

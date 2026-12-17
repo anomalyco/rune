@@ -151,12 +151,13 @@ fn web_hinting_options_uses_interpreter_only_for_hinted_truetype_and_never_autoh
 
 #[test]
 fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
-    let root_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
-        .expect("read workspace Cargo.toml");
-    assert!(
-        root_manifest.contains(r#"skrifa = { version = "0.44", default-features = false, features = ["std"] }"#),
-        "workspace skrifa must disable default features so autohint_shaping stays opt-in"
-    );
+    const REMOVED_CRATES: [&str; 5] = [
+        "harfrust",
+        "skrifa",
+        "read-fonts",
+        "font-types",
+        "bytemuck_derive",
+    ];
     let text_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     let features_section = text_manifest
@@ -165,8 +166,8 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
         .and_then(|s| s.split("\n[").next())
         .expect("rune-text [features] table");
     assert!(
-        features_section.contains(r#"autohint-shaping = ["text-full", "skrifa/autohint_shaping"]"#),
-        "rune-text must expose opt-in autohint-shaping feature forwarding text-full and skrifa/autohint_shaping"
+        features_section.contains(r#"autohint-shaping = ["text-full"]"#),
+        "rune-text must keep autohint-shaping = [\"text-full\"] as a semver compatibility alias"
     );
     let default_line = features_section
         .lines()
@@ -176,14 +177,55 @@ fn manifest_gates_skrifa_autohint_shaping_behind_opt_in_feature() {
         !default_line.contains("autohint-shaping"),
         "rune-text default features must not enable autohint-shaping"
     );
+    for line in features_section
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        assert!(
+            !line.contains("skrifa") && !line.contains("harfrust"),
+            "rune-text [features] must not reference skrifa or harfrust: {line}"
+        );
+    }
     let deps_and_targets = text_manifest
         .split("[dependencies]")
         .nth(1)
         .expect("rune-text dependencies sections");
-    assert!(
-        !deps_and_targets.contains("autohint_shaping"),
-        "rune-text must not unconditionally enable skrifa/autohint_shaping in any target dependency table"
-    );
+    for line in deps_and_targets
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        assert!(
+            !line.contains("skrifa") && !line.contains("harfrust"),
+            "rune-text must not depend on skrifa or harfrust: {line}"
+        );
+    }
+    let root_manifest =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml"))
+            .expect("read workspace Cargo.toml");
+    for line in root_manifest
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+    {
+        for crate_name in REMOVED_CRATES {
+            assert!(
+                !line.contains(crate_name),
+                "workspace Cargo.toml must not declare {crate_name}: {line}"
+            );
+        }
+    }
+    let lockfile =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
+            .expect("read workspace Cargo.lock");
+    for crate_name in REMOVED_CRATES {
+        let needle = format!(r#"name = "{crate_name}""#);
+        assert!(
+            !lockfile.contains(&needle),
+            "workspace Cargo.lock must not contain {needle}"
+        );
+    }
 }
 
 /// Self-contained pre-change reference outline builder (independent `contours`, `reverse`,

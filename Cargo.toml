@@ -250,14 +250,12 @@ rune-theme-opencode = { path = "themes/opencode" }
 
 # Shared external crates.
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
-harfrust = { version = "0.12", default-features = false, features = ["std"] }
 js-sys = "0.3"
 libc = "0.2.191"
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
-skrifa = { version = "0.44", default-features = false, features = ["std"] }
 wasm-bindgen = "0.2"
 wasmi = { version = "1.1", default-features = false }
 web-sys = "0.3"
@@ -405,15 +403,6 @@ codegen-units = 8
 [profile.release.package.rune-present]
 codegen-units = 4
 
-[profile.release.package.harfrust]
-codegen-units = 4
-
-[profile.release.package.skrifa]
-codegen-units = 4
-
-[profile.release.package.read-fonts]
-codegen-units = 4
-
 # Keep the optional `math` sandbox interpreter compact (saves ~558 KiB in FAT-LTO release builds
 # with zero effect on the UI thread since math typesets on a background worker and caches results).
 [profile.release.package.wasmi]
@@ -473,12 +462,6 @@ codegen-units = 1
 [profile.release-lean.package.rune-media]
 codegen-units = 1
 [profile.release-lean.package.rune-present]
-codegen-units = 1
-[profile.release-lean.package.harfrust]
-codegen-units = 1
-[profile.release-lean.package.skrifa]
-codegen-units = 1
-[profile.release-lean.package.read-fonts]
 codegen-units = 1
 [profile.release-lean.package.rune-motion]
 opt-level = "z"
