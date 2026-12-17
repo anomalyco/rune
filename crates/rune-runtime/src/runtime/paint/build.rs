@@ -446,7 +446,15 @@ impl PaintBuildCoreExt for RuntimeCore {
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
             let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
-            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
+            let rest = if snaps && animating && !steps {
+                self.scene.rest(n.id).or_else(|| {
+                    pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh)).in_scroll
+                        .then(|| motion_cold::in_scroll_rest_fallback(&self.scene, n.id, s))
+                        .flatten()
+                })
+            } else {
+                None
+            };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());

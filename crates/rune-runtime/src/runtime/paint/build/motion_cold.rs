@@ -537,3 +537,19 @@ impl NodeLoopSample {
         && cr[3] >= clip[1] - filter_margin - 2.0
         && cr[1] <= clip[3] + filter_margin + 2.0
 }
+
+/// Keeps an animating in-scroll node on the moving-snap path when `Scene::rest` returns `None`
+/// early because `snap_rect(shown)` equals `snap_rect(rest)` while the unrounded vertical
+/// displacement still quantizes to a non-zero `1/64 px` step.
+#[cold]
+#[inline(never)]
+pub(super) fn in_scroll_rest_fallback(scene: &Scene, id: NodeId, s: f32) -> Option<MRect> {
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let (exact_rest, rest_y64) = scene.exact_rest_with_y_f64(id)?;
+    let now_y64 = scene.exact_y_f64(id)?;
+    let dy_px = (now_y64 - rest_y64) * f64::from(s);
+    (dy_px.is_finite() && quantize_px_f64(dy_px) != 0.0)
+        .then(|| rune_motion::snap::snap_rect(exact_rest, s))
+}
