@@ -295,16 +295,12 @@ pub fn measure_with(
 /// Like [`measure_with`], applying per-range [`SpanStyle`] font family and OpenType feature
 /// overrides (matching `El::span_family` / `El::span_features` / `El::span_style`).
 pub(super) fn custom_width_wrap(max_width: Option<f32>, wrap_anywhere: bool) -> (crate::TextWidth, crate::PlainWrap) {
+    let wrap = if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word };
     match max_width {
         None => (crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap),
-        Some(w) if w <= 0.0 => (
-            crate::TextWidth::MinContent,
-            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
-        ),
-        Some(w) => (
-            crate::TextWidth::AtMost(w),
-            if wrap_anywhere { crate::PlainWrap::Anywhere } else { crate::PlainWrap::Word },
-        ),
+        Some(w) if w.is_nan() || w <= 0.0 => (crate::TextWidth::MinContent, wrap),
+        Some(w) if !w.is_finite() => (crate::TextWidth::MaxContent, crate::PlainWrap::NoWrap),
+        Some(w) => (crate::TextWidth::AtMost(w), wrap),
     }
 }
 

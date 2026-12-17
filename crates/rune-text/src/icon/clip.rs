@@ -197,7 +197,7 @@ fn style_prop<'a>(el: &'a str, prop: &str) -> Option<&'a str> {
 /// case-insensitive `url(`, and inline `style="clip-path: url(#id)"`).
 pub(super) fn clip_path_ref(el: &str) -> Option<&str> {
     let raw = attr(el, "clip-path").or_else(|| style_prop(el, "clip-path"))?.trim();
-    if raw.len() < 6 || !raw[..4].eq_ignore_ascii_case("url(") || !raw.ends_with(')') {
+    if raw.len() < 6 || !raw.as_bytes()[..4].eq_ignore_ascii_case(b"url(") || !raw.ends_with(')') {
         return None;
     }
     let mut inner = raw[4..raw.len() - 1].trim();

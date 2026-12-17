@@ -168,14 +168,16 @@ fn subdivide_ligatures(
     while i < end {
         if !is_visual(rects[i]) { i += 1; continue; }
         let r0 = rects[i];
-        let (mut gx0, mut gy0, mut gx1, mut gy1) = (r0[0], r0[1], r0[0] + r0[2], r0[1] + r0[3]);
+        let (mut gx0, mut gy0, mut gx1, mut gy1) =
+            (r0[0] as f64, r0[1] as f64, (r0[0] + r0[2]) as f64, (r0[1] + r0[3]) as f64);
         let mut j = i + 1;
         while j < end && is_visual(rects[j]) {
             let c = rects[j];
-            let (cx0, cy0, cx1, cy1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
+            let (cx0, cy0, cx1, cy1) =
+                (c[0] as f64, c[1] as f64, (c[0] + c[2]) as f64, (c[1] + c[3]) as f64);
             if !same_visual_row(r0, c) { break; }
             let h_overlap = gx1.min(cx1) - gx0.max(cx0);
-            let min_w = (gx1 - gx0).min(c[2]);
+            let min_w = (gx1 - gx0).min(c[2] as f64);
             let same_span = (cx0 - gx0).abs() <= 0.01 && (cx1 - gx1).abs() <= 0.01;
             if !(same_span || h_overlap > 0.6 * min_w) { break; }
             gx0 = gx0.min(cx0); gy0 = gy0.min(cy0); gx1 = gx1.max(cx1); gy1 = gy1.max(cy1);
@@ -188,12 +190,15 @@ fn subdivide_ligatures(
                 Some(dir) => dir == crate::Direction::Rtl,
                 None => line_rtl,
             };
-            let (gh, step) = (gy1 - gy0, (gx1 - gx0) / count as f32);
+            let gh = (gy1 - gy0).clamp(0.0, f32::MAX as f64) as f32;
+            let step = (gx1 - gx0) / count as f64;
             for m in 0..count {
                 let slot = if rtl { count - 1 - m } else { m };
-                let sx0 = gx0 + slot as f32 * step;
-                let sx1 = if slot + 1 == count { gx1 } else { gx0 + (slot + 1) as f32 * step };
-                rects[i + m] = [sx0, gy0, (sx1 - sx0).max(f32::MIN_POSITIVE), gh];
+                let sx0_f = gx0 + slot as f64 * step;
+                let sx1_f = if slot + 1 == count { gx1 } else { gx0 + (slot + 1) as f64 * step };
+                let sx0 = sx0_f.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                let sw = (sx1_f - sx0 as f64).clamp(f32::MIN_POSITIVE as f64, f32::MAX as f64) as f32;
+                rects[i + m] = sanitize_rect([sx0, gy0 as f32, sw, gh]);
             }
         }
         i = j;
@@ -322,8 +327,13 @@ impl PositionedText {
         let mut run_max = f32::NEG_INFINITY;
         for e in &mut y_order { run_max = run_max.max(e.y1); e.max_y1 = run_max; }
 
-        let bounds = if px0.is_finite() {
-            [px0, py0, (px1 - px0).max(0.0), (py1 - py0).max(0.0)]
+        let bounds = if px0.is_finite() && py0.is_finite() && px1.is_finite() && py1.is_finite() {
+            [
+                px0,
+                py0,
+                (px1 as f64 - px0 as f64).clamp(0.0, f32::MAX as f64) as f32,
+                (py1 as f64 - py0 as f64).clamp(0.0, f32::MAX as f64) as f32,
+            ]
         } else {
             [0.0; 4]
         };

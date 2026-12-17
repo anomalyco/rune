@@ -397,3 +397,57 @@ fn mono_clip_matches_resvg_color_icon_for_object_bounding_box_and_transform() {
         .expect("rgba");
     assert_eq!(mono, resvg_alpha, "monochrome clipPathUnits=objectBoundingBox + transform must match resvg");
 }
+
+#[test]
+fn icon_parsers_guard_utf8_clip_path_quoted_attrs_non_finite_numbers_and_stray_lt() {
+    // Multi-byte UTF-8 values spanning byte 4 must not panic when checking `url(`.
+    assert_eq!(clip::clip_path_ref(r#"<rect clip-path="日本語)"/>"#), None);
+    assert_eq!(clip::clip_path_ref(r#"<rect clip-path="aa日本語)"/>"#), None);
+    assert_eq!(clip::clip_path_ref(r#"<rect clip-path="URL( '#id' )"/>"#), Some("id"));
+    let utf8_clip = cov(
+        r#"<defs><clipPath id="c"><rect x="0" y="0" width="24" height="24"/></clipPath></defs><rect x="0" y="0" width="24" height="24" fill="currentColor" clip-path="日本語)"/>"#,
+        24.0,
+        8,
+    );
+    assert!(utf8_clip.iter().all(|&c| c == 255));
+
+    // Quote-aware `attr` ignores attribute-like text inside quoted values and stops at tag close.
+    let quoted = r#"<rect data-a=' fill="none" stroke="red"' xml:id="r1" data_x="2" fill = "currentColor"/> <circle stroke="blue"/>"#;
+    assert_eq!(attr(quoted, "fill"), Some("currentColor"));
+    assert_eq!(attr(quoted, "stroke"), None);
+    assert_eq!(attr(quoted, "xml:id"), Some("r1"));
+    assert_eq!(attr(quoted, "data_x"), Some("2"));
+    assert_eq!(attr(quoted, "FILL"), None);
+    assert_eq!(attr(r#"rect data-a=" x='9'" x="4""#, "x"), Some("4"));
+    assert_eq!(attr(r#"<rect x="4""#, "x"), None);
+    assert_eq!(
+        cov(r#"<rect x="0" y="0" width="24" height="24" data-x=' fill="none"' fill="currentColor"/>"#, 24.0, 8),
+        cov(r#"<rect x="0" y="0" width="24" height="24" fill="currentColor"/>"#, 24.0, 8),
+    );
+
+    // Non-finite numeric attributes fall back to defaults and are omitted from number lists.
+    for (k, v) in [("x", "NaN"), ("y", "inf"), ("width", "-inf"), ("height", "1e40")] {
+        assert_eq!(num(&format!(r#"<rect {k}="{v}"/>"#), k), 0.0);
+    }
+    for bad in ["NaN", "inf", "-inf", "NaN%", "inf%"] {
+        assert_eq!(opacity(Some(bad)), 1.0);
+    }
+    assert_eq!(opacity(Some("50%")), 0.5);
+    assert_eq!(numbers("1 NaN 2,inf -inf 1e40 3"), vec![1.0, 2.0, 3.0]);
+
+    let default_stroke = cov(r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="1" stroke-miterlimit="4"/>"#, 24.0, 24);
+    let nan_stroke = cov(r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="NaN" stroke-miterlimit="NaN"/>"#, 24.0, 24);
+    let bad_miter = cov(r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="inf" stroke-miterlimit="0"/>"#, 24.0, 24);
+    let neg_miter = cov(r#"<path d="M4 12h16" fill="none" stroke="currentColor" stroke-width="-inf" stroke-miterlimit="-2"/>"#, 24.0, 24);
+    assert_eq!(nan_stroke, default_stroke);
+    assert_eq!(bad_miter, default_stroke);
+    assert_eq!(neg_miter, default_stroke);
+
+    // Stray `<` in text content does not swallow `</svg>` (including nested `<svg>`).
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1 < 2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><title>a << 'b</title></svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">a<"b</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><svg viewBox="0 0 4 4">a < b</svg>c < d</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><"#, 0.0), None);
+}
