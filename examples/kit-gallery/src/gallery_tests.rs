@@ -343,11 +343,14 @@ fn hash_story_frame(rt: &rune::Runtime<G>, include_x_width: bool) -> (u64, u64, 
 
 /// Standing guard: pins the default look of every control, container and overlay story across
 /// `rune_theme_opencode` and `Kit::neutral` (light and dark) against the committed baseline
-/// `golden/default-look.txt`. Runs in an ordinary `cargo test -p kit-gallery` with no window.
+/// `golden/default-look.txt` (with Apple keyboard-symbol overrides in
+/// `golden/default-look-apple.txt`). Runs in an ordinary `cargo test -p kit-gallery` with no
+/// window.
 ///
 /// To accept an intentional default-look change, run:
 /// `RUNE_BLESS=1 cargo test -p kit-gallery pinned_default_look_baseline`
-/// and review the changed lines in `examples/kit-gallery/golden/default-look.txt`.
+/// and review the changed lines in `examples/kit-gallery/golden/default-look.txt` (and, on Apple,
+/// `examples/kit-gallery/golden/default-look-apple.txt`).
 fn ensure_gallery_fonts(rt: &mut rune::Runtime<G>) {
     static LOAD_FONTS: std::sync::Once = std::sync::Once::new();
     LOAD_FONTS.call_once(|| {
@@ -357,9 +360,22 @@ fn ensure_gallery_fonts(rt: &mut rune::Runtime<G>) {
     });
 }
 
+fn baseline_key(line: &str) -> &str {
+    let end = line
+        .match_indices('|')
+        .nth(2)
+        .map(|(idx, _)| idx)
+        .unwrap_or_else(|| panic!("malformed default-look baseline line: {line:?}"));
+    &line[..end]
+}
+
 #[test]
 fn pinned_default_look_baseline() {
-    let baseline_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("golden/default-look.txt");
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let golden_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("golden");
+    let baseline_path = golden_dir.join("default-look.txt");
+    let apple_path = golden_dir.join("default-look-apple.txt");
 
     let mut saved_families: Option<(String, String)> = None;
     let mut lines = Vec::with_capacity(PINNED_STORIES.len() * 4);
@@ -403,30 +419,79 @@ fn pinned_default_look_baseline() {
         restore.set_font_families(&sans, &mono);
     }
 
-    let fresh = format!("{}\n", lines.join("\n"));
     if rune::env::var("RUNE_BLESS").is_some_and(|v| v != "0") {
-        if let Some(parent) = baseline_path.parent() {
-            std::fs::create_dir_all(parent).expect("create golden dir");
+        std::fs::create_dir_all(&golden_dir).expect("create golden dir");
+        if cfg!(target_vendor = "apple") {
+            let existing_apple = std::fs::read_to_string(&apple_path).unwrap_or_default();
+            let apple_keys: BTreeSet<&str> = existing_apple.lines().map(baseline_key).collect();
+            let existing_base = std::fs::read_to_string(&baseline_path).unwrap_or_default();
+            let existing_base_by_key: BTreeMap<&str, &str> =
+                existing_base.lines().map(|line| (baseline_key(line), line)).collect();
+            let mut base_out = Vec::with_capacity(lines.len());
+            let mut apple_out = Vec::with_capacity(apple_keys.len());
+            for line in &lines {
+                let key = baseline_key(line);
+                if apple_keys.contains(key) {
+                    apple_out.push(line.as_str());
+                    base_out.push(existing_base_by_key.get(key).copied().unwrap_or(line.as_str()));
+                } else {
+                    base_out.push(line.as_str());
+                }
+            }
+            std::fs::write(&baseline_path, format!("{}\n", base_out.join("\n")))
+                .expect("write default-look baseline");
+            if !apple_out.is_empty() {
+                std::fs::write(&apple_path, format!("{}\n", apple_out.join("\n")))
+                    .expect("write default-look apple baseline");
+            }
+        } else {
+            let fresh = format!("{}\n", lines.join("\n"));
+            std::fs::write(&baseline_path, fresh).expect("write default-look baseline");
         }
-        std::fs::write(&baseline_path, &fresh).expect("write default-look baseline");
         return;
     }
 
     let want = std::fs::read_to_string(&baseline_path).unwrap_or_else(|_| {
         panic!("missing {}; run with RUNE_BLESS=1 to generate", baseline_path.display())
     });
-    let want_lines: Vec<&str> = want.lines().collect();
-    let got_lines: Vec<&str> = fresh.lines().collect();
+    let mut want_lines: Vec<String> = want.lines().map(str::to_owned).collect();
+    if cfg!(target_vendor = "apple") {
+        let apple_want = std::fs::read_to_string(&apple_path).unwrap_or_else(|_| {
+            panic!("missing {}; run with RUNE_BLESS=1 to generate", apple_path.display())
+        });
+        let mut overrides = BTreeMap::new();
+        for line in apple_want.lines() {
+            let key = baseline_key(line);
+            assert!(
+                overrides.insert(key, line).is_none(),
+                "duplicate key {key:?} in {}",
+                apple_path.display(),
+            );
+        }
+        for line in &mut want_lines {
+            let replacement = overrides.remove(baseline_key(line));
+            if let Some(override_line) = replacement {
+                *line = override_line.to_owned();
+            }
+        }
+        assert!(
+            overrides.is_empty(),
+            "override key(s) in {} missing from {}: {:?}",
+            apple_path.display(),
+            baseline_path.display(),
+            overrides.keys().collect::<Vec<_>>(),
+        );
+    }
     assert_eq!(
         want_lines.len(),
-        got_lines.len(),
+        lines.len(),
         "default-look baseline line count changed ({} vs {}); accept intended changes with RUNE_BLESS=1",
         want_lines.len(),
-        got_lines.len(),
+        lines.len(),
     );
     let diffs: Vec<String> = want_lines
         .iter()
-        .zip(&got_lines)
+        .zip(&lines)
         .filter(|(a, b)| a != b)
         .map(|(a, b)| format!("  expected: {a}\n  actual:   {b}"))
         .collect();
