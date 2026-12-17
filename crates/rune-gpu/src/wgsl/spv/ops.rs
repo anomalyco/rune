@@ -440,8 +440,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let mut bad = self.emit_bin_op(OP_I_EQUAL, btid, r, zv);
         if s == Scalar::I32 {
             let (min, neg1) = (self.b.intern_const_i32(i32::MIN)?, self.b.intern_const_i32(-1)?);
-            let is_min = self.emit_bin_op(OP_I_EQUAL, btid, l, self.splat_int(ty, s, min)?);
-            let is_neg1 = self.emit_bin_op(OP_I_EQUAL, btid, r, self.splat_int(ty, s, neg1)?);
+            let (minv, neg1v) = (self.splat_int(ty, s, min)?, self.splat_int(ty, s, neg1)?);
+            let is_min = self.emit_bin_op(OP_I_EQUAL, btid, l, minv);
+            let is_neg1 = self.emit_bin_op(OP_I_EQUAL, btid, r, neg1v);
             let ovf = self.emit_bin_op(OP_LOGICAL_AND, btid, is_min, is_neg1);
             bad = self.emit_bin_op(OP_LOGICAL_OR, btid, bad, ovf);
         }

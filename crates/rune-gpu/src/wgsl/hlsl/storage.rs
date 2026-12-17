@@ -115,7 +115,7 @@ fn emit_raw_storage_field_load(
         if depth >= MAX_RAW_STORAGE_ARRAY_DEPTH {
             return false;
         }
-        let st = (*stride).max(4);
+        let st = if *stride > 0 { *stride } else { 4 };
         let iv = format!("_i{depth}");
         let eoff = format!("({off} + {iv} * {st}u)");
         let edst = format!("{dst}[{iv}]");
@@ -153,7 +153,7 @@ fn emit_raw_storage_field_store(
         if depth >= MAX_RAW_STORAGE_ARRAY_DEPTH {
             return false;
         }
-        let step = (*stride).max(4);
+        let step = if *stride > 0 { *stride } else { 4 };
         let iv = format!("_i{depth}");
         let eoff = format!("({off} + {iv} * {step}u)");
         let esrc = format!("{src}[{iv}]");

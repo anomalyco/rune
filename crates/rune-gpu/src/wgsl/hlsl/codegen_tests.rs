@@ -908,12 +908,14 @@ fn cbuffer_limit_atomic_ptr_local_const_override_nan_and_nested_storage_arrays()
     let limit_msg = "HLSL: constant buffer exceeds SM 5.1 65536-byte limit";
     for bad in [
         "@group(0) @binding(0) var<uniform> big: array<vec4<f32>, 4097>; @compute @workgroup_size(1) fn cs() { _ = big[0u]; }",
+        "@group(0) @binding(0) var<uniform> big_f: array<f32, 4097>; @compute @workgroup_size(1) fn cs() { _ = big_f[0u]; }",
         "struct Big { @size(1000000000) a: vec4<f32>, b: vec4<f32>, } @group(0) @binding(0) var<uniform> u: Big; @compute @workgroup_size(1) fn cs() { _ = u.a; }",
     ] {
         let err = compile_to_hlsl(bad, &opts).expect_err("oversized cbuffer must fail");
         assert!(err.message.contains(limit_msg), "unexpected error: {err}");
     }
     assert!(compile_to_hlsl("@group(0) @binding(0) var<uniform> ok: array<vec4<f32>, 4096>; @compute @workgroup_size(1) fn cs() { _ = ok[0u]; }", &opts).is_ok());
+    assert!(compile_to_hlsl("@group(0) @binding(0) var<uniform> ok_f: array<f32, 4096>; @compute @workgroup_size(1) fn cs() { _ = ok_f[0u]; }", &opts).is_ok());
     assert!(compile_to_hlsl("struct Huge { data: array<vec4<f32>, 4097>, } @group(0) @binding(0) var<storage, read> s: Huge; @compute @workgroup_size(1) fn cs() { _ = s.data[0u]; }", &opts).is_ok());
 
     let wg_src = "var<workgroup> wg_i: atomic<i32>; var<workgroup> wg_u: atomic<u32>; var<workgroup> wg_arr: array<atomic<i32>, 2>;
@@ -941,10 +943,11 @@ fn cbuffer_limit_atomic_ptr_local_const_override_nan_and_nested_storage_arrays()
 @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     const CH: u32 = u32((3i - 1i) / 2i); var a: array<f32, N>; var acc = textureGather(CH, t, s, uv);
     { const N: u32 = 2u; const CH = CH + 1u; var b: array<f32, N>; acc += textureGather(CH, t, s, uv) + vec4<f32>(b[0u]); }
-    const CH3 = (1u << 1u) | 1u; var c: array<f32, N>;
-    return acc + textureGather(CH, t, s, uv) + textureGather(CH3, t, s, uv) + vec4<f32>(a[0u] + c[0u]);
+    const CH3 = (1u << 1u) | 1u; const CH_F: u32 = u32(2.0); var c: array<f32, N>;
+    return acc + textureGather(CH, t, s, uv) + textureGather(CH_F, t, s, uv) + textureGather(CH3, t, s, uv) + vec4<f32>(a[0u] + c[0u]);
 }";
     let lc_val = parse_and_validate(lc_src).expect("validate local consts");
+    assert_eq!(super::helpers::hlsl_emitted_type_size(&crate::wgsl::check::Type::Array { elem: Box::new(crate::wgsl::check::Type::Scalar(crate::wgsl::check::Scalar::F32)), len: Some(4097), stride: 4 }, &lc_val), 65_540);
     let mut lc_w = HlslWriter::new(&lc_val, &opts);
     assert_eq!(lc_w.eval_const_u32_scoped(&Expr::Ident("N".to_owned())), Some(4));
     lc_w.locals.insert("N".to_owned(), "uint".to_owned());
@@ -953,7 +956,7 @@ fn cbuffer_limit_atomic_ptr_local_const_override_nan_and_nested_storage_arrays()
     for s in ["float a[4] =", "float b[2] =", "float c[4] =", "t.GatherGreen(s, uv)", "t.GatherBlue(s, uv)", "t.GatherAlpha(s, uv)"] {
         assert!(lc_hlsl.source.contains(s), "missing `{s}` in:\n{}", lc_hlsl.source);
     }
-    assert_eq!(lc_hlsl.source.matches("t.GatherGreen(s, uv)").count(), 2, "HLSL:\n{}", lc_hlsl.source);
+    assert_eq!((lc_hlsl.source.matches("t.GatherGreen(s, uv)").count(), lc_hlsl.source.matches("t.GatherBlue(s, uv)").count()), (2, 2), "HLSL:\n{}", lc_hlsl.source);
     verify_hlsl_with_fxc("local_const_gather_and_array", &lc_hlsl.source, &lc_hlsl.entry_points);
 
     assert_eq!((format_hlsl_f32(1e300).as_str(), format_hlsl_f32(-1e300).as_str(), format_hlsl_f32(f64::NAN).as_str()), ("asfloat(0x7f800000u)", "asfloat(0xff800000u)", "0.0"));
@@ -982,4 +985,6 @@ struct Grid { cells: array<array<f32, 2>, 3>, }
     let deep_src = format!("struct Deep {{ a: {deep_ty}, }} @group(0) @binding(0) var<storage, read> d: Deep; @compute @workgroup_size(1) fn cs() {{ let x = d; _ = x; }}");
     let deep_err = compile_to_hlsl(&deep_src, &opts).expect_err("17-deep nested array must fail");
     assert!(deep_err.message.contains("maximum depth"), "unexpected error: {deep_err}");
+    let f16_hlsl = compile_to_hlsl("enable f16; struct H { a: array<f16, 2>, } @group(0) @binding(0) var<storage, read> h: H; @compute @workgroup_size(1) fn cs() { let x = h; _ = x; }", &opts).expect("emit f16 array");
+    assert!(f16_hlsl.source.contains("_i0 * 2u"), "expected 2-byte f16 stride in:\n{}", f16_hlsl.source);
 }

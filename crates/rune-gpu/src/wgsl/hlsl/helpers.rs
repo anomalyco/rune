@@ -52,31 +52,29 @@ pub(super) enum HlslLoopFrame {
 }
 
 /// Actual emitted HLSL byte size of `ty` (independent of any WGSL `@size(N)` attribute).
-pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32 {
+pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u64 {
     match ty {
-        Type::Scalar(s) | Type::Atomic(s) => s.size(),
-        Type::Vec(n, s) => s.size() * u32::from(*n),
-        Type::Mat(c, r, s) => {
-            if *r >= 3 {
-                (u32::from(*c) - 1) * 16 + u32::from(*r) * s.size()
-            } else {
-                u32::from(*c) * u32::from(*r) * s.size()
-            }
+        Type::Scalar(s) | Type::Atomic(s) => u64::from(s.size()),
+        Type::Vec(n, s) => u64::from(s.size()) * u64::from(*n),
+        Type::Mat(c, r, s) if *r >= 3 => {
+            (u64::from(*c) - 1) * 16 + u64::from(*r) * u64::from(s.size())
         }
+        Type::Mat(c, r, s) => u64::from(*c) * u64::from(*r) * u64::from(s.size()),
         Type::Array { elem, len: Some(n), stride } => {
             if *n == 0 {
-                0
-            } else if matches!(**elem, Type::Struct(_) | Type::Mat(_, 2, _)) {
-                stride.saturating_mul(*n)
+                return 0;
+            }
+            let es = hlsl_emitted_type_size(elem, module);
+            let st = u64::from(*stride).max(es).max(16).saturating_add(15) & !15;
+            if matches!(**elem, Type::Struct(_) | Type::Mat(_, 2, _)) {
+                st.checked_mul(u64::from(*n)).unwrap_or(u64::MAX)
             } else {
-                (*n - 1)
-                    .saturating_mul(*stride)
-                    .saturating_add(hlsl_emitted_type_size(elem, module))
+                u64::from(*n - 1).checked_mul(st).and_then(|v| v.checked_add(es)).unwrap_or(u64::MAX)
             }
         }
-        Type::Struct(name) => {
-            module.struct_layout_for(name, true).map_or(0, |s| s.size.saturating_add(15) & !15)
-        }
+        Type::Struct(name) => module
+            .struct_layout_for(name, true)
+            .map_or(0, |s| u64::from(s.size).saturating_add(15) & !15),
         _ => 0,
     }
 }

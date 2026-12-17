@@ -227,7 +227,7 @@ pub(super) fn emit_cbuffer_global(
     reg: u32,
     sp: u32,
 ) -> Result<(), WgslError> {
-    if hlsl_emitted_type_size(ty, module) > HLSL_MAX_CBUFFER_BYTES {
+    if hlsl_emitted_type_size(ty, module) > u64::from(HLSL_MAX_CBUFFER_BYTES) {
         return Err(WgslError::msg(HLSL_CBUFFER_LIMIT_ERR));
     }
     match ty {
@@ -352,7 +352,10 @@ impl<'a> HlslWriter<'a> {
                     pad_idx += 1;
                     cursor += 4;
                 }
-                cursor = u64::from(fl.offset) + u64::from(hlsl_emitted_type_size(&fl.ty, self.module));
+                cursor = u64::from(fl.offset).saturating_add(hlsl_emitted_type_size(&fl.ty, self.module));
+                if cursor > u64::from(HLSL_MAX_CBUFFER_BYTES) {
+                    return Err(WgslError::msg(HLSL_CBUFFER_LIMIT_ERR));
+                }
             }
             if is_buf && let Some(fl) = fl && let Type::Mat(c, 2, sc) = fl.ty {
                 let fid = hlsl_ident(&f.name);

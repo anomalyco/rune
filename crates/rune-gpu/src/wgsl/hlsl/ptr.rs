@@ -639,9 +639,32 @@ fn apply_const_hint(val: ConstValue, hint: Option<&TypeExpr>) -> ConstValue {
 
 fn eval_local_scalar_cast(callee: &str, v: ConstValue) -> Option<ConstValue> {
     Some(match callee {
-        "u32" => ConstValue::U32(v.as_u32().unwrap_or(0)),
-        "i32" => ConstValue::I32(v.as_i32().unwrap_or(0)),
-        "f32" | "f16" => ConstValue::F32(v.as_f32().unwrap_or(0.0)),
+        "u32" => ConstValue::U32(match v {
+            ConstValue::U32(x) => x,
+            ConstValue::I32(x) => x as u32,
+            ConstValue::AbstractInt(x) => u32::try_from(x).ok()?,
+            ConstValue::F32(x) if x.is_finite() => x as u32,
+            ConstValue::AbstractFloat(x) if x.is_finite() => x as u32,
+            ConstValue::Bool(b) => u32::from(b),
+            _ => return None,
+        }),
+        "i32" => ConstValue::I32(match v {
+            ConstValue::I32(x) => x,
+            ConstValue::U32(x) => x as i32,
+            ConstValue::AbstractInt(x) => i32::try_from(x).ok()?,
+            ConstValue::F32(x) if x.is_finite() => x as i32,
+            ConstValue::AbstractFloat(x) if x.is_finite() => x as i32,
+            ConstValue::Bool(b) => i32::from(b),
+            _ => return None,
+        }),
+        "f32" | "f16" => ConstValue::F32(match v {
+            ConstValue::F32(x) => x,
+            ConstValue::AbstractFloat(x) => x as f32,
+            ConstValue::AbstractInt(x) => x as f32,
+            ConstValue::I32(x) => x as f32,
+            ConstValue::U32(x) => x as f32,
+            ConstValue::Bool(b) => if b { 1.0 } else { 0.0 },
+        }),
         "bool" => ConstValue::Bool(match v {
             ConstValue::Bool(b) => b,
             ConstValue::U32(x) => x != 0,
