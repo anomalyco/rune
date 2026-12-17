@@ -410,3 +410,64 @@ fn real_world_icon_path_parses_completely_through_shared_sink() {
     let shape = Shape::new().fill_svg(octocat, Color::WHITE);
     assert!(!shape.is_empty());
 }
+
+#[test]
+fn blink_number_handles_extreme_exponents_overflow_and_tiny_mantissas() {
+    // Trailing zeros once `mul` overflows to infinity must yield infinity, never `0 * inf = NaN`.
+    let huge_int = format!("1{}", "0".repeat(40));
+    let neg_huge_int = format!("-1{}", "0".repeat(40));
+    assert_eq!(blink_number(huge_int.as_bytes()), f32::INFINITY);
+    assert_eq!(blink_number(neg_huge_int.as_bytes()), f32::NEG_INFINITY);
+
+    // Overflowing integer mantissa paired with a cancelling negative exponent resolves accurately.
+    let canceled = format!("1{}e-40", "0".repeat(40));
+    let neg_canceled = format!("-1{}e-40", "0".repeat(40));
+    assert_eq!(blink_number(canceled.as_bytes()), 1.0);
+    assert_eq!(blink_number(neg_canceled.as_bytes()), -1.0);
+
+    // Underflowing non-zero fractional mantissa paired with a large positive exponent resolves.
+    let tiny_mantissa = format!("0.{}1e51", "0".repeat(50));
+    assert_eq!(blink_number(tiny_mantissa.as_bytes()), 1.0);
+
+    // Exponent boundary cases outside `-37..=38` fall back to exact `f32::from_str`.
+    assert_eq!(blink_number(b"0.01e39"), 1e37_f32);
+    assert_eq!(blink_number(b"1000e-38"), 1e-35_f32);
+    assert_eq!(blink_number(b"1e-45"), 1e-45_f32);
+    assert!(blink_number(b"1e-45") > 0.0);
+    assert_eq!(blink_number(b"1e-46"), 0.0);
+    assert_eq!(blink_number(b"+.5e-40"), 5e-41_f32);
+    assert_eq!(blink_number(b"-.5e-40"), -5e-41_f32);
+    assert_eq!(blink_number(b"+.5e40"), f32::INFINITY);
+    assert_eq!(blink_number(b"340282346638528859811704183484516925440"), f32::MAX);
+
+    // `i32::MIN` exponent must not overflow `abs()`, and zero mantissas preserve sign.
+    assert_eq!(blink_number(b"1e-2147483648"), 0.0);
+    assert_eq!(blink_number(b"1e2147483647"), f32::INFINITY);
+    assert_eq!(blink_number(b"0e99999999999999999"), 0.0);
+    let neg_zero = blink_number(b"-0e500");
+    assert!(neg_zero == 0.0 && neg_zero.is_sign_negative());
+
+    // Normal in-range values keep the Blink `f32` accumulation path.
+    assert_eq!(
+        blink_number(b"1.2e-5").to_bits(),
+        ((1.0_f32 + 2.0_f32 * 0.1_f32) * (10_f64.powi(-5) as f32)).to_bits()
+    );
+    assert_eq!(
+        blink_number(b"1e-37").to_bits(),
+        (1.0_f32 * (10_f64.powi(-37) as f32)).to_bits()
+    );
+
+    // End-to-end path parsing accepts cancelling finite coordinates and preserves exact tokens.
+    let (res, cmds) = record(&format!("M 0 0 L {canceled} 0.01e39"));
+    assert_eq!(res, Some(()));
+    assert_eq!(cmds, vec![Cmd::Move([0.0, 0.0]), Cmd::Line([1.0, 1e37_f32])]);
+
+    // Subnormal non-zero mantissas with in-range exponents fall back to exact parsing.
+    let (res_sub, cmds_sub) = record("M 0.000000000000000000000000000000000000000000001e38 0");
+    assert_eq!(res_sub, Some(()));
+    let [Cmd::Move([x, y])] = cmds_sub.as_slice() else {
+        panic!("expected single Move command, got {cmds_sub:?}");
+    };
+    assert!((*x - 1e-7).abs() < 1e-12, "expected ~1e-7, got {x}");
+    assert_eq!(*y, 0.0);
+}

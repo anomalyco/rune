@@ -239,42 +239,63 @@ pub fn parse_svg_path(d: &str, out: &mut impl SvgPathSink) -> Option<()> {
 /// summed from the right, each decimal digit times a running power of 0.1, so `11.7778` can land
 /// an ulp or two from the nearest float. Chromium strokes those points, and an ulp is enough to
 /// tip an edge onto the next quarter pixel.
-fn blink_number(s: &[u8]) -> f32 {
-    let (sign, s) = match s.first() {
-        Some(b'-') => (-1.0, &s[1..]),
-        Some(b'+') => (1.0, &s[1..]),
-        _ => (1.0, s),
+fn blink_number(raw: &[u8]) -> f32 {
+    let (sign, s) = match raw.first() {
+        Some(b'-') => (-1.0, &raw[1..]),
+        Some(b'+') => (1.0, &raw[1..]),
+        _ => (1.0, raw),
     };
     let e = s.iter().position(|c| matches!(c, b'e' | b'E')).unwrap_or(s.len());
     let (mantissa, exponent) = s.split_at(e);
     let dot = mantissa.iter().position(|&c| c == b'.').unwrap_or(mantissa.len());
     let int_digits = &mantissa[..dot];
+    let frac_digits = mantissa.get(dot + 1..).unwrap_or(&[]);
     let first_nonzero = int_digits.iter().position(|&c| c != b'0').unwrap_or(int_digits.len());
+    let mantissa_had_nonzero_digit =
+        first_nonzero < int_digits.len() || frac_digits.iter().any(|&c| c != b'0');
     let integer = int_digits[first_nonzero..]
         .iter()
         .rev()
-        .fold((0.0f32, 1.0f32), |(sum, mul), c| (sum + mul * f32::from(c - b'0'), mul * 10.0))
+        .fold((0.0f32, 1.0f32), |(sum, mul), &c| {
+            let sum = if c == b'0' { sum } else { sum + mul * f32::from(c - b'0') };
+            (sum, mul * 10.0)
+        })
         .0;
-    let decimal = mantissa.get(dot + 1..).unwrap_or(&[]).iter().fold((0.0f32, 1.0f32), |(sum, frac), c| {
+    let decimal = frac_digits.iter().fold((0.0f32, 1.0f32), |(sum, frac), c| {
         let frac = frac * 0.1;
         (sum + f32::from(c - b'0') * frac, frac)
     });
     let number = (integer + decimal.0) * sign;
-    let Some(exp_bytes) = exponent.get(1..) else { return number };
-    let exp = match std::str::from_utf8(exp_bytes).ok().and_then(|e| e.parse::<i32>().ok()) {
-        Some(exp) => exp,
-        None => {
-            return if exp_bytes.first() == Some(&b'-') {
-                0.0 * sign
-            } else {
-                f32::INFINITY * sign
-            };
-        }
+    let parse_exact = || {
+        std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.parse::<f32>().ok())
+            .unwrap_or(f32::INFINITY * sign)
     };
-    if exp == 0 || number == 0.0 {
+    let Some(exp_bytes) = exponent.get(1..) else {
+        return if !integer.is_finite() || (!number.is_normal() && mantissa_had_nonzero_digit) {
+            parse_exact()
+        } else {
+            number
+        };
+    };
+    let Some(exp) = std::str::from_utf8(exp_bytes).ok().and_then(|e| e.parse::<i32>().ok()) else {
+        return if !mantissa_had_nonzero_digit || exp_bytes.first() == Some(&b'-') {
+            0.0 * sign
+        } else {
+            f32::INFINITY * sign
+        };
+    };
+    if !mantissa_had_nonzero_digit {
+        return 0.0 * sign;
+    }
+    if !integer.is_finite() || !number.is_normal() || !(-37..=38).contains(&exp) {
+        return parse_exact();
+    }
+    if exp == 0 {
         number
     } else {
-        number * 10f64.powi(exp) as f32
+        number * (10f64.powi(exp) as f32)
     }
 }
 

@@ -55,30 +55,35 @@ struct Linear {
     starts: Mutex<Vec<(Weak<()>, f64)>>,
 }
 impl Linear {
-    fn start(&self, clock: &Arc<()>, now: f64) -> f64 {
+    fn start(&self, clock: &Arc<()>, now: f64) -> Option<f64> {
         let mut starts = lock_unpoisoned(&self.starts);
         starts.retain(|(clock, _)| clock.strong_count() > 0);
         let clock = Arc::downgrade(clock);
         if let Some((_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) {
-            return *start;
+            return Some(*start);
+        }
+        if !now.is_finite() {
+            return None;
         }
         starts.push((clock, now));
-        now
+        Some(now)
     }
-    fn peek_start(&self, clock: &Arc<()>, now: f64) -> f64 {
+    fn peek_start(&self, clock: &Arc<()>, now: f64) -> Option<f64> {
         let starts = lock_unpoisoned(&self.starts);
         let clock = Arc::downgrade(clock);
-        starts
-            .iter()
-            .find(|(c, _)| c.ptr_eq(&clock))
-            .map_or(now, |&(_, s)| s)
+        if let Some(&(_, start)) = starts.iter().find(|(c, _)| c.ptr_eq(&clock)) {
+            return Some(start);
+        }
+        now.is_finite().then_some(now)
     }
-    fn sample(&self, to: u128, elapsed: f64) -> (u128, bool) {
-        let t = if self.duration == 0.0 {
-            1.0
-        } else {
-            (elapsed / self.duration).clamp(0.0, 1.0)
+    fn sample(&self, to: u128, elapsed: Option<f64>) -> (u128, bool) {
+        if !self.duration.is_finite() || self.duration <= 0.0 {
+            return (to, false);
+        }
+        let Some(elapsed) = elapsed.filter(|e| e.is_finite()) else {
+            return (self.from, false);
         };
+        let t = (elapsed / self.duration).clamp(0.0, 1.0);
         if t >= 1.0 {
             return (to, false);
         }
@@ -478,7 +483,7 @@ impl Bound {
     }
     pub fn attach(&self, clock: &Arc<()>, now: f64) {
         if let Some(linear) = &self.source.linear {
-            linear.start(clock, now);
+            let _start = linear.start(clock, now);
         }
     }
     /// Current resting scalar value for a non-tween `f32` binding, without advancing `seen`.
@@ -493,7 +498,8 @@ impl Bound {
     pub fn peek_f32_at(&self, clock: &Arc<()>, now: f64) -> f32 {
         let bits = self.source.load_value();
         if let Some(linear) = &self.source.linear {
-            let (sampled, _) = linear.sample(bits, now - linear.peek_start(clock, now));
+            let elapsed = linear.peek_start(clock, now).map(|start| now - start);
+            let (sampled, _) = linear.sample(bits, elapsed);
             return f32::decode(sampled);
         }
         f32::decode(bits)
@@ -508,7 +514,8 @@ impl Bound {
     pub fn peek_read(&self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
         let snap = self.source.snapshot();
         if let Some(linear) = &self.source.linear {
-            let (bits, active) = linear.sample(snap.value, now - linear.peek_start(clock, now));
+            let elapsed = linear.peek_start(clock, now).map(|start| now - start);
+            let (bits, active) = linear.sample(snap.value, elapsed);
             return (
                 (self.seen != Some((bits, snap.op_seq))).then_some(LatchOp::Snap(bits)),
                 active,
@@ -542,7 +549,8 @@ impl Bound {
     pub fn read(&mut self, clock: &Arc<()>, now: f64) -> (Option<LatchOp>, bool) {
         let snap = self.source.snapshot();
         if let Some(linear) = &self.source.linear {
-            let (bits, active) = linear.sample(snap.value, now - linear.start(clock, now));
+            let elapsed = linear.start(clock, now).map(|start| now - start);
+            let (bits, active) = linear.sample(snap.value, elapsed);
             if self.seen == Some((bits, snap.op_seq)) {
                 return (None, active);
             }

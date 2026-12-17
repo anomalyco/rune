@@ -249,3 +249,44 @@ fn normalize_worker_ms_aligns_origins_and_clamps_non_finite() {
     assert_eq!(normalize_worker_ms(f64::MAX, -f64::MAX, 1.0), f64::MAX);
     assert_eq!(normalize_worker_ms(-f64::MAX, f64::MAX, 1.0), 0.0);
 }
+
+#[test]
+fn monotonic_read_guards_non_finite_overflow_and_clamps_to_duration_range() {
+    let mut clock = Monotonic::new();
+    assert_eq!(clock.read(f64::NAN), 0.0);
+    assert_eq!(clock.read(f64::INFINITY), 0.0);
+    assert_eq!(clock.read(f64::NEG_INFINITY), 0.0);
+    assert_eq!(clock.read(100.0), 100.0);
+    assert_eq!(clock.read(f64::MAX), MAX_MONOTONIC_MS);
+    // A huge backward jump keeps `last` and records a finite offset; jumping back up to
+    // `f64::MAX` overflows `source + offset` to `+inf`, which must clamp to `MAX_MONOTONIC_MS`.
+    assert_eq!(clock.read(-f64::MAX), MAX_MONOTONIC_MS);
+    assert_eq!(clock.read(f64::MAX), MAX_MONOTONIC_MS);
+    assert_eq!(clock.read(f64::NAN), MAX_MONOTONIC_MS);
+    assert_eq!(clock.read(f64::NEG_INFINITY), MAX_MONOTONIC_MS);
+}
+
+#[test]
+fn ms_to_duration_and_read_source_ms_never_panic_on_extreme_values() {
+    assert_eq!(ms_to_duration(f64::NAN), Duration::ZERO);
+    assert_eq!(ms_to_duration(f64::INFINITY), Duration::ZERO);
+    assert_eq!(ms_to_duration(f64::NEG_INFINITY), Duration::ZERO);
+    assert_eq!(ms_to_duration(-1.0), Duration::ZERO);
+    assert_eq!(ms_to_duration(-0.0), Duration::ZERO);
+    assert_eq!(ms_to_duration(0.0), Duration::ZERO);
+    assert_eq!(ms_to_duration(1500.0), Duration::from_millis(1500));
+    assert_eq!(ms_to_duration(f64::MAX), Duration::MAX);
+    let max_dur = ms_to_duration(MAX_MONOTONIC_MS);
+    assert!(max_dur > Duration::ZERO && max_dur < Duration::MAX);
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    js::with_test_source(
+        || f64::MAX,
+        || {
+            assert_eq!(read_source_ms(f64::NAN), Instant(Duration::ZERO));
+            assert_eq!(read_source_ms(-50.0), Instant(Duration::ZERO));
+            assert_eq!(Instant::now(), Instant(max_dur));
+            assert_eq!(read_source_ms(f64::INFINITY), Instant(max_dur));
+        },
+    );
+}

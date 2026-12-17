@@ -2,20 +2,16 @@
 //! work runs off the main thread, and only the newest request's answer lands.
 
 use std::any::Any;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::Waker;
 use crate::machine::{Attempt, Seq};
 
-/// Maximum concurrent `Latest` jobs executing at once on the shared task pool: enough that a newer
-/// request needn't wait behind a slow stale one, few enough that typing never saturates the pool.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-const MAX_CONCURRENT: usize = 4;
+mod limiter;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use limiter::{Drive, Limiter, shared_limiter};
 
 /// A latest-wins background request. [`request`](Latest::request) runs a closure off the main
 /// thread; when it returns and no newer request (or [`cancel`](Latest::cancel)) came in since,
@@ -130,8 +126,15 @@ enum Schedule {
     Idle,
     /// A debounce timer with generation `epoch` is armed to fire at `due`.
     Debouncing { epoch: u64, due: crate::time::Instant },
-    /// A ready-to-run task is queued on the concurrency limiter.
-    Queued,
+    /// A ready-to-run task with generation `epoch` is queued on the concurrency limiter.
+    Queued { epoch: u64 },
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+impl Schedule {
+    fn has_epoch(self, target: u64) -> bool {
+        matches!(self, Self::Debouncing { epoch, .. } | Self::Queued { epoch } if epoch == target)
+    }
 }
 
 struct Slot<T> {
@@ -173,206 +176,93 @@ struct Job<T> {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-trait Drive: Send + Sync {
-    fn drive(self: Arc<Self>, limiter: &Arc<Limiter>);
-    fn on_debounce(self: Arc<Self>, timer_gen: u64, limiter: &Arc<Limiter>);
-}
-
-/// Bounded-concurrency dispatcher over the shared [`crate::task`] pool (zero dedicated OS threads).
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) struct Limiter {
-    state: Mutex<LimiterState>,
-    max: usize,
-    #[cfg(test)]
-    refuse: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[derive(Default)]
-struct LimiterState {
-    queue: VecDeque<Arc<dyn Drive>>,
-    running: usize,
-    #[cfg(test)]
-    dispatched: usize,
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn shared_limiter() -> Arc<Limiter> {
-    static LIMITER: OnceLock<Arc<Limiter>> = OnceLock::new();
-    LIMITER.get_or_init(|| Limiter::new(MAX_CONCURRENT)).clone()
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-impl Limiter {
-    fn new(max: usize) -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::default(),
-            max: max.max(1),
-            #[cfg(test)]
-            refuse: std::sync::atomic::AtomicBool::new(false),
-        })
-    }
-
-    fn is_refused(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+impl<T: Send + 'static> Inner<T> {
+    fn handle_submit_failure(
+        self: &Arc<Self>,
+        failed_epoch: u64,
+        failed_attempt: Option<Attempt>,
+        limiter: &Arc<Limiter>,
+    ) {
+        enum Action<U> {
+            Done,
+            RetryNow(u64),
+            RetryAfter(Duration, u64),
+            Drop(Option<Box<dyn Any + Send>>, Request<U>),
         }
-        #[cfg(not(test))]
-        {
-            false
+        fn settle_if_waiting<U>(slot: &mut Slot<U>) -> Action<U> {
+            slot.schedule = Schedule::Idle;
+            if matches!(slot.request, Request::Waiting(_)) {
+                let (key, request) = slot.cancel();
+                Action::Drop(key, request)
+            } else {
+                Action::Done
+            }
         }
-    }
-
-    fn spawn_drain(self: &Arc<Self>) -> std::io::Result<()> {
-        if self.is_refused() {
-            return Err(std::io::Error::other("test: worker refused"));
-        }
-        let limiter = Arc::clone(self);
-        crate::task::spawn("latest", move || limiter.drain())
-    }
-
-    /// Queues `task` and dispatches onto the shared task pool when below `self.max`. Returns
-    /// `false` when no slot is active and the task pool refused to spawn.
-    fn submit_now(self: &Arc<Self>, task: Arc<dyn Drive>) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.push_back(Arc::clone(&task));
-        if state.running >= self.max {
-            return true;
-        }
-        state.running += 1;
-        #[cfg(test)]
-        {
-            state.dispatched += 1;
-        }
-        drop(state);
-        if self.spawn_drain().is_ok() {
-            return true;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.running = state.running.saturating_sub(1);
-        #[cfg(test)]
-        {
-            state.dispatched = state.dispatched.saturating_sub(1);
-        }
-        if state.running > 0 {
-            return true;
-        }
-        let removed = state
-            .queue
-            .iter()
-            .position(|queued| Arc::ptr_eq(queued, &task))
-            .and_then(|idx| state.queue.remove(idx));
-        drop(state);
-        removed.is_none()
-    }
-
-    /// Schedules `task`'s debounce wake on the shared lazy timer thread (`task::spawn_after`).
-    fn submit_after(self: &Arc<Self>, delay: Duration, timer_gen: u64, task: Arc<dyn Drive>) -> bool {
-        if self.is_refused() {
-            return false;
-        }
-        let limiter = Arc::clone(self);
-        crate::task::spawn_after("latest-debounce", delay, move || {
-            task.on_debounce(timer_gen, &limiter);
-        })
-        .is_ok()
-    }
-
-    /// Runs a now-due task inline on the current task-pool worker when below `self.max`, or
-    /// queues it for an active drainer without spawning another task.
-    fn run_due_inline(self: &Arc<Self>, task: Arc<dyn Drive>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.push_back(task);
-        if state.running >= self.max {
-            return;
-        }
-        state.running += 1;
-        #[cfg(test)]
-        {
-            state.dispatched += 1;
-        }
-        drop(state);
-        self.drain();
-    }
-
-    fn drain(self: &Arc<Self>) {
-        struct DrainGuard<'a> {
-            limiter: &'a Arc<Limiter>,
-            active: bool,
-        }
-        impl Drop for DrainGuard<'_> {
-            fn drop(&mut self) {
-                if !self.active {
-                    return;
+        let action = {
+            let mut slot = guard(&self.slot);
+            if !slot.schedule.has_epoch(failed_epoch) {
+                return;
+            }
+            let piggybacked_due = match &slot.request {
+                Request::Waiting(job) if failed_attempt.is_some_and(|a| job.attempt != a) => {
+                    Some(job.due)
                 }
-                let respawn = {
-                    let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.running = state.running.saturating_sub(1);
-                    if state.queue.is_empty() || state.running >= self.limiter.max {
-                        false
+                _ => None,
+            };
+            if let Some(due) = piggybacked_due {
+                let now = crate::time::now();
+                let epoch = slot.next_epoch();
+                if due <= now {
+                    slot.schedule = Schedule::Queued { epoch };
+                    Action::RetryNow(epoch)
+                } else {
+                    slot.schedule = Schedule::Debouncing { epoch, due };
+                    Action::RetryAfter(due - now, epoch)
+                }
+            } else {
+                settle_if_waiting(&mut slot)
+            }
+        };
+        let action = match action {
+            Action::RetryNow(epoch) => {
+                let task = Arc::clone(self);
+                if limiter.submit_now(epoch, task) {
+                    Action::Done
+                } else {
+                    let mut slot = guard(&self.slot);
+                    if slot.schedule.has_epoch(epoch) {
+                        settle_if_waiting(&mut slot)
                     } else {
-                        state.running += 1;
-                        #[cfg(test)]
-                        {
-                            state.dispatched += 1;
-                        }
-                        true
-                    }
-                };
-                if respawn && self.limiter.spawn_drain().is_err() {
-                    let mut state = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.running = state.running.saturating_sub(1);
-                    #[cfg(test)]
-                    {
-                        state.dispatched = state.dispatched.saturating_sub(1);
+                        Action::Done
                     }
                 }
             }
-        }
-        let mut guard = DrainGuard {
-            limiter: self,
-            active: true,
-        };
-        loop {
-            let next = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                match state.queue.pop_front() {
-                    Some(task) => task,
-                    None => {
-                        state.running = state.running.saturating_sub(1);
-                        if state.running == 0 {
-                            state.queue.shrink_to_fit();
-                        }
-                        guard.active = false;
-                        return;
+            Action::RetryAfter(delay, epoch) => {
+                let task = Arc::clone(self);
+                if limiter.submit_after(delay, epoch, task) {
+                    Action::Done
+                } else {
+                    let mut slot = guard(&self.slot);
+                    if slot.schedule.has_epoch(epoch) {
+                        settle_if_waiting(&mut slot)
+                    } else {
+                        Action::Done
                     }
                 }
-            };
-            next.drive(self);
+            }
+            other => other,
+        };
+        if let Action::Drop(key, request) = action {
+            drop(key);
+            drop(request);
         }
-    }
-
-    #[cfg(test)]
-    fn refuse_workers(&self, refuse: bool) {
-        self.refuse.store(refuse, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    fn active(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).running
-    }
-
-    #[cfg(test)]
-    fn dispatched(&self) -> usize {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).dispatched
     }
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl<T: Send + 'static> Drive for Inner<T> {
     fn on_debounce(self: Arc<Self>, timer_gen: u64, limiter: &Arc<Limiter>) {
-        let reschedule = {
+        let action = {
             let mut slot = guard(&self.slot);
             if !matches!(slot.schedule, Schedule::Debouncing { epoch, .. } if epoch == timer_gen) {
                 return;
@@ -384,31 +274,31 @@ impl<T: Send + 'static> Drive for Inner<T> {
             let now = crate::time::now();
             if job.due > now {
                 let due = job.due;
+                let attempt = job.attempt;
                 slot.schedule = Schedule::Debouncing { epoch: timer_gen, due };
-                Some(due - now)
+                Err((due - now, attempt))
             } else {
-                slot.schedule = Schedule::Queued;
-                None
+                let epoch = slot.next_epoch();
+                slot.schedule = Schedule::Queued { epoch };
+                Ok(epoch)
             }
         };
-        if let Some(delay) = reschedule {
-            let task = Arc::clone(&self);
-            if !limiter.submit_after(delay, timer_gen, task) {
-                let mut slot = guard(&self.slot);
-                if matches!(slot.schedule, Schedule::Debouncing { epoch, .. } if epoch == timer_gen) {
-                    slot.schedule = Schedule::Idle;
+        match action {
+            Err((delay, attempt)) => {
+                let task = Arc::clone(&self);
+                if !limiter.submit_after(delay, timer_gen, task) {
+                    self.handle_submit_failure(timer_gen, Some(attempt), limiter);
                 }
             }
-            return;
+            Ok(epoch) => limiter.run_due_inline(epoch, self),
         }
-        limiter.run_due_inline(self);
     }
 
     fn drive(self: Arc<Self>, limiter: &Arc<Limiter>) {
         let job = {
             let mut slot = guard(&self.slot);
             let Request::Waiting(job) = &slot.request else {
-                if matches!(slot.schedule, Schedule::Queued) {
+                if matches!(slot.schedule, Schedule::Queued { .. }) {
                     slot.schedule = Schedule::Idle;
                 }
                 return;
@@ -416,17 +306,14 @@ impl<T: Send + 'static> Drive for Inner<T> {
             let now = crate::time::now();
             if job.due > now {
                 let due = job.due;
+                let attempt = job.attempt;
                 let delay = due - now;
-                slot.timer_gen = slot.timer_gen.wrapping_add(1);
-                let epoch = slot.timer_gen;
+                let epoch = slot.next_epoch();
                 slot.schedule = Schedule::Debouncing { epoch, due };
                 drop(slot);
                 let task = Arc::clone(&self);
                 if !limiter.submit_after(delay, epoch, task) {
-                    let mut slot = guard(&self.slot);
-                    if matches!(slot.schedule, Schedule::Debouncing { epoch: g, .. } if g == epoch) {
-                        slot.schedule = Schedule::Idle;
-                    }
+                    self.handle_submit_failure(epoch, Some(attempt), limiter);
                 }
                 return;
             }
@@ -436,6 +323,23 @@ impl<T: Send + 'static> Drive for Inner<T> {
         // A panic prints through the hook and settles the request; the worker carries on.
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.work)).map_err(drop);
         self.land(job.attempt, out);
+    }
+
+    fn abort_queued(self: Arc<Self>) {
+        let (key, request) = {
+            let mut slot = guard(&self.slot);
+            if !matches!(slot.schedule, Schedule::Queued { .. }) {
+                return;
+            }
+            slot.schedule = Schedule::Idle;
+            if matches!(slot.request, Request::Waiting(_)) {
+                slot.cancel()
+            } else {
+                (None, Request::Settled(None))
+            }
+        };
+        drop(key);
+        drop(request);
     }
 }
 
@@ -458,6 +362,13 @@ impl<T> Slot<T> {
     /// Whether `attempt` is the newest request and still running, so its answer may land.
     fn runs(&self, attempt: Attempt) -> bool {
         matches!(self.request, Request::Running(a) if a == attempt)
+    }
+
+    /// Advances the monotonic schedule generation counter and returns the new epoch.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn next_epoch(&mut self) -> u64 {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        self.timer_gen
     }
 
     /// A request that supersedes every earlier one, waiting until `due`; any answer not yet
@@ -660,7 +571,7 @@ impl<T: Send + 'static> Latest<T> {
         {
             enum Dispatch {
                 None,
-                Now,
+                Now(u64),
                 After(Duration, u64),
             }
             // A debounce past the clock's range waits a year rather than panicking.
@@ -669,21 +580,21 @@ impl<T: Send + 'static> Latest<T> {
             let due = now.checked_add(self.debounce).or_else(|| now.checked_add(horizon)).unwrap_or(now);
             let delay = due.saturating_duration_since(now);
             let old_request = slot.wait(due, work);
+            let attempt = slot.seq.current();
             let dispatch = if delay.is_zero() {
-                if matches!(slot.schedule, Schedule::Queued) {
+                if matches!(slot.schedule, Schedule::Queued { .. }) {
                     Dispatch::None
                 } else {
-                    slot.timer_gen = slot.timer_gen.wrapping_add(1);
-                    slot.schedule = Schedule::Queued;
-                    Dispatch::Now
+                    let epoch = slot.next_epoch();
+                    slot.schedule = Schedule::Queued { epoch };
+                    Dispatch::Now(epoch)
                 }
             } else {
                 match slot.schedule {
-                    Schedule::Queued => Dispatch::None,
+                    Schedule::Queued { .. } => Dispatch::None,
                     Schedule::Debouncing { due: armed, .. } if armed <= due => Dispatch::None,
                     Schedule::Idle | Schedule::Debouncing { .. } => {
-                        slot.timer_gen = slot.timer_gen.wrapping_add(1);
-                        let epoch = slot.timer_gen;
+                        let epoch = slot.next_epoch();
                         slot.schedule = Schedule::Debouncing { epoch, due };
                         Dispatch::After(delay, epoch)
                     }
@@ -692,20 +603,14 @@ impl<T: Send + 'static> Latest<T> {
             drop(slot);
             match dispatch {
                 Dispatch::None => {}
-                Dispatch::Now => {
-                    if !self.limiter.submit_now(self.inner.clone()) {
-                        let mut slot = guard(&self.inner.slot);
-                        if matches!(slot.schedule, Schedule::Queued) {
-                            slot.schedule = Schedule::Idle;
-                        }
+                Dispatch::Now(epoch) => {
+                    if !self.limiter.submit_now(epoch, self.inner.clone()) {
+                        self.inner.handle_submit_failure(epoch, Some(attempt), &self.limiter);
                     }
                 }
                 Dispatch::After(wait, epoch) => {
                     if !self.limiter.submit_after(wait, epoch, self.inner.clone()) {
-                        let mut slot = guard(&self.inner.slot);
-                        if matches!(slot.schedule, Schedule::Debouncing { epoch: g, .. } if g == epoch) {
-                            slot.schedule = Schedule::Idle;
-                        }
+                        self.inner.handle_submit_failure(epoch, Some(attempt), &self.limiter);
                     }
                 }
             }
@@ -717,17 +622,32 @@ impl<T: Send + 'static> Latest<T> {
         {
             let (attempt, old_request) = slot.run();
             drop(slot);
-            let (inner, debounce) = (self.inner.clone(), self.debounce);
+            let (inner, debounce) = (Arc::clone(&self.inner), self.debounce);
             crate::web_promise::spawn_local(async move {
                 if !debounce.is_zero() {
                     sleep(debounce).await;
                 }
                 // On the task fibers, where work that waits on the network doesn't hold the page.
-                crate::task::spawn("latest", move || {
-                    if guard(&inner.slot).runs(attempt) {
-                        inner.land(attempt, Ok(work()));
+                let task_inner = Arc::clone(&inner);
+                if crate::task::spawn("latest", move || {
+                    if guard(&task_inner.slot).runs(attempt) {
+                        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(drop);
+                        task_inner.land(attempt, out);
                     }
-                }).ok();
+                })
+                .is_err()
+                {
+                    let (dropped_key, dropped_request) = {
+                        let mut slot = guard(&inner.slot);
+                        if slot.runs(attempt) {
+                            slot.cancel()
+                        } else {
+                            (None, Request::Settled(None))
+                        }
+                    };
+                    drop(dropped_key);
+                    drop(dropped_request);
+                }
             });
             drop(old_key);
             drop(old_request);
@@ -842,5 +762,7 @@ async fn sleep(wait: Duration) {
     crate::web_promise::JsFuture::from(promise).await.ok();
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod refusal_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
