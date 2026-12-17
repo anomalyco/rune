@@ -14,8 +14,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Default maximum directory descent depth when `follow_links(true)` is enabled on non-Unix
-/// platforms (which do not expose `(dev, ino)` in `std::fs::Metadata`).
+/// platforms (checked alongside active canonical ancestor path cycle detection).
 pub const DEFAULT_MAX_FOLLOW_DEPTH: usize = 64;
+
+#[cfg(unix)]
+type AncestorId = (u64, u64);
+#[cfg(not(unix))]
+type AncestorId = PathBuf;
 
 /// Builder configuring a recursive, iterative directory traversal.
 #[derive(Debug, Clone)]
@@ -60,7 +65,8 @@ impl WalkDir {
     /// Controls whether symbolic links are followed during traversal (default `false`).
     ///
     /// On Unix, cycles are detected by tracking active ancestor `(dev, ino)` pairs. On other
-    /// platforms (including Windows), descent is bounded by [`Self::max_follow_depth`].
+    /// platforms (including Windows), cycles are detected by tracking active canonical ancestor
+    /// paths, and descent is additionally bounded by [`Self::max_follow_depth`].
     pub fn follow_links(mut self, yes: bool) -> Self {
         self.follow_links = yes;
         self
@@ -78,7 +84,8 @@ impl WalkDir {
         self.sorted(true)
     }
 
-    /// Sets the fallback depth cap used when [`Self::follow_links`] is `true` on non-Unix targets.
+    /// Sets the depth cap used when [`Self::follow_links`] is `true` on non-Unix targets (checked
+    /// alongside active canonical ancestor cycle detection).
     pub fn max_follow_depth(mut self, depth: usize) -> Self {
         self.max_follow_depth = depth;
         self
@@ -103,7 +110,6 @@ impl IntoIterator for WalkDir {
             deferred_dir: None,
             stack: Vec::new(),
             last_error_path: None,
-            #[cfg(unix)]
             ancestors: Vec::new(),
             min_depth: self.min_depth,
             max_depth: self.max_depth,
@@ -179,7 +185,7 @@ impl DirEntry {
 #[derive(Debug)]
 struct PendingDir {
     path: PathBuf,
-    depth: usize,
+    depth: Option<usize>,
     #[cfg(unix)]
     dev_ino: Option<(u64, u64)>,
 }
@@ -206,7 +212,6 @@ struct Frame {
     dir_path: PathBuf,
     depth: usize,
     entries: FrameEntries,
-    #[cfg(unix)]
     has_ancestor: bool,
 }
 
@@ -217,8 +222,7 @@ pub struct IntoIter {
     deferred_dir: Option<PendingDir>,
     stack: Vec<Frame>,
     last_error_path: Option<PathBuf>,
-    #[cfg(unix)]
-    ancestors: Vec<(u64, u64)>,
+    ancestors: Vec<AncestorId>,
     min_depth: usize,
     max_depth: Option<usize>,
     follow_links: bool,
@@ -263,17 +267,46 @@ impl IntoIter {
         is_traversable && self.max_depth.is_none_or(|limit| depth < limit)
     }
 
-    #[cfg(unix)]
     fn pop_ancestor(&mut self, frame: Frame) {
         if frame.has_ancestor {
             self.ancestors.pop();
         }
     }
 
-    #[cfg(not(unix))]
-    fn pop_ancestor(&mut self, _frame: Frame) {}
-
     fn open_pending(&mut self, pending: PendingDir) -> io::Result<Frame> {
+        #[cfg(not(unix))]
+        let ancestor_id = if self.follow_links {
+            if pending.depth.is_none_or(|d| d > self.max_follow_depth) {
+                return Err(io::Error::other(format!(
+                    "symlink depth limit ({}) exceeded at {}",
+                    self.max_follow_depth,
+                    pending.path.display()
+                )));
+            }
+            match fs::canonicalize(&pending.path) {
+                Ok(canon) => {
+                    if self.ancestors.contains(&canon) {
+                        return Err(io::Error::other(format!(
+                            "symlink loop detected at {}",
+                            pending.path.display()
+                        )));
+                    }
+                    Some(canon)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let Some(child_depth) = pending.depth else {
+            return Err(io::Error::other(format!(
+                "directory depth limit ({}) exceeded at {}",
+                usize::MAX,
+                pending.path.display()
+            )));
+        };
+
         #[cfg(unix)]
         let ancestor_id = if self.follow_links {
             let id = match pending.dev_ino {
@@ -294,15 +327,6 @@ impl IntoIter {
             None
         };
 
-        #[cfg(not(unix))]
-        if self.follow_links && pending.depth > self.max_follow_depth {
-            return Err(io::Error::other(format!(
-                "symlink depth limit ({}) exceeded at {}",
-                self.max_follow_depth,
-                pending.path.display()
-            )));
-        }
-
         let rd = fs::read_dir(&pending.path)?;
         let entries = if self.sort {
             let mut items: Vec<(usize, io::Result<fs::DirEntry>)> = rd.enumerate().collect();
@@ -314,7 +338,6 @@ impl IntoIter {
             FrameEntries::Stream(rd)
         };
 
-        #[cfg(unix)]
         let has_ancestor = if let Some(id) = ancestor_id {
             self.ancestors.push(id);
             true
@@ -324,9 +347,8 @@ impl IntoIter {
 
         Ok(Frame {
             dir_path: pending.path,
-            depth: pending.depth,
+            depth: child_depth,
             entries,
-            #[cfg(unix)]
             has_ancestor,
         })
     }
@@ -349,7 +371,7 @@ impl IntoIter {
         if self.should_descend(0, file_type, is_symlink) {
             self.deferred_dir = Some(PendingDir {
                 path: root_path.clone(),
-                depth: 1,
+                depth: Some(1),
                 #[cfg(unix)]
                 dev_ino,
             });
@@ -395,7 +417,7 @@ impl IntoIter {
         if self.should_descend(depth, file_type, is_symlink) {
             self.deferred_dir = Some(PendingDir {
                 path: path.clone(),
-                depth: depth.saturating_add(1),
+                depth: depth.checked_add(1),
                 #[cfg(unix)]
                 dev_ino,
             });
@@ -530,5 +552,142 @@ fn cmp_read_dir_result(a: &io::Result<fs::DirEntry>, b: &io::Result<fs::DirEntry
         (Ok(_), Err(_)) => Ordering::Less,
         (Err(_), Ok(_)) => Ordering::Greater,
         (Err(_), Err(_)) => Ordering::Equal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    use super::*;
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn temp_dir(label: &str) -> Cleanup {
+        let id = NEXT_TEST_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rune-fs-watch-walk-{label}-{}-{id}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&path).ok();
+        fs::create_dir_all(&path).expect("create temp directory");
+        Cleanup(path)
+    }
+
+    #[test]
+    fn follow_links_depth_overflow_terminates_without_saturating() {
+        let tmp = temp_dir("depth-overflow");
+        let sub = tmp.0.join("sub");
+        fs::create_dir(&sub).expect("create sub");
+
+        let raw = fs::read_dir(&tmp.0)
+            .expect("read temp dir")
+            .next()
+            .expect("sub entry")
+            .expect("ok sub entry");
+        let mut iter = WalkDir::new(&tmp.0)
+            .follow_links(true)
+            .max_follow_depth(usize::MAX)
+            .into_iter();
+        iter.root = None;
+
+        let entry = iter
+            .resolve_child(&raw, raw.path(), usize::MAX)
+            .expect("resolve child at usize::MAX")
+            .expect("yield child at usize::MAX");
+        assert_eq!(entry.depth(), usize::MAX);
+        assert!(iter.deferred_dir.as_ref().is_some_and(|p| p.depth.is_none()));
+
+        let err = iter
+            .next()
+            .expect("depth overflow yields error")
+            .expect_err("depth overflow must not descend");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.raw_os_error().is_none());
+        assert!(iter.next().is_none());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn non_unix_max_follow_depth_rejects_overflow_and_exceeded_depth() {
+        let tmp = temp_dir("non-unix-depth");
+        fs::create_dir_all(tmp.0.join("a/b")).expect("create a/b");
+
+        let mut iter = WalkDir::new(&tmp.0)
+            .follow_links(true)
+            .max_follow_depth(usize::MAX)
+            .into_iter();
+        let err = iter
+            .open_pending(PendingDir {
+                path: tmp.0.clone(),
+                depth: None,
+            })
+            .expect_err("None depth must exceed max_follow_depth(usize::MAX)");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.raw_os_error().is_none());
+        assert!(err.to_string().contains("symlink depth limit"));
+
+        let mut saw_limit_err = false;
+        for item in WalkDir::new(&tmp.0)
+            .follow_links(true)
+            .max_follow_depth(1)
+        {
+            if let Err(err) = item {
+                if err.to_string().contains("symlink depth limit (1)") {
+                    saw_limit_err = true;
+                }
+            }
+        }
+        assert!(saw_limit_err, "expected depth limit error at max_follow_depth(1)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_cycle_terminates_with_usize_max_follow_depth() {
+        use std::process::{Command, Stdio};
+
+        let tmp = temp_dir("win-junction-cycle");
+        let sub = tmp.0.join("sub");
+        let loop_link = sub.join("loop");
+        fs::create_dir(&sub).expect("create sub");
+        fs::write(sub.join("file.txt"), "ok").expect("write file");
+
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&loop_link)
+            .arg(&tmp.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        let mut saw_loop_err = false;
+        let mut count = 0usize;
+        for item in WalkDir::new(&tmp.0)
+            .follow_links(true)
+            .max_follow_depth(usize::MAX)
+            .sorted(true)
+        {
+            count += 1;
+            assert!(count < 32, "junction loop was not halted");
+            if let Err(err) = item {
+                assert_eq!(err.kind(), io::ErrorKind::Other);
+                assert!(err.raw_os_error().is_none());
+                if err.to_string().contains("symlink loop detected") {
+                    saw_loop_err = true;
+                }
+            }
+        }
+        fs::remove_dir(&loop_link).ok();
+        assert!(saw_loop_err, "expected symlink loop error on junction cycle");
     }
 }
