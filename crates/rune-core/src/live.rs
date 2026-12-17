@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, Weak};
 mod handles;
 mod seqlock;
 mod source;
-pub use handles::{LiveRev, LiveShape};
+// Temporary compatibility re-export until `LiveShape` moves into `rune-shape` (`W0-7E PR B3`).
+pub use crate::shape::LiveShape;
+pub use handles::LiveRev;
 use seqlock::{KIND_MOVING, KIND_SET, KIND_SNAP, Snapshot};
 pub use source::{Source, Subscription, Wake};
 

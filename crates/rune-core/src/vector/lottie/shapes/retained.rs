@@ -37,7 +37,7 @@ fn gradient_heap_bytes(track: &Track<crate::shape::Gradient>) -> usize {
 /// Estimates retained CPU bytes across lowered [`VectorNode`] trees, including deep-cloned
 /// keyframe tracks, heap-allocated gradient stops, path vertices, deduplicated shared `Area`
 /// meshes, and stroke dash arrays.
-pub(in crate::vector::lottie) fn estimate_nodes_bytes(
+pub(in super::super) fn estimate_nodes_bytes(
     nodes: &[VectorNode],
     depth: usize,
 ) -> usize {

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_motion::{AnimLoop, AnimRate};
 
-use crate::live::{Live, LiveShape};
-use crate::shape::Op;
+use crate::live::Live;
+use crate::shape::{LiveShape, Op};
 use crate::vector::{
     LottieAnimation, LottieControl, LottieError, LottieLimits, LottiePlayer, LottieWarningKind,
     VectorFit, VectorNode,

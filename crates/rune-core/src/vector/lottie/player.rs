@@ -43,7 +43,7 @@ pub struct LottieStep {
 /// reverse speeds, frame/second/progress seeking, playback segments `[from, to]`, named markers,
 /// configurable reduced-motion static frame (defaulting to the first frame with zero wakeups),
 /// visibility gating, [`AnimRate`] cadence capping, flat-hold idle sleep, and zero-rebuild
-/// [`LiveShape`](crate::live::LiveShape) synchronization.
+/// [`LiveShape`](crate::shape::LiveShape) synchronization.
 #[derive(Clone, Debug)]
 pub struct LottiePlayer {
     animation: Arc<LottieAnimation>,
