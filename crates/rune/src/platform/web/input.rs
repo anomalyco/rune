@@ -320,11 +320,18 @@ impl Running {
     }
     pub(super) fn sync_touch_handles(&mut self, touch_select_active: bool) {
         let was_dragging = self.input.touch_selection.is_dragging();
-        let (snapshot, hide_during_hold_drag) = {
-            let rt = self.app.rt();
-            (rt.touch_selection_snapshot(), rt.touch_in_select_drag())
+        let next = if !self.input.touch_selection.needs_snapshot(touch_select_active) {
+            self.input.touch_selection.sync_hidden()
+        } else {
+            let hide_during_hold_drag = self.app.rt().touch_in_select_drag();
+            if hide_during_hold_drag {
+                let kind = self.app.rt().touch_selection_kind_and_rev().map(|(k, _)| k);
+                self.input.touch_selection.sync_kind_hidden(kind, touch_select_active)
+            } else {
+                let snapshot = self.app.rt().touch_selection_handles();
+                self.input.touch_selection.sync(snapshot, touch_select_active, false)
+            }
         };
-        let next = self.input.touch_selection.sync(snapshot, touch_select_active, hide_during_hold_drag);
         if was_dragging && !self.input.touch_selection.is_dragging() {
             self.app.touch_handle_release();
         }
