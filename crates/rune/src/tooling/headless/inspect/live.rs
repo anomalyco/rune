@@ -204,6 +204,7 @@ pub(super) fn check_headless_event_input_denied(
         Kind::Reopen
         | Kind::Power(_)
         | Kind::ClipboardChange
+        | Kind::QuitRequest(_)
         | Kind::Prefer(_)
         | Kind::TextScale(_) => denied_at(cur_idx).or_else(|| {
             pool.windows
@@ -222,11 +223,11 @@ pub(super) fn check_headless_event_input_denied(
     }
 }
 
-/// Computes physical recording dimensions matching `WindowSurface` (`dims_px`), defaulting
-/// non-finite or non-positive scales to `1.0` without clamping fractional scales up.
-pub(super) fn record_dims_px(size: (f32, f32), scale: f32) -> (u32, u32) {
+/// Computes physical recording dimensions matching `WindowSurface` (`clamped_dims_px`),
+/// defaulting non-finite or non-positive scales to `1.0` without clamping fractional scales up.
+pub(super) fn record_dims_px(size: (f32, f32), scale: f32, max_dim: u32) -> (u32, u32) {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    super::super::dims_px(size, s)
+    super::super::capture::clamped_dims_px(size, s, max_dim)
 }
 
 /// Checks whether any event in `events` targets a window with `inspect_deny_input(true)`.
@@ -387,7 +388,7 @@ impl HeadlessInspectBridge {
             );
             return;
         }
-        let dims = record_dims_px(win.size, scale);
+        let dims = record_dims_px(win.size, scale, self.max_texture_dim);
         if let Some(recorder) = LiveRecorder::start(key, dims, config, reply) {
             self.recordings.push(HeadlessRecording {
                 recorder,

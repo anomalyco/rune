@@ -193,10 +193,10 @@ pub(super) fn dispatch_headless_input(
     }
     if let Ok(out) = res.as_ref() {
         for key in &out.touched_keys {
-            if let Some(w) = pool.windows.iter_mut().find(|w| !w.finished() && w.key == *key)
-                && !w.visible()
+            if let Some(idx) = find_window_index(pool, key)
+                && !pool.windows[idx].visible()
             {
-                w.inspect.woken = true;
+                pool.windows[idx].inspect.woken = true;
             }
         }
     }

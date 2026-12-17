@@ -775,6 +775,21 @@ fn headless_inspect_deny_input_matches_rposition_select_window() {
         .unwrap();
     assert!(ok["error"].is_null(), "unexpected error: {ok}");
     assert_eq!(ok["result"]["window"], "dup");
+
+    // Waking hidden touched windows by duplicate key targets the last live match (rposition).
+    pool.windows[1].hide();
+    pool.windows[1].inspect.woken = false;
+    let hidden = WindowOptions { visible: false, ..Default::default() };
+    let (w_dup_tail, _) =
+        make_counter_window_with_handle("dup", inspector_counter_state, hidden, &args, HeadlessWake::default());
+    pool.windows.push(w_dup_tail);
+    let wake_evs = [
+        Ev { t: 0.0, kind: Kind::SelectWindow("dup".into()), pos: Pos::Rel(0.0, 0.0) },
+        Ev { t: 0.0, kind: Kind::OpenUrl("https://example.test".into()), pos: Pos::Rel(0.0, 0.0) },
+    ];
+    assert!(dispatch_headless_input(&mut pool, 0, "main", &wake_evs, 1.0, 0.0).is_ok());
+    assert!(!pool.windows[1].inspect.woken);
+    assert!(pool.windows[3].inspect.woken);
 }
 
 #[test]
@@ -812,6 +827,7 @@ fn headless_inspect_deny_input_blocks_probed_dialogs_and_pool_wide_events() {
         Kind::Reopen,
         Kind::Power(PowerEvent::WillSleep),
         Kind::ClipboardChange,
+        Kind::QuitRequest(None),
         Kind::Prefer(PreferPrefs::default()),
         Kind::TextScale(1.25),
         Kind::Shortcut(shortcut),
@@ -825,6 +841,7 @@ fn headless_inspect_deny_input_blocks_probed_dialogs_and_pool_wide_events() {
             Some(HeadlessInputError::Denied("vault".into())),
         );
     }
+    assert!(!pool.quitting() && !pool.exited());
     let reopen = send_rpc(
         &mut bridge,
         &mut pool,
@@ -924,15 +941,13 @@ fn headless_inspect_pacing_and_record_start_scale() {
     assert_eq!(next_paced_tick(Some(now), now, Duration::MAX), now);
     assert_eq!(next_paced_tick(Some(now + Duration::from_secs(1)), now, Duration::MAX), now);
 
-    assert_eq!(
-        record_dims_px((200.0, 100.0), 0.5),
-        super::super::capture::clamped_dims_px((200.0, 100.0), 0.5, 8192),
-    );
-    assert_eq!(record_dims_px((200.0, 100.0), 0.5), (100, 50));
-    assert_eq!(record_dims_px((121.0, 61.0), 1.5), (182, 92));
-    assert_eq!(record_dims_px((1.0, 1.0), 0.25), (1, 1));
+    assert_eq!(record_dims_px((800.0, 600.0), 0.5, 8192), (400, 300));
+    assert_eq!(record_dims_px((12_000.0, 500.0), 1.0, 8192), (8192, 500));
+    assert_eq!(record_dims_px((f32::INFINITY, 5000.0), 2.0, 4096), (4096, 4096));
+    assert_eq!(record_dims_px((121.0, 61.0), 1.5, 8192), (182, 92));
+    assert_eq!(record_dims_px((1.0, 1.0), 0.25, 8192), (1, 1));
     for bad in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert_eq!(record_dims_px((200.0, 100.0), bad), (200, 100));
+        assert_eq!(record_dims_px((200.0, 100.0), bad, 8192), (200, 100));
     }
 
     let _opened = OpenedGuard::new();
@@ -965,6 +980,10 @@ fn headless_inspect_pacing_and_record_start_scale() {
     let nan = start_at(&mut bridge, &mut pool, &mut clocks, f32::NAN);
     assert_eq!(nan["error"]["code"], ERR_RECORDING);
     assert!(nan["error"]["message"].as_str().unwrap_or("").contains("10000x10000"));
+    bridge.max_texture_dim = 8192;
+    let capped = start_at(&mut bridge, &mut pool, &mut clocks, 1.0);
+    assert_eq!(capped["error"]["code"], ERR_RECORDING);
+    assert!(capped["error"]["message"].as_str().unwrap_or("").contains("8192x8192"));
     assert!(bridge.recordings.is_empty());
 }
 

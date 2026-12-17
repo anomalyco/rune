@@ -110,16 +110,22 @@ pub(super) struct HeadlessInspectBridge {
     pending_snaps: Arc<AtomicUsize>,
     server: Option<InspectServer>,
     pub(super) default_window: Option<String>,
+    pub(super) max_texture_dim: u32,
 }
 
 impl HeadlessInspectBridge {
-    pub(super) fn new(server: InspectServer, default_window: Option<String>) -> Self {
+    pub(super) fn new(
+        server: InspectServer,
+        default_window: Option<String>,
+        max_texture_dim: u32,
+    ) -> Self {
         Self {
             waits: Vec::new(),
             recordings: Vec::new(),
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             server: Some(server),
             default_window,
+            max_texture_dim,
         }
     }
 
@@ -131,6 +137,7 @@ impl HeadlessInspectBridge {
             pending_snaps: Arc::new(AtomicUsize::new(0)),
             server: None,
             default_window,
+            max_texture_dim: crate::window::max_surface_dim(None),
         }
     }
 

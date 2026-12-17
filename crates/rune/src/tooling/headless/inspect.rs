@@ -133,7 +133,7 @@ pub(super) fn run(
 
     let server = InspectServer::bind(&socket_path, dev_tooling_enabled(), wake.waker())
         .map_err(StartError::Headless)?;
-    let mut bridge = HeadlessInspectBridge::new(server, args.window.clone());
+    let mut bridge = HeadlessInspectBridge::new(server, args.window.clone(), gpu.device.limits().max_texture_dimension_2d);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
