@@ -326,9 +326,9 @@ impl NodeLoopSample {
             let h_now = if growth_row { f64::from(a.row_h) } else { f64::from(exact_now.h) };
             let h_rest = f64::from(exact_rest.h);
             let s64 = f64::from(a.s);
-            let (dy0, dy1) = if a.size_frac[1].is_none() && rf[1].is_none() {
+            let (dy0, dy1, h_now_eff) = if a.size_frac[1].is_none() && rf[1].is_none() {
                 let dy0 = now_y64 - rest_y64;
-                (dy0, dy0 + (h_now - h_rest))
+                (dy0, dy0 + (h_now - h_rest), h_now)
             } else {
                 let (ny0, ny1) = scroll_pose::apply_size_frac_y64(
                     now_y64,
@@ -342,11 +342,12 @@ impl NodeLoopSample {
                     n.vis.origin,
                     rf[1],
                 );
-                (ny0 - ry0, ny1 - ry1)
+                let h_eff = if a.size_frac[1].is_some() { ny1 - ny0 } else { h_now };
+                (ny0 - ry0, ny1 - ry1, h_eff)
             };
             let dy0_px = dy0 * s64;
             let dy1_px = dy1 * s64;
-            let h_now_px = h_now * s64;
+            let h_now_px = h_now_eff * s64;
             if dy0_px.is_finite() && dy1_px.is_finite() && (!growth_row || h_now_px.is_finite()) {
                 let by0 = quantize_px_f64(dy0_px);
                 let y0_px = r_rest_paint[1] + by0;
