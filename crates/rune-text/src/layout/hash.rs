@@ -7,7 +7,7 @@ use std::hash::Hasher;
 
 use rune_core::tok::TextStyle;
 
-use crate::{CertifiedSpans, PillChip, Span, SpanProof};
+use crate::{CertifiedSpans, PillChip, Span};
 
 pub use rune_text_types::hash::{
     byte_ordered, directed, elide_key, mix_element_features, mix_family_features,
@@ -43,27 +43,6 @@ pub fn shape_key_certified(
     pills: &[PillChip],
 ) -> u64 {
     rune_text_types::hash::shape_key_certified(text, spans, style, scale, wrap_anywhere, pills)
-}
-
-#[inline]
-pub(crate) fn shape_key_with_proof(
-    text: &str,
-    spans: &[Span],
-    proof: SpanProof,
-    style: TextStyle,
-    scale: f32,
-    wrap_anywhere: bool,
-    pills: &[PillChip],
-) -> u64 {
-    rune_text_types::hash::shape_key_with_proof(
-        text,
-        spans,
-        proof,
-        style,
-        scale,
-        wrap_anywhere,
-        pills,
-    )
 }
 
 #[inline]

@@ -86,7 +86,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) global_array_elems: HashMap<String, String>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
-    pub(super) ptr_lets: HashMap<String, PtrTarget>,
+    ptr_lets: HashMap<String, PtrTarget>,
     pub(super) local_consts: HashMap<String, ConstValue>,
     pub(super) local_renames: HashMap<String, String>,
     reserved_names: HashSet<String>,

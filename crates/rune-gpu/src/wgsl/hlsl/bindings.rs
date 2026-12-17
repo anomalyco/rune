@@ -10,7 +10,7 @@ use super::helpers::{entry_stage, format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl
 use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::ptr::{OccupiedRegisters, RegisterClass, global_register_class};
 use super::texture::hlsl_storage_tex_elem;
-use super::{HlslOptions, HlslWriter};
+use super::HlslWriter;
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::{
     AccessMode, AddressSpace, Expr, FnDecl, Stmt, TemplateArg, TypeExpr, collect_fn_calls,
