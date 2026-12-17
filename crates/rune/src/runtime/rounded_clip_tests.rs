@@ -51,11 +51,13 @@ fn per_corner_video_clip_matches_the_primitive_mask() {
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut card = el().size(48.0, 32.0).absolute(8.0, 8.0).corners([12.0, 4.0, 0.0, 8.0]);
         if s.2 { card = card.continuous_corners(); }
-        if s.1 {
+        // Wrap `card` in a root `el()` so `apply_root_sizing` and `commit_root_layout` do not
+        // replace its 48x32 rect at (8, 8) with the 64x48 viewport at (0, 0).
+        el().child(if s.1 {
             card.clip_rounded(2.0).child(el().size(64.0, 48.0).absolute(-8.0, -8.0).native_surface(&s.0, SurfaceFit::Fill))
         } else {
             card.clip_soft(0.0).fill(Color::WHITE)
-        }
+        })
     }
     let surface = NativeSurface::new();
     surface.push_bytes(ByteFrame { width: 1, height: 1, format: Format::Bgra, color: ColorInfo::default(),
