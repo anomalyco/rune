@@ -37,14 +37,14 @@ fn fill_projection_alignment_packs_four_heights_at_exact_stride() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+fn test_adapter_device_and_queue() -> Option<(rune_gpu::Adapter, rune_gpu::Device, rune_gpu::Queue)> {
     let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(adapter) =
         rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
-        && let Ok(pair) =
+        && let Ok((device, queue)) =
             rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
     {
-        return Some(pair);
+        return Some((adapter, device, queue));
     }
     #[cfg(feature = "test-gpu-noop")]
     {
@@ -55,12 +55,20 @@ fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
         let adapter =
             rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
                 .ok()?;
-        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).ok()
+        let (device, queue) =
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+                .ok()?;
+        Some((adapter, device, queue))
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
         None
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    test_adapter_device_and_queue().map(|(_, device, queue)| (device, queue))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -489,6 +497,69 @@ fn gpu_fills_without_t2t_copy_preserve_settled_glyphs_across_rest_and_page_growt
         assert!(before.iter().any(|&b| b > 0), "expected visible GPU-filled glyphs before rest()");
         assert_eq!(after, before, "GPU-filled glyphs must survive rest() + 256->512 growth bit-for-bit");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_atlas_preserves_pending_fills_when_fill_pass_not_ready() {
+    let Some((adapter, device, queue)) = test_adapter_device_and_queue() else {
+        return;
+    };
+    let Ok(mut renderer) = Renderer::try_create(&device, OFFSCREEN_FORMAT, false) else {
+        return;
+    };
+    if !matches!(renderer.uber, variant::Uber::Windfoil { .. }) {
+        return;
+    }
+    renderer.is_software_adapter = false;
+    renderer.cpu_atlas_fills = false;
+    renderer.atlas = renderer.new_atlas_texture(&device, ATLAS_PAGE0_START_ROWS).into();
+    renderer.rebind_all(&device);
+    assert!(matches!(&renderer.uber, variant::Uber::Windfoil { fill, .. } if !fill.is_ready()));
+
+    let guard = crate::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
+    let Some(cache) = crate::pipelines::cache::for_device(&device) else {
+        return;
+    };
+    cache.mark_fill_coordinator_shutdown_for_test();
+
+    let mut text = rune_text::TextSystem::default();
+    let _respect = text.set_respect_user_font_smoothing(false);
+    text.set_font_smoothing(rune_text::FontSmoothing::WindfoilChromium);
+    renderer.attach_text(&mut text.atlas);
+
+    let layout = text.layout_rich("Hello", &[], rune_core::TextStyle::new(16.0, 400.0), 1.0, None);
+    let mut quads = Vec::new();
+    text.begin_frame();
+    text.glyphs_in_lines_cached(&layout, 0..layout.len(), [4.0, 24.0], 1.0, false, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.atlas.has_pending_fills());
+
+    let staging = renderer.uploads.staging(&device, &queue);
+    assert!(!renderer.fill_atlas(&device, &queue, &staging, &mut text.atlas));
+    assert!(
+        text.atlas.has_pending_fills(),
+        "fill_atlas must keep pending fills queued when FillPass stays unready",
+    );
+    assert!(matches!(&renderer.uber, variant::Uber::Windfoil { fill, .. } if !fill.is_ready()));
+    assert!(renderer.fills.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    // Once the shut-down cache is gone, an empty atlas still keeps FillPass lazy, while the
+    // preserved pending fills materialize and stage cleanly.
+    drop(cache);
+    drop(guard);
+    let mut empty = Atlas::new();
+    assert!(!renderer.fill_atlas(&device, &queue, &staging, &mut empty));
+    assert!(
+        matches!(&renderer.uber, variant::Uber::Windfoil { fill, .. } if !fill.is_ready()),
+        "fill_atlas must not materialize FillPass when no fills are pending",
+    );
+
+    let _ = renderer.upload_outlines(&device, &staging, &mut text.atlas);
+    assert!(renderer.fill_atlas(&device, &queue, &staging, &mut text.atlas));
+    assert!(!text.atlas.has_pending_fills());
+    assert!(matches!(&renderer.uber, variant::Uber::Windfoil { fill, .. } if fill.is_ready()));
+    renderer.submit_uploads();
 }
 
 #[test]

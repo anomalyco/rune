@@ -734,6 +734,13 @@ mod native {
         pub(crate) fn is_fill_coordinator_shutdown(&self) -> bool {
             self.fill_coordinator.is_shutdown()
         }
+
+        /// Marks the fill-pipeline coordinator shut down without evicting the cache from the
+        /// global registry, so unit tests can exercise `ensure_fill_pass` returning unready.
+        #[cfg(test)]
+        pub(crate) fn mark_fill_coordinator_shutdown_for_test(&self) {
+            self.fill_coordinator.mark_shutdown();
+        }
     }
 }
 
