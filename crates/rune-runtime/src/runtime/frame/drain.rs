@@ -356,6 +356,14 @@ impl RuntimeCore {
                         }
                         commit::PendingSettle::None => {}
                     }
+                    let other_work = *ran
+                        || self.commit.dirty
+                        || self.commit.relayout
+                        || self.commit.is_settling()
+                        || retained_routed;
+                    let saved_scroll_tell_tx = (tx.commit, tx.preserve_scroll_slack);
+                    let snapped_scroll_tell =
+                        super::step::apply_pure_deferred_scroll_tell(tx, scroll_tell, other_work);
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
                     if *ran_other || dirty || *ran_layout {
@@ -376,13 +384,17 @@ impl RuntimeCore {
                         *why |= CommitWhy::DIRTY;
                     }
                     if scroll_tell {
-                        if *ran || self.commit.dirty || retained_routed {
+                        if other_work {
                             self.scroll.tell_followups = 0;
                         } else {
                             self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
+                            self.count_layout_echo(true, false);
                         }
                     }
                     self.commit_for(app, tx, std::mem::take(why));
+                    if snapped_scroll_tell {
+                        (tx.commit, tx.preserve_scroll_slack) = saved_scroll_tell_tx;
+                    }
                     #[cfg(debug_assertions)]
                     {
                         let check = self.frame.take_live_check();

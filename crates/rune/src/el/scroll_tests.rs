@@ -733,7 +733,7 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
     use std::cell::RefCell;
     use std::rc::Rc;
     use crate::runtime::CommitWhy;
-    use crate::{Color, Cx, El, Env, Live, Runtime, ScrollPos, Tracked, Transition, el};
+    use crate::{Color, Cx, El, Env, Key, KeyEvent, Live, Runtime, ScrollPos, Tracked, Transition, el};
 
     const ROW_H: f32 = 40.0;
     const VP_H: f32 = 700.0;
@@ -769,15 +769,32 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
                 Tracked::set(&mut *sy.borrow_mut(), pos.offset[1]);
             })
             .child(custom);
-        let mut root = col().size(240.0, VP_H).child(vp);
-        if s.open || (s.panel_on_scroll && y > 0.0 && y < 600.0) {
-            root = root.child(
-                el().key("panel")
-                    .absolute(20.0, 20.0)
-                    .size(100.0, 40.0)
-                    .fill(Color::WHITE)
-                    .transition(Transition::opacity()),
-            );
+        let mut root = col().size(240.0, VP_H).child(vp).child(
+            el().key("target")
+                .absolute(0.0, 0.0)
+                .size(1.0, 1.0)
+                .focusable(true)
+                .on_key(|s: &mut State, ev, _| {
+                    if matches!(ev.key, Key::Text(_)) {
+                        s.open = true;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        );
+        let overlay = |key| {
+            el().key(key)
+                .absolute(20.0, 20.0)
+                .size(100.0, 40.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity())
+        };
+        if s.panel_on_scroll && y > 0.0 && y < 600.0 {
+            root = root.child(overlay("scroll-panel"));
+        }
+        if s.open {
+            root = root.child(overlay("open-panel"));
         }
         root
     }
@@ -785,22 +802,27 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
     #[derive(Clone, Copy)]
     enum Case {
         Pure,
+        PureWithUnhandledKey,
+        PureWithHandledKey,
         CoalescedAnimated { needs_cause: bool },
         CoalescedPlain,
     }
 
     for case in [
         Case::Pure,
+        Case::PureWithUnhandledKey,
+        Case::PureWithHandledKey,
         Case::CoalescedAnimated { needs_cause: false },
         Case::CoalescedAnimated { needs_cause: true },
         Case::CoalescedPlain,
     ] {
+        let pure_scroll = matches!(case, Case::Pure | Case::PureWithUnhandledKey | Case::PureWithHandledKey);
         let mut rt = Runtime::new(
             State {
                 custom_h: Live::new(4000.0),
                 scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))),
                 open: false,
-                panel_on_scroll: matches!(case, Case::Pure),
+                panel_on_scroll: pure_scroll,
             },
             view,
             (240.0, VP_H),
@@ -812,6 +834,9 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
         rt.core_mut().enable_view_reads();
         rt.frame(0.0);
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
+        if matches!(case, Case::PureWithUnhandledKey | Case::PureWithHandledKey) {
+            rt.update(|_, tx| tx.focus("target", false));
+        }
         for _ in 0..4 {
             let _ = rt.frame(1.0 / 60.0);
         }
@@ -828,6 +853,8 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
 
         match case {
             Case::Pure => {}
+            Case::PureWithUnhandledKey => rt.key(KeyEvent::from(Key::Escape)),
+            Case::PureWithHandledKey => rt.key(KeyEvent::from(Key::Text("a".into()))),
             Case::CoalescedAnimated { .. } => rt.update(|s, tx| {
                 s.open = true;
                 tx.animated();
@@ -837,23 +864,42 @@ fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure
 
         let anim2 = rt.frame(1.0 / 120.0);
         let why = rt.core_mut().take_commit_why();
-        let opacity = rt
-            .elements()
-            .iter()
-            .find(|e| !e.exiting && e.key.as_deref() == Some("panel"))
-            .expect("panel mounted")
-            .opacity;
+        let opacity = |key| {
+            rt.elements()
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .expect("panel mounted")
+                .opacity
+        };
         assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")));
         assert_eq!(rt.core().scroll.tell_followups, 0);
 
-        if matches!(case, Case::Pure) {
-            assert_ne!(why & CommitWhy::INSTANT, 0, "pure deferred scroll tell must commit Instant");
-            assert!(!anim2, "pure deferred scroll tell must settle without animating");
-            assert_eq!(opacity, 1.0, "pure deferred scroll-tell panel must mount immediately");
-        } else {
-            assert_eq!(why & CommitWhy::INSTANT, 0, "coalesced update must not be forced to Instant");
-            assert!(anim2, "coalesced update must stay animating");
-            assert!(opacity < 0.9, "coalesced update panel must animate in, got opacity={opacity}");
+        match case {
+            Case::Pure => {
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pure deferred scroll tell must commit Instant");
+                assert!(!anim2, "pure deferred scroll tell must settle without animating");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pure deferred scroll-tell panel must mount immediately");
+            }
+            Case::PureWithUnhandledKey => {
+                assert_ne!(why & CommitWhy::ROUTE, 0, "queued key must trigger pre-route commit");
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pre-route pure deferred scroll tell must commit Instant");
+                assert!(!anim2, "unhandled key must leave pure deferred scroll tell settled");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pre-route deferred scroll-tell panel must mount immediately");
+                assert!(!rt.core().layout_feedback_open(), "pre-route pure deferred scroll tell must count echo");
+            }
+            Case::PureWithHandledKey => {
+                assert_ne!(why & CommitWhy::ROUTE, 0, "queued key must trigger pre-route commit");
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pre-route pure deferred scroll tell must commit Instant");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pre-route deferred scroll-tell panel must mount immediately");
+                assert!(anim2, "subsequent routed key commit must keep animating");
+                assert!(opacity("open-panel") < 0.9, "routed key commit must not inherit Instant");
+                assert!(rt.core().layout_feedback_open(), "handled key input must reopen feedback");
+            }
+            Case::CoalescedAnimated { .. } | Case::CoalescedPlain => {
+                assert_eq!(why & CommitWhy::INSTANT, 0, "coalesced update must not be forced to Instant");
+                assert!(anim2, "coalesced update must stay animating");
+                assert!(opacity("open-panel") < 0.9, "coalesced update panel must animate in");
+            }
         }
     }
 }

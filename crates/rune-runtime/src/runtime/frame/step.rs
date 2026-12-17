@@ -10,6 +10,20 @@ fn stage_if(on: bool, stage: FrameStage) -> StageGuard {
     if on { StageGuard::enter(stage) } else { StageGuard::default() }
 }
 
+/// Applies inline scroll-tell commit semantics (`Commit::instant` and `preserve_scroll_slack`)
+/// only when `tx` carries a pure deferred scroll-tell follow-up with no other dirty work or
+/// explicit motion request. Returns whether `tx` was updated.
+#[inline]
+pub(super) fn apply_pure_deferred_scroll_tell(tx: &mut Tx, scroll_tell: bool, other: bool) -> bool {
+    if scroll_tell && !other && !tx.asked_motion && tx.motion.is_none() && tx.color_motion.is_none() {
+        tx.commit = tx.commit.instant();
+        tx.preserve_scroll_slack = true;
+        true
+    } else {
+        false
+    }
+}
+
 impl RuntimeCore {
     /// `elapsed` advances the logical clock when no wall clock drives it; `catch_up` steps
     /// running motion before the commit and `dt` steps all motion after it.
@@ -341,15 +355,7 @@ impl RuntimeCore {
                 }
                 commit::PendingSettle::None => {}
             }
-            if scroll_tell_deferred
-                && !other
-                && !tx.asked_motion
-                && tx.motion.is_none()
-                && tx.color_motion.is_none()
-            {
-                tx.commit = tx.commit.instant();
-                tx.preserve_scroll_slack = true;
-            }
+            apply_pure_deferred_scroll_tell(&mut tx, scroll_tell_deferred, other);
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(
                 !ran && !self.commit.dirty && !scroll_tell_deferred && !ran_layout && !settling && self.commit.commits > 0,
