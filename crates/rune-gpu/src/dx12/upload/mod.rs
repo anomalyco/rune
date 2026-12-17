@@ -10,10 +10,16 @@ mod resource;
 mod ring;
 #[cfg(test)]
 mod ring_tests;
+mod zero;
 
 pub use resource::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
 pub(crate) use ring::UploadSlabPin;
 pub use ring::{UploadRef, UploadRing, UploadRingStats, UploadSlice};
+pub(crate) use zero::{
+    can_skip_non_rtds_init, copy_prepared_zero_subresource, emit_non_rtds_zero_subresource,
+    prepare_zero_texture_subresource, zero_buffer_uncovered, zero_buffers_direct,
+    zero_texture_aspects,
+};
 
 use std::ops::Range;
 use std::ptr;
@@ -74,10 +80,11 @@ impl HeapClass {
 }
 
 /// One 4 MiB `ID3D12Heap` managed by a linear first-fit coalescing free-list suballocator.
-struct PlacedBlock {
-    heap: ID3D12Heap,
+struct PlacedBlock<H = ID3D12Heap> {
+    heap: H,
     free: Vec<Range<u64>>,
     live_bytes: u64,
+    virgin_cursor: u64,
 }
 
 impl PlacedBlock {
@@ -93,10 +100,17 @@ impl PlacedBlock {
         unsafe { device.CreateHeap(&desc, &mut heap) }
             .map_err(|e| Dx12Error::from_win("CreateHeap(DEFAULT 4MiB)", &e))?;
         let heap = heap.ok_or_else(|| Dx12Error::OutOfMemory("CreateHeap returned null".into()))?;
-        Ok(Self { heap, free: vec![0..size], live_bytes: 0 })
+        Ok(Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 })
+    }
+}
+
+impl<H> PlacedBlock<H> {
+    #[cfg(test)]
+    fn with_heap(heap: H, size: u64) -> Self {
+        Self { heap, free: vec![0..size], live_bytes: 0, virgin_cursor: 0 }
     }
 
-    fn alloc(&mut self, size: u64, align: u64) -> Option<Range<u64>> {
+    fn alloc(&mut self, size: u64, align: u64) -> Option<(Range<u64>, bool)> {
         for i in 0..self.free.len() {
             let r = self.free[i].clone();
             let aligned = align_up(r.start, align)?;
@@ -114,7 +128,9 @@ impl PlacedBlock {
                     self.free.insert(insert_at, suffix);
                 }
                 self.live_bytes += size;
-                return Some(aligned..end);
+                let recycled = aligned < self.virgin_cursor;
+                self.virgin_cursor = self.virgin_cursor.max(end);
+                return Some((aligned..end, recycled));
             }
         }
         None
@@ -140,6 +156,7 @@ pub(crate) struct PlacedAllocation {
     class: HeapClass,
     block_index: usize,
     range: Range<u64>,
+    pub(crate) recycled: bool,
     allocator: Arc<Dx12MemoryAllocator>,
 }
 
@@ -217,17 +234,17 @@ impl Dx12MemoryAllocator {
                 let mut chosen = None;
                 for (idx, slot) in vec.iter_mut().enumerate() {
                     if let Some(block) = slot.as_mut() {
-                        if let Some(range) = block.alloc(info.SizeInBytes, align) {
-                            chosen = Some((idx, range, block.heap.clone()));
+                        if let Some((range, recycled)) = block.alloc(info.SizeInBytes, align) {
+                            chosen = Some((idx, range, recycled, block.heap.clone()));
                             break;
                         }
                     }
                 }
-                let (block_index, range, heap) = if let Some(found) = chosen {
+                let (block_index, range, recycled, heap) = if let Some(found) = chosen {
                     found
                 } else {
                     let mut fresh = PlacedBlock::new(device, class, DEFAULT_HEAP_BLOCK_SIZE)?;
-                    let range = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
+                    let (range, recycled) = fresh.alloc(info.SizeInBytes, align).ok_or_else(|| {
                         Dx12Error::OutOfMemory("resource exceeds 4 MiB placed block".into())
                     })?;
                     let heap = fresh.heap.clone();
@@ -238,7 +255,7 @@ impl Dx12MemoryAllocator {
                         vec.push(Some(fresh));
                         vec.len() - 1
                     };
-                    (idx, range, heap)
+                    (idx, range, recycled, heap)
                 };
                 drop(pools);
 
@@ -267,6 +284,7 @@ impl Dx12MemoryAllocator {
                                 class,
                                 block_index,
                                 range,
+                                recycled,
                                 allocator: Arc::clone(self),
                             }),
                         ));

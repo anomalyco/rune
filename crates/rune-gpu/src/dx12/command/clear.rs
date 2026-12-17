@@ -4,7 +4,10 @@
 
 use std::ops::Range;
 
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::upload::{
+    Dx12Buffer, Dx12Texture, Dx12TextureView, copy_prepared_zero_subresource,
+    prepare_zero_texture_subresource, zero_texture_aspects,
+};
 use crate::dx12::{Dx12Error, map_texture_format, map_texture_format_srv};
 use crate::types;
 use crate::win_com::d3d12::*;
@@ -622,6 +625,35 @@ impl Dx12CommandEncoder {
         for layer in layers {
             for mip in mips.clone() {
                 let Some(view) = texture.create_clear_view(mip, layer)? else {
+                    let (aspects, len) = zero_texture_aspects(texture.format, range.aspect);
+                    let mut prepared = Vec::with_capacity(len);
+                    for &aspect in &aspects[..len] {
+                        prepared.push(prepare_zero_texture_subresource(
+                            &self.device.raw, &self.device.sync.upload_ring, texture, mip, layer, aspect,
+                        )?);
+                    }
+                    for item in &prepared {
+                        self.queue_texture_subresource(texture, item.subresource, D3D12_RESOURCE_STATE_COPY_DEST);
+                    }
+                    if !prepared.is_empty() {
+                        let _ = self.ensure_list()?;
+                        let list = self.list.as_deref().expect("list opened before texture zero");
+                        let count = prepared.len() as u32;
+                        for item in prepared {
+                            copy_prepared_zero_subresource(list, texture, item, &mut self.retained);
+                        }
+                        self.stats.commands += count;
+                        if texture.format.has_depth_aspect() || texture.format.has_stencil_aspect() {
+                            let flags = dsv_clear_flags_for_aspect(texture.format, range.aspect);
+                            self.record_dsv_clear_planes(texture, mip, layer, flags)?;
+                        } else if texture.format.is_multi_planar_format()
+                            && range.aspect != types::TextureAspect::All
+                        {
+                            self.record_subresource_use(texture, mip, layer)?;
+                        } else {
+                            self.record_full_color_clear(texture, mip, layer)?;
+                        }
+                    }
                     continue;
                 };
                 if let Some(rtv) = view.rtv() {

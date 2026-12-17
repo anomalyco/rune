@@ -20,11 +20,15 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::dx12::Dx12Error;
 use crate::dx12::sync::DrainTracker;
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::upload::{
+    Dx12Buffer, Dx12Texture, Dx12TextureView, UploadRing, emit_non_rtds_zero_subresource,
+    zero_buffers_direct,
+};
 use crate::lazy_init::{Event, LazyInit, Subresource, SubresourceRange};
 use crate::types;
 use crate::win_com::{SendCom, d3d12::*};
@@ -60,20 +64,9 @@ pub(crate) struct RecordedLazyInit {
 
 impl RecordedLazyInit {
     fn new(texture: &Dx12Texture, lazy: &Arc<LazyInit>, planes: u32) -> Self {
-        let mips = texture.mip_level_count.max(1);
-        let layers = texture.array_layer_count.max(1);
-        let planes = planes.max(1);
-        let count = (mips as usize)
-            .saturating_mul(layers as usize)
-            .saturating_mul(planes as usize);
-        Self {
-            texture: texture.clone(),
-            lazy: Arc::clone(lazy),
-            mips,
-            layers,
-            planes,
-            slots: vec![None; count],
-        }
+        let (mips, layers, planes) = (texture.mip_level_count.max(1), texture.array_layer_count.max(1), planes.max(1));
+        let count = (mips as usize).saturating_mul(layers as usize).saturating_mul(planes as usize);
+        Self { texture: texture.clone(), lazy: Arc::clone(lazy), mips, layers, planes, slots: vec![None; count] }
     }
 
     #[inline]
@@ -149,6 +142,7 @@ type SavedBufState = (Arc<Mutex<D3D12_RESOURCE_STATES>>, D3D12_RESOURCE_STATES);
 #[derive(Default)]
 pub(crate) struct LazyInitShadow {
     entries: HashMap<usize, ShadowEntry>,
+    buf_zeroed: HashMap<usize, Arc<AtomicBool>>,
     saved_tex_states: HashMap<usize, SavedTexStates>,
     saved_buf_states: HashMap<usize, SavedBufState>,
     committed: bool,
@@ -156,18 +150,21 @@ pub(crate) struct LazyInitShadow {
 
 impl LazyInitShadow {
     #[inline]
-    fn has_entry(&self, lazy_id: usize) -> bool {
-        self.entries.contains_key(&lazy_id)
+    fn has_entry(&self, lazy_id: usize) -> bool { self.entries.contains_key(&lazy_id) }
+
+    #[inline]
+    pub(crate) fn buffer_needs_zero(&self, buffer: &Dx12Buffer) -> bool {
+        buffer.needs_zero_init.load(Ordering::Acquire)
+            && !self.buf_zeroed.contains_key(&Arc::as_ptr(&buffer.needs_zero_init).addr())
     }
 
-    fn is_uninit(
-        &self,
-        lazy: &Arc<LazyInit>,
-        layers: u32,
-        mip: u32,
-        layer: u32,
-        plane: u32,
-    ) -> bool {
+    #[inline]
+    pub(crate) fn mark_buffer_zeroed(&mut self, buffer: &Dx12Buffer) {
+        let id = Arc::as_ptr(&buffer.needs_zero_init).addr();
+        self.buf_zeroed.entry(id).or_insert_with(|| Arc::clone(&buffer.needs_zero_init));
+    }
+
+    fn is_uninit(&self, lazy: &Arc<LazyInit>, layers: u32, mip: u32, layer: u32, plane: u32) -> bool {
         let Some(lazy_layer) = plane.checked_mul(layers).and_then(|v| v.checked_add(layer)) else {
             return false;
         };
@@ -183,15 +180,8 @@ impl LazyInitShadow {
 
     #[allow(clippy::too_many_arguments)]
     fn set(
-        &mut self,
-        lazy: &Arc<LazyInit>,
-        mips: u32,
-        layers: u32,
-        planes: u32,
-        mip: u32,
-        layer: u32,
-        plane: u32,
-        initialized: bool,
+        &mut self, lazy: &Arc<LazyInit>, mips: u32, layers: u32, planes: u32,
+        mip: u32, layer: u32, plane: u32, initialized: bool,
     ) {
         let Some(lazy_layer) = plane.checked_mul(layers).and_then(|v| v.checked_add(layer)) else {
             return;
@@ -243,6 +233,7 @@ impl LazyInitShadow {
         self.committed = true;
         self.saved_tex_states.clear();
         self.saved_buf_states.clear();
+        for (_, flag) in self.buf_zeroed.drain() { flag.store(false, Ordering::Release); }
         for (_, entry) in self.entries.drain() {
             let mips = entry.mips as usize;
             for (idx, state) in entry.ops.into_iter().enumerate() {
@@ -335,79 +326,74 @@ struct ClearTask<'a> {
     mip: u32,
     layer: u32,
     dsv_flags: D3D12_CLEAR_FLAGS,
-    view: Dx12TextureView,
+    view: Option<Dx12TextureView>,
 }
 
-/// Evaluates `recorded` lazy-init summaries against `shadow` + shared [`LazyInit`] at submit
-/// time, returning an optional preamble command buffer that transitions and zero-clears every
-/// still-uninitialized subresource/plane needed by the command buffer.
+/// Evaluates `cb`'s lazy-init summaries and recycled placed buffers against `shadow` + shared
+/// [`LazyInit`] at submit time, returning an optional preamble command buffer that transitions and
+/// zero-clears every still-uninitialized subresource/plane and buffer needed by `cb`.
 ///
-/// Updates `shadow` with the command buffer's final init/discard states once preamble recording
-/// succeeds (including when zero clears are required). Allocates every clear view and the
-/// preamble command list before mutating any texture's `subresource_states`.
+/// Updates `shadow` once preamble recording succeeds; on error `shadow` rolls back saved states.
 pub(crate) fn build_lazy_init_preamble(
-    device: &ID3D12Device,
-    drain: &DrainTracker,
-    recorded: &[RecordedLazyInit],
-    shadow: &mut LazyInitShadow,
+    device: &ID3D12Device, drain: &DrainTracker, ring: &UploadRing,
+    cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
 ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-    if recorded.is_empty() {
-        return Ok(None);
-    }
+    let recorded = &cb.lazy_init_ops;
+    let bufs: Vec<&Dx12Buffer> =
+        cb.initial_buf_states.iter().map(|r| &r.buffer).filter(|b| shadow.buffer_needs_zero(b)).collect();
+    if recorded.is_empty() && bufs.is_empty() { return Ok(None); }
     let mut tasks: Vec<ClearTask<'_>> = Vec::new();
     let mut updates: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
-
     for (rec_idx, rec) in recorded.iter().enumerate() {
         let is_ds = is_depth_stencil_format(rec.texture.format);
         for layer in 0..rec.layers {
             for mip in 0..rec.mips {
-                let mut need_color = false;
-                let mut dsv_flags = D3D12_CLEAR_FLAGS(0);
+                let (mut need_color, mut dsv_flags) = (false, D3D12_CLEAR_FLAGS(0));
                 for plane in 0..rec.planes {
                     let Some(slot) = rec.slot(mip, layer, plane) else { continue };
-                    if slot.first_use_needs_clear
-                        && shadow.is_uninit(&rec.lazy, rec.layers, mip, layer, plane)
-                    {
-                        if is_ds {
-                            dsv_flags |= plane_dsv_clear_flag(rec.texture.format, plane);
-                        } else {
-                            need_color = true;
-                        }
+                    if slot.first_use_needs_clear && shadow.is_uninit(&rec.lazy, rec.layers, mip, layer, plane) {
+                        if is_ds { dsv_flags |= plane_dsv_clear_flag(rec.texture.format, plane); } else { need_color = true; }
                     }
                     updates.push((rec_idx, mip, layer, plane, slot.final_init));
                 }
                 if need_color || dsv_flags.0 != 0 {
-                    let Some(view) = rec.texture.create_clear_view(mip, layer)? else {
-                        continue;
-                    };
+                    let view = rec.texture.create_clear_view(mip, layer)?;
                     tasks.push(ClearTask { texture: &rec.texture, mip, layer, dsv_flags, view });
                 }
             }
         }
     }
-
-    let preamble = if tasks.is_empty() {
+    let preamble = if tasks.is_empty() && bufs.is_empty() {
         None
     } else {
         // SAFETY: create direct allocator + list for submit-time lazy-init clears.
-        let allocator: ID3D12CommandAllocator =
-            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(
-                |e| Dx12Error::from_win("CreateCommandAllocator(lazy_init_preamble)", &e),
-            )?;
+        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+            .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(lazy_init_preamble)", &e))?;
         // SAFETY: create open direct list on `allocator`.
-        let list: ID3D12GraphicsCommandList =
-            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandList(lazy_init_preamble)", &e))?;
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .map_err(|e| Dx12Error::from_win("CreateCommandList(lazy_init_preamble)", &e))?;
         let mut retained = RetainedResources::default();
-        for task in tasks {
-            emit_clear_direct(&list, task.texture, &task.view, task.mip, task.layer, task.dsv_flags, shadow);
-            retained.views.push(task.view);
-            retained.textures.push(task.texture.clone());
+        let record_res = (|| -> Result<(), Dx12Error> {
+            zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut retained)?;
+            for task in tasks {
+                if let Some(view) = task.view {
+                    emit_clear_direct(&list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
+                    retained.views.push(view);
+                    retained.textures.push(task.texture.clone());
+                } else {
+                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut retained)?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = record_res {
+            // SAFETY: close the open preamble list before dropping list then allocator.
+            unsafe { list.Close() }.ok();
+            return Err(err);
         }
         let drain_marker = drain.record(&list);
         // SAFETY: close lazy-init preamble command list prior to execution.
-        unsafe { list.Close() }
-            .map_err(|e| Dx12Error::from_win("Close(lazy_init_preamble)", &e))?;
+        unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(lazy_init_preamble)", &e))?;
         Some(Dx12CommandBuffer {
             // SAFETY: preamble allocator is exclusively owned by this command buffer.
             allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
@@ -415,16 +401,12 @@ pub(crate) fn build_lazy_init_preamble(
             stats: SubmissionStats::default(),
             // SAFETY: closed preamble command list is exclusively owned by this command buffer.
             list: Some(unsafe { SendCom::from_wrapper(list) }),
-            drain_marker,
-            initial_tex_states: Vec::new(),
-            initial_buf_states: Vec::new(),
-            lazy_init_ops: Vec::new(),
-            retained,
-            pending_maps: Vec::new(),
-            pending_work_done: Vec::new(),
+            drain_marker, retained,
+            initial_tex_states: Vec::new(), initial_buf_states: Vec::new(), lazy_init_ops: Vec::new(),
+            pending_maps: Vec::new(), pending_work_done: Vec::new(),
         })
     };
-
+    for buf in bufs { shadow.mark_buffer_zeroed(buf); }
     for (rec_idx, mip, layer, plane, final_init) in updates {
         let rec = &recorded[rec_idx];
         shadow.set(&rec.lazy, rec.mips, rec.layers, rec.planes, mip, layer, plane, final_init);
@@ -438,12 +420,9 @@ pub(crate) fn build_lazy_init_preamble(
 /// Updates `shadow` so later command buffers in the same submission observe the initialized state,
 /// while deferring mutation of the shared [`LazyInit`] until `ExecuteCommandLists` succeeds.
 pub(crate) fn ensure_subresource_initialized_direct(
-    list: &ID3D12GraphicsCommandList,
-    texture: &Dx12Texture,
-    mip: u32,
-    layer: u32,
-    shadow: &mut LazyInitShadow,
-    retained: &mut RetainedResources,
+    device: &ID3D12Device, ring: &UploadRing, list: &ID3D12GraphicsCommandList,
+    texture: &Dx12Texture, mip: u32, layer: u32, skip_clear: bool,
+    shadow: &mut LazyInitShadow, retained: &mut RetainedResources,
 ) -> Result<(), Dx12Error> {
     let Some(lazy) = &texture.lazy_init else { return Ok(()) };
     let layer = if texture.dimension == types::TextureDimension::D3 { 0 } else { layer };
@@ -470,22 +449,17 @@ pub(crate) fn ensure_subresource_initialized_direct(
     if !need_color && dsv_flags.0 == 0 {
         return Ok(());
     }
-    if let Some(view) = texture.create_clear_view(mip, layer)? {
-        emit_clear_direct(list, texture, &view, mip, layer, dsv_flags, shadow);
-        retained.views.push(view);
-        retained.textures.push(texture.clone());
+    if !skip_clear {
+        if let Some(view) = texture.create_clear_view(mip, layer)? {
+            emit_clear_direct(list, texture, &view, mip, layer, dsv_flags, shadow);
+            retained.views.push(view);
+            retained.textures.push(texture.clone());
+        } else {
+            emit_non_rtds_zero_subresource(device, ring, list, texture, mip, layer, dsv_flags, shadow, retained)?;
+        }
     }
     for plane in 0..planes {
-        shadow.set(
-            lazy,
-            texture.mip_level_count,
-            texture.array_layer_count,
-            planes,
-            mip,
-            layer,
-            plane,
-            true,
-        );
+        shadow.set(lazy, texture.mip_level_count, texture.array_layer_count, planes, mip, layer, plane, true);
     }
     Ok(())
 }
@@ -722,10 +696,7 @@ impl Dx12CommandEncoder {
     }
 
     pub(super) fn record_full_color_clear(
-        &mut self,
-        texture: &Dx12Texture,
-        mip: u32,
-        layer: u32,
+        &mut self, texture: &Dx12Texture, mip: u32, layer: u32,
     ) -> Result<(), Dx12Error> {
         self.record_subresource_planes(texture, mip, layer, &[(0, false, true)])
     }
