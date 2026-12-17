@@ -28,20 +28,17 @@ impl Pass {
     }
 
     /// The last commit's measured viewport still stands; a retry keeps the one the last pass found.
-    pub(super) fn trusts_estimates(self) -> bool {
-        matches!(self, Self::First)
-    }
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
+    pub(super) fn trusts_estimates(self) -> bool { matches!(self, Self::First) }
 
     /// Newly mounted rows may spread over the next frames. A retry builds what the viewport
     /// needs now, and keeps the rows a live-only check already has mounted.
-    pub(super) fn spreads_rows(self) -> bool {
-        matches!(self, Self::First)
-    }
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
+    pub(super) fn spreads_rows(self) -> bool { matches!(self, Self::First) }
 
     /// A newly selected row may be revealed. A retry would only fight the estimate it is fixing.
-    pub(super) fn reveals(self) -> bool {
-        matches!(self, Self::First)
-    }
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
+    pub(super) fn reveals(self) -> bool { matches!(self, Self::First) }
 
     /// Every row mounts, whatever the window says.
     pub(super) fn forced(self) -> bool {
@@ -744,6 +741,7 @@ impl Measurement<'_> {
 }
 
 /// A virtual list's window, picked before its element is expanded (`Measurement::window`).
+#[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
 pub(in crate::runtime) struct Window {
     /// The list's keys are the ones it had.
     same: bool,

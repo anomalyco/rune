@@ -73,12 +73,14 @@ impl ContentSlides {
 
     /// Whether row `row` still has any active content slide.
     #[inline]
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn has_row(&self, row: NodeId) -> bool {
         self.0.iter().any(|s| s.row == row)
     }
 
     /// Whether any row other than `row` still has an active content slide.
     #[inline]
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn has_other_row(&self, row: NodeId) -> bool {
         self.0.iter().any(|s| s.row != row)
     }

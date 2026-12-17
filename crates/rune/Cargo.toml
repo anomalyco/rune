@@ -491,7 +491,7 @@ required-features = ["metal-backend"]
 
 [[example]]
 name = "tree_swap"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "cache_pan_zoom"
@@ -512,7 +512,7 @@ required-features = ["frame-profile", "media"]
 
 [[example]]
 name = "streaming_commit_bench"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "virtual-list"]
 
 [[example]]
 name = "regen_dxbc"
@@ -529,6 +529,18 @@ required-features = ["devtools"]
 [[example]]
 name = "popup_host"
 required-features = ["desktop-shell"]
+
+[[example]]
+name = "growth_reorder"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "keep_stuck"
+required-features = ["virtual-list"]
+
+[[example]]
+name = "virtual_items_bench"
+required-features = ["virtual-list"]
 
 [[test]]
 name = "integration"

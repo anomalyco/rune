@@ -534,6 +534,7 @@ impl RuntimeCore {
     /// `list_idx` on the cross axis. Computed directly from laid-out rects, live `ScrollState`
     /// offsets, and virtual section bounds so `on_fully_visible_rows` / `on_visible_rows_detail`
     /// reflect stuck headers on the same frame before paint runs.
+    #[cfg_attr(not(any(feature = "virtual-list", test)), allow(dead_code))]
     pub(in crate::runtime) fn sticky_cover_in_viewport(
         &self,
         scroll_idx: usize,

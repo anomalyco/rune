@@ -219,7 +219,7 @@ pub(in crate::runtime) mod items_stub {
         pub fn mounted_keys(&self, _: &str) -> impl Iterator<Item = &str> {
             std::iter::empty()
         }
-        pub fn plan_remounts(
+        pub(in crate::runtime) fn plan_remounts(
             &mut self,
             _: &[Node],
             _: &PathIds,

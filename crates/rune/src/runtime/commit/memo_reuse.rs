@@ -13,6 +13,7 @@ mod spans;
 pub(crate) use cache::{CleanScrollport, MemoReuseCache};
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
+#[cfg_attr(not(any(feature = "virtual-list", test)), allow(unused_imports))]
 pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
 pub(in crate::runtime) use parked::stage_unmounted_for_park;
 pub(in crate::runtime) use same::same_root_el;
