@@ -261,3 +261,61 @@ fn horizontal_safe_area_insets_and_sanitization() {
         (0.0, 0.0, 0.0)
     );
 }
+
+#[test]
+fn directly_mutated_config_and_metrics_never_panic_or_invert() {
+    // `large_fraction` guards against corrupted `medium_fraction` and preserves `large >= lo`.
+    let mut cfg_nan = SheetConfig::default();
+    cfg_nan.medium_fraction = f32::NAN;
+    let cfg_nan = cfg_nan.large_fraction(0.2);
+    assert_eq!(cfg_nan.large_fraction, DEFAULT_MEDIUM_FRACTION);
+
+    let mut cfg_hi = SheetConfig::default();
+    cfg_hi.medium_fraction = 1.5;
+    let cfg_hi = cfg_hi.large_fraction(f32::NAN);
+    assert_eq!(cfg_hi.large_fraction, 0.95);
+
+    // Directly mutated non-finite / negative metrics and inverted fractions stay ordered and finite.
+    let mut bad_cfg = SheetConfig::default();
+    bad_cfg.medium_fraction = 0.9;
+    bad_cfg.large_fraction = 0.2;
+    bad_cfg.top_margin = f32::NAN;
+    let bad_metrics = SheetMetrics {
+        viewport_width: f32::NAN,
+        viewport_height: 800.0,
+        safe_top: f32::INFINITY,
+        safe_right: -10.0,
+        safe_bottom: f32::NAN,
+        safe_left: f32::NEG_INFINITY,
+        keyboard_inset: -20.0,
+    };
+    let layout = bad_metrics.layout(SheetDetent::Large, &bad_cfg);
+    assert_eq!(layout.max_height, 800.0);
+    assert!((layout.medium_height - 720.0).abs() < 0.01);
+    assert!((layout.large_height - 720.0).abs() < 0.01);
+    assert_eq!(layout.bottom_offset, 0.0);
+    assert_eq!(layout.content_left_padding, 0.0);
+    assert_eq!(layout.content_right_padding, 0.0);
+    assert_eq!(layout.content_bottom_padding, 0.0);
+    assert_eq!(SheetDetent::Medium.height(bad_metrics, &bad_cfg), layout.medium_height);
+    assert_eq!(SheetDetent::Large.height(bad_metrics, &bad_cfg), layout.large_height);
+
+    let nan_metrics = SheetMetrics {
+        viewport_width: 0.0,
+        viewport_height: f32::NAN,
+        safe_top: f32::MAX,
+        safe_right: 0.0,
+        safe_bottom: 0.0,
+        safe_left: 0.0,
+        keyboard_inset: f32::MAX,
+    };
+    let mut nan_cfg = SheetConfig::default();
+    nan_cfg.medium_fraction = f32::NAN;
+    nan_cfg.large_fraction = f32::INFINITY;
+    assert_eq!(nan_metrics.max_sheet_height(f32::MAX), 0.0);
+    assert_eq!(SheetDetent::Large.height(nan_metrics, &nan_cfg), 0.0);
+    let nan_layout = nan_metrics.layout(SheetDetent::Medium, &nan_cfg);
+    assert_eq!(nan_layout.medium_height, 0.0);
+    assert_eq!(nan_layout.large_height, 0.0);
+    assert_eq!(nan_layout.max_height, 0.0);
+}

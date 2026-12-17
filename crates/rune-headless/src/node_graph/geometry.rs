@@ -72,13 +72,13 @@ pub(crate) fn port_local_anchor_for_size(
 ) -> Option<[f32; 2]> {
     let spec = node.find_port(port_id)?;
     let [w, h] = size;
-    let fraction = if let Some(explicit) = spec.offset {
+    let fraction = if let Some(explicit) = spec.offset.filter(|v| v.is_finite()) {
         explicit.clamp(0.0, 1.0)
     } else {
         let mut same_side_count = 0usize;
         let mut index_on_side = 0usize;
         for p in &node.ports {
-            if p.side == spec.side && p.offset.is_none() {
+            if p.side == spec.side && p.offset.is_none_or(|v| !v.is_finite()) {
                 if &p.id == port_id {
                     index_on_side = same_side_count;
                 }
@@ -121,7 +121,7 @@ pub fn cubic_bezier_controls(
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
     let dist = dx.hypot(dy);
-    let handle = (dist * 0.45).clamp(32.0, 180.0);
+    let handle = if dist.is_finite() { (dist * 0.45).clamp(32.0, 180.0) } else { 32.0 };
     let n1 = from_side.outward_normal();
     let n2 = to_side.outward_normal();
     let c1 = [from[0] + n1[0] * handle, from[1] + n1[1] * handle];
@@ -279,16 +279,28 @@ fn polyline_midpoint(pts: &[[f32; 2]]) -> [f32; 2] {
 
 /// Shortest Euclidean distance from `p` to line segment `a`–`b`.
 pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let abx = b[0] - a[0];
-    let aby = b[1] - a[1];
-    let len_sq = abx * abx + aby * aby;
-    if len_sq <= f32::EPSILON {
-        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    if !p[0].is_finite()
+        || !p[1].is_finite()
+        || !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+    {
+        return f32::INFINITY;
     }
-    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
-    let proj_x = a[0] + abx * t;
-    let proj_y = a[1] + aby * t;
-    (p[0] - proj_x).hypot(p[1] - proj_y)
+    let (px, py) = (f64::from(p[0]), f64::from(p[1]));
+    let (ax, ay) = (f64::from(a[0]), f64::from(a[1]));
+    let (bx, by) = (f64::from(b[0]), f64::from(b[1]));
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq == 0.0 {
+        return (px - ax).hypot(py - ay) as f32;
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = ax + abx * t;
+    let proj_y = ay + aby * t;
+    (px - proj_x).hypot(py - proj_y) as f32
 }
 
 /// Extracts flattened `(points, closed)` subpaths from a [`Path`].

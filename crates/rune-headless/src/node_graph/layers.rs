@@ -27,7 +27,15 @@ pub(crate) fn build_grid_shape(
     color: Color,
 ) -> Shape {
     let [vw, vh] = viewport;
-    if vw <= 0.0 || vh <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+    if !vw.is_finite()
+        || !vh.is_finite()
+        || vw <= 0.0
+        || vh <= 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+        || !origin_screen[0].is_finite()
+        || !origin_screen[1].is_finite()
+    {
         return buf;
     }
     match grid {
@@ -65,8 +73,12 @@ fn paint_dots_grid(
     let half = dot * 0.5;
     let start_x = origin_screen[0].rem_euclid(step_x);
     let start_y = origin_screen[1].rem_euclid(step_y);
-    let cols = ((vw - start_x) / step_x).ceil().max(0.0) as usize + 1;
-    let rows = ((vh - start_y) / step_y).ceil().max(0.0) as usize + 1;
+    let (Some(cols), Some(rows)) = (
+        grid_axis_count(vw, start_x, step_x, 12_001),
+        grid_axis_count(vh, start_y, step_y, 12_001),
+    ) else {
+        return buf;
+    };
     if cols.saturating_mul(rows) > 12_000 {
         return buf;
     }
@@ -99,40 +111,60 @@ fn paint_lines_grid(
     let step_y = adaptive_grid_step(spacing[1], scale, 12.0);
     if step_x > 0.0 {
         let start_x = origin_screen[0].rem_euclid(step_x);
-        let cols = ((vw - start_x) / step_x).ceil().max(0.0) as usize + 1;
-        for c in 0..cols.min(512) {
-            let x = start_x + c as f32 * step_x;
-            if x > vw + 1.0 {
-                break;
+        if let Some(cols) = grid_axis_count(vw, start_x, step_x, 512) {
+            for c in 0..cols {
+                let x = start_x + c as f32 * step_x;
+                if x > vw + 1.0 {
+                    break;
+                }
+                buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
             }
-            buf = buf.line([x, 0.0], [x, vh], 1.0, LineCap::Butt, color);
         }
     }
     if step_y > 0.0 {
         let start_y = origin_screen[1].rem_euclid(step_y);
-        let rows = ((vh - start_y) / step_y).ceil().max(0.0) as usize + 1;
-        for r in 0..rows.min(512) {
-            let y = start_y + r as f32 * step_y;
-            if y > vh + 1.0 {
-                break;
+        if let Some(rows) = grid_axis_count(vh, start_y, step_y, 512) {
+            for r in 0..rows {
+                let y = start_y + r as f32 * step_y;
+                if y > vh + 1.0 {
+                    break;
+                }
+                buf = buf.line([0.0, y], [vw, y], 1.0, LineCap::Butt, color);
             }
-            buf = buf.line([0.0, y], [vw, y], 1.0, LineCap::Butt, color);
         }
     }
     buf
 }
 
+fn grid_axis_count(extent: f32, start: f32, step: f32, cap: usize) -> Option<usize> {
+    let raw = ((extent - start) / step).ceil().max(0.0);
+    if !raw.is_finite() {
+        return None;
+    }
+    if raw >= cap as f32 {
+        return Some(cap);
+    }
+    Some((raw as usize).saturating_add(1).min(cap))
+}
+
 fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
-    if !spacing.is_finite() || spacing <= 0.0 {
+    if !spacing.is_finite() || spacing <= 0.0 || !scale.is_finite() || scale <= 0.0 {
         return 0.0;
     }
     let mut step = spacing * scale;
+    if !step.is_finite() || step <= 0.0 {
+        return 0.0;
+    }
     let mut guard = 0;
     while step < min_screen_px && guard < 8 {
-        step *= 2.0;
+        let next = step * 2.0;
+        if !next.is_finite() || next <= step {
+            return 0.0;
+        }
+        step = next;
         guard += 1;
     }
-    step
+    if step.is_finite() && step > 0.0 { step } else { 0.0 }
 }
 
 /// Resolved endpoint anchors (and optional routed world-space path) for rendering an edge.
@@ -518,7 +550,7 @@ impl NodeGraphState {
     pub(crate) fn prepare_build(&self, look: NodeGraphLook, grid: GridStyle, overscan: f32) {
         self.cached_look.set(look.sanitized());
         self.cached_grid.set(grid);
-        self.cached_overscan.set(overscan.max(0.0));
+        self.cached_overscan.set(if overscan.is_finite() { overscan.max(0.0) } else { 0.0 });
         self.sync_live_shapes();
     }
 

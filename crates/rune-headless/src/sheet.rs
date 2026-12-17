@@ -75,7 +75,13 @@ impl SheetDetent {
     /// the top safe area.
     pub fn height(self, metrics: SheetMetrics, config: &SheetConfig) -> f32 {
         let max_h = metrics.max_sheet_height(config.top_margin);
-        (metrics.viewport_height * self.fraction(config)).clamp(0.0, max_h)
+        let viewport_height = finite_nonneg(metrics.viewport_height, 0.0);
+        let (med, large) = config.sanitized_fractions();
+        let frac = match self {
+            Self::Medium => med,
+            Self::Large => large,
+        };
+        (viewport_height * frac).clamp(0.0, max_h)
     }
 }
 
@@ -146,8 +152,14 @@ impl SheetConfig {
     }
     /// Sets the viewport height fraction for [`SheetDetent::Large`] (`medium_fraction..=1.0`).
     pub fn large_fraction(mut self, fraction: f32) -> Self {
-        self.large_fraction = finite_clamp(fraction, self.medium_fraction, 1.0, DEFAULT_LARGE_FRACTION);
+        let lo = finite_clamp(self.medium_fraction, MIN_DETENT_FRACTION, 0.95, DEFAULT_MEDIUM_FRACTION);
+        self.large_fraction = finite_clamp(fraction, lo, 1.0, DEFAULT_LARGE_FRACTION.max(lo));
         self
+    }
+    fn sanitized_fractions(&self) -> (f32, f32) {
+        let med = finite_clamp(self.medium_fraction, MIN_DETENT_FRACTION, 0.95, DEFAULT_MEDIUM_FRACTION);
+        let large = finite_clamp(self.large_fraction, med, 1.0, DEFAULT_LARGE_FRACTION.max(med));
+        (med, large)
     }
     /// Enables the listed detents (an empty slice keeps both enabled).
     pub fn detents(mut self, detents: &[SheetDetent]) -> Self {
@@ -255,13 +267,23 @@ impl SheetMetrics {
     pub fn bottom_inset(&self) -> f32 { self.safe_bottom.max(self.keyboard_inset) }
     /// Maximum resting height available above `keyboard_inset` and below `safe_top + top_margin`.
     pub fn max_sheet_height(&self, top_margin: f32) -> f32 {
-        (self.viewport_height - self.safe_top - finite_nonneg(top_margin, 0.0) - self.keyboard_inset).max(0.0)
+        let viewport_height = finite_nonneg(self.viewport_height, 0.0);
+        let safe_top = finite_nonneg(self.safe_top, 0.0);
+        let margin = finite_nonneg(top_margin, 0.0);
+        let keyboard_inset = finite_nonneg(self.keyboard_inset, 0.0);
+        finite_nonneg(viewport_height - safe_top - margin - keyboard_inset, 0.0)
     }
     /// Computes resting layout heights and safe-area content padding for `detent`.
     pub fn layout(&self, detent: SheetDetent, config: &SheetConfig) -> SheetLayout {
+        let viewport_height = finite_nonneg(self.viewport_height, 0.0);
+        let safe_right = finite_nonneg(self.safe_right, 0.0);
+        let safe_bottom = finite_nonneg(self.safe_bottom, 0.0);
+        let safe_left = finite_nonneg(self.safe_left, 0.0);
+        let keyboard_inset = finite_nonneg(self.keyboard_inset, 0.0);
         let max_height = self.max_sheet_height(config.top_margin);
-        let medium_height = (self.viewport_height * config.medium_fraction).clamp(0.0, max_height);
-        let large_height = (self.viewport_height * config.large_fraction).clamp(medium_height, max_height);
+        let (med_frac, large_frac) = config.sanitized_fractions();
+        let medium_height = (viewport_height * med_frac).clamp(0.0, max_height);
+        let large_height = (viewport_height * large_frac).clamp(medium_height, max_height);
         let pick = |d: SheetDetent| match d {
             SheetDetent::Medium => medium_height,
             SheetDetent::Large => large_height,
@@ -273,10 +295,10 @@ impl SheetMetrics {
             lowest_height: pick(config.lowest_detent()),
             highest_height: pick(config.highest_detent()),
             max_height,
-            bottom_offset: self.keyboard_inset,
-            content_bottom_padding: (self.safe_bottom - self.keyboard_inset).max(0.0),
-            content_left_padding: self.safe_left,
-            content_right_padding: self.safe_right,
+            bottom_offset: keyboard_inset,
+            content_bottom_padding: (safe_bottom - keyboard_inset).max(0.0),
+            content_left_padding: safe_left,
+            content_right_padding: safe_right,
         }
     }
 }
