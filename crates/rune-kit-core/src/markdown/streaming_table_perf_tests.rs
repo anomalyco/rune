@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use rune::{Env, GROWTH, GrowthSpec, Runtime, ScrollSpec, StreamEdge, col, edge};
+use rune::{Env, FontSmoothing, GROWTH, GrowthSpec, Runtime, ScrollSpec, StreamEdge, col, edge};
 
 use super::memo::{block_builds, reset_block_builds};
 use super::*;
@@ -33,7 +33,12 @@ struct StreamTableState {
     style: MarkdownStyle,
 }
 
-fn measure_streaming_tables(table_count: usize, scale: f32) -> (usize, usize, u32, u32) {
+fn measure_streaming_tables(
+    table_count: usize,
+    scale: f32,
+    windfoil_outline_glide: bool,
+    copies: bool,
+) -> (usize, usize, u32, u32) {
     let view = |_: &StreamTableState, _: &mut rune::Cx<StreamTableState>| {
         let gspec = GrowthSpec {
             spring: GROWTH,
@@ -73,7 +78,17 @@ fn measure_streaming_tables(table_count: usize, scale: f32) -> (usize, usize, u3
         (960.0, 640.0),
         Env::new(true, scale),
     );
-    rt.set_paint_keep_strict(true);
+    if windfoil_outline_glide {
+        rt.set_system_reduced_motion(false);
+        rt.set_font_smoothing(FontSmoothing::WindfoilChromium);
+        rt.set_outline_gliding(true);
+        assert!(rt.outline_gliding(), "k={table_count} scale={scale}: expected outline_gliding=true");
+    }
+    if copies {
+        rt.set_paint_keep_copies(true);
+    } else {
+        rt.set_paint_keep_strict(true);
+    }
 
     // Mount and settle the initial K tables at the bottom of the scrollport.
     rt.frame(0.0);
@@ -118,25 +133,45 @@ fn measure_streaming_tables(table_count: usize, scale: f32) -> (usize, usize, u3
     (total_builds, max_text_visited, max_misses, min_hits)
 }
 
+fn assert_streaming_tables_o1(scale: f32, windfoil_outline_glide: bool, copies: bool) {
+    let mode = if windfoil_outline_glide { "windfoil-glide" } else { "default" };
+    let exec = if copies { "copy" } else { "strict" };
+    let (builds_2, text_vis_2, misses_2, hits_2) =
+        measure_streaming_tables(2, scale, windfoil_outline_glide, copies);
+    let (builds_20, text_vis_20, misses_20, hits_20) =
+        measure_streaming_tables(20, scale, windfoil_outline_glide, copies);
+
+    assert_eq!(builds_2, 0, "scale={scale} mode={mode} exec={exec}: K=2 settled tables must not rebuild");
+    assert_eq!(builds_20, 0, "scale={scale} mode={mode} exec={exec}: K=20 settled tables must not rebuild");
+    assert!(
+        text_vis_20 <= text_vis_2 + 4,
+        "scale={scale} mode={mode} exec={exec}: layout_text_visited_nodes must stay O(1) (K=2: {text_vis_2}, K=20: {text_vis_20})"
+    );
+    assert!(
+        misses_20 <= misses_2 + 64,
+        "scale={scale} mode={mode} exec={exec}: PaintKeep misses must stay O(1) across K=2 ({misses_2}) vs K=20 ({misses_20})"
+    );
+    assert!(
+        hits_20 > hits_2 + 1_500,
+        "scale={scale} mode={mode} exec={exec}: K=20 extra settled tables must hit PaintKeep (K=2 hits={hits_2}, K=20 hits={hits_20})"
+    );
+}
+
 #[test]
 fn streaming_multi_table_markdown_stays_o1_across_scales() {
     for scale in [1.0_f32, 1.5, 2.0] {
-        let (builds_2, text_vis_2, misses_2, hits_2) = measure_streaming_tables(2, scale);
-        let (builds_20, text_vis_20, misses_20, hits_20) = measure_streaming_tables(20, scale);
+        assert_streaming_tables_o1(scale, false, false);
+    }
+}
 
-        assert_eq!(builds_2, 0, "scale={scale}: K=2 settled tables must not rebuild");
-        assert_eq!(builds_20, 0, "scale={scale}: K=20 settled tables must not rebuild");
-        assert!(
-            text_vis_20 <= text_vis_2 + 4,
-            "scale={scale}: layout_text_visited_nodes must stay O(1) (K=2: {text_vis_2}, K=20: {text_vis_20})"
-        );
-        assert!(
-            misses_20 <= misses_2 + 64,
-            "scale={scale}: PaintKeep misses must stay O(1) across K=2 ({misses_2}) vs K=20 ({misses_20})"
-        );
-        assert!(
-            hits_20 > hits_2 + 1_500,
-            "scale={scale}: K=20 extra settled tables must hit PaintKeep (K=2 hits={hits_2}, K=20 hits={hits_20})"
-        );
+#[test]
+fn streaming_multi_table_markdown_stays_o1_with_outline_gliding_across_scales() {
+    // Exercise Windfoil with `outline_gliding = true` (matching Linux/Windows defaults even on
+    // macOS, where `FontSmoothing::default()` is `FontSmoothing::On`) under both strict
+    // self-check and live `copy_shifted` replay across `[false, false] <-> [false, true]`
+    // `rigid_gliding` transitions.
+    for scale in [1.0_f32, 1.5, 2.0] {
+        assert_streaming_tables_o1(scale, true, false);
+        assert_streaming_tables_o1(scale, true, true);
     }
 }

@@ -1,0 +1,165 @@
+//! Inherited paint-state key hashing (`inh_keys`, `inh_key`) and deterministic XOR masking
+//! for `(InhCold::rigid_gliding, InhCold::rigid_corr)` so `ShiftMode::Offscreen` stays invariant
+//! across Windfoil rigid-glide transitions while onscreen `PaintKeep` matching remains exact.
+
+use std::hash::Hasher;
+
+use super::super::keep;
+use super::{Inh, InhCold, InhMod};
+#[cfg(debug_assertions)]
+use super::{resolve_inh_clips, resolve_inh_mod};
+
+#[inline(always)]
+fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
+    let (pairs, remainder) = v.as_chunks::<2>();
+    for p in pairs {
+        h.write_u64(u64::from(p[0].to_bits()) | u64::from(p[1].to_bits()) << 32);
+    }
+    if let [x] = remainder {
+        h.write_u32(x.to_bits());
+    }
+}
+
+/// Deterministic, order-independent 64-bit XOR mask for `(InhCold::rigid_gliding,
+/// InhCold::rigid_corr)` folded into `inh_base`.
+///
+/// Returns `0` when `rigid_gliding == [false, false]` and `rigid_corr == [0.0, 0.0]`
+/// (canonicalizing `-0.0` to `+0.0` to match `InhCold` interning and `shift::f32_same`).
+/// All other combinations hash through a domain-separated `Fx` and clamp `0 -> 1` so active
+/// glide state never collides with the resting identity mask.
+#[inline(always)]
+#[doc(hidden)] pub fn rigid_glide_mask(rigid_gliding: [bool; 2], rigid_corr: [f32; 2]) -> u64 {
+    let b0 = if rigid_corr[0] == 0.0 { 0 } else { rigid_corr[0].to_bits() };
+    let b1 = if rigid_corr[1] == 0.0 { 0 } else { rigid_corr[1].to_bits() };
+    if rigid_gliding == [false; 2] && (b0 | b1) == 0 {
+        return 0;
+    }
+    let mut h = rune_motion::Fx::default();
+    h.write_u8(0x50 | u8::from(rigid_gliding[0]) | (u8::from(rigid_gliding[1]) << 1));
+    h.write_u64(u64::from(b0) | (u64::from(b1) << 32));
+    let m = h.finish();
+    if m == 0 { 1 } else { m }
+}
+
+/// Mixes `(rigid_gliding, rigid_corr)` into `base_no_rigid` via a bijective 64-bit XOR mask.
+/// Unmask with `inh_base ^ rigid_glide_mask(rigid_gliding, rigid_corr)`.
+#[inline(always)]
+#[doc(hidden)] pub fn mix_rigid_glide(
+    base_no_rigid: u64,
+    rigid_gliding: [bool; 2],
+    rigid_corr: [f32; 2],
+) -> u64 {
+    base_no_rigid ^ rigid_glide_mask(rigid_gliding, rigid_corr)
+}
+
+/// The bits of what a node inherits, returning `(full, without_scroll_translation)`.
+/// Hashes `cold` and `m` by value (never by handle index) and skips cold hashing when `is_default_cold`.
+#[doc(hidden)] pub fn inh_keys(
+    p: &Inh,
+    m: &InhMod,
+    c: &InhCold,
+    is_default_cold: bool,
+    clips: ([f32; 4], [f32; 4]),
+) -> (u64, u64) {
+    let mut h = rune_motion::Fx::default();
+    hash_f32s(&mut h, &[p.opacity, m.paint_opacity, m.hit_opacity, m.scale, m.group]);
+    h.write_u32(m.mark);
+    h.write_u32(m.turn);
+    h.write_u8(p.scale_motion as u8);
+    h.write_u8(p.flags);
+    let base_default = is_default_cold || c.is_base_default_sans_clip_spill();
+    if base_default {
+        h.write_u8(0);
+    } else {
+        h.write_u8(1);
+        hash_f32s(&mut h, &[c.first_fade, c.blur, c.brightness, c.pressed, c.scale_target]);
+        for a in [c.fade, c.paint_fade] {
+            hash_f32s(&mut h, &a);
+        }
+        h.write_u8(
+            u8::from(c.group_hidden)
+                | (u8::from(c.scale_lands_at_one) << 1)
+                | (u8::from(c.in_scroll) << 2)
+                | (u8::from(c.has_exact_anchor) << 3)
+                | (u8::from(c.screen_units.non_scaling_strokes) << 4)
+                | (u8::from(c.screen_units.screen_text) << 5),
+        );
+        hash_f32s(&mut h, &c.anchor);
+        hash_f32s(&mut h, &c.anchor_to);
+        hash_f32s(&mut h, &c.cover);
+        hash_f32s(&mut h, &c.press_off_by);
+        hash_f32s(&mut h, &[c.snap_steady[1], c.snap_contain[1]]);
+        hash_f32s(&mut h, &c.snap_offset);
+        hash_f32s(&mut h, &[c.snap_phase]);
+        // `scroll_dy_err` and `scroll_rigid_err` carry `f32` sum residuals that change on every
+        // scroll step inside a virtual list at non-dyadic scales. Below 1/1024 pt (covering all
+        // shift-eligible window-relative offsets < 8192 pt), hash only their scroll-invariant
+        // non-rigid difference (`scroll_dy_err - scroll_rigid_err`, quantized to 1e-11 pt so
+        // `virtual_sub_err` stays stable across `f64` cancellation), keeping `inh_base` a pure
+        // function of `InhCold` (required by `keep_scan::InhBaseKey`) while still hashing large
+        // residuals verbatim so unshifted `keep_copy` never fires across sub-ULP steps at huge
+        // offsets.
+        let small_scroll_err =
+            c.scroll_dy_err.abs() < 1.0 / 1024.0 && c.scroll_rigid_err.abs() < 1.0 / 1024.0;
+        h.write_u8(u8::from(small_scroll_err));
+        if small_scroll_err {
+            let err_diff = c.scroll_dy_err - c.scroll_rigid_err;
+            h.write_i64((err_diff * 1e11).round() as i64);
+        } else {
+            for v in [c.scroll_dy_err, c.scroll_rigid_err] {
+                h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+            }
+        }
+        for v in [c.snap_phase_err, c.snap_phase_exact, c.exact_anchor_y, c.exact_anchor_to_y] {
+            h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+        }
+        match c.rounded {
+            Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
+            None => h.write_u8(0),
+        }
+        match c.outer {
+            Some(o) => { h.write_u8(1); for a in o { hash_f32s(&mut h, &a); } }
+            None => h.write_u8(0),
+        }
+        match c.press_to {
+            Some(col) => { h.write_u8(1); hash_f32s(&mut h, &[col.r, col.g, col.b, col.a]); }
+            None => h.write_u8(0),
+        }
+        match c.color_matrix {
+            Some(cm) => { h.write_u8(1); std::hash::Hash::hash(&cm, &mut h); }
+            None => h.write_u8(0),
+        }
+        h.write_u8(u8::from(c.smart_invert_exempt));
+        hash_f32s(&mut h, &[c.still.0]);
+        hash_f32s(&mut h, &c.still.1);
+        hash_f32s(&mut h, &c.still.2);
+        hash_f32s(&mut h, &[c.held.0]);
+        hash_f32s(&mut h, &c.held.1);
+        hash_f32s(&mut h, &c.held.2);
+        h.write_u32(c.snap_layer);
+        match &c.snap_parent {
+            Some(sp) => { h.write_u8(1); sp.hash_bits(&mut h); }
+            None => h.write_u8(0),
+        }
+    }
+    let base_no_rigid = h.finish() ^ keep::mix_growth_bottom(c.growth_bottom);
+    let base = mix_rigid_glide(base_no_rigid, c.rigid_gliding, c.rigid_corr);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
+    (full, base)
+}
+
+/// The bits of what a node inherits, resolving `p.clip_id` and `p.cold` against their tables.
+#[cfg(debug_assertions)]
+#[doc(hidden)] pub fn inh_key(
+    p: &Inh,
+    mods_table: &[InhMod],
+    clips_table: &[([f32; 4], [f32; 4])],
+    cold_table: &[InhCold],
+) -> u64 {
+    let m = resolve_inh_mod(p, mods_table);
+    let clips = resolve_inh_clips(p, clips_table, cold_table);
+    match p.cold.checked_sub(1).and_then(|k| cold_table.get(k as usize)) {
+        Some(c) => inh_keys(p, m, c, c.is_default_sans_clip_spill(), clips).0,
+        None => inh_keys(p, m, &InhCold::DEFAULT, true, clips).0,
+    }
+}

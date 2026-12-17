@@ -148,6 +148,7 @@ impl Default for ShiftRec {
     #[doc(hidden)] pub snap_shift_int_delta: i64,
     #[doc(hidden)] pub outer_growth_bottom: Option<f32>,
     #[doc(hidden)] pub growth_bottom_changed: bool,
+    /// XOR delta for `inh_base` (`growth_bottom`, plus `rigid_glide_mask` for `ShiftMode::Offscreen`).
     #[doc(hidden)] pub growth_bottom_base_xor: u64,
 }
 
@@ -240,7 +241,8 @@ impl Default for ShiftRec {
     let r = k.prev[o];
     let sr = k.prev_shift[o];
     let sr_origin = k.prev_origin_of(sr);
-    let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
+    let cur_parent = rt.tree.nodes[i].parent();
+    let old_parent = cur_parent.map(|p| k.old[p] as usize);
     let (pinh_clip, pinh_paint_clip) = pinh_clips;
     let (old_outer_clip, old_outer_paint_clip, old_entering_cold) = match old_parent {
         Some(po) => {
@@ -251,8 +253,13 @@ impl Default for ShiftRec {
         }
         None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
     };
-    let (growth_bottom_changed, growth_bottom_base_xor) =
-        contain::match_growth_bottom_base(sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom)?;
+    let is_offscreen = (sr.flags & ANY_SEEN) == 0;
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = contain::match_shift_base(
+        sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
+        (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
+        (pcold.rigid_gliding, pcold.rigid_corr),
+        is_offscreen,
+    )?;
     let pmod = rt.paint.inh_mod_of(pinh);
     if pmod.scale != 1.0
         || pcold.anchor != pcold.anchor_to
@@ -288,6 +295,12 @@ impl Default for ShiftRec {
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
+    if rigid_glide_changed {
+        let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
+        if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold) {
+            return None;
+        }
+    }
     if !old_cold.scroll_dy_err.is_finite()
         || !old_cold.scroll_rigid_err.is_finite()
         || !f32_same(old_cold.snap_phase, pcold.snap_phase)
@@ -394,7 +407,7 @@ impl Default for ShiftRec {
     if !group_rect_rigid && (pcold.group_hidden || (sr.flags & INNER_GROUP_HIDDEN) != 0) {
         return None;
     }
-    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed {
+    if ddx == 0.0 && ddy == 0.0 && origin_rebase_y == 0.0 && !clip_changed && !group_rect_moved && !fade_origin_changed && !growth_bottom_changed && !rigid_glide_changed {
         return None;
     }
     // Scroll offsets (`st.drawn`, `st.drawn_x`) sit on the 1/64 px grid; outside compensated
@@ -448,32 +461,32 @@ impl Default for ShiftRec {
     } else {
         old_ry_raw
     };
-    let new_eff_x = if pcold.rigid_gliding[0] { new_rx + pcold.rigid_corr[0] } else { (new_rx + 0.5).floor() };
-    let old_eff_x = if old_cold.rigid_gliding[0] { old_rx + old_cold.rigid_corr[0] } else { (old_rx + 0.5).floor() };
-    let new_eff_y = if pcold.rigid_gliding[1] { new_ry + pcold.rigid_corr[1] } else { (new_ry + 0.5).floor() };
-    let old_eff_y = if old_cold.rigid_gliding[1] { old_ry + old_cold.rigid_corr[1] } else { (old_ry + 0.5).floor() };
+    let [new_eff_x, new_eff_y] = pixel_snap::rigid_shift_px([new_rx, new_ry], pcold.rigid_corr, pcold.rigid_gliding);
+    let [old_eff_x, old_eff_y] = pixel_snap::rigid_shift_px([old_rx, old_ry], old_cold.rigid_corr, old_cold.rigid_gliding);
     let shift_x = new_eff_x - old_eff_x;
     let shift_y = new_eff_y - old_eff_y;
     if !shift_x.is_finite() || !shift_y.is_finite() {
         return None;
     }
-    let is_int_shift = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();
-    let corr_on_grid = rigid_corr_shift_safe(pcold, old_cold, old_entering_cold);
-    if !is_int_shift
-        && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
-    {
-        return None;
-    }
-    let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
-    let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
-        || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
-    if (sr.flags & HAS_OUTLINE_GLYPH) != 0
-        && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || !corr_on_grid)
-    {
-        return None;
-    }
-    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
-        return None;
+    if !is_offscreen {
+        let is_int_shift = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();
+        let corr_on_grid = rigid_corr_shift_safe(pcold, old_cold, old_entering_cold);
+        if !is_int_shift
+            && (!corr_on_grid || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
+        {
+            return None;
+        }
+        let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
+        let next_subpx = (new_eff_x - new_eff_x.round()).abs() >= 1.0 / 256.0
+            || (new_eff_y - new_eff_y.round()).abs() >= 1.0 / 256.0;
+        if (sr.flags & HAS_OUTLINE_GLYPH) != 0
+            && (!rt.text.draws_outline_glides() || !next_gliding || !next_subpx || !corr_on_grid)
+        {
+            return None;
+        }
+        if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && next_subpx && rt.text.draws_outline_glides() {
+            return None;
+        }
     }
 
     if growth_bottom_changed {
@@ -489,6 +502,7 @@ impl Default for ShiftRec {
         (ddx, ddy, ddx_px, ddy_px, shift_x, shift_y),
         has_scroll_err, s, is_pow2_scale(s),
     )?;
+    if rigid_glide_changed && contain_plan.contain_x_shifted { return None; }
 
     // Avoid crossing 0 on a moving axis so `f32::round` half-quantum sign flips cannot occur.
     for (axis, d, dpx) in [(1usize, ddy, ddy_px), (0, ddx, ddx_px)] {
