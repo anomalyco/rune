@@ -59,6 +59,8 @@ mod shader_hash;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod shared_texture;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+mod stage_cache;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod surface_hdr;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod texture_clear;

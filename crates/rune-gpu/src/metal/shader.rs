@@ -227,6 +227,7 @@ const _: () = {
 
 /// An entry point compiled for one pipeline, and the `(binding, array_index)` storage entries
 /// whose byte sizes it reads from the sizes buffer, in the order it reads them.
+#[derive(Clone)]
 pub(super) struct Compiled {
     pub(super) function: Obj<MTLFunction>,
     pub(super) sized: Vec<(ResourceBinding, u32)>,
@@ -236,6 +237,17 @@ pub(super) struct Compiled {
     pub(super) workgroup_memory: Vec<u32>,
     /// True when loaded from `builtin_native.metallib` so pipeline creation can retry from WGSL if rejected.
     pub(super) from_builtin: bool,
+    /// Emitted MSL source byte length used as a proxy budget in `Shared::compiled_stages`.
+    pub(super) msl_bytes: usize,
+}
+
+impl Compiled {
+    fn cache_bytes(&self) -> usize {
+        self.msl_bytes
+            .saturating_add(self.sized.len().saturating_mul(std::mem::size_of::<(ResourceBinding, u32)>()))
+            .saturating_add(self.workgroup_memory.len().saturating_mul(std::mem::size_of::<u32>()))
+            .max(1)
+    }
 }
 
 /// The entry point a stage runs, named or the module's only one of its kind.
@@ -464,6 +476,27 @@ pub(super) fn compile_direct(
     compile_shader_with_hooks(shared, shader, point, layout, stage_index, points, wgsl_compiler_hooks())
 }
 
+fn stage_cache_key(
+    ir: &Ir,
+    point: &Point<'_>,
+    resources: &EntryPointResources,
+    points: bool,
+) -> crate::stage_cache::StageCacheKey {
+    let stage = match point.kind { ShaderStage::Vertex => 0, ShaderStage::Fragment => 1, ShaderStage::Compute => 2 };
+    let mut key = crate::stage_cache::StageCacheKeyBuilder::new(ir.hash.as_bytes(), stage, point.entry, ir.checks, points);
+    key.constants(point.constants);
+    key.resources_header(resources.immediates_buffer, resources.sizes_buffer, resources.resources.len());
+    for (&k, v) in &resources.resources {
+        key.resource(
+            k.group, k.binding, v.buffer, v.texture,
+            v.sampler.map(|BindSamplerTarget::Resource(s)| s),
+            v.external_texture.map(|e| (e.planes, e.params)),
+            v.mutable,
+        );
+    }
+    key.finish()
+}
+
 fn compile_shader_with_hooks(
     shared: &Shared,
     shader: &ShaderModule,
@@ -487,7 +520,23 @@ fn compile_shader_with_hooks(
             let Some(hooks) = hooks else {
                 return Err(CompileError::internal(missing_wgsl_compiler_error(&ir.label)));
             };
-            (hooks.compile_stage)(shared, ir, parsed, &point, layout, stage_index, points)
+            let cache_key = stage_cache_key(ir, &point, resources, points);
+            let cache_gen = {
+                let mut cache = shared.compiled_stages.lock();
+                if let Some(cached) = cache.get(&cache_key) {
+                    return Ok(cached);
+                }
+                cache.generation()
+            };
+            let compiled = (hooks.compile_stage)(shared, ir, parsed, &point, layout, stage_index, points)?;
+            let evicted = {
+                let mut cache = shared.compiled_stages.lock();
+                cache.insert_if_gen(cache_key, cache_gen, compiled.cache_bytes(), || compiled.clone())
+            };
+            if !evicted.is_empty() {
+                rune_objc::autoreleasepool(|| drop(evicted));
+            }
+            Ok(compiled)
         }
         ShaderModule::Library { library, entries } => {
             let library = library.as_ref().map_err(|e| CompileError::internal(format!("metallib: {e}")))?;
@@ -502,7 +551,7 @@ fn compile_shader_with_hooks(
                 },
             };
             let function = function(library, name).map_err(CompileError::internal)?;
-            Ok(Compiled { function, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false })
+            Ok(Compiled { function, sized: Vec::new(), workgroup: *workgroup, workgroup_memory: Vec::new(), from_builtin: false, msl_bytes: 0 })
         }
     }
 }
@@ -709,6 +758,7 @@ fn compile_stage_builtin(
         workgroup: msl.workgroup,
         workgroup_memory: msl.workgroup_memory,
         from_builtin: false,
+        msl_bytes: msl.source.len(),
     })
 }
 

@@ -107,6 +107,9 @@ pub(crate) struct Shared {
     default_depth_stencil: OnceLock<Obj<MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
     pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<MTLLibrary>>>,
+    /// Bounded per-device cache of runtime-compiled WGSL shader stages (`MTLFunction` + metadata),
+    /// released on idle rest/park and dropped with the device.
+    pub(super) compiled_stages: Mutex<crate::stage_cache::ShaderStageCache<super::shader::Compiled>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Tracks the active single-threaded callback dispatch turn so concurrent `PollType::Wait`
@@ -385,8 +388,16 @@ impl Shared {
         super::builtin::disable_library(self);
     }
 
-    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`)
+    /// and clears the per-device runtime WGSL compiled-stage cache.
     pub(super) fn drop_builtin_shader_library(&self) -> bool {
+        let dropped_stages = {
+            let mut cache = self.compiled_stages.lock();
+            cache.clear()
+        };
+        if !dropped_stages.is_empty() {
+            autoreleasepool(|| drop(dropped_stages));
+        }
         super::builtin::drop_library(self)
     }
 
@@ -609,7 +620,8 @@ pub(super) fn msl_version(device: &MTLDevice) -> ((u8, u8), MTLLanguageVersion) 
 }
 
 impl MetalDevice {
-    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`)
+    /// and clears the per-device runtime WGSL compiled-stage cache.
     pub(crate) fn drop_builtin_shader_library(&self) -> bool {
         self.shared.drop_builtin_shader_library()
     }

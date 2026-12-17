@@ -405,7 +405,8 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     /// Releases persistent Vulkan `wgpu::PipelineCache` and Apple Metal's `builtin_native.metallib`
-    /// at idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
+    /// plus runtime WGSL compiled-stage cache at idle rest (`give_back`) or park
+    /// (`clear_for_park`), never during active `trim_unused`.
     #[cfg(not(target_arch = "wasm32"))]
     fn release_pipeline_cache(&mut self) {
         #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]

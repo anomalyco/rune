@@ -131,9 +131,10 @@ pub fn builtin_misses() -> usize {
     misses()
 }
 
-/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` on `device` when it
-/// belongs to Rune's native Metal backend (`Loaded -> Cold`), dropping the Metal object outside
-/// the mutex inside an autoreleasepool. Returns `true` if a loaded library was released.
+/// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`) and
+/// clears the per-device runtime WGSL compiled-stage cache on `device` when it belongs to Rune's
+/// native Metal backend, dropping all Metal objects outside mutexes inside an autoreleasepool.
+/// Returns `true` if a loaded precompiled library was released.
 pub fn drop_builtin_shader_library(device: &crate::Device) -> bool {
     #[cfg(not(feature = "test-gpu-noop"))]
     {
@@ -422,6 +423,7 @@ pub(super) fn find(shared: &Shared, key: &str) -> Option<Compiled> {
         workgroup,
         workgroup_memory: workgroup_memory.to_vec(),
         from_builtin: true,
+        msl_bytes: 0,
     })
 }
 
