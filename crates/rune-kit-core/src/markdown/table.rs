@@ -30,9 +30,12 @@ use rows::Rows;
 /// **Tables** size each column to its content. A table that doesn't fit shrinks its columns in
 /// proportion to their content (wrapping cell text), down to each column's longest word capped at
 /// [`MarkdownStyle::table_min_column`]; past that it clips. With [`Markdown::streaming`] on, the
-/// first body row sizes the columns as its text arrives. Later rows count at their newline so
-/// earlier rows stay still between newlines. Otherwise every row counts, including one at the
-/// end of the text without a newline. A trailing `| a | b |` line is already drawn
+/// first body row sizes the columns as its text arrives. Later rows normally count at their
+/// newline. In a left-aligned, left-to-right table, spare space can also accommodate wide
+/// words as they arrive. The last column can take its share of that space as a paragraph
+/// streams in, without waiting for the end of the row.
+/// Outside streaming, every row counts, including one at the end of the text without a
+/// newline. A trailing `| a | b |` line is already drawn
 /// as the header it is about to become; while streaming, a trailing `| a` line that can't be one
 /// yet draws nothing until it is a table or the next line shows it isn't.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -353,13 +356,12 @@ impl Renderer<'_> {
         &self,
         t: &Table,
         pre_block: Option<&super::memo::PreBlock>,
-        head_maps: &[SpanMap],
-        row_maps: &[Vec<SpanMap>],
+        map: &BlockMap,
         top_level: bool,
     ) -> El {
         let s = &self.s;
-        let pre = pre_block.and_then(super::memo::PreBlock::table);
-        let data = Rows { t, pre_block, pre, head_maps, row_maps };
+        let data = Rows::new(t, pre_block, Some(map));
+        let Rows { pre, row_maps, .. } = data;
         let geom = self.table_geometry(data, top_level);
         let Geometry { ring, fill, inset, center, total, ref fixed, .. } = geom;
         // A frame's ring is `box-shadow: inset 0 0 0 0.5px`, which keeps its fractional width;

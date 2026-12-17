@@ -302,7 +302,14 @@ pub(super) fn remap_block_map(root_map: &BlockMap, root_edits: &BlockEdits) -> B
                         .enumerate()
                         .map(|(i, row)| remap_row_maps(row, re.get(i).map_or(&[][..], |b| &**b)))
                         .collect();
-                    vals.push(BlockMap::table(new_head, new_rows));
+                    let mut mapped = BlockMap::table(new_head, new_rows);
+                    if let BlockMap::Table(next) = &mut mapped {
+                        next.pending = tm.pending.and_then(|(col, at)| {
+                            let Some(edits) = re.last().and_then(|row| row.get(col)) else { return Some((col, at)); };
+                            u32::try_from(map_pos(at as usize, edits, true)).ok().map(|pos| (col, pos))
+                        });
+                    }
+                    vals.push(mapped);
                 }
                 _ => vals.push(m.clone()),
             },

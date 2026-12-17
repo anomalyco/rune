@@ -269,6 +269,13 @@ fn block_matches_prev(
     {
         return false;
     }
+    // A closing pipe can release a literal delimiter without changing a
+    // single rendered byte. The content digest alone misses that change.
+    if let (BlockMap::Table(old), BlockMap::Table(new)) = (&prev.map, map)
+        && old.pending != new.pending
+    {
+        return false;
+    }
     if prev.pre_digest != pre.map_or_else(|| fallback_block_digest(b, map), |p| p.digest) {
         return false;
     }
@@ -531,6 +538,7 @@ fn finish_windowed_block_el(
 }
 
 struct WindowedBlocks {
+    root_rtl: bool,
     cfg: Markdown,
     style: MarkdownStyle,
     blocks: Rc<MirroredBlocks>,
@@ -552,6 +560,7 @@ impl WindowedBlocks {
 
     fn renderer_for<'a>(&'a self, blk: &MirroredBlock, i: usize) -> Renderer<'a> {
         let mut r = self.cfg.renderer(&self.style, Rc::clone(&blk.sources), Rc::clone(&blk.tasks));
+        r.flow.set(Flow { root_rtl: self.root_rtl, ..r.flow.get() });
         r.source_base = blk.src_at;
         r.task_base = blk.task_at;
         r.next_source.set(blk.src_at);
@@ -695,6 +704,7 @@ impl Renderer<'_> {
         )).max(1);
 
         let snap = Rc::new(WindowedBlocks {
+            root_rtl: self.flow.get().root_rtl,
             cfg: self.cfg.clone_for_virtual(),
             style: self.s.clone(),
             blocks: mirrored,

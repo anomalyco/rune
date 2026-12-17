@@ -40,12 +40,7 @@ struct Plan {
 
 fn rows<'a>(doc: &'a cache::Doc, meta: &'a cache::Meta, index: usize) -> Option<Rows<'a>> {
     let Block::Table(t) = doc.0.get(index)? else { return None };
-    let (head_maps, row_maps) = match doc.4.get(index) {
-        Some(BlockMap::Table(m)) => (m.head.as_slice(), m.rows.as_slice()),
-        _ => (&[][..], &[][..]),
-    };
-    let pre_block = meta.get(index).map(Rc::as_ref);
-    Some(Rows { t, pre_block, pre: pre_block.and_then(memo::PreBlock::table), head_maps, row_maps })
+    Some(Rows::new(t, meta.get(index).map(Rc::as_ref), doc.4.get(index)))
 }
 
 impl Markdown {
@@ -64,6 +59,9 @@ impl Markdown {
             rendered_keys(doc.0.len(), &keys).swap_remove(block_index)
         };
         let r = self.renderer(style, doc.1.clone(), doc.2.clone());
+        let root = meta.iter().find_map(|block| block.dir);
+        let root_rtl = root.or(self.tentative) == Some(rune::Direction::Rtl);
+        r.flow.set(crate::markdown::render::Flow { root_rtl, ..r.flow.get() });
         let geom = r.table_geometry(data, true);
         // As in render/blocks/stack.rs, a neutral block inherits the last
         // strong block, then the tentative direction or the document root.
@@ -71,7 +69,7 @@ impl Markdown {
             .dir
             .or_else(|| meta[..block_index].iter().rev().find_map(|block| block.dir))
             .or(self.tentative)
-            .or_else(|| meta.iter().find_map(|block| block.dir));
+            .or(root);
         // Flex tables use the same cheap estimate across all unmounted rows
         // at the known width. The mounted cells still use the original flex rules.
         let estimate = style.text_width.filter(|_| !self.scroll_wide).map(|width| {

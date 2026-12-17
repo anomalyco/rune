@@ -573,6 +573,7 @@ pub(super) fn extend_table_tail_owned(
         t.rows.truncate(open.settled_rows);
         t.rows.extend(mini_table.rows);
         t.open = mini_table.open;
+        tm.pending = mini_table_map.pending;
         map_rows.truncate(open.settled_rows);
         map_rows.extend(mini_table_map.rows);
         let added = if blocks_cloned || maps_cloned {

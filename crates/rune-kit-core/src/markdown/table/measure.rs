@@ -214,6 +214,79 @@ fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
 }
 
 impl Renderer<'_> {
+    fn row_widths(
+        &self,
+        cells: &[Inline],
+        maps: &[SpanMap],
+        n: usize,
+        font: TextStyle,
+        kind: InlineBlockKind,
+        color: Color,
+    ) -> RowWidths {
+        let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
+        for (j, inl) in cells.iter().take(n).enumerate() {
+            if inl.text.is_empty() && self.inline_text.is_none() {
+                continue;
+            }
+            let (resolved, code_ranges) = self.resolve_links_with_code(inl);
+            let shortcuts = self.shortcut_hits(&resolved);
+            let link_pills = self.resolve_link_pills(&resolved);
+            let (mut spans, span_styles) =
+                self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
+            let images = maps.get(j).map_or(&[][..], |m| &*m.1);
+            let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
+            if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
+                continue;
+            }
+            if let Some(d) = &mut decor {
+                spans.append(&mut d.spans);
+            }
+            // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
+            // its column's natural width never wraps its last word.
+            let raw_widths = if inl.text.is_empty() {
+                (0.0, 0.0)
+            } else if span_styles.is_empty() {
+                rune::text::content_widths(&inl.text, &spans, font)
+            } else {
+                rune::text::content_widths_styled(
+                    &inl.text,
+                    &spans,
+                    &span_styles,
+                    font,
+                    rune::text::RichLayoutOptions::default(),
+                )
+            };
+            let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
+            let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
+            let (min, max) =
+                self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+            let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
+            // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
+            // `content_widths` already counts it; only a streaming open code span whose
+            // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
+            let in_outer_or_code_link = |a: usize, b: usize| {
+                code_ranges.binary_search(&(a, b)).is_ok() || {
+                    let idx = resolved.links.partition_point(|l| l.0 <= a);
+                    idx > 0 && {
+                        let l = &resolved.links[idx - 1];
+                        b <= l.1 && (l.0 < a || b < l.1)
+                    }
+                }
+            };
+            let open_end = resolved.spans.iter().any(|c| {
+                let (a, b) = (c.0 as usize, c.1 as usize);
+                c.2 == Style::Code
+                    && b >= resolved.text.len()
+                    && !in_outer_or_code_link(a, b)
+                    && !shortcuts.iter().any(|h| h.code_range == (a..b))
+            });
+            let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
+            natural[j] = max + pad + 0.01;
+            fit[j] = min + pad + 0.01;
+        }
+        RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() }
+    }
+
     /// Column widths from the header and body, cached by content and font. Non-streaming tables taller than
     /// [`SAMPLE_ROW_THRESHOLD`] sample the leading rows plus the widest byte-length tail rows per
     /// column so initial mount avoids shaping every row upfront.
@@ -307,68 +380,7 @@ impl Renderer<'_> {
             if let Some(hit) = hit {
                 return hit;
             }
-            let (mut natural, mut fit) = (vec![0.0f32; n], vec![0.0f32; n]);
-            for (j, inl) in cells.iter().take(n).enumerate() {
-                if inl.text.is_empty() && self.inline_text.is_none() {
-                    continue;
-                }
-                let (resolved, code_ranges) = self.resolve_links_with_code(inl);
-                let shortcuts = self.shortcut_hits(&resolved);
-                let link_pills = self.resolve_link_pills(&resolved);
-                let (mut spans, span_styles) =
-                    self.spans_resolved_with_shortcuts(&resolved, &code_ranges, &shortcuts, &link_pills, font);
-                let images = maps.get(j).map_or(&[][..], |m| &*m.1);
-                let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
-                if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
-                    continue;
-                }
-                if let Some(d) = &mut decor {
-                    spans.append(&mut d.spans);
-                }
-                // Unrounded, as a browser's table layout sums them; a hair over, so a cell at
-                // its column's natural width never wraps its last word.
-                let raw_widths = if inl.text.is_empty() {
-                    (0.0, 0.0)
-                } else if span_styles.is_empty() {
-                    rune::text::content_widths(&inl.text, &spans, font)
-                } else {
-                    rune::text::content_widths_styled(
-                        &inl.text,
-                        &spans,
-                        &span_styles,
-                        font,
-                        rune::text::RichLayoutOptions::default(),
-                    )
-                };
-                let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
-                let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
-                let (min, max) =
-                    self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
-                let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
-                // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
-                // `content_widths` already counts it; only a streaming open code span whose
-                // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
-                let in_outer_or_code_link = |a: usize, b: usize| {
-                    code_ranges.binary_search(&(a, b)).is_ok() || {
-                        let idx = resolved.links.partition_point(|l| l.0 <= a);
-                        idx > 0 && {
-                            let l = &resolved.links[idx - 1];
-                            b <= l.1 && (l.0 < a || b < l.1)
-                        }
-                    }
-                };
-                let open_end = resolved.spans.iter().any(|c| {
-                    let (a, b) = (c.0 as usize, c.1 as usize);
-                    c.2 == Style::Code
-                        && b >= resolved.text.len()
-                        && !in_outer_or_code_link(a, b)
-                        && !shortcuts.iter().any(|h| h.code_range == (a..b))
-                });
-                let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
-                natural[j] = max + pad + 0.01;
-                fit[j] = min + pad + 0.01;
-            }
-            let rw = Rc::new(RowWidths { natural: natural.into_boxed_slice(), fit: fit.into_boxed_slice() });
+            let rw = Rc::new(self.row_widths(cells, maps, n, font, kind, color));
             if can_cache && (!open_first || kind == InlineBlockKind::TableHeader) {
                 caches.borrow_mut().row_widths.insert(rkey, rw.clone(), 8 * n + 48);
             }
@@ -614,15 +626,72 @@ impl Geometry {
 }
 
 impl Renderer<'_> {
+    // A later row usually waits for its newline to avoid moving earlier
+    // rows. A left-anchored table can spend spare width on words that
+    // would otherwise be cut, then on wrapping the last paragraph.
+    fn grow_open_row(&self, data: Rows<'_>, cols: &Columns, widths: &mut [f32], spare: f32) -> f32 {
+        let t = data.t;
+        let n = widths.len();
+        if !self.streaming || !t.open || t.rows.len() < 2 || n < 2 {
+            return 0.0;
+        }
+        // Keep the in-progress row out of the settled prefix and row caches.
+        let i = t.rows.len() - 1;
+        // A word in the open row can still change direction. Only a
+        // settled header or body cell can establish the left anchor.
+        if !t.head.iter().chain(t.rows[..i].iter().flatten()).any(|c| bidi::inline_dir(c).is_some()) {
+            return 0.0;
+        }
+        let row = &t.rows[i];
+        let maps = data.row_maps.get(i).map_or(&[][..], Vec::as_slice);
+        let mut open = self.row_widths(row, maps, n, self.body_font(), InlineBlockKind::TableCell, self.s.text);
+        let x = self.s.table_pad[0];
+        let mut remaining = spare;
+        for (j, width) in widths.iter_mut().enumerate() {
+            let pad = self.pad_left(j, x) + x;
+            open.natural[j] = (open.natural[j] + pad).max(cols.natural[j]);
+            open.fit[j] = (open.fit[j] + pad).max(cols.fit[j]);
+            let limit = data.pending.filter(|&(col, _)| col == j).map_or(usize::MAX, |(_, at)| at as usize);
+            if open.natural[j] <= *width
+                || (self.s.table_align && t.align.get(j).copied().unwrap_or_default() != Align::Start)
+                || !row.get(j).is_some_and(|c| {
+                    parser::prose_chars(c).take_while(|&(i, _)| i < limit).any(|(_, ch)| ch.is_alphabetic())
+                })
+            {
+                continue;
+            }
+            // Leave a label that fits alone. A point of padding absorbs
+            // fractional differences between the header and the body font.
+            let word = open.fit[j] > *width + x.min(1.0);
+            let last = j == n - 1;
+            if !word && !(last && open.natural[j] - pad > 3.0 * (*width - pad).max(1.0)) {
+                continue;
+            }
+            // By the last cell all the projected widths include their
+            // padding. Reserve the other columns' share before widening it.
+            let target = if last {
+                let avail = cols.natural.iter().sum::<f32>() + spare;
+                auto_layout(&open.natural, &open.fit, avail, false, self.s.table_shrink)[j]
+            } else {
+                open.fit[j]
+            };
+            let extra = (target - *width).clamp(0.0, remaining);
+            *width += extra;
+            remaining -= extra;
+        }
+        spare - remaining
+    }
+
     pub(super) fn table_geometry(&self, data: Rows<'_>, top_level: bool) -> Geometry {
-        let Rows { t, pre_block, pre, head_maps, row_maps } = data;
+        let Rows { t, pre_block, pre, head_maps, row_maps, .. } = data;
         let s = self.s;
         // Only a top-level table under a prose measure centres and breaks out; one in a quote or
         // list stays flush at its indent, inside the measure that caps its container.
         let center = top_level && s.prose_center && s.prose_width.is_some();
         let n = t.align.len().max(t.head.len()).max(1);
         let cols = self.columns(t, pre_block, pre, head_maps, row_maps, n);
-        let total: f32 = cols.natural.iter().sum();
+        let dir = bidi::table_dir(t);
+        let mut total: f32 = cols.natural.iter().sum();
         // Without an outline the corners stay square, so the rules run the full width, and no
         // border inset moves the cells off the text around the table. Either way columns too
         // wide to fit stop at the frame.
@@ -645,11 +714,19 @@ impl Renderer<'_> {
                 None => text,
             };
             let avail = (target - 2.0 * inset).max(0.0);
-            let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
+            let mut widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
+            // Only at the document's left edge: a right-anchored frame
+            // would move every earlier column as it grew. A list or quote
+            // can change the anchor independently of the document.
+            if top_level && !center && !s.table_full_width && total < avail
+                && !self.flow.get().root_rtl && dir == Some(rune::Direction::Ltr)
+            {
+                total += self.grow_open_row(data, &cols, &mut widths, avail - total);
+            }
             let over = widths.iter().sum::<f32>() > avail + 0.5;
             (widths, over)
         });
 
-        Geometry { cols, total, center, ring, fill, inset, fixed, dir: bidi::table_dir(t) }
+        Geometry { cols, total, center, ring, fill, inset, fixed, dir }
     }
 }

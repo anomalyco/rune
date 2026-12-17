@@ -48,6 +48,8 @@ pub(super) struct Math {
     /// Start of an unclosed multi-line display equation open at EOF, so incremental parsing keeps
     /// its cut at the opener line until the closing delimiter (or a blank line) arrives.
     open_display_from: Option<usize>,
+    /// Unmatched opener that could still pair with an appended `\)`.
+    pub(super) open_paren: Option<usize>,
 }
 
 impl Math {
@@ -109,9 +111,10 @@ impl Math {
         found.end_run();
         let Found { runs, opaque, elements, blocks: single_blocks, .. } = found;
         let mut spans = Vec::new();
+        let mut open_paren = None;
         for run in runs {
             if !single_blocks.iter().any(|b| b.opener.start <= run.start && run.end <= b.opener.end) {
-                scan(&parse_src, run, &opaque, allow_suffix, &mut spans);
+                open_paren = scan(&parse_src, run, &opaque, allow_suffix, &mut spans);
             }
         }
         blocks.extend(single_blocks);
@@ -120,7 +123,7 @@ impl Math {
         let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
         spans.retain(|m| elements.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m)));
         let spans = spans.into_iter().map(|m| (m, false)).collect();
-        (parse_src, Math { spans, blocks, block: None, open_display_from })
+        (parse_src, Math { spans, blocks, block: None, open_display_from, open_paren })
     }
 
     /// Whether an incremental parse cut at `at` should be suppressed because an unclosed display
@@ -306,18 +309,21 @@ fn block_lines(src: &str, events: &[(bool, Range<usize>)]) -> Option<Vec<Range<u
 /// code span, an inline HTML tag, an autolink), so `next`, the first range that ends after `i`,
 /// only moves forward. A `\(` whose line holds no `\)` is looked for once per line, not once per
 /// `\(` (see [`paren_at`]).
-fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: bool, out: &mut Vec<Range<usize>>) {
+fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: bool, out: &mut Vec<Range<usize>>) -> Option<usize> {
     let s = src.as_bytes();
     let end = run.end.min(s.len());
     let mut i = run.start;
     let mut next = opaque.partition_point(|o| o.end <= i);
     // Every `\(` at `i` with `i + 2 <= no_close` has no `\)` before its line ends.
     let mut no_close = 0;
+    let mut open_paren = None;
     while i < end {
         while opaque.get(next).is_some_and(|o| o.end <= i) {
             next += 1;
         }
         if let Some(o) = opaque.get(next).filter(|o| o.start <= i) {
+            // A later closer cannot pair across an opaque span.
+            open_paren = None;
             i = o.end;
             continue;
         }
@@ -327,9 +333,13 @@ fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: boo
             continue;
         }
         let found = match s[i] {
-            b'\\' if i + 1 < end && s[i + 1] == b'(' && i + 2 <= no_close => None,
+            b'\\' if i + 1 < end && s[i + 1] == b'(' && i + 2 <= no_close => {
+                open_paren.get_or_insert(i);
+                None
+            }
             b'\\' if i + 1 < end && s[i + 1] == b'(' => paren_at(s, i, end).unwrap_or_else(|stop| {
                 no_close = stop;
+                open_paren = Some(i);
                 None
             }),
             b'\\' => {
@@ -352,6 +362,7 @@ fn scan(src: &str, run: Range<usize>, opaque: &[Range<usize>], allow_suffix: boo
             _ => i += 1,
         }
     }
+    open_paren
 }
 
 /// Whether the byte at `i` follows an odd run of backslashes.

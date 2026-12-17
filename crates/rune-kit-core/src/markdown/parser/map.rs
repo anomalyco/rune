@@ -203,6 +203,9 @@ impl SpanMap {
 pub(in crate::markdown) struct TableMap {
     pub(in crate::markdown) head: Vec<SpanMap>,
     pub(in crate::markdown) rows: Vec<Vec<SpanMap>>,
+    /// Column and rendered byte of the first possible math or code opener.
+    /// A closing pipe makes an unmatched delimiter literal.
+    pub(in crate::markdown) pending: Option<(usize, u32)>,
 }
 
 /// Source-to-rendered byte mappings parallel to [`Block`], kept beside `Block` so `Block` keeps
@@ -225,7 +228,7 @@ const _: () = assert!(size_of::<BlockMap>() <= 48);
 
 impl BlockMap {
     pub(in crate::markdown) fn table(head: Vec<SpanMap>, rows: Vec<Vec<SpanMap>>) -> Self {
-        Self::Table(Box::new(TableMap { head, rows }))
+        Self::Table(Box::new(TableMap { head, rows, pending: None }))
     }
 
     pub(in crate::markdown) fn shift_src(mut self, offset: usize) -> Self {

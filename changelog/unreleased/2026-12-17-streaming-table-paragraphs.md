@@ -1,0 +1,1 @@
+- Streaming Markdown tables can use spare space for long words and the last column’s paragraph while a later row is still arriving. A short first row no longer leaves that paragraph wrapped to the width of its heading until the newline.

@@ -220,6 +220,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
     let mut events = super::interrupt::list_interrupts(parse_src, parser.into_offset_iter());
     let mut skip: Option<SkipMode> = None;
     let mut top_list_cut: Option<usize> = None;
+    let mut open_column = None;
     let mut top_list_loose = false;
     while let Some((ev, range)) = events.next() {
         if let Some(mode) = &mut skip {
@@ -338,6 +339,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::TableCell)
                 if !range.is_empty() && b.table().is_none_or(|(_, cells, ..)| cells.len() < MAX_TABLE_COLUMNS) =>
             {
+                if range.end == src.len() {
+                    open_column = b.table().map(|(_, cells, ..)| cells.len());
+                }
                 Tail::Inline(range.start, Scope::Cell)
             }
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => Tail::Code,
@@ -451,7 +455,39 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
         *blocks.last_mut().unwrap() = Block::Table(t);
         *maps.last_mut().unwrap() = map;
     }
+    // GFM pads short rows with zero-length cells. Only the non-empty
+    // cell ending at EOF can still acquire a closing delimiter.
+    if let Some(col) = open_column
+        && let (Some(Block::Table(t)), Some(BlockMap::Table(m))) = (blocks.last(), maps.last_mut())
+        && t.open
+        && let Some(inl) = t.rows.last().and_then(|row| row.get(col))
+        && let Some(cell) = m.rows.last().and_then(|row| row.get(col))
+    {
+        // Only the math scanner knows which backslashes are openers.
+        let open_paren = math.open_paren.and_then(|at| {
+            cell.0.iter().find(|e| e.src_start as usize == at + 1).map(|e| e.out_start)
+        });
+        // A text link can replace the delimiter or the only word before
+        // it. Save the boundary now and check the displayed prefix later.
+        if (open_paren.is_some() || inl.text.contains(['$', '`']))
+            && let Some((i, _)) = prose_chars(inl).find(|&(i, c)| {
+                matches!(c, '$' | '`') || open_paren.is_some_and(|at| i == at as usize)
+            })
+            && let Ok(at) = u32::try_from(i)
+        {
+            m.pending = Some((col, at));
+        }
+    }
     ((blocks, b.sources, b.tasks, b.cuts, b.block_starts, maps), b.tail, has_ref_def)
+}
+
+/// Text outside code and math, in rendered byte order.
+pub(super) fn prose_chars(cell: &Inline) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut spans = cell.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::Math)).peekable();
+    cell.text.char_indices().filter(move |&(i, _)| {
+        while spans.next_if(|s| s.1 as usize <= i).is_some() {}
+        spans.peek().is_none_or(|s| s.0 as usize > i)
+    })
 }
 
 #[cfg(test)]
