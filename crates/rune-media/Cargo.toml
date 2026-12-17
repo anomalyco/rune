@@ -59,6 +59,9 @@ rune-image = { workspace = true }
 rune-staging = { workspace = true }
 rune-wgsl = { workspace = true, optional = true }
 
+[dev-dependencies]
+rune-gpu = { workspace = true, features = ["test-shader-archives"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

@@ -43,6 +43,9 @@ wgsl-compiler = []
 test-gpu-counters = []
 # GPU-free pure-Rust noop backend for headless surface-failure and device-loss tests.
 test-gpu-noop = []
+# Enables the DXBC and SPIR-V shader-archive registries on non-matching targets for
+# cross-platform archive integrity tests. Enable from `[dev-dependencies]` only.
+test-shader-archives = []
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
 direct-dx12 = []

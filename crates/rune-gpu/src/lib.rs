@@ -22,6 +22,7 @@ pub mod dx12;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod win_com;
+#[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub mod dx12_compiler;
 pub mod error_hub;
 pub mod experimental;
