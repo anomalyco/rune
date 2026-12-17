@@ -43,7 +43,7 @@ impl RunLayout {
             for item in line.items() {
                 let PositionedItem::GlyphRun(glyph_run) = item else { continue };
                 let mut coords = Vec::new();
-                let face = Face::of(&glyph_run, &mut coords);
+                let face = crate::atlas::glyph_emit::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
                 faces.push(RunFace { face, coords });
                 let face = faces.len() as u16 - 1;

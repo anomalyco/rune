@@ -138,16 +138,14 @@ pub(super) fn line_glyph_bytes(line: &LineView<'_>, out: &mut Vec<u32>) {
     }
 }
 
-impl Face {
-    /// The face of `glyph_run`; its normalized coordinates go to `coords`.
-    pub(crate) fn of(glyph_run: &GlyphRunView<'_>, coords: &mut Vec<i16>) -> Face {
-        let run = glyph_run.run();
-        coords.clear();
-        coords.extend_from_slice(run.normalized_coords());
-        let sf = run.face();
-        let coords_key = coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
-        Face { font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
-    }
+/// The face of `glyph_run`; its normalized coordinates go to `coords`.
+pub(crate) fn face_of(glyph_run: &GlyphRunView<'_>, coords: &mut Vec<i16>) -> Face {
+    let run = glyph_run.run();
+    coords.clear();
+    coords.extend_from_slice(run.normalized_coords());
+    let sf = run.face();
+    let coords_key = coords.iter().fold(0u64, |h, &c| h.wrapping_mul(31).wrapping_add(c as u16 as u64));
+    Face { font: crate::fonts::blob::FontData::new(sf.blob.clone(), sf.index), size: run.font_size(), coords_key, skew: if sf.synthesis.skew().is_some() { SYNTHETIC_OBLIQUE } else { 0 }, bold: glyph_run.synth_bold(), baseline: glyph_run.baseline() }
 }
 
 #[cfg(test)]

@@ -5,7 +5,6 @@ use std::ops::Range;
 use rune_font::{FontRef, tags};
 
 use super::line_glyph_bytes;
-use crate::atlas::place::Face;
 use crate::*;
 
 pub(in crate::atlas) fn first_line_in_band(layout: &BrokenParagraph, band_start: f32) -> usize {
@@ -259,7 +258,7 @@ impl TextSystem {
                     gi += if need_bytes { glyph_run.glyphs().count() } else { 0 };
                     continue;
                 }
-                let face = Face::of(&glyph_run, &mut coords);
+                let face = super::face_of(&glyph_run, &mut coords);
                 let shift_x = glyph_run.mono_shift_px();
                 let baseline = (origin[1] + face.baseline * k).round();
                 let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);

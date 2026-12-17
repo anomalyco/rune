@@ -16,8 +16,6 @@ use {
     rune_core::color::Color,
     rune_core::tok::{Family, TextStyle},
     rune_core::{HashMap as FxHashMap, HashSet as FxHashSet},
-    std::collections::HashMap,
-    std::hash::Hash,
     std::rc::Rc,
 };
 
@@ -101,7 +99,7 @@ pub use system_text::rasterize_alpha_mask;
 #[cfg(feature = "text-full")]
 use {
     atlas::{
-        AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, IconKey,
+        COLOR_GLYPH_BUDGET,
         glyph_emit::{self, Face},
     },
     fonts::{
@@ -125,7 +123,7 @@ use {
 use fonts::platform_face;
 #[cfg(all(test, feature = "text-full"))]
 use {
-    atlas::MAX_STEADY_PAGES,
+    atlas::{AtlasGlyph, ColorGlyph, GlyphKey, IconKey, MAX_STEADY_PAGES},
     fonts::fallback::{self, Route},
     fonts::locale::FallbackKey,
     fonts::system_fonts::{CJK_FONT_FILES, system_font_files},
