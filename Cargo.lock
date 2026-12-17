@@ -1919,9 +1919,7 @@ dependencies = [
  "js-sys",
  "libc",
  "procwatch",
- "rune-brotli",
  "rune-core",
- "rune-deflate",
  "rune-font",
  "rune-image",
  "rune-json",
@@ -1931,11 +1929,29 @@ dependencies = [
  "rune-paint",
  "rune-shape",
  "rune-svg",
+ "rune-text-fonts",
  "rune-text-types",
  "rune-unicode",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-text-fonts"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "procwatch",
+ "rune-brotli",
+ "rune-core",
+ "rune-deflate",
+ "rune-font",
+ "rune-objc",
+ "rune-text-types",
+ "rune-unicode",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]

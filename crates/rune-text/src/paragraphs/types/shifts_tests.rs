@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::fonts::system_fonts::tests::make_test_font;
+use crate::fonts_tests::system_fonts::tests::make_test_font;
 use crate::{Affinity, Alignment, BrokenParagraph, Flow, FontBlob as Blob, FontConfig, Span, TextDir, TextFlow, TextInput, TextSystem};
 use rune_core::tok::TextStyle;
 

@@ -17,7 +17,7 @@ use crate::atlas::AtlasGlyph;
 use crate::engine::breaker::splice::last_rebuilt_lines;
 use crate::engine::breaker::{MASK_PLACED, MaskEpochStamp, PackedMask};
 use crate::fonts::blob::FontBlob;
-use crate::fonts::system_fonts::tests::make_test_font;
+use crate::fonts_tests::system_fonts::tests::make_test_font;
 use crate::fonts::trak::Traks;
 use crate::layout::cache::{CACHES_GAUGE, LAYOUTS_GAUGE};
 use crate::paragraphs::ParagraphLayout;

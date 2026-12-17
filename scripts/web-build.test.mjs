@@ -770,11 +770,11 @@ printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
 test('copy_inter_faces locates full web Inter faces from rune-text dep-info and non-path cargo metadata', () => {
     const faces = ['Inter-Regular.ttf', 'Inter-Medium.ttf', 'Inter-SemiBold.ttf'];
 
-    // 1. Path dependency: .d dep-info references .../crates/rune-text/assets/web/first/Inter-Regular.ttf.
+    // 1. Path dependency: .d dep-info references .../crates/rune-text-fonts/assets/web/first/Inter-Regular.ttf.
     {
         const ws = makeStubWorkspace();
         try {
-            const webDir = join(ws.dir, 'crates', 'rune-text', 'assets', 'web');
+            const webDir = join(ws.dir, 'crates', 'rune-text-fonts', 'assets', 'web');
             mkdirSync(join(webDir, 'first'), { recursive: true });
             for (const f of faces) {
                 writeFileSync(join(webDir, f), `dep-info-${f}`);
@@ -806,7 +806,7 @@ test('copy_inter_faces locates full web Inter faces from rune-text dep-info and 
     }
 
     // 2. Non-path dependencies: Cargo.lock + cargo metadata on rune-text / rune-ui-text with embedded-fonts.
-    for (const pkgName of ['rune-text', 'rune-ui-text']) {
+    for (const pkgName of ['rune-text-fonts', 'rune-ui-text-fonts', 'rune-text', 'rune-ui-text']) {
         const ws = makeStubWorkspace();
         try {
             const vendorPkgDir = join(ws.dir, 'vendor', `${pkgName}-0.1.0`);
@@ -816,7 +816,7 @@ test('copy_inter_faces locates full web Inter faces from rune-text dep-info and 
                 writeFileSync(join(webDir, f), `meta-${pkgName}-${f}`);
             }
 
-            const source = pkgName === 'rune-ui-text'
+            const source = pkgName.startsWith('rune-ui-')
                 ? 'registry+https://github.com/rust-lang/crates.io-index'
                 : 'git+https://github.com/anomalyco/rune#deadbeef';
             writeFileSync(

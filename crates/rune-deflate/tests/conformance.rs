@@ -323,21 +323,21 @@ fn decompresses_real_repo_assets() {
     let assets: &[(&str, &[u8], usize, &[u8; 4], u32)] = &[
         (
             "Inter-Regular.ttf.deflate",
-            include_bytes!("../../rune-text/assets/Inter-Regular.ttf.deflate"),
+            include_bytes!("../../rune-text-fonts/assets/Inter-Regular.ttf.deflate"),
             411_640,
             &[0x00, 0x01, 0x00, 0x00],
             0x8c2b_41a6,
         ),
         (
             "Inter-Medium.ttf.deflate",
-            include_bytes!("../../rune-text/assets/Inter-Medium.ttf.deflate"),
+            include_bytes!("../../rune-text-fonts/assets/Inter-Medium.ttf.deflate"),
             417_300,
             &[0x00, 0x01, 0x00, 0x00],
             0x0b6a_507a,
         ),
         (
             "Inter-SemiBold.ttf.deflate",
-            include_bytes!("../../rune-text/assets/Inter-SemiBold.ttf.deflate"),
+            include_bytes!("../../rune-text-fonts/assets/Inter-SemiBold.ttf.deflate"),
             419_744,
             &[0x00, 0x01, 0x00, 0x00],
             0xb7fd_6f76,

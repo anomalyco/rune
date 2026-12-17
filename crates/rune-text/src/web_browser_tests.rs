@@ -1,5 +1,5 @@
-//! Regression checks ensuring `rune-text`'s browser-only `wasm-bindgen` JS snippets and `web-sys`
-//! dependencies stay gated behind the default-on `web-browser` feature.
+//! Regression checks ensuring `rune-text` and `rune-text-fonts` browser-only `wasm-bindgen` JS
+//! snippets and `web-sys` dependencies stay gated behind the default-on `web-browser` feature.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +32,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         text_manifest.lines().any(|l| {
             l.trim_start().starts_with(
-                r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text-types/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
+                r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-types/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
             )
         }),
         "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
@@ -55,15 +55,46 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             "wasm32 dependency `{dep}` must be optional: {line}"
         );
     }
-    let non_optional = "rune-brotli = {";
-    let line = browser_section
-        .lines()
-        .find(|l| l.trim_start().starts_with(non_optional))
-        .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
-    assert!(
-        !line.contains("optional = true"),
-        "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
-    );
+
+    let fonts_manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-text-fonts/Cargo.toml");
+    if fonts_manifest_path.is_file() {
+        let fonts_manifest =
+            std::fs::read_to_string(&fonts_manifest_path).expect("read crates/rune-text-fonts/Cargo.toml");
+        let fonts_default = fonts_manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("default = ["))
+            .expect("rune-text-fonts default feature line");
+        assert!(
+            fonts_default.contains(r#""web-browser""#),
+            "feature `web-browser` must be enabled by default in rune-text-fonts: {fonts_default}"
+        );
+        assert!(
+            fonts_manifest
+                .lines()
+                .any(|l| l.trim_start().starts_with(r#"web-browser = ["dep:wasm-bindgen"]"#)),
+            "feature `web-browser` must gate optional wasm-bindgen in crates/rune-text-fonts/Cargo.toml"
+        );
+        let fonts_browser = fonts_manifest
+            .split(r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#)
+            .nth(1)
+            .expect("rune-text-fonts wasm32-unknown-unknown dependencies section")
+            .split("\n[")
+            .next()
+            .unwrap_or("");
+        let wb_line = fonts_browser
+            .lines()
+            .find(|l| l.trim_start().starts_with("wasm-bindgen = {"))
+            .expect("missing wasm32 dependency `wasm-bindgen = {` in rune-text-fonts");
+        assert!(wb_line.contains("optional = true"), "wasm-bindgen must be optional: {wb_line}");
+        let brotli_line = fonts_browser
+            .lines()
+            .find(|l| l.trim_start().starts_with("rune-brotli = {"))
+            .expect("missing non-optional wasm32 dependency `rune-brotli = {` in rune-text-fonts");
+        assert!(
+            !brotli_line.contains("optional = true"),
+            "wasm32 dependency `rune-brotli` must remain non-optional in rune-text-fonts: {brotli_line}"
+        );
+    }
 
     let rune_manifest =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
@@ -84,11 +115,9 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     );
 }
 
-#[test]
-fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+fn assert_crate_wasm_bindgen_gated(src_root: &Path, expected: &[&str], gates: &[(&str, &str)]) {
     let mut files = Vec::new();
-    collect_prod_rs(&src_root, &mut files);
+    collect_prod_rs(src_root, &mut files);
 
     let mut module_sites = Vec::new();
     for path in files {
@@ -99,33 +128,19 @@ fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
             path.display()
         );
         if src.contains("wasm_bindgen(module =") {
-            let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = path.strip_prefix(src_root).unwrap().to_string_lossy().replace('\\', "/");
             module_sites.push(rel);
         }
     }
     module_sites.sort();
-    assert_eq!(
-        module_sites,
-        vec![
-            "fonts/collate/web.rs",
-            "fonts/platform_face.rs",
-            "raster/coretext_match.rs",
-            "segmenter/web.rs",
-        ]
-    );
+    assert_eq!(module_sites, expected);
 
-    let gates = [
-        ("fonts/collate.rs", "mod web;"),
-        ("fonts.rs", "pub mod platform_face;"),
-        ("raster/coretext_match.rs", "mod web_platform {"),
-        ("segmenter.rs", "mod web;"),
-    ];
     for (rel, decl) in gates {
         let src = std::fs::read_to_string(src_root.join(rel)).expect("read gating module");
         let lines: Vec<&str> = src.lines().collect();
         let idx = lines
             .iter()
-            .position(|l| l.trim() == decl)
+            .position(|l| l.trim() == *decl)
             .unwrap_or_else(|| panic!("missing `{decl}` in {rel}"));
         let window_start = idx.saturating_sub(2);
         let guarded = lines[window_start..idx]
@@ -135,6 +150,30 @@ fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
             guarded,
             "{rel}:{} (`{decl}`) must be guarded by `feature = \"web-browser\"`",
             idx + 1
+        );
+    }
+}
+
+#[test]
+fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert_crate_wasm_bindgen_gated(
+        &src_root,
+        &["raster/coretext_match.rs", "segmenter/web.rs"],
+        &[
+            ("raster/coretext_match.rs", "mod web_platform {"),
+            ("segmenter.rs", "mod web;"),
+        ],
+    );
+    let fonts_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-text-fonts/src");
+    if fonts_src.is_dir() {
+        assert_crate_wasm_bindgen_gated(
+            &fonts_src,
+            &["fonts/collate/web.rs", "fonts/platform_face.rs"],
+            &[
+                ("fonts/collate.rs", "mod web;"),
+                ("fonts.rs", "pub mod platform_face;"),
+            ],
         );
     }
 }

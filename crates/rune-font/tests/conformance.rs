@@ -87,9 +87,9 @@ fn approx(a: f32, b: f32) -> bool {
 #[test]
 fn real_inter_deflated_faces() {
     let cases = [
-        ("rune-text/assets/Inter-Regular.ttf.deflate", "Inter", "Regular", "Inter-Regular", None, None, 400u16),
-        ("rune-text/assets/Inter-Medium.ttf.deflate", "Inter Medium", "Regular", "Inter-Medium", Some("Inter"), Some("Medium"), 500u16),
-        ("rune-text/assets/Inter-SemiBold.ttf.deflate", "Inter SemiBold", "Regular", "Inter-SemiBold", Some("Inter"), Some("SemiBold"), 600u16),
+        ("rune-text-fonts/assets/Inter-Regular.ttf.deflate", "Inter", "Regular", "Inter-Regular", None, None, 400u16),
+        ("rune-text-fonts/assets/Inter-Medium.ttf.deflate", "Inter Medium", "Regular", "Inter-Medium", Some("Inter"), Some("Medium"), 500u16),
+        ("rune-text-fonts/assets/Inter-SemiBold.ttf.deflate", "Inter SemiBold", "Regular", "Inter-SemiBold", Some("Inter"), Some("SemiBold"), 600u16),
     ];
     let mut scratch = GlyphScratch::new();
     let mut sink = RecordingSink::default();
@@ -153,7 +153,7 @@ fn real_inter_deflated_faces() {
 
 #[test]
 fn real_inter_regular_cmap_outlines_and_kerning() {
-    let data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let font = FontRef::from_data(&data).unwrap();
     let cmap = font.cmap().unwrap();
     let hmtx = font.hmtx().unwrap();
@@ -274,7 +274,7 @@ fn real_inter_regular_cmap_outlines_and_kerning() {
 
 #[test]
 fn real_ibm_plex_mono_short_loca_fmt6_and_unkerned() {
-    let data = load_raw("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let data = load_raw("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let font = FontRef::from_data(&data).unwrap();
     assert!(!font.head().unwrap().is_long_loca());
     assert!(font.post().unwrap().is_fixed_pitch);

@@ -7,7 +7,7 @@ use crate::{Alignment, PositionedItem};
 use rune_core::tok::{Family, TextStyle};
 use rune_font::{FontRef, name_id};
 
-use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
+use crate::fonts_tests::system_fonts::tests::{make_test_font, register_test_font};
 use crate::*;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/web/Inter-Regular.ttf");

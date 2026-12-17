@@ -15,7 +15,7 @@ function makeStubWorkspace(feature) {
     const bin = join(dir, 'bin');
     const target = join(dir, 'target');
     const out = join(dir, 'out');
-    const vendorPkgDir = join(dir, 'vendor', 'rune-ui-text-0.1.0');
+    const vendorPkgDir = join(dir, 'vendor', 'rune-ui-text-fonts-0.1.0');
     const webDir = join(vendorPkgDir, 'assets', 'web');
     mkdirSync(bin, { recursive: true });
     mkdirSync(target, { recursive: true });
@@ -28,12 +28,12 @@ function makeStubWorkspace(feature) {
     const source = 'registry+https://github.com/rust-lang/crates.io-index';
     writeFileSync(
         join(dir, 'Cargo.lock'),
-        `[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n\n[[package]]\nname = "rune-ui-text"\nversion = "0.1.0"\nsource = "${source}"\n`,
+        `[[package]]\nname = "wasm-bindgen"\nversion = "0.2.129"\n\n[[package]]\nname = "rune-ui-text-fonts"\nversion = "0.1.0"\nsource = "${source}"\n`,
     );
     writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
 
     const demoId = 'path+file:///demo#0.1.0';
-    const textId = `${source}#rune-ui-text@0.1.0`;
+    const textId = `${source}#rune-ui-text-fonts@0.1.0`;
     const baseMeta = JSON.stringify({
         workspace_root: dir,
         target_directory: target,
@@ -60,11 +60,11 @@ function makeStubWorkspace(feature) {
             },
             {
                 id: textId,
-                name: 'rune-ui-text',
+                name: 'rune-ui-text-fonts',
                 source,
                 manifest_path: join(vendorPkgDir, 'Cargo.toml'),
                 dependencies: [],
-                targets: [{ name: 'rune_ui_text', kind: ['lib'], crate_types: ['lib'] }],
+                targets: [{ name: 'rune_ui_text_fonts', kind: ['lib'], crate_types: ['lib'] }],
             },
         ],
         resolve: {

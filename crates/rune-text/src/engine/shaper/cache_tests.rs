@@ -20,9 +20,9 @@ use super::cache::{
     SmallLru,
 };
 
-const INTER_REG: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
-const INTER_SEMI: &[u8] = include_bytes!("../../../assets/Inter-SemiBold.ttf");
-const IBM_MONO: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+const INTER_SEMI: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-SemiBold.ttf");
+const IBM_MONO: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
 const INTER_VAR: &[u8] = include_bytes!("../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
 
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \

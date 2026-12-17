@@ -338,7 +338,7 @@ fn shape_and_break_with_locale(
 fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() {
     use crate::engine::unicode::{is_cjk_common_char, is_cjk_script};
     use crate::fonts::locale::{FallbackKey, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
     use rune_unicode::Script as IcuScript;
 
     assert!(is_cjk_script(IcuScript::Han));
@@ -435,7 +435,7 @@ fn cjk_common_punctuation_falls_back_to_cjk_script_while_latin_stays_in_inter() 
 #[test]
 fn cjk_common_punctuation_respects_locale_and_preserves_single_run_kana_hira() {
     use crate::fonts::locale::{FallbackKey, Language, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let mut fonts = FontCollection::new();
     fonts.register_fonts(FontBlob::from_static(INTER), None);
@@ -520,7 +520,7 @@ fn cjk_common_punctuation_respects_locale_and_preserves_single_run_kana_hira() {
 fn face_select_zero_coverage_falls_through_and_keeps_primary_when_uncovered() {
     use crate::engine::shaper::cluster_map::{GraphemeCluster, select_face_for_cluster};
     use crate::fonts::locale::{Attributes, Script};
-    use crate::fonts::system_fonts::tests::make_test_font;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
 
     let mut cluster = GraphemeCluster::default();
     cluster.chars.push(('、', false, true));

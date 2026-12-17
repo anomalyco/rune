@@ -1,0 +1,804 @@
+//! Off-thread system fallback font loading for live windows.
+//!
+//! When enabled on a `TextSystem` (live windows and overlays; never headless/snapshot runtimes or
+//! `measure`), uncached system fallback queries and font file mappings run on an on-demand
+//! background worker thread (`"rune-font-fallback"`). The UI thread returns immediately with
+//! whatever fonts are already loaded, performing zero blocking fontconfig/DirectWrite/CoreText
+//! lookups or file I/O. The worker is spawned only while jobs are queued and exits as soon as the
+//! queue drains so idle apps keep no lingering fallback thread. Once the worker resolves the paths
+//! and memory-maps the font files into the shared `blobs` cache, it deposits the ready blobs into
+//! the requesting `TextSystem`'s inbox and invokes its wake callback so the next frame registers
+//! them in memory, drops stale shaped layouts, and redraws cleanly.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
+
+use crate::fonts::blob::FontBlob as Blob;
+use crate::fonts::collection::FamilyId;
+
+use crate::fonts::FontState;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::fonts::fallback;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::system_fonts_enabled;
+use super::{FontSource, shared_primary_family_ids};
+
+impl FontState {
+    pub fn add_symbol_entries(&mut self, entries: Vec<PreloadedFont>) {
+        let added = self.load_preloaded_fonts(entries);
+        self.register_symbol_family_ids(added);
+    }
+
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+    pub fn register_script_entries(&mut self, index: usize, entries: Vec<PreloadedFont>) -> bool {
+        self.finish_script(index, FontSource::Preloaded(entries), None)
+    }
+
+    pub fn register_cjk_entries(&mut self, entries: Vec<PreloadedFont>) -> bool {
+        let added = self.load_preloaded_fonts(entries);
+        self.record_system_cjk_ids(added)
+    }
+
+    pub fn record_system_cjk_ids(&mut self, added: Vec<FamilyId>) -> bool {
+        for &id in &added {
+            if !self.fallbacks.system_cjk.contains(&id) {
+                self.fallbacks.system_cjk.push(id);
+            }
+        }
+        let shared_primary = shared_primary_family_ids(
+            &self.fonts,
+            &self.family_aliases,
+            &self.families.0,
+            &self.families.1,
+        );
+        let prev = self.fallbacks.cjk_families.len();
+        for id in added {
+            if !shared_primary.contains(&id) && !self.fallbacks.cjk_families.contains(&id) {
+                self.fallbacks.cjk_families.push(id);
+            }
+        }
+        if self.fallbacks.cjk_families.len() > prev {
+            let cjk = self.fallbacks.cjk_families.clone();
+            self.register_cjk_fallbacks(&cjk);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::{blobs, platform};
+
+/// Wake callback invoked from the background fallback worker when preloaded font blobs arrive.
+pub type AsyncWaker = Arc<dyn Fn() + Send + Sync>;
+
+/// Explicit load phase for a single fallback slot so repeated frames while a background load is in
+/// flight never enqueue duplicate jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotLoadState {
+    #[default]
+    Idle,
+    Pending,
+    Loaded,
+}
+
+/// Which fallback a background load is for; one `SlotLoadState` per slot.
+///
+/// Every platform lists every slot so one array index works everywhere. A platform that never
+/// loads one of them leaves it `Idle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FallbackSlot {
+    /// The system symbol families, with the emoji family they bring on some Linux systems.
+    #[cfg_attr(windows, allow(dead_code))]
+    Symbols,
+    /// The emoji families, where the symbol families don't carry them.
+    #[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
+    Emoji,
+    /// The math families.
+    Math,
+    /// Arabic and Hebrew monospace families.
+    MonoScripts,
+    /// The system monospace family list.
+    SystemMono,
+    /// The system UI text family for an unresolved font slot (Apple).
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    SlotFallback,
+}
+
+impl FallbackSlot {
+    /// How many slots `AsyncFallbacks` tracks.
+    pub const COUNT: usize = 6;
+
+    /// This slot's index in the load-state array.
+    const fn index(self) -> usize {
+        match self {
+            Self::Symbols => 0, Self::Emoji => 1, Self::Math => 2,
+            Self::MonoScripts => 3, Self::SystemMono => 4, Self::SlotFallback => 5,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub const fn index_for_test(self) -> usize {
+        self.index()
+    }
+}
+
+#[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+pub const WINDOWS_TEXT_SYMBOLS: [&str; 4] = ["Segoe UI", "Arial", "Times New Roman", "Segoe UI Symbol"];
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct CjkJob {
+    pub chars: Vec<char>,
+    pub locale: Option<String>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub msyh_weights: super::windows_fast_path::MsyhWeights,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_fonts_dir: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub struct MissingCharsJob {
+    pub chars: Vec<char>,
+    pub locale: Option<String>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_text_symbols: bool,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_segoe_styles: super::windows_fast_path::SegoeStyles,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_fonts_dir: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub enum FallbackJob {
+    #[cfg(not(windows))]
+    Symbols {
+        #[cfg(target_vendor = "apple")]
+        skip_slot_prefix: bool,
+    },
+    #[cfg(any(windows, target_vendor = "apple"))]
+    Emoji,
+    Math,
+    Script {
+        index: usize,
+        sample: char,
+        locale: Option<String>,
+        also_mono_scripts: bool,
+    },
+    Cjk(Box<CjkJob>),
+    MissingChars(Box<MissingCharsJob>),
+    SystemMono,
+    #[cfg(target_vendor = "apple")]
+    SlotFallback,
+    InstalledFamily { name: String },
+}
+
+#[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+const _: () = assert!(std::mem::size_of::<FallbackJob>() <= 48);
+
+pub type PreloadedFont = (PathBuf, Blob);
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct CjkResult {
+    pub entries: Vec<PreloadedFont>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub msyh_entries: Vec<PreloadedFont>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub msyh_weights: super::windows_fast_path::MsyhWeights,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub struct MissingCharsResult {
+    pub entries: Vec<PreloadedFont>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_text_entries: Option<Vec<PreloadedFont>>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_text_symbols_checked: bool,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_segoe_entries: Vec<PreloadedFont>,
+    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+    pub windows_segoe_styles: super::windows_fast_path::SegoeStyles,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub enum FallbackResult {
+    #[cfg(not(windows))]
+    Symbols {
+        entries: Vec<PreloadedFont>,
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        emoji: Option<Box<(String, Vec<PreloadedFont>)>>,
+    },
+    #[cfg(any(windows, target_vendor = "apple"))]
+    Emoji { entries: Vec<PreloadedFont> },
+    Math { entries: Vec<PreloadedFont> },
+    Script {
+        index: usize,
+        entries: Vec<PreloadedFont>,
+        mono_entries: Option<Box<[PreloadedFont]>>,
+    },
+    Cjk(Box<CjkResult>),
+    MissingChars(Box<MissingCharsResult>),
+    SystemMono { preferred_family: Option<String>, entries: Vec<PreloadedFont> },
+    #[cfg(target_vendor = "apple")]
+    SlotFallback { entries: Vec<PreloadedFont> },
+    InstalledFamily { name: String, entries: Vec<PreloadedFont> },
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FallbackResult>() <= 56);
+
+pub struct Inbox {
+    ready: AtomicBool,
+    results: Mutex<Vec<FallbackResult>>,
+}
+
+impl Inbox {
+    fn new() -> Self {
+        Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn push(&self, result: FallbackResult) {
+        self.results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(result);
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn drain(&self) -> Vec<FallbackResult> {
+        if !self.ready.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        let mut guard = self.results.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+}
+
+/// Per-`TextSystem` state for non-blocking background system fallback loading.
+#[derive(Default)]
+pub struct AsyncFallbacks {
+    waker: Option<AsyncWaker>,
+    pub inbox: Option<Arc<Inbox>>,
+    /// One load state per [`FallbackSlot`], in its order.
+    slots: [SlotLoadState; FallbackSlot::COUNT],
+    /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
+    scripts_pending: u64,
+    #[cfg(not(windows))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    pub emoji_wanted_with_symbols: bool,
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fail_enqueue: bool,
+}
+
+impl AsyncFallbacks {
+    pub fn set_waker(&mut self, waker: Option<AsyncWaker>) {
+        if waker.is_some() && self.inbox.is_none() {
+            self.inbox = Some(Arc::new(Inbox::new()));
+        }
+        self.waker = waker;
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        { false }
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.waker.is_some() }
+    }
+
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        self.inbox.as_ref().is_some_and(|inbox| inbox.is_ready())
+    }
+
+    pub fn drain_ready(&self) -> Vec<FallbackResult> {
+        self.inbox.as_ref().map_or_else(Vec::new, |inbox| inbox.drain())
+    }
+
+    /// Whether `slot`'s fonts are being loaded right now.
+    #[inline]
+    pub fn is_pending(&self, slot: FallbackSlot) -> bool {
+        self.slots[slot.index()] == SlotLoadState::Pending
+    }
+
+    /// Whether an async job for `SCRIPT_FONTS[index]` is currently in flight.
+    #[inline]
+    pub fn is_script_pending(&self, index: usize) -> bool {
+        index < 64 && (self.scripts_pending & (1u64 << index)) != 0
+    }
+
+    /// Marks `SCRIPT_FONTS[index]` as having an async load in flight.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn mark_script_pending(&mut self, index: usize) {
+        if index < 64 { self.scripts_pending |= 1u64 << index; }
+    }
+
+    /// Clears the in-flight bit for `SCRIPT_FONTS[index]` once its result arrives.
+    #[inline]
+    pub fn clear_script_pending(&mut self, index: usize) {
+        if index < 64 { self.scripts_pending &= !(1u64 << index); }
+    }
+
+    /// Marks `slot` pending unless already in flight or done; true when it moved out of `Idle`.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn mark_pending(&mut self, slot: FallbackSlot) -> bool {
+        if self.slots[slot.index()] != SlotLoadState::Idle { return false; }
+        self.slots[slot.index()] = SlotLoadState::Pending;
+        true
+    }
+
+    /// Resets `slot` back to `Idle` if enqueue failed or completed while system fonts were off.
+    #[inline]
+    pub fn clear_pending(&mut self, slot: FallbackSlot) {
+        if self.slots[slot.index()] == SlotLoadState::Pending { self.slots[slot.index()] = SlotLoadState::Idle; }
+    }
+
+    /// Clears pending slot/script/Windows fast-path bits for a drained notification skipped while
+    /// system fonts are disabled, so no request stays stuck pending after re-enable.
+    pub fn clear_pending_result(
+        &mut self,
+        result: &FallbackResult,
+        #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+        windows_fast: &mut super::windows_fast_path::WindowsFastPathState,
+    ) {
+        match result {
+            #[cfg(not(windows))]
+            FallbackResult::Symbols { .. } => {
+                self.clear_pending(FallbackSlot::Symbols);
+                self.emoji_wanted_with_symbols = false;
+            }
+            #[cfg(any(windows, target_vendor = "apple"))]
+            FallbackResult::Emoji { .. } => self.clear_pending(FallbackSlot::Emoji),
+            FallbackResult::Math { .. } => self.clear_pending(FallbackSlot::Math),
+            FallbackResult::Script { index, mono_entries, .. } => {
+                self.clear_script_pending(*index);
+                if mono_entries.is_some() {
+                    self.clear_pending(FallbackSlot::MonoScripts);
+                }
+            }
+            FallbackResult::SystemMono { .. } => self.clear_pending(FallbackSlot::SystemMono),
+            #[cfg(target_vendor = "apple")]
+            FallbackResult::SlotFallback { .. } => self.clear_pending(FallbackSlot::SlotFallback),
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            FallbackResult::Cjk(res) => windows_fast.msyh.clear_pending(res.msyh_weights),
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            FallbackResult::MissingChars(res) => windows_fast
+                .segoe
+                .clear_pending(res.windows_segoe_styles, res.windows_text_symbols_checked),
+            #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+            FallbackResult::Cjk(_) | FallbackResult::MissingChars(_) => {}
+            FallbackResult::InstalledFamily { .. } => {}
+        }
+    }
+
+    /// Records that `slot`'s fonts arrived; true when its load had been in flight (so a frame
+    /// that finished registering them has something to redraw).
+    #[inline]
+    pub fn mark_loaded(&mut self, slot: FallbackSlot) -> bool {
+        let was_pending = self.is_pending(slot);
+        self.slots[slot.index()] = SlotLoadState::Loaded;
+        was_pending
+    }
+
+    /// Takes whether the symbol load also carried emoji, so the frame that registers the symbol
+    /// families asks for U+FE0F too.
+    #[cfg(not(windows))]
+    #[cfg_attr(target_vendor = "apple", allow(dead_code))]
+    pub fn take_emoji_wanted_with_symbols(&mut self) -> bool {
+        std::mem::take(&mut self.emoji_wanted_with_symbols)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn enqueue(&mut self, job: FallbackJob) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.fail_enqueue { return false; }
+        if !system_fonts_enabled() { return false; }
+        let Some(waker) = self.waker.clone() else { return false; };
+        let inbox = Arc::downgrade(self.inbox.get_or_insert_with(|| Arc::new(Inbox::new())));
+        dispatch_job(WorkItem { job, inbox, waker })
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn slots(&self) -> &[SlotLoadState; FallbackSlot::COUNT] {
+        &self.slots
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn push_for_test(&mut self, result: FallbackResult) {
+        let inbox = self.inbox.get_or_insert_with(|| Arc::new(Inbox::new()));
+        inbox.push(result);
+        if let Some(waker) = self.waker.as_ref() {
+            waker();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct WorkItem {
+    pub job: FallbackJob,
+    pub inbox: Weak<Inbox>,
+    pub waker: AsyncWaker,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static FALLBACK_WORKER: super::worker::OnDemandWorker<WorkItem> =
+    super::worker::OnDemandWorker::new("rune-font-fallback");
+
+#[cfg(not(target_arch = "wasm32"))]
+fn notify_inbox(inbox: &Weak<Inbox>, waker: &AsyncWaker, result: FallbackResult) {
+    if let Some(inbox) = inbox.upgrade() {
+        inbox.push(result);
+        waker();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn abort_work_item(item: WorkItem) {
+    notify_inbox(&item.inbox, &item.waker, super::dispatch::empty_fallback_result(&item.job));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_work_item(item: WorkItem) {
+    let WorkItem { job, inbox, waker } = item;
+    if !system_fonts_enabled() {
+        notify_inbox(&inbox, &waker, super::dispatch::empty_fallback_result(&job));
+        return;
+    }
+    struct PanicAbort<'a>(&'a Weak<Inbox>, &'a AsyncWaker, Option<FallbackResult>);
+    impl Drop for PanicAbort<'_> {
+        fn drop(&mut self) {
+            if let Some(res) = self.2.take() {
+                let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    notify_inbox(self.0, self.1, res);
+                }))
+                .is_ok();
+            }
+        }
+    }
+    let mut guard = PanicAbort(&inbox, &waker, Some(super::dispatch::empty_fallback_result(&job)));
+    let result = run_job(job);
+    guard.2 = None;
+    notify_inbox(&inbox, &waker, result);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dispatch_job(item: WorkItem) -> bool {
+    FALLBACK_WORKER.enqueue(item, run_work_item, abort_work_item)
+}
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub fn fallback_worker_running() -> bool {
+    FALLBACK_WORKER.is_running()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_job(job: FallbackJob) -> FallbackResult {
+    match job {
+        #[cfg(not(windows))]
+        FallbackJob::Symbols {
+            #[cfg(target_vendor = "apple")]
+            skip_slot_prefix,
+        } => {
+            #[cfg(target_vendor = "apple")]
+            let query_names = super::dispatch::symbol_query_names(skip_slot_prefix);
+            #[cfg(not(target_vendor = "apple"))]
+            let query_names = super::dispatch::symbol_query_names(false);
+            let entries = blobs::preload_paths(platform::family_files(query_names));
+            #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+            let emoji = super::fontconfig::emoji()
+                .map(|(family, files)| Box::new((family, blobs::preload_paths(files))));
+            #[cfg(target_os = "android")]
+            let emoji = {
+                let files = super::android::emoji_files();
+                (!files.is_empty()).then(|| Box::new((String::new(), blobs::preload_paths(files))))
+            };
+            FallbackResult::Symbols {
+                entries,
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                emoji,
+            }
+        }
+        #[cfg(any(windows, target_vendor = "apple"))]
+        FallbackJob::Emoji => {
+            #[cfg(target_vendor = "apple")]
+            let files = platform::family_files(super::EMOJI_FAMILIES);
+            #[cfg(windows)]
+            let files = platform::family_files(super::SYMBOL_FAMILIES);
+            FallbackResult::Emoji {
+                entries: blobs::preload_paths(files),
+            }
+        }
+        FallbackJob::Math => FallbackResult::Math {
+            entries: blobs::preload_paths(platform::family_files(fallback::MATH_FAMILIES)),
+        },
+        FallbackJob::Script {
+            index,
+            sample,
+            locale,
+            also_mono_scripts,
+        } => {
+            let files = super::dispatch::script_fallback_paths(index, sample, locale.as_deref());
+            let entries = blobs::preload_paths(files);
+            let mono_entries = also_mono_scripts.then(|| {
+                blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES))
+                    .into_boxed_slice()
+            });
+            FallbackResult::Script {
+                index,
+                entries,
+                mono_entries,
+            }
+        }
+        FallbackJob::Cjk(job) => {
+            let CjkJob {
+                chars,
+                locale,
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                msyh_weights,
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                windows_fonts_dir,
+            } = *job;
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            {
+                let (entries, msyh_entries, msyh_weights) =
+                    super::windows_fast_path::run_windows_cjk_job(
+                        windows_fonts_dir.as_deref(),
+                        chars,
+                        locale.as_deref(),
+                        msyh_weights,
+                    );
+                FallbackResult::Cjk(Box::new(CjkResult { entries, msyh_entries, msyh_weights }))
+            }
+            #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+            {
+                let files = platform::fallback_family_files(&chars, locale.as_deref())
+                    .into_iter()
+                    .take(16);
+                FallbackResult::Cjk(Box::new(CjkResult { entries: blobs::preload_paths(files) }))
+            }
+        }
+        FallbackJob::MissingChars(job) => {
+            let MissingCharsJob {
+                chars,
+                locale,
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                windows_text_symbols,
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                windows_segoe_styles,
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                windows_fonts_dir,
+            } = *job;
+            #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+            {
+                let (
+                    entries,
+                    windows_text_entries,
+                    windows_text_symbols_checked,
+                    windows_segoe_entries,
+                    windows_segoe_styles,
+                ) = super::windows_fast_path::run_windows_missing_chars_job(
+                    windows_fonts_dir.as_deref(),
+                    chars,
+                    locale.as_deref(),
+                    windows_text_symbols,
+                    windows_segoe_styles,
+                );
+                FallbackResult::MissingChars(Box::new(MissingCharsResult {
+                    entries,
+                    windows_text_entries,
+                    windows_text_symbols_checked,
+                    windows_segoe_entries,
+                    windows_segoe_styles,
+                }))
+            }
+            #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+            {
+                let entries = blobs::preload_paths(platform::fallback_family_files(&chars, locale.as_deref()));
+                FallbackResult::MissingChars(Box::new(MissingCharsResult { entries }))
+            }
+        }
+        FallbackJob::SystemMono => {
+            let (preferred, fallback_paths) = super::dispatch::collect_system_mono_paths();
+            let (preferred_family, mut paths) = preferred.map_or((None, Vec::new()), |(f, fs)| (Some(f), fs));
+            for path in fallback_paths { if !paths.contains(&path) { paths.push(path); } }
+            FallbackResult::SystemMono { preferred_family, entries: blobs::preload_paths(paths) }
+        }
+        #[cfg(target_vendor = "apple")]
+        FallbackJob::SlotFallback => FallbackResult::SlotFallback {
+            entries: blobs::preload_paths(platform::family_files(super::SLOT_FALLBACK_FAMILIES)),
+        },
+        FallbackJob::InstalledFamily { name } => {
+            let entries = blobs::preload_paths(platform::family_files(&[name.as_str()]));
+            FallbackResult::InstalledFamily { name, entries }
+        }
+    }
+}
+
+impl FontState {
+    /// Installs or clears the wake callback used for off-thread system fallback loading.
+    ///
+    /// Live windows and overlays install their wake lane here so uncached fallback families load
+    /// off the UI thread and trigger a relayout when ready. Headless runtimes, snapshot captures,
+    /// and `rune_text::measure` keep this `None` so layout stays synchronous and deterministic.
+    #[doc(hidden)]
+    pub fn set_async_fallback_waker(&mut self, waker: Option<AsyncWaker>) {
+        self.fallbacks.async_load.set_waker(waker);
+    }
+
+    /// Whether this text system dispatches uncached system fallback lookups off the UI thread.
+    #[doc(hidden)]
+    pub fn async_fallbacks_enabled(&self) -> bool {
+        self.fallbacks.async_load.is_enabled()
+    }
+
+    /// Lock-free check for whether any background-loaded system fallback fonts have arrived and
+    /// are waiting to be registered on the next frame.
+    #[doc(hidden)]
+    pub fn async_fallbacks_ready(&self) -> bool {
+        self.fallbacks.async_load.is_ready()
+    }
+
+    /// Registers any background-loaded system fallback fonts that have arrived since the last
+    /// frame (zero file I/O, pure in-memory registration from pre-mapped blobs). Drops shaped
+    /// caches and returns `true` when a relayout/redraw is needed.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn push_installed_family_for_test(&mut self, name: String, entries: Vec<PreloadedFont>) {
+        self.fallbacks.async_load.push_for_test(FallbackResult::InstalledFamily { name, entries });
+    }
+
+    #[doc(hidden)]
+    pub fn follow_async_fallbacks(&mut self, slot: (&str, &str)) -> bool {
+        let results = self.fallbacks.async_load.drain_ready();
+        if results.is_empty() {
+            return false;
+        }
+        if !self.allows_system_fonts() {
+            for result in &results {
+                self.fallbacks.async_load.clear_pending_result(
+                    result,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    &mut self.fallbacks.windows_fast,
+                );
+            }
+            return false;
+        }
+        let mut changed = false;
+        for result in results {
+            changed |= self.apply_async_fallback(slot, result);
+        }
+        if changed {
+            self.invalidate_for_system_fallback();
+            self.sync_fonts_gauge();
+        }
+        changed
+    }
+
+    fn apply_async_fallback(&mut self, slot: (&str, &str), result: FallbackResult) -> bool {
+        let files_before = self.font_files.len();
+        match result {
+            #[cfg(not(windows))]
+            FallbackResult::Symbols {
+                entries,
+                #[cfg(all(unix, not(target_vendor = "apple")))]
+                emoji,
+            } => {
+                let was_pending = self.finish_symbol_families(
+                    FontSource::Preloaded(entries),
+                    #[cfg(all(unix, not(target_vendor = "apple")))]
+                    Some(emoji.map(|boxed| {
+                        let (f, e) = *boxed;
+                        (f, FontSource::Preloaded(e))
+                    })),
+                );
+                #[cfg(not(target_vendor = "apple"))]
+                if self.fallbacks.async_load.take_emoji_wanted_with_symbols() {
+                    self.fallbacks.asked.insert('\u{FE0F}');
+                }
+                was_pending || self.font_files.len() > files_before
+            }
+            #[cfg(any(windows, target_vendor = "apple"))]
+            FallbackResult::Emoji { entries } => {
+                self.finish_emoji_families(FontSource::Preloaded(entries))
+                    || self.font_files.len() > files_before
+            }
+            FallbackResult::Math { entries } => {
+                let before = self.math.clone();
+                self.finish_math_families(FontSource::Preloaded(entries));
+                self.font_files.len() > files_before || self.math != before
+            }
+            FallbackResult::Script { index, entries, mono_entries } => {
+                self.finish_script(
+                    index,
+                    FontSource::Preloaded(entries),
+                    mono_entries.map(|mono| FontSource::Preloaded(mono.into_vec())),
+                ) || self.font_files.len() > files_before
+            }
+            FallbackResult::Cjk(res) => {
+                let CjkResult {
+                    entries,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    msyh_entries,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    msyh_weights,
+                } = *res;
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                let msyh_changed = if !msyh_weights.is_empty() {
+                    self.register_msyh_entries(msyh_entries, msyh_weights)
+                } else {
+                    false
+                };
+                #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+                let msyh_changed = false;
+                let dw_changed = !entries.is_empty() && self.register_cjk_entries(entries);
+                msyh_changed || dw_changed || self.font_files.len() > files_before
+            }
+            FallbackResult::MissingChars(res) => {
+                let MissingCharsResult {
+                    entries,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    windows_text_entries,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    windows_text_symbols_checked,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    windows_segoe_entries,
+                    #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                    windows_segoe_styles,
+                } = *res;
+                #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
+                {
+                    self.apply_windows_missing_result(
+                        entries,
+                        windows_text_entries,
+                        windows_text_symbols_checked,
+                        windows_segoe_entries,
+                        windows_segoe_styles,
+                        files_before,
+                    )
+                }
+                #[cfg(not(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))))]
+                {
+                    let sym_before = self.symbol_families.len();
+                    if !entries.is_empty() {
+                        self.add_symbol_entries(entries);
+                    }
+                    self.symbol_families.len() > sym_before || self.font_files.len() > files_before
+                }
+            }
+            FallbackResult::SystemMono { preferred_family, entries } => {
+                self.finish_system_mono_preloaded(preferred_family, entries)
+                    || self.font_files.len() > files_before
+            }
+            #[cfg(target_vendor = "apple")]
+            FallbackResult::SlotFallback { entries } => {
+                self.finish_slot_fallback(FontSource::Preloaded(entries))
+                    || self.font_files.len() > files_before
+            }
+            FallbackResult::InstalledFamily { name, entries } => {
+                let (registered, changed) =
+                    self.finish_installed_family(&name, FontSource::Preloaded(entries));
+                if registered {
+                    self.sync_cjk_fallbacks(slot);
+                }
+                changed
+            }
+        }
+    }
+}

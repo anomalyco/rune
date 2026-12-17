@@ -4,8 +4,8 @@ use std::rc::Rc;
 use super::*;
 use crate::layout::symbol_spacing::{glyph_bounds_calls, reset_glyph_bounds_calls};
 
-const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
-const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
 
 /// Builds a local `TextSystem` backed by bundled static `Inter` and `IBM Plex Mono` so
 /// `ui-monospace` cannot resolve to a variable system font (such as macOS `SFNSMono.ttf`),

@@ -384,12 +384,6 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
         "rune-text",
         &[
             "src/atlas/glyph_emit.rs",
-            "src/fonts.rs",
-            "src/fonts/collate.rs",
-            "src/fonts/default_fonts.rs",
-            "src/fonts/face_weights.rs",
-            "src/fonts/families.rs",
-            "src/fonts/full_faces.rs",
             "src/icon/color.rs",
             "src/layout/rich.rs",
             "src/layout/shape_styles.rs",
@@ -401,7 +395,19 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/segmenter.rs",
             "src/system/config.rs",
             "src/system/fonts.rs",
-            "src/system/shared_fonts.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-text-fonts",
+        &[
+            "src/fonts.rs",
+            "src/fonts/collate.rs",
+            "src/fonts/default_fonts.rs",
+            "src/fonts/face_weights.rs",
+            "src/fonts/families.rs",
+            "src/fonts/full_faces.rs",
+            "src/fonts/shared_fonts.rs",
         ],
     );
 

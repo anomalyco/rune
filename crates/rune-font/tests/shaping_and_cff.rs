@@ -11,7 +11,7 @@ use rune_font::{
 
 #[test]
 fn real_inter_shaping_kern_tnum_mark_and_reuse() {
-    let data = load_deflated("rune-text/assets/Inter-Regular.ttf.deflate");
+    let data = load_deflated("rune-text-fonts/assets/Inter-Regular.ttf.deflate");
     let font = FontRef::from_data(&data).expect("parse Inter");
     assert!(font.gdef().unwrap().is_some());
     assert!(font.gsub().unwrap().is_some());
@@ -86,7 +86,7 @@ fn real_geist_ibm_plex_and_inter_variable() {
     p_on.shape(&geist, "fl", &[], &mut buf).unwrap();
     assert_eq!(buf.len(), 1);
 
-    let plex_data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let plex_data = load_repo("crates/rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
     let plex = FontRef::from_data(&plex_data).unwrap();
     let p_def = ShapePlan::new(&plex, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
     let p_zero = ShapePlan::new(&plex, tags::LATN, None, Direction::Ltr, &[FeatureSetting::on(tags::ZERO)], &[]).unwrap();

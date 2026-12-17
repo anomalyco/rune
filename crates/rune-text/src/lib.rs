@@ -40,7 +40,9 @@ pub mod engine;
 mod exports;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
-pub mod fonts;
+pub use rune_text_fonts as fonts;
+#[cfg(all(test, feature = "text-full"))]
+pub(crate) mod fonts_tests;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub mod icon;

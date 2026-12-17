@@ -6,7 +6,7 @@ use crate::PositionedItem;
 
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
-use crate::fonts::system_fonts::tests::make_test_font;
+use crate::fonts_tests::system_fonts::tests::make_test_font;
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
