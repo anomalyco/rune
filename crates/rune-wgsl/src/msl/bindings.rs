@@ -456,7 +456,7 @@ impl<'a> ReachabilityWalker<'a> {
         self.visit_block(&decl.body, &mut scopes);
     }
 
-    fn visit_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>) {
+    pub(super) fn visit_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>) {
         scopes.push(HashSet::new());
         for stmt in stmts {
             self.visit_stmt(stmt, scopes);
@@ -514,10 +514,14 @@ impl<'a> ReachabilityWalker<'a> {
                 self.visit_block(body, scopes);
             }
             Stmt::Loop { body, continuing, .. } => {
-                self.visit_block(body, scopes);
+                scopes.push(HashSet::new());
+                for s in body {
+                    self.visit_stmt(s, scopes);
+                }
                 if let Some(cont) = continuing {
                     self.visit_block(cont, scopes);
                 }
+                scopes.pop();
             }
             Stmt::Switch { selector, cases, .. } => {
                 self.visit_expr(selector, scopes);

@@ -937,3 +937,39 @@ fn shadow_callee_used(used_u: f32, used_p: f32) -> f32 {
     );
     verify_msl_with_xcrun("issue_9173_shadow_globals", &out.source);
 }
+
+#[test]
+fn issue_9173_loop_continuing_shadowing_prunes_and_hoists_local() {
+    let src = r#"
+@group(0) @binding(0) var<uniform> shadow_g: u32;
+
+fn sum_loop() -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        let shadow_g: u32 = 1u;
+        if (i == 2u) { continue; }
+        acc += i;
+        continuing {
+            i += shadow_g;
+            break if i >= 4u;
+        }
+    }
+    return acc;
+}
+
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(sum_loop() + shadow_g), 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile #9173 loop continuing MSL");
+    assert_eq!(fn_signature(&out.source, "uint sum_loop("), "uint sum_loop()");
+    let do_pos = out.source.find("do {").expect("missing do {");
+    let decl_pos = out.source.find("uint shadow_g = {};").expect("missing hoisted shadow_g");
+    assert!(decl_pos < do_pos, "shadow_g must hoist above do block:\n{}", out.source);
+    assert!(out.source.contains("shadow_g = 1u;"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("i += shadow_g;"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("(sum_loop() + shadow_g)"), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("issue_9173_loop_continuing_shadow", &out.source);
+}

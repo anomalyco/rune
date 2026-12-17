@@ -3,10 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
+use super::MslWriter;
 use super::bindings::{FnScope, ReachabilityWalker, ResolvedGlobals};
-use super::helpers::entry_stage;
-use crate::check::ValidatedModule;
+use super::ext_sizes::scalar_of_type;
+use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_uniform_array_wrap};
+use super::stage_in::RetWrap;
+use crate::ast::{Stmt, TypeExpr};
+use crate::check::{Type, ValidatedModule};
 
 /// Computes a per-helper [`FnScope`] containing only globals transitively referenced by each
 /// helper (or its callees), using one direct AST walk per helper plus fixed-point propagation so
@@ -112,4 +117,171 @@ pub(super) fn collect_helper_scopes(
             (name.to_owned(), FnScope { globals, workgroup_globals, private_globals, sizes_buffer })
         })
         .collect()
+}
+
+fn collect_continuing_hoists<'a>(body: &'a [Stmt], cont: &'a [Stmt]) -> HashSet<&'a str> {
+    let mut decls = HashSet::new();
+    for s in body {
+        if let Stmt::Let { name, .. } | Stmt::Const { name, .. } | Stmt::Var { name, .. } = s {
+            decls.insert(name.as_str());
+        }
+    }
+    if decls.is_empty() {
+        return decls;
+    }
+    let mut walker = ReachabilityWalker {
+        fns: HashMap::new(),
+        known_globals: decls,
+        visited_fns: HashSet::new(),
+        reachable_globals: HashSet::new(),
+        direct_callees: Vec::new(),
+        follow_calls: false,
+    };
+    let mut scopes = Vec::new();
+    walker.visit_block(cont, &mut scopes);
+    walker.reachable_globals
+}
+
+impl MslWriter<'_> {
+    /// Emits a WGSL `loop` with a `continuing` block, hoisting any top-level `body` declarations
+    /// referenced free in `continuing` above `do { ... } while (false);` so they stay in scope.
+    pub(super) fn write_loop_with_continuing(
+        &mut self,
+        body: &[Stmt],
+        cont: &[Stmt],
+        indent: usize,
+        wrap_ret: Option<&RetWrap>,
+    ) {
+        let pre_pad = "    ".repeat(indent + 1);
+        let body_pad = "    ".repeat(indent + 2);
+        let hoist = collect_continuing_hoists(body, cont);
+        if hoist.is_empty() {
+            writeln!(self.out, "{pre_pad}bool _rune_cont = false;").ok();
+            writeln!(self.out, "{pre_pad}do {{").ok();
+            self.continuing_stack.push(LoopFrame::Continuing);
+            self.write_scoped_stmts(body, indent + 2, wrap_ret);
+            self.continuing_stack.pop();
+            writeln!(self.out, "{body_pad}_rune_cont = true;").ok();
+            writeln!(self.out, "{pre_pad}}} while (false);").ok();
+            writeln!(self.out, "{pre_pad}if (!_rune_cont) {{ break; }}").ok();
+            self.continuing_stack.push(LoopFrame::Plain);
+            self.write_scoped_stmts(cont, indent + 1, wrap_ret);
+            self.continuing_stack.pop();
+            return;
+        }
+        let saved = (
+            self.locals.clone(),
+            self.local_tys.clone(),
+            self.renames.clone(),
+            self.emitted_locals.clone(),
+            self.rta_aliases.clone(),
+        );
+        let saved_out = std::mem::take(&mut self.out);
+        let mut pre_decls = Vec::new();
+        self.continuing_stack.push(LoopFrame::Continuing);
+        for s in body {
+            if !self.try_write_hoisted_loop_decl(s, &hoist, &pre_pad, &body_pad, &mut pre_decls) {
+                self.write_stmt(s, indent + 2, wrap_ret);
+            }
+        }
+        self.continuing_stack.pop();
+        let body_out = std::mem::replace(&mut self.out, saved_out);
+        writeln!(self.out, "{pre_pad}bool _rune_cont = false;").ok();
+        for d in &pre_decls {
+            writeln!(self.out, "{d}").ok();
+        }
+        writeln!(self.out, "{pre_pad}do {{").ok();
+        self.out.push_str(&body_out);
+        writeln!(self.out, "{body_pad}_rune_cont = true;").ok();
+        writeln!(self.out, "{pre_pad}}} while (false);").ok();
+        writeln!(self.out, "{pre_pad}if (!_rune_cont) {{ break; }}").ok();
+        self.continuing_stack.push(LoopFrame::Plain);
+        if !pre_decls.is_empty() {
+            writeln!(self.out, "{pre_pad}{{").ok();
+            self.write_scoped_stmts(cont, indent + 2, wrap_ret);
+            writeln!(self.out, "{pre_pad}}}").ok();
+        } else {
+            self.write_scoped_stmts(cont, indent + 1, wrap_ret);
+        }
+        self.continuing_stack.pop();
+        (self.locals, self.local_tys, self.renames, self.emitted_locals, self.rta_aliases) = saved;
+    }
+
+    fn try_write_hoisted_loop_decl(
+        &mut self,
+        stmt: &Stmt,
+        hoist: &HashSet<&str>,
+        pre_pad: &str,
+        body_pad: &str,
+        pre_decls: &mut Vec<String>,
+    ) -> bool {
+        let (name, ty, init, is_let) = match stmt {
+            Stmt::Let { name, ty, init, .. } => (name.as_str(), ty.as_ref(), Some(init), true),
+            Stmt::Const { name, ty, init, .. } => (name.as_str(), ty.as_ref(), Some(init), false),
+            Stmt::Var { name, ty, init, .. } => (name.as_str(), ty.as_ref(), init.as_ref(), false),
+            _ => return false,
+        };
+        if !hoist.contains(name) {
+            return false;
+        }
+        let rta = if is_let { init.and_then(|e| self.resolve_rta_ptr(e)) } else { None };
+        let init_u = init.and_then(|e| self.resolve_msl_uniform_type(e));
+        let declared = ty.and_then(|t| self.resolve_type_expr(t));
+        let exp = declared.as_ref().and_then(scalar_of_type);
+        let resolved_ty = declared.or_else(|| init.and_then(|e| self.resolve_msl_expr_type(e, exp)));
+        let Some(ty_str) =
+            self.resolve_hoisted_loop_type(ty, init_u.as_ref(), resolved_ty.as_ref())
+        else {
+            return false;
+        };
+        let rhs = init.map(|e| self.emit_expr_with_expected(e, exp));
+        let base = msl_ident(name);
+        let shadows_outer = self.locals.contains_key(name)
+            || self.module.ast.consts.iter().any(|c| c.name == name)
+            || self.module.ast.overrides.iter().any(|o| o.name == name);
+        let temp_param = shadows_outer && self.param_names.insert(base.clone());
+        let bound_u = if rhs.is_some() { init_u } else { None };
+        let msl_name = self.bind_local(name, bound_u);
+        if temp_param {
+            self.param_names.remove(&base);
+        }
+        self.record_local_ty(name, resolved_ty);
+        self.record_rta_alias(name, rta);
+        pre_decls.push(format!("{pre_pad}{ty_str} {msl_name} = {{}};"));
+        if let Some(rhs) = rhs {
+            writeln!(self.out, "{body_pad}{msl_name} = {rhs};").ok();
+        }
+        true
+    }
+
+    fn resolve_hoisted_loop_type(
+        &self,
+        ty: Option<&TypeExpr>,
+        init_u: Option<&Type>,
+        resolved_ty: Option<&Type>,
+    ) -> Option<String> {
+        let base = self.msl_local_type_for_init(ty, init_u);
+        if base != "auto" {
+            return Some(base);
+        }
+        if !matches!(resolved_ty, Some(Type::Ptr { .. })) {
+            match init_u {
+                Some(Type::Struct(sn)) if self.shared_uniform_structs.contains(sn) => {
+                    return Some(format!("_rune_u_{sn}"));
+                }
+                Some(Type::Array { elem, len: Some(n), .. }) => {
+                    if let Some((tag, _, _)) = msl_uniform_array_wrap(elem) {
+                        return Some(format!("metal::array<{tag}, {n}>"));
+                    }
+                    if let Type::Struct(sn) = &**elem
+                        && self.shared_uniform_structs.contains(sn)
+                    {
+                        return Some(format!("metal::array<_rune_u_{sn}, {n}>"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        resolved_ty.map(|t| self.msl_type_resolved(t))
+    }
 }

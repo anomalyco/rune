@@ -120,7 +120,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) globals: Vec<GlobalSlot>,
     pub(super) workgroup_globals: Vec<(String, Type)>,
     pub(super) wg_ptr_names: HashMap<String, String>,
-    pub(super) private_globals: Vec<PrivateGlobal>,
+    private_globals: Vec<PrivateGlobal>,
     pub(super) private_arg_names: HashMap<String, String>,
     pub(super) wg_arg_names: HashMap<String, String>,
     pub(super) global_arg_names: HashMap<String, String>,
@@ -130,7 +130,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) module_idents: HashMap<String, String>,
     pub(super) module_ident_owners: HashMap<String, String>,
     pub(super) emit_error: RefCell<Option<WgslError>>,
-    pub(super) fn_scopes: HashMap<String, FnScope>,
+    fn_scopes: HashMap<String, FnScope>,
     pub(super) helper_names: HashSet<String>,
     pub(super) struct_names: HashSet<String>,
     pub(super) io_structs: HashMap<String, WgslStage>,
@@ -681,17 +681,7 @@ impl<'a> MslWriter<'a> {
             Stmt::Loop { body, continuing, .. } => {
                 writeln!(self.out, "{pad}while (true) {{").ok();
                 if let Some(cont) = continuing {
-                    writeln!(self.out, "{pad}    bool _rune_cont = false;").ok();
-                    writeln!(self.out, "{pad}    do {{").ok();
-                    self.continuing_stack.push(LoopFrame::Continuing);
-                    self.write_scoped_stmts(body, indent + 2, wrap_ret);
-                    self.continuing_stack.pop();
-                    writeln!(self.out, "{pad}        _rune_cont = true;").ok();
-                    writeln!(self.out, "{pad}    }} while (false);").ok();
-                    writeln!(self.out, "{pad}    if (!_rune_cont) {{ break; }}").ok();
-                    self.continuing_stack.push(LoopFrame::Plain);
-                    self.write_scoped_stmts(cont, indent + 1, wrap_ret);
-                    self.continuing_stack.pop();
+                    self.write_loop_with_continuing(body, cont, indent, wrap_ret);
                 } else {
                     self.continuing_stack.push(LoopFrame::Plain);
                     self.write_scoped_stmts(body, indent + 1, wrap_ret);
