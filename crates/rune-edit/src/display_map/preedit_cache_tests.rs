@@ -886,6 +886,28 @@ fn remap_lines_and_blocks_handle_equal_line_count_preedit_with_and_without_trans
 }
 
 #[test]
+fn preedit_replacing_empty_leading_line_inherits_next_line_block() {
+    let mut e = TextEdit::from_parts("\ncode", vec![], vec![Block::Paragraph, Block::Code]);
+    e.set_selection(0, 1);
+    e.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&e, "x\ny", &[Block::Code, Block::Code]);
+    e.ime(&Ime::Preedit("x".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&e, "x", &[Block::Code]);
+
+    let mut xform = TextEdit::from_parts("\ncode[xx]", vec![], vec![Block::Paragraph, Block::Code])
+        .with_concealed([5..9]);
+    xform.set_selection(0, 1);
+    xform.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&xform, "x\ny", &[Block::Code, Block::Code]);
+
+    let mut h1 = TextEdit::from_parts("\nh1[xx]", vec![], vec![Block::Paragraph, Block::Heading(1)])
+        .with_concealed([3..7]);
+    h1.set_selection(0, 1);
+    h1.ime(&Ime::Preedit("x\ny".into(), None, Vec::new()));
+    assert_preedit_commit_specs_match(&h1, "x\ny", &[Block::Heading(1), Block::Paragraph]);
+}
+
+#[test]
 fn concealed_soft_break_does_not_leak_onto_preceding_hard_break() {
     let concealed_soft = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![2]).with_concealed([2..4]);
     assert_eq!(concealed_soft.display().0, "a\nc");
