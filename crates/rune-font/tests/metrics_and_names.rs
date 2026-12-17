@@ -815,6 +815,11 @@ fn ppem_guards_and_large_scale_metrics() {
     let nm = nf.scaled_metrics(Some(-16.0), &[]);
     assert_eq!((nm.units_per_em, nm.ascent, nm.descent), (0, 0.0, 0.0));
     assert!(nm.max_width.is_none() && nf.advance_width(g0, Some(-16.0), &[]).is_none());
+    for zero in [0.0f32, -0.0] {
+        eq_bits(nf.advance_width(g0, Some(zero), &[]), 0.0);
+        eq_bits(nf.lsb(g0, Some(zero), &[]), 0.0);
+    }
+    assert!(nf.advance_width(GlyphId(9), Some(0.0), &[]).is_none());
 
     // Zero (including -0.0) stays accepted and yields finite zeroed metrics.
     for zero in [0.0f32, -0.0] {
@@ -844,16 +849,23 @@ fn ppem_guards_and_large_scale_metrics() {
     let mut hmtx_ov = Vec::new();
     pu16(&mut hmtx_ov, 500);
     pi16(&mut hmtx_ov, -500);
+    // In scaled_metrics, base + MVAR delta are summed in f64 before scaling and clamped to finite f32.
+    let ov_mvar = build_mvar(&[(tags::HASC, 0, 0), (tags::HDSC, 0, 1)], &build_ivs(&[-500, -500], &[]));
     let ov_sfnt = build_sfnt(
         SFNT_TRUETYPE,
         vec![
             (tags::HEAD, build_head(250, [0; 4], true)),
-            (tags::HHEA, build_hhea(200, -50, 0, 500, 1)),
+            (tags::HHEA, build_hhea(500, -500, 0, 500, 1)),
             (tags::MAXP, build_maxp(1)),
             (tags::HMTX, hmtx_ov),
+            (tags::MVAR, ov_mvar),
         ],
     );
     let ov = FontRef::from_data(&ov_sfnt).unwrap();
     assert!(ov.advance_width(g0, Some(f32::MAX), &[]).is_none());
     assert!(ov.lsb(g0, Some(f32::MAX), &[]).is_none());
+    let sm = ov.scaled_metrics(Some(f32::MAX), &[F2Dot14::ONE]);
+    assert_eq!(sm.max_width, Some(f32::MAX));
+    assert_eq!(sm.ascent.to_bits(), 0); // 500 + (-500) = 0, not Inf - Inf = NaN
+    assert_eq!(sm.descent, -f32::MAX);
 }

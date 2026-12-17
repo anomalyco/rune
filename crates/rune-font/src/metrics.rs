@@ -601,86 +601,82 @@ pub(crate) fn scaled_metrics(
     let scale = match ppem {
         Some(p) if !p.is_finite() || p < 0.0 => return metrics,
         Some(p) if p == 0.0 => 0.0,
-        Some(p) if units_per_em != 0 => p / units_per_em as f32,
+        Some(p) if units_per_em != 0 => f64::from(p) / f64::from(units_per_em),
         _ => 1.0,
+    };
+    let scale_f = |v: f64| -> f32 {
+        let r = v * scale;
+        if !r.is_finite() || r == 0.0 {
+            0.0
+        } else {
+            r.clamp(f64::from(-f32::MAX), f64::from(f32::MAX)) as f32
+        }
+    };
+    let mvar = has_non_zero_coords(coords).then(|| font.mvar().ok().flatten()).flatten();
+    let delta = |tag| {
+        mvar.as_ref()
+            .and_then(|m| m.delta(tag, coords))
+            .map_or(0.0, |d| f64::from(round_half_up_i32(d)))
     };
     if let Some(h) = head {
         metrics.bounds = Some(Rect {
-            x_min: h.x_min as f32 * scale,
-            y_min: h.y_min as f32 * scale,
-            x_max: h.x_max as f32 * scale,
-            y_max: h.y_max as f32 * scale,
+            x_min: scale_f(f64::from(h.x_min)),
+            y_min: scale_f(f64::from(h.y_min)),
+            x_max: scale_f(f64::from(h.x_max)),
+            y_max: scale_f(f64::from(h.y_max)),
         });
     }
     if let Some(p) = post {
         metrics.underline = Some(Decoration {
-            offset: p.underline_position as f32 * scale,
-            thickness: p.underline_thickness as f32 * scale,
+            offset: scale_f(f64::from(p.underline_position) + delta(tags::UNDO)),
+            thickness: scale_f(f64::from(p.underline_thickness) + delta(tags::UNDS)),
         });
     }
     let hhea = font.hhea().ok();
     if let Some(h) = hhea {
-        metrics.max_width = Some(h.advance_width_max as f32 * scale);
+        metrics.max_width = Some(scale_f(f64::from(h.advance_width_max)));
     }
     let os2 = font.os2().ok();
-    let mut used_typo = false;
+    let (mut asc, mut desc, mut lead, mut used_typo) = (0.0, 0.0, 0.0, false);
     if let Some(o) = os2 {
         if o.use_typo_metrics() {
-            metrics.ascent = o.s_typo_ascender as f32 * scale;
-            metrics.descent = o.s_typo_descender as f32 * scale;
-            metrics.leading = o.s_typo_line_gap as f32 * scale;
+            (asc, desc, lead) = (
+                f64::from(o.s_typo_ascender),
+                f64::from(o.s_typo_descender),
+                f64::from(o.s_typo_line_gap),
+            );
             used_typo = true;
         }
-        metrics.average_width = Some(o.x_avg_char_width as f32 * scale);
-        metrics.cap_height = o.s_cap_height.map(|v| v as f32 * scale);
-        metrics.x_height = o.sx_height.map(|v| v as f32 * scale);
+        metrics.average_width = Some(scale_f(f64::from(o.x_avg_char_width)));
+        metrics.cap_height = o.s_cap_height.map(|v| scale_f(f64::from(v) + delta(tags::CPHT)));
+        metrics.x_height = o.sx_height.map(|v| scale_f(f64::from(v) + delta(tags::XHGT)));
         metrics.strikeout = Some(Decoration {
-            offset: o.strikeout_position as f32 * scale,
-            thickness: o.strikeout_size as f32 * scale,
+            offset: scale_f(f64::from(o.strikeout_position) + delta(tags::STRO)),
+            thickness: scale_f(f64::from(o.strikeout_size) + delta(tags::STRS)),
         });
     }
     if !used_typo {
         if let Some(h) = hhea {
-            metrics.ascent = h.ascender as f32 * scale;
-            metrics.descent = h.descender as f32 * scale;
-            metrics.leading = h.line_gap as f32 * scale;
+            (asc, desc, lead) = (f64::from(h.ascender), f64::from(h.descender), f64::from(h.line_gap));
         }
-        if metrics.ascent == 0.0
-            && metrics.descent == 0.0
+        if asc == 0.0
+            && desc == 0.0
             && let Some(o) = os2
         {
             if o.s_typo_ascender != 0 || o.s_typo_descender != 0 {
-                metrics.ascent = o.s_typo_ascender as f32 * scale;
-                metrics.descent = o.s_typo_descender as f32 * scale;
-                metrics.leading = o.s_typo_line_gap as f32 * scale;
+                (asc, desc, lead) = (
+                    f64::from(o.s_typo_ascender),
+                    f64::from(o.s_typo_descender),
+                    f64::from(o.s_typo_line_gap),
+                );
             } else {
-                metrics.ascent = o.us_win_ascent as f32 * scale;
-                metrics.descent = -(o.us_win_descent as f32 * scale);
+                (asc, desc) = (f64::from(o.us_win_ascent), -f64::from(o.us_win_descent));
             }
         }
     }
-    if has_non_zero_coords(coords)
-        && let Ok(Some(mvar)) = font.mvar()
-    {
-        let delta = |tag| round_half_up_i32(mvar.delta(tag, coords).unwrap_or(0.0)) as f32 * scale;
-        metrics.ascent += delta(tags::HASC);
-        metrics.descent += delta(tags::HDSC);
-        metrics.leading += delta(tags::HLGP);
-        if let Some(v) = &mut metrics.cap_height {
-            *v += delta(tags::CPHT);
-        }
-        if let Some(v) = &mut metrics.x_height {
-            *v += delta(tags::XHGT);
-        }
-        if let Some(u) = &mut metrics.underline {
-            u.offset += delta(tags::UNDO);
-            u.thickness += delta(tags::UNDS);
-        }
-        if let Some(s) = &mut metrics.strikeout {
-            s.offset += delta(tags::STRO);
-            s.thickness += delta(tags::STRS);
-        }
-    }
+    metrics.ascent = scale_f(asc + delta(tags::HASC));
+    metrics.descent = scale_f(desc + delta(tags::HDSC));
+    metrics.leading = scale_f(lead + delta(tags::HLGP));
     metrics
 }
 

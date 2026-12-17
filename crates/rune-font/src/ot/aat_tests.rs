@@ -758,4 +758,35 @@ fn morx_insertion_marked_cursor_and_oob_action_guards() {
         ),
         [5, 6, 7, 1, 2, 9],
     );
+    // Current insertion at <= mark shifts mark so it stays on the original glyph 'a'.
+    assert_eq!(
+        run(
+            6, 2, &[4, 5],
+            &[(0, 4, 1), (1, 5, 2)],
+            &[NOP, (1, SET_MARK | CURR_BEFORE | (1 << 5), 0, NONE), (0, MARK_BEFORE | 1, NONE, 1)],
+            &[7, 9],
+            "ab",
+        ),
+        [7, 9, 1, 2],
+    );
+    // Current insertion before mark with DONT_ADV keeps mark on 'a' without skipping 'a' later.
+    assert_eq!(
+        run(
+            6, 4, &[4, 1, 1, 1, 1, 1, 5],
+            &[
+                (0, 4, 1), (1, 5, 2), (2, 4, 3),
+                (3, 0, 4), (3, 1, 4), (3, 2, 4), (3, 3, 4), (3, 4, 4), (3, 5, 4),
+            ],
+            &[
+                NOP,
+                (1, SET_MARK | CURR_BEFORE | (1 << 5) | DONT_ADV, 0, NONE),
+                (2, 1, NONE, 1),
+                (3, 1 << 5, 2, NONE),
+                (3, 0, NONE, NONE),
+            ],
+            &[7, 8, 9],
+            "a",
+        ),
+        [7, 1, 9, 8],
+    );
 }

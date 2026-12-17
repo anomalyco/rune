@@ -638,13 +638,13 @@ enum FixedScaleFactor {
 impl FixedScaleFactor {
     #[inline]
     fn new(ppem: Option<f32>, upem: u16) -> Option<Self> {
-        let Some(p) = ppem else { return Some(Self::Unscaled) };
-        if !p.is_finite() || p < 0.0 {
-            return None;
-        }
-        if upem == 0 {
-            return Some(Self::Unscaled);
-        }
+        let p = match ppem {
+            None => return Some(Self::Unscaled),
+            Some(p) if !p.is_finite() || p < 0.0 => return None,
+            Some(p) if p == 0.0 => return Some(Self::Scaled { factor: Some(0), ppem: 0.0, upem: 1 }),
+            Some(_) if upem == 0 => return Some(Self::Unscaled),
+            Some(p) => p,
+        };
         let factor = if p < MAX_FIXED_PPEM {
             let (a, u) = ((p * 64.0) as i32, u64::from(upem));
             ((((a as u64) << 16) + (u >> 1)) / u <= i32::MAX as u64)

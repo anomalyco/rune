@@ -669,7 +669,7 @@ fn apply_insertion(
             )? {
                 if at <= idx {
                     idx += mark_count;
-                } else {
+                } else if at == idx + 1 {
                     post_mark_inserted = mark_count;
                 }
                 if before {
@@ -694,6 +694,11 @@ fn apply_insertion(
                 max_len,
                 has_deleted,
             )? {
+                if let Some(m) = mark
+                    && at <= m
+                {
+                    mark = Some(m + curr_count);
+                }
                 if (flags & FLAG_DONT_ADVANCE) == 0 {
                     idx += curr_count;
                 } else if !before {
