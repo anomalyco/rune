@@ -366,6 +366,7 @@ fn prepare_subtree_capture_carries_and_translates_mask_and_shader_records() {
     use std::f32::consts::{FRAC_PI_2, PI};
 
     use crate::ElementShader;
+    use crate::render::element_shader::abi::UniformBlock;
     use crate::render::{LAYER_MASK_PARAM, LAYER_SHADER_PARAM, pack_u64_f32};
 
     const DECOY_WGSL: &str = r#"
@@ -457,7 +458,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
     assert_eq!(shader.scale, 2.0);
     assert_eq!(shader.param_count, 1);
     assert_eq!(shader.params[0][0], 0.75);
-    assert_eq!(shader.uniform_block([0.0, 0.0, 120.0, 60.0], true).layer_offset, [0.0, 0.0]);
+    assert_eq!(UniformBlock::from_draw(shader, [0.0, 0.0, 120.0, 60.0], true).layer_offset, [0.0, 0.0]);
     let shader_inst = &capture.instances[shader.layer_instance as usize];
     assert_eq!(shader_inst.params[3], LAYER_SHADER_PARAM);
     assert_eq!(shader_inst.uv, pack_u64_f32(shader.state_hash));

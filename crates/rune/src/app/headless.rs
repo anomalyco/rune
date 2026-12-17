@@ -110,7 +110,7 @@ impl<S: 'static> App<S> {
         rt.set_window_key(Some(&primary_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
         #[cfg(any(feature = "devtools", test))]
-        if let Some(playground) = playground.filter(super::tooling_hooks::Playground::is_enabled) {
+        if let Some(playground) = playground.filter(super::tooling_hooks::ErasedPlayground::is_enabled) {
             playground.attach_headless(&mut rt, &spec);
         }
         rt.headless_chrome(chrome, titlebar, borderless);
@@ -131,7 +131,7 @@ impl<S: 'static> App<S> {
 use std::sync::Arc;
 
 use crate::render::Gpu;
-use crate::tooling::{HeadlessStepper, HeadlessStepperConfig};
+use super::headless_stepper::{HeadlessStepper, HeadlessStepperConfig};
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 impl<S: 'static> App<S> {

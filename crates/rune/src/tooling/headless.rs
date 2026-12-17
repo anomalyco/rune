@@ -1,15 +1,13 @@
 //! Offscreen deterministic frame loop, timeline resolution and `--chrome` traffic-light checks.
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-use std::sync::Arc;
-
-#[cfg(any(feature = "tooling", feature = "devtools", test))]
 use crate::time::Instant;
 
 use super::*;
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-pub(in crate::tooling) const SETTLE_PASSES: usize = 3;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+pub(in crate::tooling) use crate::app::headless_stepper::SETTLE_PASSES;
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/app.rs"]
@@ -41,8 +39,6 @@ mod overlay;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/plan.rs"]
 mod plan;
-#[path = "headless/rgba.rs"]
-mod rgba;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/run_pool.rs"]
 mod run_pool;
@@ -57,22 +53,13 @@ mod shutter {
     pub use crate::app::args::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 }
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[path = "headless/stepper.rs"]
-mod stepper;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
-#[path = "headless/stepper"]
-mod stepper {
-    mod stub;
-    pub use stub::HeadlessStepper;
-}
-#[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/timeline.rs"]
 mod timeline;
-#[path = "headless/timings.rs"]
-mod timings;
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/windows.rs"]
 mod windows;
+
+use crate::app::headless_stepper::{rgba, stepper, timings};
 
 pub use rgba::{HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame};
 pub use shutter::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
@@ -106,9 +93,13 @@ use run_pool::run_headless_pool;
 #[cfg(test)]
 pub(crate) use crate::render::surface_alpha::straight_alpha;
 
+pub(crate) use crate::app::headless_stepper::HeadlessWake;
+
+// Keeps lean-build `crate::tooling::headless::*`, `HeadlessWake`, and `crate::desktop` stub
+// items marked used without touching `lib.rs`.
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
-#[derive(Clone, Default)]
-pub(crate) struct HeadlessWake;
+const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
+    (crate::tooling::HeadlessWake, None);
 
 #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
 #[allow(dead_code)]
@@ -199,49 +190,26 @@ pub(crate) fn headless_overlay_standalone(
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-#[derive(Clone, Default)]
-pub(crate) struct HeadlessWake(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
+    fn encode(
+        &self,
+        device: &rune_gpu::Device,
+        encoder: &mut rune_gpu::CommandEncoder,
+        source_view: &rune_gpu::TextureView,
+        target_view: &rune_gpu::TextureView,
+    ) {
+        hdr_encode::HdrEncodePass::encode(self, device, encoder, source_view, target_view);
+    }
+}
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
-impl HeadlessWake {
-    pub(super) fn waker(&self) -> crate::runtime::Waker {
-        let inner = self.0.clone();
-        Arc::new(move || {
-            let (lock, cvar) = &*inner;
-            let Ok(mut notified) = lock.lock() else { return };
-            *notified = true;
-            drop(notified);
-            cvar.notify_one();
-        })
-    }
-
-    /// Waits up to `dur` for a wake notification, returning `true` when woken by a
-    /// notification (including one already pending) and `false` on timeout or a zero wait
-    /// with no pending notification.
-    pub(super) fn wait_timeout(&self, dur: std::time::Duration) -> bool {
-        let (lock, cvar) = &*self.0;
-        let Ok(mut notified) = lock.lock() else { return false };
-        if *notified {
-            *notified = false;
-            return true;
-        }
-        if dur.is_zero() {
-            return false;
-        }
-        let Ok((mut guard, _)) = cvar.wait_timeout(notified, dur) else { return false };
-        std::mem::replace(&mut *guard, false)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn wait_indefinitely(&self) {
-        let (lock, cvar) = &*self.0;
-        let Ok(mut notified) = lock.lock() else { return };
-        while !*notified {
-            let Ok(guard) = cvar.wait(notified) else { return };
-            notified = guard;
-        }
-        *notified = false;
-    }
+pub(super) fn make_hdr_encoder(
+    device: &rune_gpu::Device,
+    queue: &rune_gpu::Queue,
+    format: rune_gpu::TextureFormat,
+    encode: CaptureEncode,
+) -> Box<dyn crate::app::headless_stepper::HdrEncoder> {
+    Box::new(hdr_encode::HdrEncodePass::new(device, queue, format, encode))
 }
 
 /// Enters headless mode for `scope`, engaging process-level lazy handoff entry

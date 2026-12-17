@@ -120,7 +120,7 @@ fn new_presenter_impl(
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     crate::overlay::runtime_hooks::shell_presenters::register_popup_menu_host(
         crate::overlay::runtime_hooks::shell_presenters::PopupMenuHostHooks {
             start: host::start,

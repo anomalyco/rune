@@ -1,7 +1,16 @@
 //! Static metadata for Rune's tooling command-line flags, shared with `Args::parse_split`.
 
-#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
-use super::args::dev_tooling_enabled;
+/// Whether this build reads Rune's developer flags from the process command line and starts
+/// interaction timing from an ambient `OTEL_EXPORTER_OTLP_ENDPOINT`. Always on in debug builds,
+/// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[inline]
+pub(crate) const fn dev_tooling_enabled() -> bool {
+    cfg!(all(
+        not(target_arch = "wasm32"),
+        any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)
+    ))
+}
 
 /// How a Rune CLI flag in [`FlagSpec`] accepts a value.
 ///
@@ -496,7 +505,7 @@ pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
 ///
 /// Experimental flags follow their own heading, in the order they are declared.
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
-pub(super) fn help_text() -> String {
+pub(crate) fn help_text() -> String {
     let mut regular = String::from("usage: <app> [window]\n");
     let mut experimental = String::from("\nExperimental flags (subject to change):\n");
     for spec in flags_for(true) {

@@ -314,7 +314,7 @@ fn live_cross_device_occlusion_rejected_and_not_retained() {
     let mut raw_enc = dev_a.0.create_command_encoder().expect("raw_enc");
     let mut raw_rp = raw_enc
         .begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment { view: raw_rt_a_view, resolve_target: None, ops }],
+            color_attachments: &[Some(ColorAttachment { view: raw_rt_a_view, resolve_target: None, ops })],
             depth_stencil_attachment: None,
         })
         .expect("begin raw rp");
@@ -508,7 +508,7 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
     {
         let mut rp = raw_enc
             .begin_render_pass(&RenderPassDesc {
-                color_attachments: &[ColorAttachment { view: raw_v_a, resolve_target: None, ops }],
+                color_attachments: &[Some(ColorAttachment { view: raw_v_a, resolve_target: None, ops })],
                 depth_stencil_attachment: None,
             })
             .expect("raw rp");
@@ -594,7 +594,7 @@ fn live_attachment_samples_and_resolve_target_validation() {
     };
 
     let mut enc = dev.0.create_command_encoder().expect("enc");
-    let single_res = [ColorAttachment { view: &v_c1, resolve_target: Some(&v_c1), ops }];
+    let single_res = [Some(ColorAttachment { view: &v_c1, resolve_target: Some(&v_c1), ops })];
     assert!(matches!(
         enc.begin_render_pass(&RenderPassDesc { color_attachments: &single_res, depth_stencil_attachment: None }),
         Err(VulkanError::InvalidArgument(_)),
@@ -605,13 +605,13 @@ fn live_attachment_samples_and_resolve_target_validation() {
     let v_c4 = c4.create_view(&TextureViewDescriptor::default()).expect("v_c4");
 
     let bad_colors = [
-        ColorAttachment { view: &v_c1, resolve_target: None, ops },
-        ColorAttachment { view: &v_c4, resolve_target: None, ops },
+        Some(ColorAttachment { view: &v_c1, resolve_target: None, ops }),
+        Some(ColorAttachment { view: &v_c4, resolve_target: None, ops }),
     ];
-    let bad_ds = [ColorAttachment { view: &v_c4, resolve_target: None, ops }];
-    let bad_res_samples = [ColorAttachment { view: &v_c4, resolve_target: Some(&v_c4), ops }];
-    let bad_res_fmt = [ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1_bgra), ops }];
-    let bad_res_layers = [ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1_arr), ops }];
+    let bad_ds = [Some(ColorAttachment { view: &v_c4, resolve_target: None, ops })];
+    let bad_res_samples = [Some(ColorAttachment { view: &v_c4, resolve_target: Some(&v_c4), ops })];
+    let bad_res_fmt = [Some(ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1_bgra), ops })];
+    let bad_res_layers = [Some(ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1_arr), ops })];
     let ds = DepthStencilAttachment {
         view: &v_d1,
         depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
@@ -635,7 +635,7 @@ fn live_attachment_samples_and_resolve_target_validation() {
         assert_clean(&enc, label);
     }
 
-    let ok_resolve = [ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1), ops }];
+    let ok_resolve = [Some(ColorAttachment { view: &v_c4, resolve_target: Some(&v_c1), ops })];
     let rp = enc
         .begin_render_pass(&RenderPassDesc { color_attachments: &ok_resolve, depth_stencil_attachment: None })
         .expect("valid msaa resolve pass");
@@ -696,4 +696,24 @@ fn live_finish_failure_marks_recording_ended_before_drop() {
 
     let enc4 = dev.0.create_command_encoder().expect("enc4 after recycle");
     drop(enc4.finish().expect("finish recycled encoder"));
+}
+
+#[test]
+fn sparse_color_blend_attachments_respect_independent_blend() {
+    use super::pipeline::{ColorTargetDesc, blend_attachment_eq, build_color_blend_attachments};
+    use crate::types::{BlendState, ColorWrites};
+    let rgba = ColorTargetDesc { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL };
+    let blended = ColorTargetDesc { format: TextureFormat::Rgba8Unorm, blend: Some(BlendState::ALPHA_BLENDING), write_mask: ColorWrites::ALL };
+    let sparse = [None, Some(rgba), None, Some(rgba)];
+    let shared = build_color_blend_attachments(&sparse, false).expect("matching sparse targets without independentBlend");
+    assert_eq!(shared.len(), 4);
+    assert_eq!(shared[0].color_write_mask, vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B | vk::ColorComponentFlags::A);
+    assert!(shared.iter().all(|s| blend_attachment_eq(&shared[0], s)));
+    let all_none = build_color_blend_attachments(&[None, None], false).expect("all-None targets");
+    assert_eq!(all_none.len(), 2);
+    assert!(all_none.iter().all(|s| blend_attachment_eq(s, &vk::PipelineColorBlendAttachmentState::default())));
+    assert!(matches!(build_color_blend_attachments(&[Some(rgba), None, Some(blended)], false), Err(VulkanError::InvalidArgument(_))));
+    let indep = build_color_blend_attachments(&[None, Some(rgba), Some(blended)], true).expect("distinct sparse targets with independentBlend");
+    assert!(blend_attachment_eq(&indep[0], &vk::PipelineColorBlendAttachmentState::default()));
+    assert!(!blend_attachment_eq(&indep[0], &indep[1]) && !blend_attachment_eq(&indep[1], &indep[2]));
 }

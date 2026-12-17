@@ -26,14 +26,13 @@ fn subtree_err(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
-/// Paints a prepared isolated [`SubtreeCapture`](crate::render::SubtreeCapture) (labelled `key`
+/// Paints a prepared isolated [`SubtreeCapture`](rune_paint::SubtreeCapture) (labelled `key`
 /// for diagnostics) into a transparent straight-alpha sRGB [`Pixels`](rune_image::Pixels) buffer.
 ///
 /// When `pool` is `Some`, uses its workers without disturbing the caller's retained tile cache;
 /// otherwise paints synchronously on the calling thread.
 pub(crate) fn paint_prepared_subtree_pixels(
-    // Kept on `crate::render::SubtreeCapture` until `rune-render` re-exports `rune_paint::SubtreeCapture`.
-    capture: &crate::render::SubtreeCapture,
+    capture: &rune_paint::SubtreeCapture<rune_text::FontSmoothing>,
     key: &str,
     atlas: &mut rune_text::Atlas,
     images: &rune_image::pixels::ImageAtlas,

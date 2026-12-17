@@ -91,7 +91,7 @@ pub struct LayersCore {
     pub additive: Option<(rune_gpu::RenderPipeline, rune_gpu::RenderPipeline)>,
     pub element_shaders: Option<crate::element_shader::Cache>,
     pub sync_element_shaders: bool,
-    pub pending_shaders: Vec<crate::element_shader::ElementShaderDraw>,
+    pub pending_shaders: Vec<rune_paint::ElementShaderDraw>,
     pub pending_masks: Vec<rune_paint::LayerMaskDraw>,
     pub pending_motion_blurs: Vec<rune_paint::LayerMotionBlurDraw>,
     pub pending_scroll_fade_blurs: Vec<rune_paint::LayerScrollFadeBlurDraw>,
