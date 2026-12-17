@@ -25,6 +25,16 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().paint_at_scale(scale)
     }
 
+    /// Like [`Self::paint_at_scale`], but writes into `out` reusing its existing vector
+    /// capacities so repeated steady-state scaled repaints perform zero buffer allocations.
+    pub fn paint_at_scale_into(
+        &mut self,
+        scale: f32,
+        out: &mut ScaledPaint,
+    ) -> Result<(), String> {
+        self.core_mut().paint_at_scale_into(scale, out)
+    }
+
     /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
     /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
     /// view point without modifying the window's scale or live-frame state.
@@ -44,6 +54,17 @@ impl<S: 'static> Runtime<S> {
     /// exceeds capture limits.
     pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
         self.core_mut().paint_rect_at_scale(rect, scale)
+    }
+
+    /// Like [`Self::paint_rect_at_scale`], but writes into `out` reusing its existing vector
+    /// capacities so repeated steady-state cropped repaints perform zero buffer allocations.
+    pub fn paint_rect_at_scale_into(
+        &mut self,
+        rect: [f32; 4],
+        scale: f32,
+        out: &mut ScaledPaint,
+    ) -> Result<(), String> {
+        self.core_mut().paint_rect_at_scale_into(rect, scale, out)
     }
 
     /// Repaints the live mounted element subtree named `key` into an isolated, origin-translated

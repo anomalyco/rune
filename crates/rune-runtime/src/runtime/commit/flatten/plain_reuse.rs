@@ -191,12 +191,107 @@ fn plain_text_eq(
         && *reveal_unit == old_t.reveal_unit
 }
 
+/// Returns `true` when `el` is a post-windowed virtual list/grid container whose `ElCold`
+/// carries only virtualization metadata (no `NodeCold`/`NodeRare` fields, memos, portals, live
+/// bindings, scroll, growth, or `on_path` hooks), so [`begin_plain_container_owned`] can reuse
+/// unchanged mounted children in bulk.
+#[inline]
+#[doc(hidden)]
+pub fn is_plain_virtual_container(el: &El) -> bool {
+    if el.cold.has_memo() {
+        return false;
+    }
+    let Some(c) = el.cold.get() else {
+        return false;
+    };
+    if !c.focus.is_empty()
+        || c.input.is_some()
+        || c.a11y != crate::el::A11y::default()
+        || c.label.is_some()
+        || c.help.is_some()
+        || c.trace_name.is_some()
+        || c.trace_namespace.is_some()
+        || c.time_scale.to_bits() != 1.0f32.to_bits()
+        || c.scroll.is_some()
+        || c.scroll_axes != crate::el::ScrollAxes::Y
+        || c.help_cut
+        || c.help_open
+        || c.help_side.is_some()
+        || c.selection_enabled.is_some()
+        || c.trailing_space_on_double_click.is_some()
+        || c.freeze_while_selected.is_some()
+    {
+        return false;
+    }
+    let Some(r) = c.rare.get() else {
+        return false;
+    };
+    let base = r.virtual_estimate.is_some()
+        && r.virtual_items.is_none()
+        && r.virtual_rows.is_none()
+        && r.virtual_flat == crate::el::VirtualFlat::None
+        && r.expanded_memo.is_none()
+        && r.memo_identity.is_none()
+        && r.retained.is_none()
+        && r.retained_layer.is_none()
+        && r.looping.is_none()
+        && r.loop_times.is_none()
+        && r.transition.is_none()
+        && r.motion.is_none()
+        && r.ride_bottom.is_none()
+        && r.live.is_empty()
+        && r.above.is_none()
+        && r.above_boundary.is_none()
+        && r.portal.is_none()
+        && r.span_y_of.is_none()
+        && r.frame_motion.is_none()
+        && r.opacity_motion.is_none()
+        && r.lead.is_none()
+        && !r.animated_changes
+        && !r.unmirrored
+        && r.lang.is_none()
+        && !r.width_leads
+        && !r.instant_entrances
+        && !r.mount_whole
+        && r.option_as_alt == crate::el::OptionAsAlt::None
+        && r.ime_purpose == crate::ImePurpose::Normal
+        && r.window_drag_cold == crate::el::WindowDrag::None
+        && r.transition_motion.is_none()
+        && r.transition_opacity_motion.is_none()
+        && !r.enter_in_instant
+        && r.matched.is_none()
+        && r.matched_motion.is_none()
+        && r.wheel_scrolls.is_none()
+        && r.stick_bottom_stop.is_none()
+        && r.scroll_snap.is_none()
+        && r.on_path.is_none()
+        && r.sticky.is_none()
+        && r.scroll_edges == crate::el::ScrollEdges::default()
+        && r.growth.is_none()
+        && r.glide.is_none()
+        && r.help_icons.is_empty()
+        && r.help_cut_target.is_none()
+        && r.help_cut_rest == 0
+        && r.help_delay.is_none()
+        && r.help_anchor.is_none()
+        && r.large_content.is_none()
+        && r.material.is_none()
+        && r.native_view.is_none()
+        && r.aspect_fit.to_bits() == 0.0f32.to_bits()
+        && r.list_disc.is_none()
+        && r.data.is_empty();
+    #[cfg(debug_assertions)]
+    let base = base && r.scroll_source.is_none();
+    base
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn plain_node_matches(
     el: &El,
     old: &Node,
     is_root: bool,
+    is_virtual: bool,
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
@@ -210,7 +305,7 @@ fn plain_node_matches(
         || old.has_table_overflow()
         || old.cold.get().is_some()
         || !old.handlers.is_empty()
-        || !el.cold.is_empty()
+        || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
         || !el.handlers.is_empty()
         || el.role == crate::el::RoleTag::CUSTOM
@@ -226,6 +321,9 @@ fn plain_node_matches(
     let mut el_flags = el.flags;
     if is_root {
         el_flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, false);
+        if is_virtual {
+            el_flags.set(crate::el::ElFlags::HAS_VIRTUAL, false);
+        }
     }
     if el_flags != crate::el::ElFlags::default() {
         return false;
@@ -262,6 +360,7 @@ struct MatchedPlainRoot {
     old_root_parent: Option<usize>,
     root_flags: types::NodeFlags,
     new_vm: bool,
+    is_virtual: bool,
     root_in_whole_rows: bool,
     can_coalesce_parent: bool,
     hw_idx: u8,
@@ -273,11 +372,16 @@ struct MatchedPlainRoot {
 /// cursor mismatches (e.g. head insertions, removals, or swaps) so trailing unchanged siblings
 /// still plain-reuse with zero allocations.
 #[inline]
-fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
+fn match_plain_root(
+    el: &El,
+    at: Place,
+    is_virtual: bool,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<MatchedPlainRoot> {
     let parent_idx = at.parent?;
     if at.parent_sx.is_some()
         || !t.memo_ctx.committing
-        || !el.cold.is_empty()
+        || (!is_virtual && !el.cold.is_empty())
         || el.cold.has_memo()
         || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
     {
@@ -408,12 +512,14 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
     );
     let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
     root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
+    root_flags.set(types::NodeFlags::VIRTUAL_LIST, is_virtual);
     let hw_idx = parent_node.hover_within_idx;
     let lang_idx = parent_node.lang_idx;
     if !plain_node_matches(
         el,
         old_root,
         true,
+        is_virtual,
         root_flags,
         at.motion,
         hw_idx,
@@ -449,6 +555,7 @@ fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option
         old_root_parent: Some(old_parent_idx),
         root_flags,
         new_vm,
+        is_virtual,
         root_in_whole_rows,
         can_coalesce_parent,
         hw_idx,
@@ -527,7 +634,7 @@ fn record_reused_span(
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
     let span_len = 1 + child_len;
-    let matched = match_plain_root(el, at, t)?;
+    let matched = match_plain_root(el, at, false, t)?;
     let oi = matched.oi;
     let end = oi.checked_add(span_len)?;
     if end > old_limit {
@@ -572,6 +679,7 @@ fn record_reused_span(
             if !plain_node_matches(
                 child,
                 old_child,
+                false,
                 false,
                 child_flags,
                 at.motion,

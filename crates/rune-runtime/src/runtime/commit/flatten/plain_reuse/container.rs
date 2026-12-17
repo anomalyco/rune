@@ -66,8 +66,7 @@ enum ChildPoll<'e> {
     frozen_before: usize,
     prev_len: usize,
     old_limit: usize,
-    stack_kids: [SlotId; 64],
-    overflow_kids: Vec<SlotId>,
+    kids_start: usize,
     child_mark: Option<usize>,
     all_reused: bool,
     children_dirty: bool,
@@ -86,6 +85,7 @@ fn begin_plain_container_body<'e>(
     style: CompactStyle,
     at: Place,
     prev_len: usize,
+    kids_start: usize,
     children: PlainContainerChildren<'e>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> PlainContainerFrame<'e> {
@@ -152,8 +152,7 @@ fn begin_plain_container_body<'e>(
         frozen_before,
         prev_len,
         old_limit,
-        stack_kids: [SlotId(0); 64],
-        overflow_kids: Vec::new(),
+        kids_start,
         child_mark: None,
         all_reused: true,
         children_dirty: false,
@@ -168,6 +167,7 @@ impl<'e> PlainContainerFrame<'e> {
         &mut self,
         (kid, kid_dirty): (SlotId, bool),
         t: &mut FlattenTarget<'_, '_>,
+        plain_kids: &mut Vec<SlotId>,
     ) {
         let j = self.j;
         let (child_node_idx, child_oi, expected_kid_taffy) = self.in_flight;
@@ -178,22 +178,11 @@ impl<'e> PlainContainerFrame<'e> {
                 && expected_kid_taffy == Some(kid)
                 && t.memo_ctx.old_cursor == child_oi + (t.nodes.len() - child_node_idx)
             {
-                if j < self.stack_kids.len() {
-                    self.stack_kids[j] = kid;
-                } else {
-                    if self.overflow_kids.is_empty() {
-                        self.overflow_kids
-                            .reserve(self.children.len().saturating_sub(self.stack_kids.len()));
-                    }
-                    self.overflow_kids.push(kid);
-                }
+                plain_kids.push(kid);
             } else {
                 self.all_reused = false;
                 self.child_mark = Some(t.taffy.begin_children());
-                for &s in &self.stack_kids[..j.min(self.stack_kids.len())] {
-                    t.taffy.push_child(s);
-                }
-                for &s in &self.overflow_kids {
+                for s in plain_kids.drain(self.kids_start..) {
                     t.taffy.push_child(s);
                 }
                 t.taffy.push_child(kid);
@@ -206,6 +195,7 @@ impl<'e> PlainContainerFrame<'e> {
     #[doc(hidden)] pub fn next_child(
         &mut self,
         t: &mut FlattenTarget<'_, '_>,
+        plain_kids: &mut Vec<SlotId>,
     ) -> Option<(FlattenInput<'e>, Place, bool)> {
         let total = self.children.len();
         while self.j < total {
@@ -255,7 +245,7 @@ impl<'e> PlainContainerFrame<'e> {
             };
             self.in_flight = (child_node_idx, child_oi, expected_kid_taffy);
             match poll {
-                ChildPoll::Reused(reused) => self.record_child(reused, t),
+                ChildPoll::Reused(reused) => self.record_child(reused, t, plain_kids),
                 ChildPoll::Yield(input, try_plain) => return Some((input, place, try_plain)),
             }
         }
@@ -265,12 +255,13 @@ impl<'e> PlainContainerFrame<'e> {
     #[doc(hidden)] pub fn finish(
         self,
         t: &mut FlattenTarget<'_, '_>,
+        plain_kids: &mut Vec<SlotId>,
     ) -> (SlotId, bool) {
         let oi = self.matched.oi;
-        let total_children = self.children.len();
         let subtree_nodes = t.nodes.len() - (self.me + 1);
         let end_oi = oi + 1 + subtree_nodes;
         let can_reuse_root = self.all_reused
+            && !self.matched.is_virtual
             && !self.children_dirty
             && t.memo_ctx.frozen_applied == self.frozen_before
             && t.memo_ctx.old_cursor == end_oi
@@ -284,6 +275,7 @@ impl<'e> PlainContainerFrame<'e> {
                 subtree_nodes,
             );
         let out = if can_reuse_root {
+            plain_kids.truncate(self.kids_start);
             let slot = &mut t.memo_ctx.old_nodes[oi];
             t.taffy.reuse_slot(self.old_taffy, self.me as u32);
             t.nodes[self.me] = take_reused_node(slot, self.matched.parent_idx, self.matched.new_vm);
@@ -293,10 +285,7 @@ impl<'e> PlainContainerFrame<'e> {
         } else {
             let mark = self.child_mark.unwrap_or_else(|| {
                 let m = t.taffy.begin_children();
-                for &s in &self.stack_kids[..total_children.min(self.stack_kids.len())] {
-                    t.taffy.push_child(s);
-                }
-                for &s in &self.overflow_kids {
+                for s in plain_kids.drain(self.kids_start..) {
                     t.taffy.push_child(s);
                 }
                 m
@@ -332,9 +321,11 @@ impl<'e> PlainContainerFrame<'e> {
 #[doc(hidden)] pub fn begin_plain_container_owned(
     mut el: El,
     at: Place,
+    is_virtual: bool,
+    kids_start: usize,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Result<PlainContainerFrame<'static>, El> {
-    let Some(matched) = match_plain_root(&el, at, t) else {
+    let Some(matched) = match_plain_root(&el, at, is_virtual, t) else {
         return Err(el);
     };
     let prev_len = t.path_buf.len();
@@ -352,6 +343,7 @@ impl<'e> PlainContainerFrame<'e> {
         style,
         at,
         prev_len,
+        kids_start,
         PlainContainerChildren::Owned(children),
         t,
     ))
@@ -362,9 +354,10 @@ impl<'e> PlainContainerFrame<'e> {
 #[doc(hidden)] pub fn begin_plain_container_ref<'e>(
     el: &'e El,
     at: Place,
+    kids_start: usize,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<PlainContainerFrame<'e>> {
-    let matched = match_plain_root(el, at, t)?;
+    let matched = match_plain_root(el, at, false, t)?;
     let prev_len = t.path_buf.len();
     push_segment(t.path_buf, el.key.as_deref(), at.index);
     Some(begin_plain_container_body(
@@ -376,6 +369,7 @@ impl<'e> PlainContainerFrame<'e> {
         el.style.clone(),
         at,
         prev_len,
+        kids_start,
         PlainContainerChildren::Borrowed(el.children.as_slice()),
         t,
     ))

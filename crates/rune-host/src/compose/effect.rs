@@ -269,11 +269,7 @@ impl PaintFrame<'_> {
         load: rune_gpu::LoadOp<rune_gpu::Color>,
         scale: f32,
     ) -> Result<(u32, u32), String> {
-        let scaled = self.core.paint_at_scale(scale)?;
-        let size = scaled.size;
-        let range = scaled.instance_range();
-        self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
-        Ok(size)
+        self.draw_ui_scaled(None, view, format, load, scale)
     }
 
     /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) at `scale` and
@@ -286,10 +282,36 @@ impl PaintFrame<'_> {
         rect: [f32; 4],
         scale: f32,
     ) -> Result<(u32, u32), String> {
-        let scaled = self.core.paint_rect_at_scale(rect, scale)?;
-        let size = scaled.size;
-        let range = scaled.instance_range();
+        self.draw_ui_scaled(Some(rect), view, format, load, scale)
+    }
+
+    fn draw_ui_scaled(
+        &mut self,
+        rect: Option<[f32; 4]>,
+        view: &rune_gpu::TextureView,
+        format: rune_gpu::TextureFormat,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
+        scale: f32,
+    ) -> Result<(u32, u32), String> {
+        let scaled = if let Some(mut buf) = self.core.paint.isolated_scaled_paint.take() {
+            let res = match rect {
+                Some(r) => self.core.paint_rect_at_scale_into(r, scale, &mut buf),
+                None => self.core.paint_at_scale_into(scale, &mut buf),
+            };
+            if let Err(err) = res {
+                self.core.paint.park_scaled_paint(buf);
+                return Err(err);
+            }
+            buf
+        } else {
+            Box::new(match rect {
+                Some(r) => self.core.paint_rect_at_scale(r, scale)?,
+                None => self.core.paint_at_scale(scale)?,
+            })
+        };
+        let (size, range) = (scaled.size, scaled.instance_range());
         self.draw_scaled_range_with(&scaled, view, format, load, range, &mut |_, _| {});
+        self.core.paint.park_scaled_paint(scaled);
         Ok(size)
     }
 

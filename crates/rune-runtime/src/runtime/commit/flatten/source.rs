@@ -332,7 +332,8 @@ impl Place {
     fn recycle_empty_children(children: Self::Children);
     #[cfg(any(test, feature = "test-helpers"))]
     fn drive_children(
-        exit: Box<NodeExit>,
+        exit: NodeExit,
+        memo_record: Option<MemoRecord>,
         children: Self::Children,
         retained: Option<crate::memo::BuiltRc>,
         t: &mut FlattenTarget<'_, '_>,
@@ -340,8 +341,9 @@ impl Place {
 }
 
 #[doc(hidden)] pub struct RetainedSiblingsState {
-    #[doc(hidden)] pub children: Vec<El>,
+    #[doc(hidden)] pub children: std::collections::VecDeque<El>,
     #[doc(hidden)] pub idx: usize,
+    #[doc(hidden)] pub total: usize,
     #[doc(hidden)] pub next_range: usize,
     #[doc(hidden)] pub built: crate::memo::BuiltRc,
     #[doc(hidden)] pub child_inherited: memo_reuse::InheritedFlatten,
@@ -396,9 +398,11 @@ impl Place {
         && reg.is_staged_at_path(plan.retained_id, &retained_path)
         && t.memo_ctx.parked.is_some()
         && frozen_clear;
+    let total = children.len();
     Ok(RetainedSiblingsState {
-        children,
+        children: std::collections::VecDeque::from(children),
         idx: 0,
+        total,
         next_range: 0,
         built,
         child_inherited,
@@ -455,12 +459,13 @@ impl FlattenEl for El {
     }
     #[cfg(any(test, feature = "test-helpers"))]
     fn drive_children(
-        exit: Box<NodeExit>,
+        exit: NodeExit,
+        memo_record: Option<MemoRecord>,
         children: Self::Children,
         retained: Option<crate::memo::BuiltRc>,
         t: &mut FlattenTarget<'_, '_>,
     ) -> (SlotId, bool) {
-        iter::drive_owned_node(exit, children, retained, t)
+        iter::drive_owned_node(exit, memo_record, children, retained, t)
     }
 }
 
@@ -499,11 +504,12 @@ impl<'e> FlattenEl for &'e El {
     fn recycle_empty_children(_: Self::Children) {}
     #[cfg(any(test, feature = "test-helpers"))]
     fn drive_children(
-        exit: Box<NodeExit>,
+        exit: NodeExit,
+        memo_record: Option<MemoRecord>,
         el: Self::Children,
         _retained: Option<crate::memo::BuiltRc>,
         t: &mut FlattenTarget<'_, '_>,
     ) -> (SlotId, bool) {
-        iter::drive_ref_node(exit, el, t)
+        iter::drive_ref_node(exit, memo_record, el, t)
     }
 }
