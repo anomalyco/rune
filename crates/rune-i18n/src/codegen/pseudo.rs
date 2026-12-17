@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::icu::find_matching_brace;
+use crate::icu::{find_matching_brace, find_matching_branch_brace};
 
 const RLO: char = '\u{202E}';
 const PDF: char = '\u{202C}';
@@ -357,7 +357,7 @@ fn transform_icu_block(
             out.push_str(&body[pos..]);
             break;
         }
-        let Some(b_close) = find_matching_brace(body, pos, child_in_plural) else {
+        let Some(b_close) = find_matching_branch_brace(body, pos, child_in_plural) else {
             out.push_str(&body[pos..]);
             break;
         };

@@ -316,3 +316,37 @@ fn i18n_locale_accessors_track_active_locale_changes() {
     assert_eq!(i18n.hour_cycle(), HourCycle::H24);
     assert_eq!(i18n.first_day_of_week(), Weekday::Monday);
 }
+
+#[test]
+fn underscore_and_whitespace_locale_tags_match_hyphenated_formats() {
+    use crate::{DecimalSymbols, HourCycle, Weekday};
+
+    let de = LocaleFormats::new("de_DE");
+    assert_eq!(de.integer(1_234_567), "1.234.567");
+    assert_eq!(de.decimal_symbols(), DecimalSymbols::new(',', Some('.')));
+    assert_eq!(de.list(&["a", "b", "c"]), "a, b und c");
+    assert_eq!(de.date_field_format().format_ymd(2026, 3, 9), "09.03.2026");
+    assert_eq!(de.hour_cycle(), HourCycle::H24);
+    assert_eq!(de.first_day_of_week(), Weekday::Monday);
+
+    let fr = LocaleFormats::new("fr_FR");
+    assert_eq!(fr.decimal_symbols(), DecimalSymbols::new(',', Some('\u{202F}')));
+
+    let ru = LocaleFormats::new("ru_RU");
+    assert_eq!(ru.plural(21), PluralCategory::One);
+
+    let overridden = LocaleFormats::new("en_US_u_hc_h23_fw_mon");
+    assert_eq!(overridden.hour_cycle(), HourCycle::H24);
+    assert_eq!(overridden.first_day_of_week(), Weekday::Monday);
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let padded = LocaleFormats::new("  de_CH\t\n");
+        assert_eq!(padded.decimal_symbols(), DecimalSymbols::new('.', Some('\'')));
+        assert_eq!(padded.integer(1_234_567), "1'234'567");
+
+        let root = LocaleFormats::new("und");
+        let blank = LocaleFormats::new("   ");
+        assert_eq!(blank.integer(1_234), root.integer(1_234));
+    }
+}
