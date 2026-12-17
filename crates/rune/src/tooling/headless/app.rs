@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::app::Shared;
 use crate::compose::Compositor;
 use crate::el::Tx;
-use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{AppDriver, RuntimeCore, Waker};
 use crate::tooling::{Kind, script_input_at};
 
 pub(super) type HeadlessRenderArgs<'a> = crate::frame::compositor::CompositorArgs<'a>;

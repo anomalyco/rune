@@ -19,7 +19,8 @@ use crate::platform::android::surface::telemetry::{
     compositor_blocks_unchanged_skip, compute_report_started, present_mode_str,
     should_arm_gpu_timing, use_encoder_gpu_timer,
 };
-use crate::runtime::{SharedState, SharedWindowDefaults, Waker};
+use crate::app::shared_runtime::SharedWindowDefaults;
+use crate::runtime::{SharedState, Waker};
 use crate::window::WindowHandle;
 use crate::{
     App, AppSpec, CompletedGpuTime, FrameGate, FrameObservation, FrameOutcome, FrameStage,

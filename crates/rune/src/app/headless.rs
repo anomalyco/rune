@@ -68,7 +68,7 @@ impl<S: 'static> App<S> {
         let playground = self.playground.take();
         let (chrome, titlebar, borderless) = (self.chrome, self.titlebar, self.window_options.borderless);
         let on_ready = if run_on_ready { self.on_ready.take() } else { None };
-        let mut lifecycle = crate::runtime::HeadlessLifecycle {
+        let mut lifecycle = crate::app::shared_runtime::HeadlessLifecycle {
             on_close_request: self.on_close_request,
             on_quit_request: self.on_quit_request,
             on_close: self.on_close,
@@ -81,7 +81,7 @@ impl<S: 'static> App<S> {
             quit_reason: None,
             quit_cleanup: Default::default(),
         };
-        let shared_defaults = crate::runtime::SharedWindowDefaults::from_app(&self);
+        let shared_defaults = crate::app::shared_runtime::SharedWindowDefaults::from_app(&self);
         let primary_key = self.primary_window_key().to_owned();
         let startup_shared: Vec<_> = std::mem::take(&mut self.windows)
             .into_iter()
@@ -114,8 +114,16 @@ impl<S: 'static> App<S> {
             rt.attach_playground(crate::playground::Live::new(playground, &spec, false));
         }
         rt.headless_chrome(chrome, titlebar, borderless);
-        rt.attach_headless_lifecycle(lifecycle);
-        rt.attach_headless_shared_windows(shared, woken, shared_defaults, env, startup_shared);
+        rt.attach_headless_lifecycle(Box::new(lifecycle));
+        let shared_windows = crate::app::shared_runtime::HeadlessSharedState::new_host(
+            &rt,
+            shared,
+            woken,
+            shared_defaults,
+            env,
+            startup_shared,
+        );
+        rt.attach_headless_shared_windows(Box::new(shared_windows));
         *rt
     }
 }

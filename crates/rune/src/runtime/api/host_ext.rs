@@ -3,24 +3,22 @@
 //! `compose`, and `app::shared_runtime`) so `rune-runtime` can extract without `E0116` coherence
 //! violations.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-
+use rune_core::NetworkStatus;
+use rune_core::runtime_pods::clock::ClockChangeKind;
+use rune_core::time::SystemTime;
+use rune_el::QuitReason;
 use rune_el::haptics::Haptic;
 use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
 #[cfg(feature = "desktop-shell")]
 use rune_el::open_path::OpenPathError;
 use rune_el::open_path::{OpenWithRequest, PathRequest};
+use rune_el::runtime_pods::app::CloseResponse;
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
+use rune_el::runtime_pods::system_material::MaterialDraw;
 use rune_el::web_image::WebImageDraw;
 
 use super::*;
-use crate::app::shared_runtime::headless::{HeadlessSecondaryExt, HeadlessSharedExt};
-use crate::app::shared_runtime::headless_lifecycle::HeadlessLifecycleExt;
-use crate::system_material::MaterialDraw;
-use crate::{
-    ClockChangeKind, CloseResponse, NetworkStatus, QuitCleanupStatus, QuitReason, QuitResponse,
-    SharedWindowSpec, WindowHandle,
-};
+use crate::runtime::driver::{HeadlessLifecycleDriver, HeadlessSharedDriver};
 
 #[inline(never)]
 fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render::EffectSlot<'_>> {
@@ -137,7 +135,7 @@ impl RuntimeCore {
 
     /// Virtual wall-clock override snapshot, exposed for `app::shared_runtime`.
     #[inline(always)]
-    pub(crate) fn virtual_wall_now(&self) -> Option<crate::time::SystemTime> {
+    pub(crate) fn virtual_wall_now(&self) -> Option<SystemTime> {
         self.frame.virtual_wall_now(self.clock)
     }
 
@@ -236,37 +234,31 @@ impl<S: 'static> Runtime<S> {
         find_effect_slot(&self.instances, mark)
     }
 
-    /// Attaches headless `AppHandle` delivery and shared-window hosting to a primary runtime built
-    /// by [`App::headless_runtime`](crate::App::headless_runtime) and materializes any startup
-    /// [`App::shared_window`](crate::App::shared_window) or
-    /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window) specs.
+    /// Attaches a headless `AppHandle` and shared-window driver constructed by
+    /// [`App::headless_runtime`](crate::App::headless_runtime) and drains any queued startup
+    /// shared-window requests.
     #[inline(always)]
     pub(crate) fn attach_headless_shared_windows(
         &mut self,
-        shared: Arc<crate::app::Shared<S>>,
-        woken: Arc<AtomicBool>,
-        defaults: crate::runtime::SharedWindowDefaults,
-        env: Env,
-        startup: Vec<(SharedWindowSpec<S>, WindowHandle)>,
+        shared: Box<dyn HeadlessSharedDriver<S>>,
     ) {
-        HeadlessSharedExt::attach_headless_shared_windows(
-            self, shared, woken, defaults, env, startup,
-        );
+        self.hooks.shared_windows = Some(shared);
+        self.drain_headless_shared_windows();
     }
 
     /// Fast inline guard draining queued `AppHandle` updates and wake requests on a headless
     /// primary runtime before a frame runs. Zero-cost when no headless host is attached.
     #[inline(always)]
     pub(crate) fn drain_headless_handle_updates(&mut self) {
-        if self.hooks.shared_windows.is_some() {
-            HeadlessSharedExt::drain_headless_handle_updates(self);
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.drain_handle_updates(self);
         }
     }
 
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn headless_handle_woken(&self) -> bool {
-        HeadlessSharedExt::headless_handle_woken(self)
+        self.hooks.shared_windows.as_deref().is_some_and(|s| s.handle_woken())
     }
 
     /// Keys of currently open secondary shared windows attached to this headless runtime (from
@@ -278,19 +270,25 @@ impl<S: 'static> Runtime<S> {
     /// [`Runtime::new`] without shared windows.
     #[inline(always)]
     pub fn shared_window_keys(&self) -> Vec<&str> {
-        HeadlessSharedExt::shared_window_keys(self)
+        self.hooks
+            .shared_windows
+            .as_deref()
+            .map_or_else(Vec::new, |s| s.shared_window_keys())
     }
 
     /// Key of the currently focused open window across the primary window and attached secondary
     /// shared windows, or `None` when no open window holds focus.
     ///
-    /// Updated by [`Runtime::window_focus`], [`Tx::focus_window`], and [`WindowHandle::focus`] on
+    /// Updated by [`Runtime::window_focus`], [`Tx::focus_window`], and `WindowHandle::focus` on
     /// runtimes built by [`App::headless_runtime`](crate::App::headless_runtime). For a standalone
     /// [`Runtime::new`] without shared windows, returns [`Self::window_key`] while
     /// [`Self::window_focused`] is `true`.
     #[inline(always)]
     pub fn focused_window_key(&self) -> Option<&str> {
-        HeadlessSharedExt::focused_window_key(self)
+        match self.hooks.shared_windows.as_deref() {
+            Some(shared) => shared.focused_window_key(self),
+            None => self.window_focused().then(|| self.window_key()).flatten(),
+        }
     }
 
     /// Drives the open secondary shared window keyed `key` as a plain `&mut Runtime<S>` borrowing
@@ -306,7 +304,16 @@ impl<S: 'static> Runtime<S> {
     /// Returns `None` when no open secondary shared window with `key` exists.
     #[inline(always)]
     pub fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Runtime<S>) -> R) -> Option<R> {
-        HeadlessSharedExt::with_window(self, key, f)
+        let shared = self.hooks.shared_windows.take()?;
+        let mut f = Some(f);
+        let mut out = None;
+        let mut call = |w: &mut Runtime<S>| {
+            if let Some(f) = f.take() {
+                out = Some(f(w));
+            }
+        };
+        shared.with_window(self, key, &mut call);
+        out
     }
 
     /// Requests closing the open secondary shared window keyed `key` as if the user clicked its
@@ -321,15 +328,18 @@ impl<S: 'static> Runtime<S> {
     /// hook itself called [`Tx::close_window`]) or when no open secondary window has `key`.
     #[inline(always)]
     pub fn request_close_window(&mut self, key: &str) -> bool {
-        HeadlessSharedExt::request_close_window(self, key)
+        let Some(shared) = self.hooks.shared_windows.take() else {
+            return false;
+        };
+        shared.request_close_window(self, key)
     }
 
     /// Fast inline guard keeping headless multi-window focus mutually exclusive when the primary
     /// window's focus changes. Zero-cost when no headless shared-window host is attached.
     #[inline(always)]
     pub(crate) fn sync_headless_primary_focus(&mut self, focused: bool) {
-        if self.hooks.shared_windows.is_some() {
-            HeadlessSharedExt::sync_headless_primary_focus(self, focused);
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.sync_primary_focus(self, focused);
         }
     }
 
@@ -337,8 +347,8 @@ impl<S: 'static> Runtime<S> {
     /// Zero-cost when `self` has no headless shared-window host attached.
     #[inline(always)]
     pub(crate) fn drain_headless_shared_windows(&mut self) {
-        if self.hooks.shared_windows.is_some() {
-            HeadlessSharedExt::drain_headless_shared_windows(self);
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.drain_shared_windows(self);
         }
     }
 
@@ -346,28 +356,49 @@ impl<S: 'static> Runtime<S> {
     /// headless secondary window, returning whether any window's stored status changed.
     #[inline(always)]
     pub(crate) fn set_network_status_all(&mut self, status: NetworkStatus) -> bool {
-        HeadlessSecondaryExt::set_network_status_all(self, status)
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            return shared.set_network_status_all(self, status);
+        }
+        if self.window_closed() {
+            self.core_mut().sync_network_status(status)
+        } else {
+            self.with_scoped_driver(|core, app| core.set_network_status(app, status))
+        }
     }
 
     /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
     /// headless secondary window.
     #[inline(always)]
     pub(crate) fn notify_clock_change_all(&mut self, kind: ClockChangeKind) {
-        HeadlessSecondaryExt::notify_clock_change_all(self, kind);
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.notify_clock_change_all(self, kind);
+            return;
+        }
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_clock_change_with_driver(app, kind));
+        }
     }
 
     /// Broadcasts [`Runtime::set_wall_time`] across the primary runtime and every attached
     /// headless secondary window.
     #[inline(always)]
-    pub(crate) fn set_wall_time_all(&mut self, at: crate::time::SystemTime) {
-        HeadlessSecondaryExt::set_wall_time_all(self, at);
+    pub(crate) fn set_wall_time_all(&mut self, at: SystemTime) {
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.set_wall_time_all(self, at);
+            return;
+        }
+        self.core_mut().set_wall_time_core(at);
     }
 
     /// Broadcasts [`Runtime::advance_wall_time`] across the primary runtime and every attached
     /// headless secondary window.
     #[inline(always)]
     pub(crate) fn advance_wall_time_all(&mut self, by: std::time::Duration) {
-        HeadlessSecondaryExt::advance_wall_time_all(self, by);
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.advance_wall_time_all(self, by);
+            return;
+        }
+        self.core_mut().advance_wall_time_core(by);
     }
 
     /// Attaches the main window's close and quit hooks captured by
@@ -375,9 +406,9 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn attach_headless_lifecycle(
         &mut self,
-        lifecycle: crate::runtime::HeadlessLifecycle<S>,
+        lifecycle: Box<dyn HeadlessLifecycleDriver<S>>,
     ) {
-        HeadlessLifecycleExt::attach_headless_lifecycle(self, lifecycle);
+        self.hooks.headless_lifecycle = Some(lifecycle);
     }
 
     /// Whether the main window's close has been accepted via [`Self::request_close`] (or closed as
@@ -388,7 +419,7 @@ impl<S: 'static> Runtime<S> {
     /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup).
     #[inline(always)]
     pub fn window_closed(&self) -> bool {
-        HeadlessLifecycleExt::window_closed(self)
+        self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.window_closed())
     }
 
     /// Whether an application quit has been accepted via [`Self::request_quit`].
@@ -397,14 +428,14 @@ impl<S: 'static> Runtime<S> {
     /// [`QuitResponse::Defer`].
     #[inline(always)]
     pub fn quitted(&self) -> bool {
-        HeadlessLifecycleExt::quitted(self)
+        self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.quitted())
     }
 
     /// The [`QuitReason`] accepted by [`Self::request_quit`], or `None` while the app is still
     /// running (including after deferred quit requests).
     #[inline(always)]
     pub fn quit_reason(&self) -> Option<QuitReason> {
-        HeadlessLifecycleExt::quit_reason(self)
+        self.hooks.headless_lifecycle.as_deref().and_then(|l| l.quit_reason())
     }
 
     /// Current phase of [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) on this headless
@@ -416,7 +447,10 @@ impl<S: 'static> Runtime<S> {
     /// and on each [`Self::frame`] step against the virtual runtime clock.
     #[inline(always)]
     pub fn quit_cleanup_status(&self) -> QuitCleanupStatus {
-        HeadlessLifecycleExt::quit_cleanup_status(self)
+        self.hooks
+            .headless_lifecycle
+            .as_deref()
+            .map_or(QuitCleanupStatus::Idle, |l| l.quit_cleanup_status())
     }
 
     /// Requests closing the main window in-process as if the user clicked its close button or
@@ -439,7 +473,15 @@ impl<S: 'static> Runtime<S> {
     /// [`Self::with_window`] is a no-op returning [`CloseResponse::Defer`].
     #[inline(always)]
     pub fn request_close(&mut self) -> CloseResponse {
-        HeadlessLifecycleExt::request_close(self)
+        if self.hooks.shared_windows.as_deref().is_some_and(|s| s.is_secondary()) {
+            return CloseResponse::Defer;
+        }
+        let lifecycle: Box<dyn HeadlessLifecycleDriver<S>> =
+            match self.hooks.headless_lifecycle.take() {
+                Some(lifecycle) => lifecycle,
+                None => Box::<StandaloneHeadlessLifecycle>::default(),
+            };
+        lifecycle.request_close(self)
     }
 
     /// Requests quitting the application in-process with `reason`, as if the OS delivered an
@@ -476,18 +518,22 @@ impl<S: 'static> Runtime<S> {
     /// lent to [`Self::with_window`] is a no-op returning [`QuitResponse::Defer`].
     #[inline(always)]
     pub fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
-        HeadlessLifecycleExt::request_quit(self, reason)
+        if self.hooks.shared_windows.as_deref().is_some_and(|s| s.is_secondary()) {
+            return QuitResponse::Defer;
+        }
+        let lifecycle: Box<dyn HeadlessLifecycleDriver<S>> =
+            match self.hooks.headless_lifecycle.take() {
+                Some(lifecycle) => lifecycle,
+                None => Box::<StandaloneHeadlessLifecycle>::default(),
+            };
+        lifecycle.request_quit(self, reason)
     }
 
     /// Returns the active virtual-clock deadline for an in-progress headless
     /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
     #[inline(always)]
     pub(crate) fn headless_quit_cleanup_deadline(&self) -> Option<f64> {
-        if self.hooks.headless_lifecycle.is_some() {
-            HeadlessLifecycleExt::headless_quit_cleanup_deadline(self)
-        } else {
-            None
-        }
+        self.hooks.headless_lifecycle.as_deref().and_then(|l| l.quit_cleanup_deadline())
     }
 
     /// Fast inline guard polling an active headless
@@ -495,8 +541,8 @@ impl<S: 'static> Runtime<S> {
     /// after each frame. Zero-cost when no cleanup wait is active.
     #[inline(always)]
     pub(crate) fn poll_headless_quit_cleanup(&mut self) {
-        if self.hooks.headless_lifecycle.is_some() {
-            HeadlessLifecycleExt::poll_headless_quit_cleanup(self);
+        if let Some(lifecycle) = self.hooks.headless_lifecycle.take() {
+            lifecycle.poll_quit_cleanup(self);
         }
     }
 
@@ -506,8 +552,116 @@ impl<S: 'static> Runtime<S> {
     /// Zero-cost when no `on_ready` hook is pending.
     #[inline(always)]
     pub(crate) fn run_headless_on_ready(&mut self) {
-        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.on_ready.is_some()) {
-            HeadlessLifecycleExt::run_headless_on_ready(self);
+        if self.hooks.headless_lifecycle.as_deref().is_some_and(|l| l.has_on_ready())
+            && let Some(lifecycle) = self.hooks.headless_lifecycle.take()
+        {
+            lifecycle.run_on_ready(self);
         }
+    }
+}
+
+/// Minimal close/quit record allocated lazily when a standalone [`Runtime::new`] (with no
+/// `App`-attached headless lifecycle driver) receives [`Runtime::request_close`] or
+/// [`Runtime::request_quit`].
+#[derive(Default)]
+struct StandaloneHeadlessLifecycle {
+    closed: bool,
+    quit_reason: Option<QuitReason>,
+}
+
+fn wind_down_standalone_runtime<S: 'static>(rt: &mut Runtime<S>) {
+    rt.in_turn_scope(|rt| {
+        rt.keys_lost();
+        rt.cancel_popups();
+        rt.cancel_file_dialogs();
+        rt.cancel_shares();
+        rt.cancel_user_presence();
+        rt.cancel_pointer();
+        rt.set_live_visible(false);
+    });
+}
+
+impl<S: 'static> HeadlessLifecycleDriver<S> for StandaloneHeadlessLifecycle {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn window_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn quitted(&self) -> bool {
+        self.quit_reason.is_some()
+    }
+
+    fn quit_reason(&self) -> Option<QuitReason> {
+        self.quit_reason
+    }
+
+    fn quit_cleanup_status(&self) -> QuitCleanupStatus {
+        QuitCleanupStatus::Idle
+    }
+
+    fn has_on_ready(&self) -> bool {
+        false
+    }
+
+    fn quit_cleanup_deadline(&self) -> Option<f64> {
+        None
+    }
+
+    fn request_close(self: Box<Self>, rt: &mut Runtime<S>) -> CloseResponse {
+        rt.hooks.headless_lifecycle = Some(self);
+        rt.drain_headless_shared_windows();
+        let Some(state) = rt
+            .hooks
+            .headless_lifecycle
+            .as_deref_mut()
+            .and_then(|d| d.as_any_mut().downcast_mut::<Self>())
+        else {
+            return CloseResponse::Close;
+        };
+        if state.closed {
+            return CloseResponse::Close;
+        }
+        state.closed = true;
+        wind_down_standalone_runtime(rt);
+        rt.drain_headless_shared_windows();
+        CloseResponse::Close
+    }
+
+    fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse {
+        rt.hooks.headless_lifecycle = Some(self);
+        rt.drain_headless_shared_windows();
+        let Some(state) = rt
+            .hooks
+            .headless_lifecycle
+            .as_deref_mut()
+            .and_then(|d| d.as_any_mut().downcast_mut::<Self>())
+        else {
+            return QuitResponse::Quit;
+        };
+        if state.quit_reason.is_some() {
+            return QuitResponse::Quit;
+        }
+        state.quit_reason = Some(reason);
+        let was_closed = state.closed;
+        state.closed = true;
+        if !was_closed {
+            wind_down_standalone_runtime(rt);
+        }
+        QuitResponse::Quit
+    }
+
+    fn poll_quit_cleanup(self: Box<Self>, rt: &mut Runtime<S>) {
+        rt.hooks.headless_lifecycle = Some(self);
+    }
+
+    fn run_on_ready(self: Box<Self>, rt: &mut Runtime<S>) {
+        rt.hooks.headless_lifecycle = Some(self);
     }
 }

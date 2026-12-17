@@ -816,8 +816,8 @@ fn tx_set_trackpad_momentum_toggles_at_runtime_and_halts_in_flight_bounce_or_coa
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
-    use crate::app::shared_runtime::shared_runtime_for_spec;
-    use crate::runtime::{SharedState, SharedWindowDefaults};
+    use crate::app::shared_runtime::{SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::runtime::SharedState;
     use crate::window::{TypedWindowApp, WindowApp};
 
     let waker: crate::Waker = std::sync::Arc::new(|| {});

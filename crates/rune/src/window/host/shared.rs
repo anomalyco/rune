@@ -6,9 +6,9 @@ use std::sync::Arc;
 use super::app::TypedWindowApp;
 use super::{Host, HostInit, HostWaker, SpecGeometry};
 use crate::SharedWindowSpec;
-use crate::app::shared_runtime::shared_runtime_for_spec;
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
 use crate::app::{Args, Shared};
-use crate::runtime::{Env, HostRuntime, SharedState, SharedWindowDefaults};
+use crate::runtime::{Env, SharedState};
 use crate::window::WindowHandle;
 use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 

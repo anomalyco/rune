@@ -7,9 +7,9 @@ use crate::runtime::Runtime;
 use crate::window::WakeEvent;
 use crate::{CloseResponse, SharedWindowSpec};
 
-/// Host-side secondary-window broadcasts, forwarded from inherent `Runtime<S>` methods in
+/// Host-side secondary-window broadcasts, dispatched through `HeadlessSharedDriver<S>` from
 /// `crate::runtime::api::host_ext`.
-pub(crate) trait HeadlessSecondaryExt<S: 'static> {
+pub(super) trait HeadlessSecondaryExt<S: 'static> {
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool;
     fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind);
     fn set_wall_time_all(&mut self, at: crate::time::SystemTime);

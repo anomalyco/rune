@@ -266,7 +266,7 @@ fn mount_whole_memo_reuse_remount_and_nested_mount_whole() {
     // never reallocate either buffer or whole_mounted.
     let (p_cap0, p_ptr0, n_cap0, n_ptr0, w_cap0, w_ptr0) = rt.commit.mount_whole_buffer_caps();
     assert!(p_cap0 >= 1 && n_cap0 >= 1, "both alternating mount_whole summary buffers must be pre-warmed");
-    let (lazy_empty, mark_allocs) = rt.commit.probe_steady_mount_whole(&rt.tree.nodes, &rt.scene);
+    let (lazy_empty, mark_allocs) = rt.commit.probe_steady_mount_whole(&rt.tree.nodes, &rt.scene, crate::tooling::test_alloc::allocs);
     assert!(lazy_empty && mark_allocs == 0, "steady-state mark_mounting_whole_subtrees must not allocate");
 
     // Steady-state memo reuse hits: alternating buffers swap the same allocations with zero growth.

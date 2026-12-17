@@ -10,7 +10,8 @@ use crate::desktop::Slot;
 use crate::desktop::displays::VirtualDesktop;
 use crate::frame::encoded::{FrameReports, OnFrameEncoded};
 use crate::render::{Gpu, Renderer};
-use crate::runtime::{AppDriver, Env, HostRuntime, RuntimeCore, SharedWindowDefaults};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{AppDriver, Env, RuntimeCore};
 #[cfg(test)]
 use crate::runtime::Runtime;
 use crate::time::Instant;

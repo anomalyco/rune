@@ -748,9 +748,9 @@ fn rest_after_builders_preserve_default_and_plumb_through_window_options_and_spe
             .options(opts);
     assert_eq!(via_opts.rest_after, Some(ten_s));
 
-    assert_eq!(crate::runtime::SharedWindowDefaults::default().rest_after, REST_AFTER);
+    assert_eq!(crate::app::shared_runtime::SharedWindowDefaults::default().rest_after, REST_AFTER);
     assert_eq!(
-        crate::runtime::SharedWindowDefaults::from_app(
+        crate::app::shared_runtime::SharedWindowDefaults::from_app(
             &crate::App::new(make_spec()).rest_after(ten_s)
         )
         .rest_after,

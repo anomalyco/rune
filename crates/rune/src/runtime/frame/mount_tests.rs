@@ -732,8 +732,8 @@ fn unmount_refreshes_latest_closure_disarms_on_removal_and_works_with_memo() {
 #[test]
 fn unmount_honors_live_only_local_only_and_panic_recovery() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use crate::app::shared_runtime::shared_runtime_for_spec;
-    use crate::runtime::{HostRuntime, SharedState, SharedWindowDefaults};
+    use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+    use crate::runtime::SharedState;
     use crate::{App, AppSpec, PanicPhase, SharedWindowSpec};
 
     // 1. tx.live_only() skips follow-up commit while updating Live, wakes, and scroll.

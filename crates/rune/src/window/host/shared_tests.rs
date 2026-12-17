@@ -11,8 +11,8 @@ use crate::app::Shared;
 use crate::frame::encoded::FrameReports;
 use crate::frame::presented::FramePresentReports;
 use crate::frame::stage::StageGuard;
-use crate::app::shared_runtime::shared_runtime_for_spec;
-use crate::runtime::{Env, HostRuntime, Runtime, SharedState, SharedWindowDefaults};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
+use crate::runtime::{Env, Runtime, SharedState};
 use crate::window::host::app::{TypedWindowApp, WindowApp};
 use crate::{App, AppSpec, Cx, El, FrameOutcome, FrameStage, SharedWindowSpec, StageBoundary, el};
 

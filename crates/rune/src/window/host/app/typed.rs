@@ -7,7 +7,8 @@ use crate::app::{Shared, TurnScope, WindowRequests};
 use crate::compose::Compositor;
 use crate::el::Tx;
 use crate::frame::encoded::OnFrameDrawn;
-use crate::runtime::{AppDriver, HostRuntime, RuntimeCore, SharedWindowDefaults, Waker};
+use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
+use crate::runtime::{AppDriver, RuntimeCore, Waker};
 #[cfg(all(test, target_os = "windows"))]
 use crate::runtime::Runtime;
 use crate::window::shell_hooks::{OnOpenArgs, ShortcutsGuard};

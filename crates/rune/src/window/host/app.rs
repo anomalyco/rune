@@ -9,7 +9,9 @@ use crate::app::WindowRequests;
 #[cfg(test)]
 use crate::el::Tx;
 #[cfg(test)]
-use crate::runtime::{HostRuntime, Runtime};
+use crate::app::shared_runtime::HostRuntime;
+#[cfg(test)]
+use crate::runtime::Runtime;
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 use crate::window::shell_hooks::ShortcutsGuard;

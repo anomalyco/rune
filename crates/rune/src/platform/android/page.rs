@@ -7,7 +7,7 @@ use crate::app::{CloseResponse, WindowRequests};
 #[cfg(target_os = "android")]
 use crate::platform::embed::EmbedFrame;
 #[cfg(test)]
-use crate::runtime::HostRuntime;
+use crate::app::shared_runtime::HostRuntime;
 #[cfg(test)]
 use crate::runtime::RuntimeCore;
 use crate::runtime::Waker;
@@ -734,7 +734,7 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn presented_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> { std::sync::Arc::clone(&self.presented_frames) }
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
-    fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore> { self.rt.as_ref().map(crate::runtime::HostRuntime::core) }
+    fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore> { self.rt.as_ref().map(crate::app::shared_runtime::HostRuntime::core) }
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
     fn inspect_with_driver(&mut self, env: StackEnv, wake: &Waker, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) { self.inspect_with_driver_inner(env, wake, f); }
 

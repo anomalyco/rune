@@ -320,11 +320,11 @@ fn failed_dynamic_shared_window_runs_hooks_and_preserves_parent_shared_state() {
         Env::default(),
     );
     let shared_state = SharedState::empty();
-    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+    let primary_host = crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
         Box::new(primary_rt),
         Rc::clone(&shared_state),
         Arc::new(|| {}),
-        crate::runtime::SharedWindowDefaults::default(),
+        crate::app::shared_runtime::SharedWindowDefaults::default(),
     );
 
     let secondary_spec = SharedWindowSpec::new("inspector", "Inspector", (200.0, 140.0), empty_view)
@@ -592,11 +592,11 @@ fn shared_window_external_destroy_marks_closed_runs_on_close_once_flushes_clipbo
         Env::default(),
     );
     let shared_state = SharedState::empty();
-    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+    let primary_host = crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
         Box::new(primary_rt),
         Rc::clone(&shared_state),
         Arc::new(|| {}),
-        crate::runtime::SharedWindowDefaults::default(),
+        crate::app::shared_runtime::SharedWindowDefaults::default(),
     );
 
     fn on_close_copy(s: &mut ProbeState, tx: &mut Tx) {
@@ -907,11 +907,11 @@ fn on_close_queuing_open_shared_window_and_quit_rejects_pending_opens_without_le
         Env::default(),
     );
     let shared_state = SharedState::empty();
-    let primary_host = crate::runtime::HostRuntime::from_owned_with_shared(
+    let primary_host = crate::app::shared_runtime::HostRuntime::from_owned_with_shared(
         Box::new(primary_rt),
         Rc::clone(&shared_state),
         Arc::new(|| {}),
-        crate::runtime::SharedWindowDefaults::default(),
+        crate::app::shared_runtime::SharedWindowDefaults::default(),
     );
 
     fn on_close_reopen_and_quit(s: &mut ProbeState, tx: &mut Tx) {
