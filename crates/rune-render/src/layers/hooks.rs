@@ -117,6 +117,7 @@ pub(crate) struct LayerShaderEffectsHooks {
     pub(crate) build_blur_atlas: fn(
         &rune_gpu::Device,
         &rune_gpu::BindGroupLayout,
+        crate::pipelines::cache::UberKey,
         rune_gpu::TextureFormat,
         rune_gpu::TextureFormat,
         &dyn Fn() -> bool,

@@ -208,6 +208,29 @@ impl Dx12ShaderModule {
         }
     }
 
+    /// Returns a compatible precompiled DXBC/DXIL slice for `entry_point` and `constants`, or
+    /// `None` when a WGSL module has no matching archive entry (or its `RDEF` conflicts with
+    /// `bindings.sampler_index_buffers`) and must compile via [`wgsl_compiler`].
+    pub(crate) fn try_resolve_precompiled<'a>(
+        &'a self,
+        entry_point: &str,
+        bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
+    ) -> Option<&'a [u8]> {
+        match &self.binary {
+            Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => Some(bytes.as_slice()),
+            Dx12ShaderBinary::Wgsl(src) => {
+                crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
+                    .filter(|precompiled| {
+                        dxbc_matches_sampler_index_buffers(
+                            precompiled,
+                            &bindings.sampler_index_buffers,
+                        )
+                    })
+            }
+        }
+    }
+
     /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point,
     /// pipeline layout, and optional pipeline override `constants`.
     pub(crate) fn resolve_bytecode<'a>(
@@ -217,21 +240,27 @@ impl Dx12ShaderModule {
         bindings: &RootSignatureBindings,
         constants: &[(&str, f64)],
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
+        let precompiled = self.try_resolve_precompiled(entry_point, bindings, constants);
+        self.resolve_bytecode_with_precompiled(entry_point, stage, bindings, constants, precompiled)
+    }
+
+    /// Like [`Self::resolve_bytecode`], reusing caller-validated `precompiled` bytes when
+    /// `Some` and compiling WGSL via [`wgsl_compiler`] when `None`.
+    pub(crate) fn resolve_bytecode_with_precompiled<'a>(
+        &'a self,
+        entry_point: &str,
+        stage: ShaderStageKind,
+        bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
+        precompiled: Option<&'a [u8]>,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
                 Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
             }
             Dx12ShaderBinary::Wgsl(src) => {
-                if let Some(precompiled) =
-                    crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
-                    && dxbc_matches_sampler_index_buffers(precompiled, &bindings.sampler_index_buffers)
-                    && (stage != ShaderStageKind::Vertex
-                        || sibling_fragments_match_sampler_index_buffers(
-                            src,
-                            &bindings.sampler_index_buffers,
-                        ))
-                {
-                    return Ok(std::borrow::Cow::Borrowed(precompiled));
+                if let Some(bytes) = precompiled {
+                    return Ok(std::borrow::Cow::Borrowed(bytes));
                 }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
                 let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
@@ -407,44 +436,6 @@ fn rdef_matches_sampler_index_buffers(
             if overlaps {
                 return false;
             }
-        }
-    }
-    true
-}
-
-/// Checks that every precompiled `@fragment` sibling entry point in `src` also matches
-/// `sampler_index_buffers`, so a vertex stage never stays on precompiled `LOC{N}` inter-stage
-/// semantics while its paired fragment stage recompiles via `rune-wgsl` with `TEXCOORD{N}`.
-fn sibling_fragments_match_sampler_index_buffers(
-    src: &str,
-    sampler_index_buffers: &[(u32, (u32, u32))],
-) -> bool {
-    let mut rest = src;
-    while let Some(idx) = rest.find("@fragment") {
-        let after = &rest[idx + "@fragment".len()..];
-        rest = after;
-        if after.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-            continue;
-        }
-        let Some(after_fn) = after.trim_ascii_start().strip_prefix("fn") else {
-            continue;
-        };
-        if !after_fn.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let ident_start = after_fn.trim_ascii_start();
-        let ident_len = ident_start
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        let ident = &ident_start[..ident_len];
-        if ident.is_empty() {
-            continue;
-        }
-        if let Some(frag_blob) = crate::builtin_dxbc::lookup_builtin_dxbc(src, ident)
-            && !dxbc_matches_sampler_index_buffers(frag_blob, sampler_index_buffers)
-        {
-            return false;
         }
     }
     true
@@ -661,5 +652,14 @@ mod tests {
         let mut no_rdef = vec![0u8; DXBC_MIN_LEN];
         no_rdef[..4].copy_from_slice(DXBC_MAGIC);
         assert!(dxbc_matches_sampler_index_buffers(&no_rdef, &[(0, (0, 3))]));
+
+        let dxbc_mod = Dx12ShaderModule::from_dxbc(None, &windfoil).unwrap();
+        let bindings = RootSignatureBindings { sampler_index_buffers: vec![(0, (0, 3))], ..Default::default() };
+        assert_eq!(dxbc_mod.try_resolve_precompiled("fs", &bindings, &[]), Some(windfoil.as_slice()));
+        let wgsl_mod = Dx12ShaderModule::from_wgsl(None, "");
+        assert!(matches!(
+            wgsl_mod.resolve_bytecode_with_precompiled("fs", ShaderStageKind::Fragment, &bindings, &[], Some(&windfoil)),
+            Ok(std::borrow::Cow::Borrowed(b)) if b == windfoil.as_slice(),
+        ));
     }
 }

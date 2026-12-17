@@ -211,8 +211,10 @@ impl BlurAtlasPipelines {
         } else {
             let src = wgsl::composite_source();
             #[cfg(target_os = "windows")]
-            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm {
-                crate::dxbc::blur_atlas_composite_for_key(device, self.uber_key, src, &make)
+            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
+                && matches!(self.uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })
+            {
+                crate::dxbc::blur_atlas_composite(device, src, &make)
             } else {
                 None
             };
