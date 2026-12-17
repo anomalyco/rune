@@ -13,6 +13,10 @@
 //! any `.wgsl` file invalidates stale precompiled bytecode immediately. Full cross-backend archive
 //! freshness runs unconditionally in `cargo test -p rune-render` via
 //! `uber_wgsl_gen_tests::precompiled_dxbc_metallib_and_spv_archives_are_fresh`.
+//!
+//! FX WGSL shader constants, helpers, and FX DXBC metadata (`5` FX `.wgsl` files and `33` FX
+//! `.dxbc` stage files) live in the sibling `fx_wgsl.rs` module (mounted below and re-exported
+//! transparently until `rune-render-fx` splits into its own crate).
 
 #![cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
 
@@ -73,6 +77,11 @@ macro_rules! lean_native_select {
     }};
 }
 
+#[path = "fx_wgsl.rs"]
+pub(crate) mod fx_wgsl;
+
+pub use fx_wgsl::{blur_atlas, blur_atlas_composite};
+
 #[cfg(any(feature = "uber-shaders", test))]
 include!("uber_wgsl_gen.rs.inc");
 
@@ -95,17 +104,12 @@ mod flat_core_stub {
     }
 
     empty_strs!(
-        BACKDROP_BLUR,
-        BACKDROP_COMPOSITE,
-        BLUR_ATLAS,
-        BLUR_ATLAS_COMPOSITE,
         CLIP,
         GLYPH_COMPACT,
         GLYPH_COMPACT_LCD,
         GLYPH_COMPACT_LCD_UNFADED,
         GLYPH_LCD_ATLAS,
         IMAGE_FAST,
-        LAYER_BLUR,
         RECT_OPAQUE,
         SURFACE_ALPHA,
     );
@@ -130,57 +134,23 @@ mod flat_core_stub {
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = [""; 7];
     #[cfg(target_os = "windows")]
-    pub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [EMPTY_BYTES; 3];
-    #[cfg(target_os = "windows")]
     pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = EMPTY_BYTES;
-    #[cfg(target_os = "windows")]
-    pub(crate) const LAYER_BLUR_FS_DXBC_BYTES: [&[u8]; 5] = [EMPTY_BYTES; 5];
-    #[cfg(target_os = "windows")]
-    pub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = EMPTY_BYTES;
 
     #[cfg(target_os = "windows")]
     empty_dxbc_pairs!(
-        AFFINE_DXBC_BYTES,
         ALPHA_DXBC_BYTES,
-        BACKDROP_COMPOSITE_DXBC_BYTES,
-        BACKDROP_FILTER_COMPOSITE_DXBC_BYTES,
-        BLUR_ATLAS_COMPOSITE_DXBC_BYTES,
-        BLUR_ATLAS_DXBC_BYTES,
-        CUTOUT_DXBC_BYTES,
-        DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES,
-        DROP_SHADOW_COMPOSITE_DXBC_BYTES,
         GLYPH_COMPACT_DXBC_BYTES,
         GLYPH_COMPACT_LCD_DXBC_BYTES,
         GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES,
         GLYPH_COMPACT_UNFADED_DXBC_BYTES,
         GLYPH_LCD_ATLAS_DXBC_BYTES,
         IMAGE_FAST_DXBC_BYTES,
-        LAYER_MASK_DXBC_BYTES,
-        MOTION_BLUR_DXBC_BYTES,
         RECT_FAST_DXBC_BYTES,
         RECT_OPAQUE_DXBC_BYTES,
-        SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES,
-        SCROLL_FADE_BLUR_PASS1_DXBC_BYTES,
     );
 
     #[cfg(target_os = "windows")]
     empty_strs!(
-        AFFINE_FS_BLAKE3,
-        AFFINE_VS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_FS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_FS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_VS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3,
-        BLUR_ATLAS_FS_BLAKE3,
-        BLUR_ATLAS_VS_BLAKE3,
-        BLUR_ATLAS_WGSL_BLAKE3,
-        CUTOUT_FS_BLAKE3,
-        CUTOUT_VS_BLAKE3,
-        DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3,
-        DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
-        DROP_SHADOW_COMPOSITE_FS_BLAKE3,
-        DROP_SHADOW_COMPOSITE_VS_BLAKE3,
         GLYPH_COMPACT_FS_BLAKE3,
         GLYPH_COMPACT_LCD_FS_BLAKE3,
         GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3,
@@ -200,20 +170,12 @@ mod flat_core_stub {
         IMAGE_FAST_FS_BLAKE3,
         IMAGE_FAST_VS_BLAKE3,
         IMAGE_FAST_WGSL_BLAKE3,
-        LAYER_MASK_FS_BLAKE3,
-        LAYER_MASK_VS_BLAKE3,
-        MOTION_BLUR_FS_BLAKE3,
-        MOTION_BLUR_VS_BLAKE3,
         RECT_FAST_FS_BLAKE3,
         RECT_FAST_VS_BLAKE3,
         RECT_FAST_WGSL_BLAKE3,
         RECT_OPAQUE_FS_BLAKE3,
         RECT_OPAQUE_VS_BLAKE3,
         RECT_OPAQUE_WGSL_BLAKE3,
-        SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3,
-        SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
-        SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
-        SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
         UBER_DUAL_DXBC_FS_KEY,
         UBER_DUAL_DXBC_VS_KEY,
         UBER_DXBC_FS_KEY,
@@ -223,6 +185,30 @@ mod flat_core_stub {
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) use flat_core_stub::*;
+#[cfg(not(any(feature = "uber-shaders", test)))]
+#[allow(unused_imports)]
+pub(crate) use fx_wgsl::{
+    BACKDROP_BLUR, BACKDROP_COMPOSITE, BLUR_ATLAS, BLUR_ATLAS_COMPOSITE, LAYER_BLUR,
+};
+#[cfg(all(not(any(feature = "uber-shaders", test)), target_os = "windows"))]
+#[allow(unused_imports)]
+pub(crate) use fx_wgsl::{
+    AFFINE_DXBC_BYTES, AFFINE_FS_BLAKE3, AFFINE_VS_BLAKE3, BACKDROP_BLUR_DXBC_BYTES,
+    BACKDROP_COMPOSITE_DXBC_BYTES, BACKDROP_FILTER_COMPOSITE_DXBC_BYTES,
+    BACKDROP_FILTER_COMPOSITE_FS_BLAKE3, BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
+    BLUR_ATLAS_COMPOSITE_DXBC_BYTES, BLUR_ATLAS_COMPOSITE_FS_BLAKE3,
+    BLUR_ATLAS_COMPOSITE_VS_BLAKE3, BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3, BLUR_ATLAS_DXBC_BYTES,
+    BLUR_ATLAS_FS_BLAKE3, BLUR_ATLAS_VS_BLAKE3, BLUR_ATLAS_WGSL_BLAKE3, CUTOUT_DXBC_BYTES,
+    CUTOUT_FS_BLAKE3, CUTOUT_VS_BLAKE3, DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES,
+    DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3, DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
+    DROP_SHADOW_COMPOSITE_DXBC_BYTES, DROP_SHADOW_COMPOSITE_FS_BLAKE3,
+    DROP_SHADOW_COMPOSITE_VS_BLAKE3, LAYER_BLUR_FS_DXBC_BYTES, LAYER_BLUR_VS_DXBC_BYTES,
+    LAYER_MASK_DXBC_BYTES, LAYER_MASK_FS_BLAKE3, LAYER_MASK_VS_BLAKE3, MOTION_BLUR_DXBC_BYTES,
+    MOTION_BLUR_FS_BLAKE3, MOTION_BLUR_VS_BLAKE3, SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES,
+    SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3, SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
+    SCROLL_FADE_BLUR_PASS1_DXBC_BYTES, SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
+    SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
+};
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
 pub const CLASSIC_BLAKE3: &str = "";
@@ -499,29 +485,6 @@ pub fn glyph_lcd_atlas() -> &'static str {
     }
 }
 
-/// Batched blur-atlas pass WGSL (`blur_atlas.wgsl`).
-pub fn blur_atlas() -> &'static str {
-    BLUR_ATLAS
-}
-
-/// Batched blur-atlas composite WGSL (`clip.wgsl` + `blur_atlas_composite.wgsl`).
-pub fn blur_atlas_composite() -> &'static str {
-    #[cfg(not(any(feature = "uber-shaders", test)))]
-    { "" }
-    #[cfg(any(feature = "uber-shaders", test))]
-    {
-        lean_native_select!(
-            lean => BLUR_ATLAS_COMPOSITE,
-            full => {
-                static BLUR_ATLAS_COMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                BLUR_ATLAS_COMP
-                    .get_or_init(|| [CLIP, "\n", BLUR_ATLAS_COMPOSITE].concat())
-                    .as_str()
-            },
-        )
-    }
-}
-
 /// Build-time digest covering only the Classic and Windfoil uber shaders so the startup-critical
 /// Vulkan uber pipeline cache (`vku-*.bin`) stays small and survives unrelated auxiliary shader edits.
 #[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
@@ -543,28 +506,33 @@ pub fn vulkan_uber_shader_fingerprint() -> String {
 #[cfg(any(target_os = "android", target_os = "linux", all(test, not(target_arch = "wasm32"))))]
 pub fn vulkan_shader_fingerprint() -> String {
     let mut h = rune_core::blake3::Hasher::new();
-    #[cfg(not(any(feature = "uber-shaders", test)))]
-    let parts: &[&str] = &["flat-core", RECT_FAST, GLYPH_COMPACT_UNFADED];
-    #[cfg(any(feature = "uber-shaders", test))]
-    let parts: &[&str] = &[
-        IMAGE_FAST,
-        RECT_OPAQUE,
-        RECT_FAST,
-        GLYPH_COMPACT,
-        GLYPH_COMPACT_UNFADED,
-        GLYPH_COMPACT_LCD,
-        GLYPH_COMPACT_LCD_UNFADED,
-        GLYPH_LCD_ATLAS,
-        LAYER_BLUR,
-        BLUR_ATLAS,
-        BLUR_ATLAS_COMPOSITE,
-        BACKDROP_BLUR,
-        BACKDROP_COMPOSITE,
-        SURFACE_ALPHA,
-    ];
-    for &part in parts {
+    let mut feed = |part: &str| {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
+    };
+    #[cfg(not(any(feature = "uber-shaders", test)))]
+    for part in ["flat-core", RECT_FAST, GLYPH_COMPACT_UNFADED] {
+        feed(part);
+    }
+    #[cfg(any(feature = "uber-shaders", test))]
+    {
+        for part in [
+            IMAGE_FAST,
+            RECT_OPAQUE,
+            RECT_FAST,
+            GLYPH_COMPACT,
+            GLYPH_COMPACT_UNFADED,
+            GLYPH_COMPACT_LCD,
+            GLYPH_COMPACT_LCD_UNFADED,
+            GLYPH_LCD_ATLAS,
+        ] {
+            feed(part);
+        }
+        for part in fx_wgsl::SHADER_SOURCES {
+            feed(part);
+        }
+        // Keep SURFACE_ALPHA last so existing auxiliary `vk-*.bin` cache keys remain unchanged.
+        feed(SURFACE_ALPHA);
     }
     h.finalize().to_hex().to_string()
 }
