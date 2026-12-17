@@ -19,7 +19,7 @@ use crate::util::normalize_label;
 use line::{
     Cursor, RawLine, match_atx_heading, match_blockquote, match_code_fence_close,
     match_code_fence_open, match_footnote_def, match_list_marker, match_setext_underline,
-    match_thematic_break, split_lines,
+    match_thematic_break,
 };
 use table::{parse_delimiter_row, split_table_row, split_table_row_counted};
 use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind};

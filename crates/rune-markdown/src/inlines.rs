@@ -21,7 +21,8 @@ use crate::util::{is_space_or_tab, normalize_label};
 
 use delim::{DelimStack, DelimTag, flanking_flags};
 use emit::emit_tokens;
-use links::{extract_footnote_label, is_valid_raw_label, parse_inline_link, parse_link_label};
+pub(crate) use links::is_valid_raw_label;
+use links::{extract_footnote_label, parse_inline_link, parse_link_label};
 use scan::{BacktickIndex, FailCache, scan_autolink, scan_inline_html, scan_math};
 use segmap::SegMap;
 

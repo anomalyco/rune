@@ -556,9 +556,22 @@ fn setext_heading_attributes_and_standalone_attr_line() {
 
 #[test]
 fn inline_only_parser_and_reference_definitions_insert() {
-    // ReferenceDefinitions::insert normalizes labels, keeps first definition, rejects blanks.
+    // ReferenceDefinitions::insert validates/normalizes labels, keeps first definition, rejects invalid.
     let mut defs = ReferenceDefinitions::new();
-    assert!(!defs.insert("   \t\n ", LinkDef { dest: Cow::Borrowed("https://bad"), title: None, span: 0..0 }));
+    let bad = LinkDef { dest: Cow::Borrowed("https://bad"), title: None, span: 0..0 };
+    assert!(!defs.insert("   \t\n ", bad.clone()));
+    assert!(!defs.insert("a[b", bad.clone()));
+    assert!(!defs.insert("a]b", bad.clone()));
+    assert!(!defs.insert(r"a\\[b", bad.clone()));
+    assert!(!defs.insert(&"a".repeat(1_000), bad));
+    assert!(defs.insert(
+        r"a\[b\]",
+        LinkDef { dest: Cow::Borrowed("https://example.com/esc"), title: None, span: 0..0 },
+    ));
+    assert!(defs.get(r"a\[b\]").is_some());
+    assert!(Parser::new_inline_with_refs(r"[see][a\[b\]]", Options::empty(), &defs).any(|e| {
+        matches!(e, Event::Start(Tag::Link { dest_url: Cow::Borrowed("https://example.com/esc"), .. }))
+    }));
     assert!(defs.insert(
         "  Foo   BAR ",
         LinkDef {
@@ -572,7 +585,7 @@ fn inline_only_parser_and_reference_definitions_insert() {
         LinkDef { dest: Cow::Borrowed("https://example.com/second"), title: None, span: 0..0 },
     ));
     assert_eq!(defs.get("FOO bar").map(|d| d.dest.as_ref()), Some("https://example.com/first"));
-    assert_eq!(defs.len(), 1);
+    assert_eq!(defs.len(), 2);
 
     // Block-leading syntax stays purely inline (no block events emitted).
     for src in [

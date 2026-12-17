@@ -260,7 +260,7 @@ pub(super) fn parse_link_label(
 
 /// Returns `true` if `raw` is a syntactically valid CommonMark §4.7 link label body
 /// (at most 999 characters, containing no unescaped `[` or `]`).
-pub(super) fn is_valid_raw_label(raw: &str) -> bool {
+pub(crate) fn is_valid_raw_label(raw: &str) -> bool {
     if raw.len() > MAX_LABEL_CHARS * 4 {
         return false;
     }

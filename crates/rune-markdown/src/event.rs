@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::inlines::is_valid_raw_label;
 use crate::util::normalize_label;
 
 /// Column alignment in a GFM pipe table.
@@ -296,9 +297,13 @@ impl<'a> ReferenceDefinitions<'a> {
         Self::default()
     }
 
-    /// Inserts a definition under `label` (normalized per CommonMark §4.7) if absent (first
+    /// Validates and normalizes `label` per CommonMark §4.7 (1..=999 characters, no unescaped
+    /// `[` or `]`, at least one non-whitespace character) and inserts `def` if absent (first
     /// definition wins). Returns `false` if `label` is invalid or already defined.
     pub fn insert(&mut self, label: &str, def: LinkDef<'a>) -> bool {
+        if !is_valid_raw_label(label) {
+            return false;
+        }
         let Some(key) = normalize_label(label) else {
             return false;
         };

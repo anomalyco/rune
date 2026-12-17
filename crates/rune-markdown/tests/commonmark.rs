@@ -316,7 +316,7 @@ fn emphasis_nesting_and_intraword_rules() {
 
 #[test]
 fn autolinks_inside_links_do_not_nest() {
-    let assert_no_nested_links = |src: &str| {
+    fn assert_no_nested_links(src: &str) -> Vec<Event<'_>> {
         let evs = events_only(src, Options::empty());
         let mut depth = 0usize;
         for ev in &evs {
@@ -331,7 +331,7 @@ fn autolinks_inside_links_do_not_nest() {
         }
         assert_eq!(depth, 0);
         evs
-    };
+    }
 
     // URI and email autolinks invalidate enclosing link brackets (CommonMark §6.3).
     let uri = assert_no_nested_links("[foo <https://example.com>](/url)");
