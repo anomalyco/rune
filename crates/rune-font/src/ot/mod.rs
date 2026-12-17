@@ -19,6 +19,8 @@ pub(crate) mod value;
 #[cfg(test)]
 mod aat_tests;
 #[cfg(test)]
+mod context_digest_tests;
+#[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
 mod regression_tests;

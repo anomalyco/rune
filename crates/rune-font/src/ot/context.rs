@@ -5,6 +5,136 @@ use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next
 /// Maximum number of matched input glyphs tracked for a single contextual rule (matches HarfBuzz).
 pub(crate) const MAX_CONTEXT_LENGTH: usize = 64;
 
+const DIGEST_WORDS: usize = 8;
+const DIGEST_BITS: usize = DIGEST_WORDS * 64;
+const DIGEST_MIN_SUBTABLES: usize = 4;
+const DIGEST_MAX_SUBTABLES: usize = 256;
+const DIGEST_MAX_COVERAGE_ENTRIES: usize = 512;
+
+/// Sentinel stored in [`crate::ot::layout::LookupEntry::digest`] when a lookup has no digest.
+pub(crate) const NO_DIGEST: u16 = u16::MAX;
+
+/// Conservative 512-bit modular filter (`gid & 511`) over the union of first-input coverages of a
+/// uniform format-3 contextual or chaining-contextual lookup.
+///
+/// False positives fall through to the normal matcher; false negatives cannot occur when
+/// constructed via [`Self::try_build`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FirstGlyphDigest([u64; DIGEST_WORDS]);
+
+impl FirstGlyphDigest {
+    #[inline]
+    pub(crate) const fn may_contain(&self, gid: GlyphId) -> bool {
+        let bit = (gid.0 as usize) & (DIGEST_BITS - 1);
+        (self.0[bit >> 6] & (1u64 << (bit & 63))) != 0
+    }
+
+    #[inline]
+    fn insert(&mut self, gid: u16) {
+        let bit = (gid as usize) & (DIGEST_BITS - 1);
+        self.0[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    fn insert_range(&mut self, start: u16, span: usize) {
+        let mut pos = (start as usize) & (DIGEST_BITS - 1);
+        let mut rem = span;
+        while rem > 0 {
+            let word = pos >> 6;
+            let off = pos & 63;
+            let take = rem.min(64 - off);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << off
+            };
+            self.0[word] |= mask;
+            pos = (pos + take) & (DIGEST_BITS - 1);
+            rem -= take;
+        }
+    }
+
+    /// Builds a digest for `header` when every subtable resolves to `expected_kind` (format-3
+    /// `SequenceContext` or `ChainedSequenceContext`) within strict entry and span bounds.
+    ///
+    /// Returns `None` if the lookup falls outside bounds, contains any malformed/mismatched
+    /// subtable or coverage range, or saturates all 512 modular buckets.
+    pub(crate) fn try_build(
+        header: &LookupHeader<'_>,
+        ext_type: u16,
+        expected_kind: u16,
+        is_chained: bool,
+    ) -> Option<Self> {
+        let sub_count = header.subtable_count as usize;
+        if sub_count < DIGEST_MIN_SUBTABLES || sub_count > DIGEST_MAX_SUBTABLES {
+            return None;
+        }
+        let mut digest = Self([0u64; DIGEST_WORDS]);
+        let mut total_entries = 0usize;
+        for s in 0..sub_count {
+            let (kind, sub) = header.subtable(s, ext_type)?;
+            if kind != expected_kind || u16_at(sub, 0)? != 3 {
+                return None;
+            }
+            let (in_count, in_offs_pos) = if is_chained {
+                let back_count = u16_at(sub, 2)? as usize;
+                if back_count > MAX_CONTEXT_LENGTH {
+                    return None;
+                }
+                let in_pos = 4 + back_count * 2;
+                (u16_at(sub, in_pos)? as usize, in_pos + 2)
+            } else {
+                (u16_at(sub, 2)? as usize, 6)
+            };
+            if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
+                return None;
+            }
+            let in_offs = slice_at(sub, in_offs_pos, in_count.checked_mul(2)?)?;
+            let cov = cov_at(sub, in_offs, 0)?;
+            digest.add_coverage(cov, &mut total_entries)?;
+        }
+        if digest.0.iter().all(|&w| w == u64::MAX) {
+            return None;
+        }
+        Some(digest)
+    }
+
+    fn add_coverage(&mut self, cov: &[u8], total_entries: &mut usize) -> Option<()> {
+        let fmt = u16_at(cov, 0)?;
+        let count = u16_at(cov, 2)? as usize;
+        *total_entries = total_entries.checked_add(count)?;
+        if *total_entries > DIGEST_MAX_COVERAGE_ENTRIES {
+            return None;
+        }
+        match fmt {
+            1 => {
+                let glyphs = slice_at(cov, 4, count.checked_mul(2)?)?;
+                for i in 0..count {
+                    self.insert(u16_at(glyphs, i * 2)?);
+                }
+                Some(())
+            }
+            2 => {
+                let ranges = slice_at(cov, 4, count.checked_mul(6)?)?;
+                for i in 0..count {
+                    let base = i * 6;
+                    let start = u16_at(ranges, base)?;
+                    let end = u16_at(ranges, base + 2)?;
+                    if start > end {
+                        return None;
+                    }
+                    let span = usize::from(end - start) + 1;
+                    if span >= DIGEST_BITS {
+                        return None;
+                    }
+                    self.insert_range(start, span);
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Read-only glyphs immediately before and after the active shaping buffer (in logical order).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OuterContext<'a> {
@@ -231,11 +361,13 @@ pub(crate) fn match_context_budgeted<'a>(
                 return None;
             }
             let cov_offs = slice_at(sub, 6, glyph_count.checked_mul(2)?)?;
+            coverage_index(cov_at(sub, cov_offs, 0)?, glyphs.get(pos)?.gid)?;
             let records = slice_at(sub, 6 + glyph_count * 2, rec_count.checked_mul(4)?)?;
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
-            let last = match_cov_forward(
+            positions[0] = pos as u32;
+            let last = match_cov_forward_tail(
                 sub, cov_offs, glyphs, pos, limit, filter, gdef, header,
-                &mut positions[..glyph_count],
+                &mut positions[1..glyph_count],
             )?;
             Some(ContextMatch {
                 records,
@@ -318,6 +450,7 @@ pub(crate) fn match_chain_context_budgeted<'a>(
                 return None;
             }
             let in_offs = slice_at(sub, in_pos + 2, in_count.checked_mul(2)?)?;
+            coverage_index(cov_at(sub, in_offs, 0)?, glyphs.get(pos)?.gid)?;
             let look_pos = in_pos + 2 + in_count * 2;
             let look_count = u16_at(sub, look_pos)? as usize;
             if look_count > MAX_CONTEXT_LENGTH {
@@ -329,8 +462,9 @@ pub(crate) fn match_chain_context_budgeted<'a>(
             let records = slice_at(sub, rec_pos + 2, rec_count.checked_mul(4)?)?;
 
             let mut positions = [0u32; MAX_CONTEXT_LENGTH];
-            let last = match_cov_forward(
-                sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[..in_count],
+            positions[0] = pos as u32;
+            let last = match_cov_forward_tail(
+                sub, in_offs, glyphs, pos, limit, filter, gdef, header, &mut positions[1..in_count],
             )?;
             if !match_cov_backward(sub, back_offs, back_count, glyphs, outer, pos, gdef, header) {
                 return None;
@@ -571,7 +705,8 @@ fn match_vals_lookahead(
     true
 }
 
-fn match_cov_forward(
+/// Matches coverage offsets `1..=out_pos.len()` after `start` (the caller already verified slot 0).
+fn match_cov_forward_tail(
     parent: &[u8],
     cov_offs: &[u8],
     glyphs: &[GlyphInfo],
@@ -583,14 +718,12 @@ fn match_cov_forward(
     out_pos: &mut [u32],
 ) -> Option<usize> {
     let mut cur = start;
-    for (i, slot) in out_pos.iter_mut().enumerate() {
-        if i > 0 {
-            cur = next_glyph(glyphs, cur, limit, gdef, header)?;
-        }
+    for (offset, slot) in out_pos.iter_mut().enumerate() {
+        cur = next_glyph(glyphs, cur, limit, gdef, header)?;
         if !filter.matches(glyphs[cur]) {
             return None;
         }
-        coverage_index(cov_at(parent, cov_offs, i)?, glyphs[cur].gid)?;
+        coverage_index(cov_at(parent, cov_offs, offset + 1)?, glyphs[cur].gid)?;
         *slot = u32::try_from(cur).ok()?;
     }
     Some(cur)

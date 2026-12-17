@@ -4,7 +4,8 @@ use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
 use crate::ot::complex::merge_cluster_range;
 use crate::ot::context::{
-    BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
+    BufEdit, ContextFilter, ContextMatch, FirstGlyphDigest, MAX_CONTEXT_LENGTH, OuterContext,
+    adjust_span_end,
     match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
 };
 use crate::ot::gdef::Gdef;
@@ -48,6 +49,19 @@ impl<'a> Gsub<'a> {
         self.layout.lookup_count
     }
 
+    /// Precomputes a conservative first-glyph digest for `lookup_idx` when it is a bounded,
+    /// uniform format-3 contextual or chaining-contextual lookup.
+    pub(crate) fn build_context_digest(&self, lookup_idx: u16) -> Option<FirstGlyphDigest> {
+        let header = self.layout.lookup(lookup_idx)?;
+        let kind = resolve_lookup_kind(&header)?;
+        let is_chained = match kind {
+            GSUB_CONTEXT => false,
+            GSUB_CHAIN_CONTEXT => true,
+            _ => return None,
+        };
+        FirstGlyphDigest::try_build(&header, GSUB_EXTENSION, kind, is_chained)
+    }
+
     pub(crate) fn apply_lookup(
         &self,
         lookup_idx: u16,
@@ -55,6 +69,7 @@ impl<'a> Gsub<'a> {
         only_rtlm: bool,
         lookup_mask: u32,
         feat_mask: u64,
+        digest: Option<&FirstGlyphDigest>,
         gdef: Option<&Gdef<'_>>,
         outer: OuterContext<'_>,
         glyphs: &mut Vec<GlyphInfo>,
@@ -118,6 +133,15 @@ impl<'a> Gsub<'a> {
                 env.gdef,
                 &header,
             ) {
+                pos += 1;
+                continue;
+            }
+            if pos <= u32::MAX as usize
+                && digest.is_some_and(|d| !d.may_contain(env.glyphs[pos].gid))
+            {
+                *env.budget = env
+                    .budget
+                    .saturating_sub((header.subtable_count as usize).saturating_mul(2));
                 pos += 1;
                 continue;
             }
