@@ -374,19 +374,30 @@ mod client {
         }
 
         fn shutdown(&self) {
-            let taken = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(mut conn) = taken else {
+            // Enqueue `Cmd::Shutdown` under `self.conn` before unlocking so a concurrent
+            // `writer_loop` cannot detach `None` and run `drain_buffered()` before the send lands.
+            let taken = {
+                let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take().map(|conn| {
+                    conn.shutting_down.store(true, Ordering::Release);
+                    let done_rx = if !conn.disconnected.load(Ordering::Acquire) {
+                        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+                        conn.tx.send(Cmd::Shutdown(done_tx)).ok().map(|()| done_rx)
+                    } else {
+                        None
+                    };
+                    (conn, done_rx)
+                })
+            };
+            let Some((mut conn, done_rx)) = taken else {
                 return;
             };
-            conn.shutting_down.store(true, Ordering::Release);
-            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-            let sent = conn.tx.send(Cmd::Shutdown(done_tx)).is_ok();
             let on_writer = conn
                 .writer
                 .as_ref()
                 .is_some_and(|w| w.thread().id() == thread::current().id());
             // Allow `writer_loop` to send and flush `CANCEL SELF` + `QUIT` before closing socket.
-            if sent && !on_writer {
+            if let Some(done_rx) = done_rx && !on_writer {
                 let _ok = done_rx.recv_timeout(SHUTDOWN_ACK_TIMEOUT).is_ok();
             }
             drop(conn.tx);
