@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wasmparser::{ExternalKind, GlobalType, MemoryType, RelocationType, TableType};
 
 use crate::CliError;
+use crate::args::error_fmt;
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_CHUNK_NAME, SHARED_IMPORT_MODULE,
 };
@@ -117,7 +118,7 @@ pub(crate) fn plan_cross_module_exports(
     func_owner: &BTreeMap<u32, Owner>,
     shared_funcs: &[u32],
     chunk_funcs: &BTreeMap<String, Vec<u32>>,
-) -> ExportMaps {
+) -> Result<ExportMaps, CliError> {
     let (mut main_needed_funcs, mut main_needed_hosts, mut main_needed_globals, mut shared_needed_funcs) =
         (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
 
@@ -126,6 +127,13 @@ pub(crate) fn plan_cross_module_exports(
             let body = &module.bodies[off];
             for &callee in &body.direct_funcs {
                 if callee < module.num_imported_funcs {
+                    if wbg.marker_imports.contains(&callee) {
+                        let caller = module.func_names.get(&f).map(String::as_str).unwrap_or("<unnamed>");
+                        let marker = module.imported_func(callee).map(|(i, _)| i.name.as_str()).unwrap_or("<unknown>");
+                        return Err(error_fmt(format_args!(
+                            "split-chunk function `{caller}` (index {f}) references compile-time `__wbindgen_placeholder__::{marker}` marker import (index {callee}), which cannot be referenced across split-module boundaries"
+                        )));
+                    }
                     main_needed_hosts.insert(callee);
                 } else if !wbg.pure_describe_funcs.contains(&callee) {
                     match func_owner.get(&callee) {
@@ -250,14 +258,14 @@ pub(crate) fn plan_cross_module_exports(
     }
     rune_core::sort::small_sort_unstable_by(&mut shared_exports, |a, b| a.name < b.name);
 
-    ExportMaps {
+    Ok(ExportMaps {
         main_exports,
         main_export_wrappers,
         main_func_names,
         main_global_names,
         shared_exports,
         shared_func_names,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

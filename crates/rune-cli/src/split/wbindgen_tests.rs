@@ -455,6 +455,7 @@ fn chunk_generic_import_shims_and_orphan_table_descriptors() {
             "end".to_string(),
         ],
     );
+    assert_no_wrapper_calls_markers(&main, &[host_wrap_idx, gen_wrap_idx]);
 
     // Chunk imports only dedicated main exports and wrappers; zero descriptor artifacts.
     let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
@@ -608,6 +609,26 @@ fn extended_const_global_offset_active_segments() {
     inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
 }
 
+fn assert_no_wrapper_calls_markers(main: &InspectedWasm, wrapper_indices: &[u32]) {
+    let marker_calls: BTreeSet<String> = main
+        .imports
+        .iter()
+        .enumerate()
+        .filter(|(_, (m, n))| {
+            m == "__wbindgen_placeholder__"
+                && (n == "__wbindgen_describe" || n == "__wbindgen_describe_generic_import")
+        })
+        .map(|(i, _)| format!("call {i}"))
+        .collect();
+    for &w_idx in wrapper_indices {
+        let ops = &main.body_ops[(w_idx - main.num_imported_funcs) as usize];
+        assert!(
+            ops.iter().all(|op| !marker_calls.contains(op)),
+            "wrapper func {w_idx} must never call a wasm-bindgen marker import: {ops:?}",
+        );
+    }
+}
+
 fn push_linking(wasm: &mut Vec<u8>, symtab: &[u8]) {
     let mut linking = Vec::new();
     write_uleb128_u32(2, &mut linking);
@@ -617,12 +638,9 @@ fn push_linking(wasm: &mut Vec<u8>, symtab: &[u8]) {
     write_custom_section("linking", &linking, wasm);
 }
 
-#[test]
-fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
-    // 1. Module WITH markers: runtime-called describe helper, runtime-aliased describe export,
-    //    and `ref.func` of both marker imports must NOT be pruned or misclassified.
+fn build_mixed_marker_fixture(ref_helper_in_chunk: bool) -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
-    write_section(1, &[0x02, 0x60, 0x01, 0x7F, 0x00, 0x60, 0x00, 0x00], &mut wasm); // 0:(i32)->(), 1:()->()
+    write_section(1, &[0x02, 0x60, 0x01, 0x7F, 0x00, 0x60, 0x00, 0x00], &mut wasm);
     let mut imp = vec![0x02];
     for n in ["__wbindgen_describe", "__wbindgen_describe_generic_import"] {
         write_str("__wbindgen_placeholder__", &mut imp);
@@ -631,21 +649,24 @@ fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
     }
     write_section(2, &imp, &mut wasm);
     // 2: main_entry, 3: shared_helper (calls desc, called by main), 4: aliased (calls alias_callee),
-    // 5: alias_callee (calls desc), 6: split_alpha, 7: alpha_ref_helper (non-split, ref.func 0 & 1),
-    // 8: orphan_pure (slot 2, pruned)
+    // 5: alias_callee (calls desc), 6: split_alpha, 7: ref_helper (non-split, ref.func 0 & 1, slot 2),
+    // 8: orphan_pure (slot 3, pruned)
     write_section(3, &[0x07, 1, 1, 1, 1, 1, 1, 1], &mut wasm);
-    write_section(4, &[0x01, 0x70, 0x00, 0x03], &mut wasm);
+    write_section(4, &[0x01, 0x70, 0x00, 0x04], &mut wasm);
     let mut exp = vec![0x03];
     for (n, i) in [("main_entry", 2u8), ("__wbindgen_describe_alias", 4), ("runtime_alias", 4)] {
         write_str(n, &mut exp);
         exp.extend_from_slice(&[0x00, i]);
     }
     write_section(7, &exp, &mut wasm);
-    // Active slot 1 = aliased(4), slot 2 = orphan_pure(8); declarative = [0, 1]
-    write_section(9, &[0x02, 0x00, 0x41, 0x01, 0x0B, 0x02, 4, 8, 0x03, 0x00, 0x02, 0, 1], &mut wasm);
+    write_section(
+        9,
+        &[0x02, 0x00, 0x41, 0x01, 0x0B, 0x03, 4, 7, 8, 0x03, 0x00, 0x02, 0, 1],
+        &mut wasm,
+    );
     let mut code = vec![0x07];
     let mut relocs = Vec::new();
-    let call_only = |code: &mut Vec<u8>, relocs: &mut Vec<_>, target: u32, with_arg: bool| {
+    let push_call = |code: &mut Vec<u8>, relocs: &mut Vec<_>, target: u32, with_arg: bool| {
         let mut b = vec![0x00];
         if with_arg { b.extend_from_slice(&[0x41, 0x01]); }
         b.push(0x10);
@@ -654,13 +675,29 @@ fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
         b.push(0x0B);
         push_body(code, relocs, &b, &[(0, o, target, None)]);
     };
-    call_only(&mut code, &mut relocs, 3, false); // main_entry -> shared_helper
-    call_only(&mut code, &mut relocs, 0, true);  // shared_helper -> __wbindgen_describe
-    call_only(&mut code, &mut relocs, 5, false); // aliased -> alias_callee
-    call_only(&mut code, &mut relocs, 0, true);  // alias_callee -> __wbindgen_describe
-    call_only(&mut code, &mut relocs, 7, false); // split_alpha -> alpha_ref_helper
+    if ref_helper_in_chunk {
+        push_call(&mut code, &mut relocs, 3, false); // main_entry -> shared_helper
+    } else {
+        // main_entry -> shared_helper(3), ref_helper(7)
+        let mut b = vec![0x00, 0x10];
+        let o3 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(3));
+        b.push(0x10);
+        let o7 = b.len();
+        b.extend_from_slice(&encode_uleb128_u32_padded5(7));
+        b.push(0x0B);
+        push_body(&mut code, &mut relocs, &b, &[(0, o3, 3, None), (0, o7, 7, None)]);
+    }
+    push_call(&mut code, &mut relocs, 0, true);  // shared_helper -> __wbindgen_describe
+    push_call(&mut code, &mut relocs, 5, false); // aliased -> alias_callee
+    push_call(&mut code, &mut relocs, 0, true);  // alias_callee -> __wbindgen_describe
+    if ref_helper_in_chunk {
+        push_call(&mut code, &mut relocs, 7, false); // split_alpha -> ref_helper
+    } else {
+        push_body(&mut code, &mut relocs, &[0x00, 0x0B], &[]); // split_alpha
+    }
     {
-        // alpha_ref_helper (non-split!): ref.func 0; drop; ref.func 1; drop (NOT calling either marker!)
+        // ref_helper (non-split!): ref.func 0; drop; ref.func 1; drop (NOT calling either marker!)
         let mut b = vec![0x00, 0xD2];
         let o0 = b.len();
         b.extend_from_slice(&encode_uleb128_u32_padded5(0));
@@ -670,33 +707,58 @@ fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
         b.extend_from_slice(&[0x1A, 0x0B]);
         push_body(&mut code, &mut relocs, &b, &[(0, o0, 0, None), (0, o1, 1, None)]);
     }
-    call_only(&mut code, &mut relocs, 0, true); // orphan_pure -> __wbindgen_describe
+    push_call(&mut code, &mut relocs, 0, true); // orphan_pure -> __wbindgen_describe
     write_section(10, &code, &mut wasm);
     let mut symtab = Vec::new();
     write_uleb128_u32(9, &mut symtab);
     push_func_sym(&mut symtab, 0x10 | 0x40, 0, Some("__wbindgen_describe"));
     push_func_sym(&mut symtab, 0x10 | 0x40, 1, Some("__wbindgen_describe_generic_import"));
-    for (i, n) in [(2, "main_entry"), (3, "shared_helper"), (4, "aliased"), (5, "alias_callee"), (6, "split_alpha"), (7, "alpha_ref_helper"), (8, "orphan_pure")] {
+    for (i, n) in [(2, "main_entry"), (3, "shared_helper"), (4, "aliased"), (5, "alias_callee"), (6, "split_alpha"), (7, "ref_helper"), (8, "orphan_pure")] {
         push_func_sym(&mut symtab, 0, i, Some(n));
     }
     push_linking(&mut wasm, &symtab);
     write_custom_section("reloc.CODE", &encode_reloc_section(6, &relocs), &mut wasm);
     write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut wasm);
     Validator::new_with_features(WasmFeatures::all()).validate_all(&wasm).expect("valid mixed fixture");
+    wasm
+}
 
-    let plan = build_split_plan(&parse_wasm_module(&wasm).unwrap()).unwrap();
-    for kept in [2u32, 3, 4, 5] {
+#[test]
+fn mixed_runtime_descriptor_reachability_and_ref_func_marker() {
+    // 1. Chunk-side `ref.func` of a `__wbindgen_placeholder__` marker import MUST fail loudly
+    //    rather than synthesizing a forwarding `call` wrapper to a compile-time marker.
+    let chunk_ref_wasm = build_mixed_marker_fixture(true);
+    let err = split_wasm_bytes(&chunk_ref_wasm, false)
+        .expect_err("cross-chunk marker import reference must be rejected");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("__wbindgen_placeholder__")
+            && msg.contains("cannot be referenced across split-module boundaries"),
+        "unexpected error message: {msg}",
+    );
+
+    // 2. Main-side non-call `ref.func` of markers, runtime-called describe helper, and
+    //    runtime-aliased describe export must NOT be pruned or misclassified, and no wrapper
+    //    may call either marker import.
+    let main_ref_wasm = build_mixed_marker_fixture(false);
+    let plan = build_split_plan(&parse_wasm_module(&main_ref_wasm).unwrap()).unwrap();
+    for kept in [2u32, 3, 4, 5, 7] {
         assert!(plan.main.defined_funcs.contains(&kept), "runtime func {kept} must stay on main");
     }
-    assert!(!plan.main.defined_funcs.contains(&7), "ref.func-only helper must NOT be hoisted as generic shim");
     assert!(!plan.main.defined_funcs.contains(&8), "orphan_pure must be pruned");
-    assert_eq!(plan.main.active_elements, vec![(1, PlannedElemTarget::Func(4))]);
-    assert_eq!(plan.chunks[0].defined_funcs, vec![7, 6]);
+    assert_eq!(
+        plan.main.active_elements,
+        vec![(1, PlannedElemTarget::Func(4)), (2, PlannedElemTarget::Func(7))],
+        "ref_helper must NOT be misclassified/pruned from Table(0)",
+    );
+    assert!(plan.main.export_wrappers.is_empty(), "no forwarding wrappers expected");
+    assert_eq!(plan.chunks[0].defined_funcs, vec![6]);
 
-    let out = split_wasm_bytes(&wasm, false).unwrap();
-    inspect_wasm(&out.files["main.wasm"]);
-    let alpha = inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
-    assert_eq!(alpha.declared_elems, vec![vec![0, 1]]);
+    let out = split_wasm_bytes(&main_ref_wasm, false).unwrap();
+    let main = inspect_wasm(&out.files["main.wasm"]);
+    assert_eq!(main.declared_elems, vec![vec![0, 1]]);
+    assert_no_wrapper_calls_markers(&main, &[]);
+    inspect_wasm(&out.files[&out.manifest.chunks[0].file]);
 
     // 2. Module WITHOUT marker imports: `__wbindgen_describe_fake` stays in Table(0).
     let mut no_mark = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];

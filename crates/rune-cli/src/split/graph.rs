@@ -118,7 +118,7 @@ pub fn build_split_plan(module: &ParsedModule) -> Result<SplitPlan, CliError> {
         &func_owner,
         &shared_funcs,
         &chunk_funcs,
-    );
+    )?;
     let main = build_main_plan(
         module,
         &main_funcs,

@@ -8,9 +8,10 @@
 
 use rune::{Color, El, TextStyle, col, el, oklch, row, text};
 
-/// Exercises `wasm-bindgen` / `js-sys` host-import rewriting (`externref`, `Array::new_typed`
-/// generic import shims, `JsValue::clone`, `Reflect::{set,get}`, and `Closure::once_into_js`)
-/// solely from lazy split chunks (`settings` and `dashboard`), never from `lib.rs`.
+/// Exercises `wasm-bindgen` / `js-sys` host-import rewriting (`externref`, `JsValue::clone`,
+/// `Array::new_typed`, `Reflect::{set,get}`, and `wbg_cast` generic import shims via
+/// `Closure::once_into_js`) solely from lazy split chunks (`settings` and `dashboard`), never from
+/// `lib.rs`.
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
 pub fn probe_host_interop(tag: &str) -> usize {
