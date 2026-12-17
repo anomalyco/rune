@@ -586,18 +586,21 @@ fn kerx_skipped_when_gpos_present() {
     }
     let mut t = base_tables(4, &[('a', 1), ('b', 2)], &[0, 500, 500]);
     t.push((TAG_KERX, wrap_kerx(2, &[(0, 0, &f0)])));
-    t.push((tags::GPOS, gpos));
-    let sfnt = build_sfnt(t);
-    let gb = shape_buf(
-        &sfnt,
-        tags::LATN,
-        Direction::LeftToRight,
-        None,
-        &[],
-        None,
-        |b| b.push_str("ab"),
-    );
-    assert_eq!(gb.glyph_positions()[0].x_advance, 500);
+    t.push((tags::GPOS, gpos.clone()));
+    let sfnt_no_gsub = build_sfnt(t.clone());
+    // Without GSUB (and without morx), HarfBuzz prefers kerx over GPOS (HarfBuzz #3008).
+    let gb_no_gsub = shape_buf(&sfnt_no_gsub, tags::LATN, Direction::LeftToRight, None, &[], None, |b| {
+        b.push_str("ab")
+    });
+    assert_eq!(gb_no_gsub.glyph_positions()[0].x_advance, 460);
+
+    // With GSUB present (and no morx), GPOS suppresses kerx.
+    t.push((tags::GSUB, gpos));
+    let sfnt_with_gsub = build_sfnt(t);
+    let gb_with_gsub = shape_buf(&sfnt_with_gsub, tags::LATN, Direction::LeftToRight, None, &[], None, |b| {
+        b.push_str("ab")
+    });
+    assert_eq!(gb_with_gsub.glyph_positions()[0].x_advance, 500);
 }
 
 #[test]

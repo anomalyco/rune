@@ -6,7 +6,7 @@ use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
 use crate::latin::ShapedGlyph;
 use crate::ot::aat::feat::has_ranged_aat_feature;
-use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, step_budget};
+use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, select_aat_tables, step_budget};
 use crate::ot::buffer::{
     BufferClusterLevel, DecodedContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
     is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
@@ -343,6 +343,7 @@ impl ShapePlan {
         let gsub = tv.gsub()?;
         let gpos = tv.gpos()?;
         let has_gpos_table = tv.has_gpos();
+        let (use_morx, use_kerx) = select_aat_tables(tv.morx().is_some(), tv.kerx().is_some(), gsub.is_some(), has_gpos_table);
         let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
         let mut complex = ComplexShaper::from_script(script);
         // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
@@ -359,7 +360,7 @@ impl ShapePlan {
             .any(|f| matches!(f.tag, TAG_FRAC | TAG_NUMR | TAG_DNOM));
         let ranged = RangedPlan::build(raw_features, is_rtl, enable_auto_frac)?;
         let mut gsub_lookups = Vec::new();
-        if let Some(gsub) = gsub {
+        if !use_morx && let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
                 gsub.layout.collect_lookups(
                     script, languages, is_rtl, globals, &ranged, gsub_var, coords,
@@ -373,7 +374,7 @@ impl ShapePlan {
             }
         }
         let mut gpos_lookups = Vec::new();
-        let has_gpos_kern = if let Some(gpos) = gpos {
+        let has_gpos_kern = if !use_kerx && let Some(gpos) = gpos {
             if complex == ComplexShaper::Default {
                 gpos.layout.collect_lookups(
                     script, languages, is_rtl, globals, &ranged, gpos_var, coords,
@@ -402,8 +403,6 @@ impl ShapePlan {
                 coords,
             );
         let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, globals) != 0;
-        let use_morx = tv.has_morx() && gsub_lookups.is_empty();
-        let use_kerx = !has_gpos_table && tv.has_kerx();
         let use_legacy_kern = (kern_enabled || ranged.is_ranged_tag(tags::KERN))
             && !has_gpos_kern
             && !use_kerx
@@ -437,7 +436,7 @@ impl ShapePlan {
             complex,
             has_rphf,
             has_thai_ot,
-            gsub_digests: super::digest::GsubDigests::build(gsub, tv, &mut gsub_lookups)?,
+            gsub_digests: super::digest::GsubDigests::build(gsub.filter(|_| !use_morx), tv, &mut gsub_lookups)?,
             gsub_lookups,
             gpos_lookups,
             global_features,
@@ -646,7 +645,7 @@ impl ShapePlan {
         } else {
             complex::preprocess(
                 self.complex, self.script, cmap, outer_chars, &mut buf.glyphs,
-                &mut buf.complex_scratch, self.has_rphf, self.has_thai_ot, max_len,
+                &mut buf.complex_scratch, self.has_thai_ot, max_len,
             )?;
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(
@@ -673,7 +672,7 @@ impl ShapePlan {
 
         let has_gpos_table = tv.has_gpos();
         // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`).
-        if self.complex == ComplexShaper::Use
+        if !self.use_morx && !self.use_kerx && self.complex == ComplexShaper::Use
             && let Some(gd) = gdef.as_ref()
         {
             let adjust_offsets = !has_gpos_table && !is_rtl;

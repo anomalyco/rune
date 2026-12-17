@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
-use crate::ot::complex::merge_cluster_range;
+use crate::ot::complex::{indic, merge_cluster_range};
 use crate::ot::context::{
     BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
     match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
@@ -571,6 +571,14 @@ fn apply_ligature(
                     break;
                 }
             }
+        }
+        if glyphs[pos].indic_pos == indic::POS_PRE_C
+            && let Some(&base_idx) = matched_indices[1..comp_count]
+                .iter()
+                .find(|&&idx| glyphs[idx].indic_pos == indic::POS_BASE_C)
+        {
+            glyphs[pos].indic_pos = indic::POS_BASE_C;
+            glyphs[pos].indic_cat = glyphs[base_idx].indic_cat;
         }
         glyphs[pos].gid = GlyphId(lig_gid);
         glyphs[pos].cluster = min_cluster;
