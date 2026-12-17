@@ -49,3 +49,52 @@ fn fade_last_sets_removal_window_and_clamps_edge_inputs() {
     let asym = Transition::asymmetric(Transition::opacity(), Transition::slide().fade_last(0.02));
     assert_eq!(asym.removal.opacity_window, (0.0, 0.02));
 }
+
+#[test]
+fn kit_rules_normalizes_non_finite_fields_before_clamping() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let raw = Effect {
+            opacity: bad,
+            scale: bad,
+            anchor: Vec2::new(bad, bad),
+            offset: Vec2::new(bad, 0.0),
+            offset_fraction: Vec2::new(0.0, bad),
+            blur: 2.0,
+            reveal: Some(Reveal { edge: Edge::Top, feather: bad }),
+            small_scale: false,
+            draw: bad,
+            opacity_window: (bad, bad),
+        };
+        let ruled = raw.kit_rules(false);
+        assert_eq!(ruled.opacity, 1.0, "bad={bad:?}");
+        assert_eq!(ruled.scale, 1.0, "bad={bad:?}");
+        assert_eq!(ruled.anchor, Vec2::new(0.5, 0.5), "bad={bad:?}");
+        assert_eq!(ruled.offset, Vec2::ZERO, "bad={bad:?}");
+        assert_eq!(ruled.offset_fraction, Vec2::ZERO, "bad={bad:?}");
+        assert_eq!(ruled.blur, 2.0, "non-finite offset must normalize before travels()");
+        assert_eq!(ruled.draw, 1.0, "bad={bad:?}");
+        assert_eq!(ruled.reveal.unwrap().feather, 0.0, "bad={bad:?}");
+        assert_eq!(ruled.opacity_window, (0.0, 1.0), "bad={bad:?}");
+        assert_eq!(Effect { blur: bad, ..Effect::IDENTITY }.kit_rules(false).blur, 0.0);
+        assert_eq!(Effect { opacity: bad, ..Effect::IDENTITY }.kit_rules(true).opacity, 0.0);
+    }
+    assert_eq!(Effect { scale: 0.2, small_scale: true, ..Effect::IDENTITY }.kit_rules(false).scale, SMALL_SCALE_FLOOR);
+}
+
+#[test]
+fn combined_guards_zero_times_non_finite_against_nan() {
+    let zero = Effect { opacity: 0.0, scale: 0.0, draw: 0.0, ..Effect::IDENTITY };
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        let other = Effect { opacity: bad, scale: bad, draw: bad, ..Effect::IDENTITY };
+        for combined in [zero.combined(other), other.combined(zero)] {
+            assert_eq!(combined.opacity, 0.0, "bad={bad:?}");
+            assert_eq!(combined.scale, 0.0, "bad={bad:?}");
+            assert_eq!(combined.draw, 0.0, "bad={bad:?}");
+            let ruled = combined.kit_rules(false);
+            assert_eq!(ruled.opacity, 0.0);
+            assert_eq!(ruled.scale, 0.9);
+            assert_eq!(ruled.draw, 0.0);
+        }
+    }
+    assert_eq!(Effect::opacity(0.5).combined(Effect::opacity(f32::INFINITY)).opacity, 0.5);
+}

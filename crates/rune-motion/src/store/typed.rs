@@ -126,10 +126,15 @@ impl AnimationStore {
 
     /// Hands a released gesture to physics, from its current value and the given velocity.
     pub fn release<T: Animatable>(&mut self, node: NodeId, prop: Prop<T>, velocity: T, how: Release<T>) -> TrackId {
+        let t = *self.index.get(&(node.0, prop.id.0)).expect("release: set the value before releasing it") as usize;
+        let n = T::LANES;
+        self.check_lanes(t, n);
+        let now = self.time_of(t);
+        if self.t_next_due[t] <= now {
+            self.apply_due(t, now);
+        }
         let vel = lanes(&velocity);
         let cur = lanes(&self.sample(node, prop).expect("release: set the value before releasing it"));
-        let t = self.index[&(node.0, prop.id.0)] as usize;
-        let n = T::LANES;
         match how {
             Release::Spring { target, spring } => {
                 let tg = lanes(&target);
@@ -143,26 +148,46 @@ impl AnimationStore {
                 let (lo, hi) = (lanes(&min), lanes(&max));
                 let k = decay.k();
                 let l0 = self.t_lane0[t] as usize;
-                let now = self.time_of(t);
                 let eps = self.t_meta[t].class.eps(self.pixel_scale);
+                let spring_dur = f64::from(Curve::Spring(spring).logical_duration());
+                let mut max_end = now;
                 for i in 0..n {
                     let l = l0 + i;
-                    let (x, v) = (cur[i], vel[i]);
-                    // Bounds given the wrong way round still mean the range between them.
-                    let (lo, hi) = (lo[i].min(hi[i]), lo[i].max(hi[i]));
+                    let x = cur[i];
+                    let v = if vel[i].is_finite() { vel[i] } else { 0.0 };
+                    // Non-finite bounds stay unbounded on their side; swapped finite bounds still order cleanly.
+                    let (lo, hi) = (
+                        if lo[i].is_finite() { lo[i] } else { f32::NEG_INFINITY },
+                        if hi[i].is_finite() { hi[i] } else { f32::INFINITY },
+                    );
+                    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                     self.cancel_pending(l);
                     if x < lo || x > hi {
                         let bound = x.max(lo).min(hi);
-                        self.start_lane(l, now, bound, Curve::Spring(spring), Blend::Merge, Some(v), eps);
+                        let dur = self.start_lane(l, now, bound, Curve::Spring(spring), Blend::Merge, Some(v), eps);
+                        max_end = max_end.max(now + f64::from(dur));
                         continue;
                     }
                     let proj = x + v / k;
-                    self.start_lane(l, now, x, Curve::Decay(decay), Blend::Merge, Some(v), eps);
+                    if !proj.is_finite() {
+                        let target = if v > 0.0 && hi.is_finite() {
+                            hi
+                        } else if v < 0.0 && lo.is_finite() {
+                            lo
+                        } else {
+                            x
+                        };
+                        let dur = self.start_lane(l, now, target, Curve::Spring(spring), Blend::Merge, Some(v), eps);
+                        max_end = max_end.max(now + f64::from(dur));
+                        continue;
+                    }
+                    let dur = self.start_lane(l, now, x, Curve::Decay(decay), Blend::Merge, Some(v), eps);
                     let bound = if proj > hi { Some(hi) } else if proj < lo { Some(lo) } else { None };
                     if let Some(b) = bound {
                         let tau = decay_reaches(x, v, b, k, eps.pos);
+                        let at = now + tau;
                         self.push_pending(l, Pending {
-                            at: now + tau,
+                            at,
                             target: b,
                             velocity: f32::NAN,
                             curve: Curve::Spring(spring),
@@ -170,12 +195,17 @@ impl AnimationStore {
                             rest_within: None,
                             next: NONE,
                         });
+                        max_end = max_end.max(at + spring_dur);
+                    } else {
+                        max_end = max_end.max(now + f64::from(dur));
                     }
                 }
-                self.commit_scheduled(t, now, 0);
+                self.commit_scheduled(t, max_end, 0);
             }
         }
-        self.id_of(t)
+        let id = self.id_of(t);
+        self.set_scene_owned(id, false);
+        id
     }
 
     /// The value presented at the last `tick` (what's on screen).
@@ -185,6 +215,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_value[l0..l0 + T::LANES]))
     }
@@ -196,6 +227,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_vel[l0..l0 + T::LANES]))
     }
@@ -209,6 +241,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         if self.t_slot[t] == NONE || self.frozen(t) { return None; }
         let c = self.t_clock[t];
         let next_now = if c == 0 { store_now } else { self.time_of(t) + (store_now - self.now) * f64::from(self.clock_scale(c)) };
@@ -259,6 +292,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let mut out = [0.0; MAX_LANES];
         let l0 = self.t_lane0[t] as usize;
         let now = self.time_of(t);
@@ -274,6 +308,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let mut out = [0.0; MAX_LANES];
         let l0 = self.t_lane0[t] as usize;
         let now = self.time_of(t);
@@ -290,6 +325,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let l0 = self.t_lane0[t] as usize;
         Some(T::read_lanes(&self.l_origin[l0..l0 + T::LANES]))
     }
@@ -301,6 +337,7 @@ impl AnimationStore {
             return None;
         }
         let t = *self.index.get(&(node.0, prop.id.0))? as usize;
+        self.check_lanes(t, T::LANES);
         let l0 = self.t_lane0[t] as usize;
         let mut out = [0.0; MAX_LANES];
         for (i, slot) in out.iter_mut().enumerate().take(T::LANES) {

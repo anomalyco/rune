@@ -422,3 +422,173 @@ fn sub_clocks_reclaim_on_shrink_and_infinite_delay_or_nan_time_never_corrupt_sto
     assert_eq!(store.get(n2, TEST_XY), Some(Vec2::new(20.0, 40.0)));
     assert!(store.is_settled(id2));
 }
+
+#[test]
+fn settled_mode_is_not_held_and_tick_updates_t_held_after_apply_due_and_unfreeze() {
+    use crate::curve::AnimExt;
+
+    assert!(!tracks::Mode::Settled.holds());
+    assert!(tracks::Mode::Frozen.holds());
+    assert!(tracks::Mode::Waiting { due: 2.0 }.holds());
+
+    // A track in `Mode::Settled` always settles and deactivates even if `t_held` is stale.
+    let mut store = AnimationStore::new();
+    let n1 = NodeId(1);
+    let id1 = store.set(n1, TEST_X, 0.0);
+    store.animate(n1, TEST_X, 100.0, Curve::linear(0.5));
+    store.set_time(1.0);
+    assert_eq!(store.mode(id1.index_usize()), tracks::Mode::Settled);
+    store.t_held[id1.index_usize()] = true;
+    store.tick();
+    assert!(store.is_settled(id1));
+    assert_eq!(store.active_len(), 0);
+    assert_eq!(store.get(n1, TEST_X), Some(100.0));
+    assert!(store.events().iter().any(|ev| matches!(ev, MotionEvent::Settled { track, .. } if *track == id1)));
+
+    // After `apply_due` runs an instant segment and leaves a future segment, `t_held` becomes true.
+    let n2 = NodeId(2);
+    let id2 = store.set(n2, TEST_X, 0.0);
+    let t2 = id2.index_usize();
+    store.schedule(t2, 0, 2.0, 10.0, Curve::Instant, Blend::Merge, None);
+    store.schedule(t2, 0, 5.0, 20.0, Curve::linear(1.0), Blend::Merge, None);
+    store.commit_scheduled(t2, 6.0, 0);
+    store.tick_at(2.0);
+    assert_eq!(store.get(n2, TEST_X), Some(10.0));
+    assert!(store.t_held[t2]);
+    store.tick_at(3.0);
+    assert_eq!(store.touched().count(), 0);
+    store.tick_at(6.5);
+    assert!(store.is_settled(id2));
+    assert_eq!(store.get(n2, TEST_X), Some(20.0));
+
+    // Transitioning out of a frozen clock resamples even when `delta == 0.0`.
+    let n3 = NodeId(3);
+    let id3 = store.set(n3, TEST_X, 0.0);
+    store.animate(n3, TEST_X, 50.0, Curve::linear(1.0).delay(4.0));
+    store.set_node_time_scale(n3, 0.0);
+    store.tick();
+    assert!(store.t_held[id3.index_usize()]);
+    store.set_node_time_scale(n3, 1.0);
+    assert!(!store.t_held[id3.index_usize()]);
+    store.tick();
+    assert_eq!(store.touched().count(), 1);
+    assert!(store.t_held[id3.index_usize()]);
+}
+
+#[test]
+fn typed_readers_reject_mismatched_lane_counts() {
+    const ONE: Prop<f32> = Prop::custom(93, PropClass::Spatial);
+    const TWO: Prop<Vec2> = Prop::custom(93, PropClass::Spatial);
+
+    let mut store = AnimationStore::new();
+    let n1 = NodeId(4);
+    store.set(n1, ONE, 1.0);
+    store.animate(n1, ONE, 10.0, Curve::linear(1.0));
+    let n2 = NodeId(5);
+    store.set(n2, TWO, Vec2::ZERO);
+    store.animate(n2, TWO, Vec2::new(10.0, 20.0), Curve::linear(1.0));
+
+    let checks: &[fn(&AnimationStore, NodeId, NodeId)] = &[
+        |s, a, _| { let _ = s.get(a, TWO); },
+        |s, a, _| { let _ = s.velocity(a, TWO); },
+        |s, a, _| { let _ = s.sample_if_moving_at(a, TWO, 0.25); },
+        |s, a, _| { let _ = s.sample(a, TWO); },
+        |s, a, _| { let _ = s.sample_velocity(a, TWO); },
+        |s, a, _| { let _ = s.origin(a, TWO); },
+        |s, a, _| { let _ = s.target(a, TWO); },
+        |s, _, b| { let _ = s.get(b, ONE); },
+        |s, _, b| { let _ = s.velocity(b, ONE); },
+        |s, _, b| { let _ = s.sample_if_moving_at(b, ONE, 0.25); },
+        |s, _, b| { let _ = s.sample(b, ONE); },
+        |s, _, b| { let _ = s.sample_velocity(b, ONE); },
+        |s, _, b| { let _ = s.origin(b, ONE); },
+        |s, _, b| { let _ = s.target(b, ONE); },
+    ];
+    for (idx, f) in checks.iter().enumerate() {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&store, n1, n2)));
+        assert!(caught.is_err(), "check {idx} should reject mismatched lanes");
+    }
+}
+
+#[test]
+fn release_flushes_due_sanitizes_bounds_sets_logical_end_and_clears_scene_owned() {
+    use crate::curve::AnimExt;
+    use crate::scene::{Mount, NodeSpec, Scene};
+    use crate::value::Rect;
+
+    let spring = Spring::new(0.4, 0.0);
+    let mut store = AnimationStore::new();
+    let n1 = NodeId(10);
+    store.set(n1, TEST_X, 0.0);
+    store.animate(n1, TEST_X, 100.0, Curve::Instant.delay(0.5));
+    store.set_time(0.5);
+    let id1 = store.release(
+        n1,
+        TEST_X,
+        0.0,
+        Release::DecayClamped { decay: Decay::IOS_NORMAL, min: 0.0, max: 500.0, spring },
+    );
+    assert_eq!(store.sample(n1, TEST_X), Some(100.0));
+    assert!(store.logical_end(id1).unwrap() > 0.5);
+
+    // Multi-lane `DecayClamped` reports the max logical end across lanes.
+    let n2 = NodeId(11);
+    store.set(n2, TEST_XY, Vec2::new(600.0, 100.0));
+    let id2 = store.release(
+        n2,
+        TEST_XY,
+        Vec2::ZERO,
+        Release::DecayClamped { decay: Decay::IOS_NORMAL, min: Vec2::ZERO, max: Vec2::new(500.0, 500.0), spring },
+    );
+    let expected2 = 0.5 + f64::from(0.4_f32.max(1.0 / Decay::IOS_NORMAL.rate));
+    assert!((store.logical_end(id2).unwrap() - expected2).abs() < 1e-6);
+
+    // A fling hitting a bound includes both reach time and the clamping spring's logical duration.
+    let n3 = NodeId(12);
+    store.set(n3, TEST_X, 0.0);
+    let id3 = store.release(
+        n3,
+        TEST_X,
+        3000.0,
+        Release::DecayClamped { decay: Decay::IOS_NORMAL, min: 0.0, max: 500.0, spring },
+    );
+    let end3 = store.logical_end(id3).unwrap();
+    assert!(end3 > 0.9 && end3.is_finite(), "end3={end3}");
+
+    // Non-finite `min`, `max`, `v`, and overflowing `v / k` never produce non-finite states.
+    for (decay, min, max, v) in [
+        (Decay::IOS_NORMAL, f32::NAN, 500.0, 100.0),
+        (Decay::IOS_NORMAL, 0.0, f32::NAN, -100.0),
+        (Decay::IOS_NORMAL, f32::NAN, f32::NAN, 50.0),
+        (Decay::IOS_NORMAL, f32::INFINITY, f32::INFINITY, 50.0),
+        (Decay::IOS_NORMAL, f32::NEG_INFINITY, f32::NEG_INFINITY, 50.0),
+        (Decay::IOS_NORMAL, 0.0, 500.0, f32::NAN),
+        (Decay::IOS_NORMAL, 0.0, 500.0, f32::INFINITY),
+        (Decay::IOS_NORMAL, 0.0, 500.0, f32::NEG_INFINITY),
+        (Decay::IOS_NORMAL, 0.0, 500.0, f32::MAX),
+        (Decay { rate: 1e-3 }, 0.0, 500.0, f32::MAX),
+        (Decay { rate: 1e-3 }, 0.0, f32::INFINITY, f32::MAX),
+    ] {
+        let mut s = AnimationStore::new();
+        let node = NodeId(20);
+        s.set(node, TEST_X, 100.0);
+        let tid = s.release(node, TEST_X, v, Release::DecayClamped { decay, min, max, spring });
+        assert!(s.logical_end(tid).unwrap().is_finite());
+        s.tick_at(0.1);
+        assert!(s.get(node, TEST_X).unwrap().is_finite(), "mid min={min} max={max} v={v}");
+        s.tick_at(125.0);
+        assert!(s.get(node, TEST_X).unwrap().is_finite(), "end min={min} max={max} v={v}");
+        assert!(!s.is_animating(node, TEST_X), "settled min={min} max={max} v={v}");
+    }
+
+    // `release` clears `scene_owned` like other direct store mutations.
+    let mut scene = Scene::new();
+    let sn = NodeId(30);
+    scene.insert(sn, NodeSpec::new(Rect::new(0.0, 0.0, 10.0, 10.0)), Mount::Initial);
+    scene.set(sn, prop::OPACITY, 0.5);
+    let stid = scene.store().track_id(sn, prop::OPACITY).unwrap();
+    assert!(scene.store().is_scene_owned(stid));
+    let rtid = scene.store_mut().release(sn, prop::OPACITY, 0.0, Release::Decay(Decay::IOS_NORMAL));
+    assert_eq!(rtid, stid);
+    assert!(!scene.store().is_scene_owned(rtid));
+}

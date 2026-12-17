@@ -216,3 +216,58 @@ fn transitions_from_auto_and_explicit_seek_and_zero_speed_or_duration() {
     assert!((zs.sample_t - 0.5).abs() < 1e-9);
     assert!(!zs.advancing);
 }
+
+#[test]
+fn non_finite_timestamps_and_overflowing_wrap_stay_finite() {
+    let mut lp_clock = PlaybackClock::new();
+    let lp = AnimPlayback::play().looping().speed(f32::MAX);
+    assert_eq!(lp_clock.advance(lp, 1.0, false, 0.0, false).sample_t, 0.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let s = lp_clock.advance(lp, 1.0, false, bad, false);
+        assert!(s.sample_t.is_finite() && (0.0..=1.0).contains(&s.sample_t), "bad={bad:?}");
+    }
+    let lp_over = lp_clock.advance(lp, 1.0, false, f64::MAX, false);
+    assert!(lp_over.sample_t.is_finite() && (0.0..=1.0).contains(&lp_over.sample_t));
+
+    // `2.0 * dur` overflow in `PingPong` reflects across `dur` instead of stalling or emitting `NaN`.
+    let mut pp = PlaybackClock::new();
+    let mode = AnimPlayback::play().ping_pong();
+    assert_eq!(pp.advance(mode, f64::MAX, false, 0.0, false).sample_t, 0.0);
+    let p1 = pp.advance(mode, f64::MAX, false, 0.5, false);
+    assert!((p1.sample_t - 0.5).abs() < 1e-12);
+    let p2 = pp.advance(mode.speed(f32::MAX), f64::MAX, false, f64::MAX, false);
+    assert!(p2.sample_t.is_finite() && (0.0..=f64::MAX).contains(&p2.sample_t));
+
+    let mut pp_refl = PlaybackClock::new();
+    assert_eq!(pp_refl.advance(mode, 1e308, false, 0.0, false).sample_t, 0.0);
+    let reflected = pp_refl.advance(mode, 1e308, false, 1.25e308, false);
+    assert!((reflected.sample_t - 7.5e307).abs() <= 1e294, "got {}", reflected.sample_t);
+    assert_eq!(reflected.velocity, -1.0);
+
+    let mut pp_rev = PlaybackClock::new();
+    let pr0 = pp_rev.advance(mode.reverse(), f64::MAX, false, 0.0, false);
+    assert!(pr0.sample_t.is_finite() && (0.0..=f64::MAX).contains(&pr0.sample_t));
+    let pr1 = pp_rev.advance(mode.reverse().speed(f32::MAX), f64::MAX, false, f64::MAX, false);
+    assert!(pr1.sample_t.is_finite() && (0.0..=f64::MAX).contains(&pr1.sample_t));
+
+    // `phase + dt * speed` overflow in `PingPong` with finite `dur`.
+    let mut pp_fast = PlaybackClock::new();
+    let fast_pp = mode.speed(f32::MAX);
+    let _ = pp_fast.advance(fast_pp, 1.0, false, 0.0, false);
+    let pf = pp_fast.advance(fast_pp, 1.0, false, f64::MAX, false);
+    assert!(pf.sample_t.is_finite() && (0.0..=1.0).contains(&pf.sample_t));
+
+    // `now - last_t` overflow to `+inf` across `Loop`, `PingPong`, `Once`, and finite `Auto`.
+    for (pb, indef) in [
+        (AnimPlayback::play().looping(), false),
+        (AnimPlayback::play().ping_pong(), false),
+        (AnimPlayback::play().once(), false),
+        (AnimPlayback::AUTO, false),
+        (AnimPlayback::AUTO, true),
+    ] {
+        let mut c = PlaybackClock::new();
+        let _ = c.advance(pb, 1.0, indef, -f64::MAX, false);
+        let s = c.advance(pb, 1.0, indef, f64::MAX, false);
+        assert!(s.sample_t.is_finite(), "pb={pb:?} indef={indef}");
+    }
+}

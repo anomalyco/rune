@@ -22,9 +22,10 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    /// Nothing on screen changes until something moves it, so no sample is needed.
+    /// Nothing on screen changes until something moves or wakes it, so no sample is needed.
+    /// [`Mode::Settled`] is excluded so `tick` always retires settled tracks and emits events.
     pub(super) fn holds(self) -> bool {
-        matches!(self, Mode::Waiting { .. } | Mode::Settled | Mode::Frozen)
+        matches!(self, Mode::Waiting { .. } | Mode::Frozen)
     }
 }
 

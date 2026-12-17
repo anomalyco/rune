@@ -311,7 +311,7 @@ impl Color {
     #[inline]
     pub fn from_oklab(lab: [f32; 3], alpha: f32) -> Color {
         let [r, g, b] = oklab_to_linear(lab).map(|c| srgb_encode(c.clamp(0.0, 1.0)));
-        Color { r, g, b, a: alpha }
+        Color { r, g, b, a: if alpha.is_finite() { alpha } else { 0.0 } }
     }
 }
 
@@ -342,20 +342,47 @@ pub fn linear_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
 /// `+0.0`.
 #[inline]
 pub fn oklab_to_linear([ll, a, b]: [f32; 3]) -> [f32; 3] {
+    if !ll.is_finite() || !a.is_finite() || !b.is_finite() {
+        return [0.0, 0.0, 0.0];
+    }
     if a == 0.0 && b == 0.0 {
         let y = ll * ll * ll;
-        let y = if y == 0.0 { 0.0 } else { y };
+        let y = if y == 0.0 { 0.0 } else if y.is_finite() { y } else { f32::MAX.copysign(ll) };
         return [y, y, y];
     }
     let l = ll + 0.396_337_78 * a + 0.215_803_76 * b;
     let m = ll - 0.105_561_346 * a - 0.063_854_17 * b;
     let s = ll - 0.089_484_18 * a - 1.291_485_5 * b;
     let (l, m, s) = (l * l * l, m * m * m, s * s * s);
-    [
+    let rgb = [
         4.076_741_7 * l - 3.307_711_6 * m + 0.230_969_94 * s,
         -1.268_438 * l + 2.609_757_4 * m - 0.341_319_38 * s,
         -0.004_196_086_3 * l - 0.703_418_6 * m + 1.707_614_7 * s,
+    ];
+    if rgb[0].is_finite() && rgb[1].is_finite() && rgb[2].is_finite() {
+        rgb
+    } else {
+        oklab_to_linear_f64(ll, a, b)
+    }
+}
+
+/// Evaluates `oklab_to_linear` in `f64` when `f32` cubing overflows (preventing `inf - inf = NaN`).
+#[cold]
+#[inline(never)]
+fn oklab_to_linear_f64(ll: f32, a: f32, b: f32) -> [f32; 3] {
+    let (ll, a, b) = (f64::from(ll), f64::from(a), f64::from(b));
+    let l = ll + f64::from(0.396_337_78_f32) * a + f64::from(0.215_803_76_f32) * b;
+    let m = ll - f64::from(0.105_561_346_f32) * a - f64::from(0.063_854_17_f32) * b;
+    let s = ll - f64::from(0.089_484_18_f32) * a - f64::from(1.291_485_5_f32) * b;
+    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+    let lo = f64::from(f32::MIN);
+    let hi = f64::from(f32::MAX);
+    [
+        f64::from(4.076_741_7_f32) * l - f64::from(3.307_711_6_f32) * m + f64::from(0.230_969_94_f32) * s,
+        f64::from(-1.268_438_f32) * l + f64::from(2.609_757_4_f32) * m - f64::from(0.341_319_38_f32) * s,
+        f64::from(-0.004_196_086_3_f32) * l - f64::from(0.703_418_6_f32) * m + f64::from(1.707_614_7_f32) * s,
     ]
+    .map(|c| c.clamp(lo, hi) as f32)
 }
 
 /// Premultiplies straight OKLab `[L, a, b]` and `alpha` into four animation lanes
@@ -366,7 +393,8 @@ pub fn premul_oklab_lanes(lab: [f32; 3], alpha: f32) -> [f32; 4] {
 }
 
 /// Un-premultiplies four animation lanes `[L·α, a·α, b·α, α]` into straight OKLab `[L, a, b]` and
-/// clamped straight alpha (`0.0..=1.0`), returning `None` when `α` is non-finite or `<= 1e-6`.
+/// clamped straight alpha (`0.0..=1.0`), returning `None` when `α` is non-finite or `<= 1e-6`, or
+/// when any colour lane is non-finite or overflows on division.
 ///
 /// Divides by the raw alpha lane rather than the clamped alpha so spring overshoot above `1.0`
 /// recovers the original lightness and chroma instead of brightening the colour.
@@ -375,7 +403,11 @@ pub fn unpremul_oklab_lanes([pl, pa, pb, raw_alpha]: [f32; 4]) -> Option<([f32; 
     if !raw_alpha.is_finite() || raw_alpha <= PREMUL_ALPHA_EPS {
         return None;
     }
-    Some(([pl / raw_alpha, pa / raw_alpha, pb / raw_alpha], raw_alpha.clamp(0.0, 1.0)))
+    let lab = [pl / raw_alpha, pa / raw_alpha, pb / raw_alpha];
+    if !lab[0].is_finite() || !lab[1].is_finite() || !lab[2].is_finite() {
+        return None;
+    }
+    Some((lab, raw_alpha.clamp(0.0, 1.0)))
 }
 
 #[inline]

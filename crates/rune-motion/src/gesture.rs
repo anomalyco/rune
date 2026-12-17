@@ -58,11 +58,29 @@ pub fn rubber_band_with(overshoot: f32, dimension: f32, c: f32) -> f32 {
 }
 
 /// Maps a raw drag position into `[min, max]`, rubber-banding whatever lies outside.
+/// Swapped finite bounds are ordered, non-finite bounds leave their side unbounded, and non-finite
+/// `x` returns a finite bound fallback (or `0.0` when neither bound is finite).
 pub fn rubber_band_clamp(x: f32, min: f32, max: f32, dimension: f32) -> f32 {
-    if x < min {
-        min + rubber_band(x - min, dimension)
-    } else if x > max {
-        max + rubber_band(x - max, dimension)
+    let (lo, hi) = (
+        if min.is_finite() { min } else { f32::NEG_INFINITY },
+        if max.is_finite() { max } else { f32::INFINITY },
+    );
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    if !x.is_finite() {
+        return if x == f32::INFINITY {
+            if hi.is_finite() { hi } else if lo.is_finite() { lo } else { 0.0 }
+        } else if lo.is_finite() {
+            lo
+        } else if hi.is_finite() {
+            hi
+        } else {
+            0.0
+        };
+    }
+    if x < lo {
+        lo + rubber_band(x - lo, dimension)
+    } else if x > hi {
+        hi + rubber_band(x - hi, dimension)
     } else {
         x
     }
@@ -96,9 +114,15 @@ impl<T: Animatable> VelocityTracker<T> {
         VelocityTracker { t: [0.0; SAMPLES], x: [[0.0; 4]; SAMPLES], len: 0, head: 0, _t: core::marker::PhantomData }
     }
 
-    /// Records a position at event time `t` (seconds).
+    /// Records a position at event time `t` (seconds). Non-finite timestamps or values are ignored.
     pub fn add(&mut self, t: f64, value: T) {
+        if !t.is_finite() {
+            return;
+        }
         let l = lanes(&value);
+        if !l[..T::LANES].iter().all(|v| v.is_finite()) {
+            return;
+        }
         self.t[self.head] = t;
         self.x[self.head] = [l[0], l[1], l[2], l[3]];
         self.head = (self.head + 1) % SAMPLES;
@@ -122,7 +146,7 @@ impl<T: Animatable> VelocityTracker<T> {
             for k in 0..self.len {
                 let i = (newest + SAMPLES - k) % SAMPLES;
                 let t = self.t[i];
-                if t_new - t > Self::HORIZON || prev_t - t > Self::STOP_GAP {
+                if prev_t < t || t_new - t > Self::HORIZON || prev_t - t > Self::STOP_GAP {
                     break;
                 }
                 idx[n] = i;
@@ -145,7 +169,8 @@ impl<T: Animatable> VelocityTracker<T> {
                             .iter()
                             .map(|&i| (self.t[i] - t_new - mean_t) * (self.x[i][lane] as f64 - mean_x))
                             .sum();
-                        *o = (cov / var) as f32;
+                        let v = (cov / var) as f32;
+                        *o = if v.is_finite() { v } else { 0.0 };
                     }
                 }
             }

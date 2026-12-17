@@ -1,0 +1,1 @@
+- Fixed `rune-motion` settled-track hold and zero-delta unfreeze resampling, typed track lane-count checks and `AnimationStore::release` flushing/ownership/logical-end handling, iterative post-order `Scene::remove_now` teardown, and non-finite/overflow float guards across rotation blending, transitions, OKLab conversion, gesture helpers, `LoopTrack`, and `PlaybackClock`.

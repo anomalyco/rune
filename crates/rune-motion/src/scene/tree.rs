@@ -310,15 +310,33 @@ impl Scene {
     }
 
     /// Unmounts a node and its subtree now (no exit), reporting them in `exited`.
-    pub(super) fn remove_now(&mut self, i: usize) {
-        self.bump_mutation_gen();
-        // Children first (active and lazy resting).
-        let mut c = self.nodes[i].first_child;
-        while c != NONE {
-            let next = self.nodes[c as usize].next_sibling;
-            self.remove_now(c as usize);
-            c = next;
+    pub(super) fn remove_now(&mut self, root: usize) {
+        if self.nodes[root].first_child == NONE {
+            self.remove_now_node(root);
+            return;
         }
+        // Post-order iterative traversal so active children unmount before their parents in exact
+        // `first_child` -> `next_sibling` order with O(1) call-stack depth (matching
+        // `remove_resting_subtree_unlinked`).
+        let mut stack: Vec<(u32, bool)> = vec![(root as u32, false)];
+        while let Some((idx, visited)) = stack.pop() {
+            let i = idx as usize;
+            if !visited {
+                stack.push((idx, true));
+                let mut c = self.nodes[i].last_child;
+                while c != NONE {
+                    let prev = self.nodes[c as usize].prev_sibling;
+                    stack.push((c, false));
+                    c = prev;
+                }
+                continue;
+            }
+            self.remove_now_node(i);
+        }
+    }
+
+    fn remove_now_node(&mut self, i: usize) {
+        self.bump_mutation_gen();
         if self.nodes[i].has_resting_children() {
             self.remove_resting_children_of_active(i);
         }
