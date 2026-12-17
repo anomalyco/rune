@@ -611,6 +611,17 @@ fn touch_log_preserves_settled_and_set_touches_across_ticks_and_overflows_cleanl
     assert_eq!(store.touched().count(), 0);
     assert_eq!(store.touches_since(0), Some((&[(n1, TEST_X.id)][..], &[][..])));
 
+    // Non-spatial settlements (e.g. >256 opacity/rotation/blur/presence-opacity) never enter or
+    // overflow the ring, preserving prior spatial touches intact.
+    for k in 0..300u64 {
+        store.set(NodeId(1_000 + k), prop::OPACITY, 0.5);
+        store.set(NodeId(2_000 + k), prop::ROTATION, 1.0);
+        store.set(NodeId(3_000 + k), prop::PRESENCE_OPACITY, 0.25);
+    }
+    store.tick();
+    assert_eq!(store.touch_seq(), s1);
+    assert_eq!(store.touches_since(0), Some((&[(n1, TEST_X.id)][..], &[][..])));
+
     // Running animation does not spam the ring mid-flight, then logs once on settle.
     store.set(n2, TEST_X, 0.0);
     store.tick();
@@ -640,4 +651,14 @@ fn touch_log_preserves_settled_and_set_touches_across_ticks_and_overflows_cleanl
         (251..257u64).map(|k| (NodeId(100 + k), TEST_X.id)).collect::<Vec<_>>()
     );
     assert_eq!(store.touches_since(cur + 1), None);
+
+    // Custom filter excludes non-spatial custom `PropClass::Spatial` props (e.g. dash phase).
+    const PAINT_ONLY: Prop<f32> = Prop::custom(94, PropClass::Spatial);
+    store.set_touch_log_filter(|p| p == TEST_X.id);
+    for k in 0..300u64 {
+        store.set(NodeId(4_000 + k), PAINT_ONLY, k as f32);
+    }
+    store.tick();
+    assert_eq!(store.touch_seq(), cur);
+    assert!(store.touches_since(cur - 6).is_some());
 }

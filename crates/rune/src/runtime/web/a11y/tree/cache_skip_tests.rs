@@ -902,10 +902,24 @@ fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror()
     let ws = mirror.tree_cache.last_stats();
     assert!(ws.nodes_visited == 0 && ws.geom_hashes == 0 && ws.items_reused >= 200, "scroll-fast: {ws:?}");
 
-    // 3. Zero-commit direct scene animation starting and settling between flushes still triggers sync.
+    // 3. Zero-commit direct scene animation starting and settling between flushes still triggers sync,
+    //    and 300+ non-spatial (opacity / paint-only dash phase) settlements cannot overflow the ring
+    //    or force an O(n) `all_spatial_dirty` walk.
     rt.core_mut().scene.animate(id_40, rune_motion::prop::OFFSET, rune_motion::Vec2::new(16.0, 0.0), rune_motion::Spring::new(0.2, 0.0));
     rt.frame(1.0 / 60.0);
     settle(&mut rt);
+    let seq_before_visual = rt.core().scene.store().touch_seq();
+    {
+        let store = rt.core_mut().scene.store_mut();
+        for k in 0..300u64 {
+            store.set(rune_motion::NodeId(900_000 + k), rune_motion::prop::OPACITY, 0.5);
+            store.set(rune_motion::NodeId(950_000 + k), rune_runtime::runtime::motion::props::P_DASH_PHASE, k as f32);
+        }
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().touch_seq(), seq_before_visual, "non-spatial touches must not advance ring");
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-direct-zero-commit").is_some());
     assert!((x_of_40(&mirror) - 16.0).abs() <= 0.01, "expected x=16, got {}", x_of_40(&mirror));
+    let ws_def = mirror.tree_cache.last_stats();
+    assert!(ws_def.items_reused >= 199 && ws_def.nodes_visited < 16, "non-spatial touches forced O(n) walk: {ws_def:?}");
 }

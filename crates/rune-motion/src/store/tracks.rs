@@ -78,8 +78,8 @@ impl AnimationStore {
 }
 
 impl AnimationStore {
-    /// Monotonic count of deactivated/settled and ticked-`set` touches appended to the bounded
-    /// touch ring. Pass back to [`Self::touches_since`] on a later tick.
+    /// Monotonic count of filtered (spatial by default) deactivated/settled and ticked-`set`
+    /// touches appended to the bounded touch ring. Pass back to [`Self::touches_since`].
     #[inline]
     pub fn touch_seq(&self) -> u64 {
         self.touch_seq

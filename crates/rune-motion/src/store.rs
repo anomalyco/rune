@@ -16,7 +16,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::carry::Carry;
 use crate::curve::{Anim, Blend, Curve, Decay};
 use crate::layer::{Kind, Layer};
-use crate::props::{NodeId, Prop, PropClass, PropId};
+use crate::props::{NodeId, Prop, PropClass, PropId, prop};
 use crate::spring::Spring;
 use crate::value::{Animatable, MAX_LANES, lanes};
 
@@ -33,6 +33,20 @@ use self::tracks::Mode;
 const NONE: u32 = u32::MAX;
 const TOUCH_LOG_CAP: usize = 256;
 const _: () = assert!(TOUCH_LOG_CAP.is_power_of_two());
+
+#[inline]
+fn is_default_spatial_touch(prop_id: PropId, class: PropClass) -> bool {
+    matches!(
+        class,
+        PropClass::Spatial
+            | PropClass::Scale
+            | PropClass::Gesture
+            | PropClass::Presence
+            | PropClass::Shape
+    ) && prop_id != prop::RADIUS.id
+        && prop_id != prop::MASK.id
+        && prop_id != prop::PRESENCE_OPACITY.id
+}
 
 /// A generational handle to one track.
 ///
@@ -241,6 +255,7 @@ pub struct AnimationStore {
     /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
     /// across ticks after `touched` is cleared, without unbounded growth when no reader attaches.
     touch_log: Vec<(NodeId, PropId)>,
+    touch_filter: Option<fn(PropId) -> bool>,
     /// Tracks started or retargeted since the last tick, and between the two before (`started`).
     starts: Vec<TrackId>,
     ticked_starts: Vec<TrackId>,
@@ -296,6 +311,7 @@ impl AnimationStore {
             set_touched: Vec::new(),
             touch_seq: 0,
             touch_log: Vec::new(),
+            touch_filter: None,
             starts: Vec::new(),
             ticked_starts: Vec::new(),
             extra: Vec::new(),
@@ -405,13 +421,29 @@ impl AnimationStore {
     // ------------------------------------------------------------------------------------------
     // The frame
 
+    /// Overrides the predicate deciding which deactivated/settled and ticked-`set` tracks enter the
+    /// bounded touch ring ([`Self::touch_seq`] / [`Self::touches_since`]). By default only
+    /// bounds-affecting property classes are recorded (excluding `Opacity`, `Blur`, `Color`,
+    /// `Rotation`, `Other`, `RADIUS`, `MASK`, and `PRESENCE_OPACITY`).
     #[inline]
-    fn record_touch(&mut self, node: NodeId, prop: PropId) {
+    pub fn set_touch_log_filter(&mut self, filter: fn(PropId) -> bool) {
+        self.touch_filter = Some(filter);
+    }
+
+    #[inline]
+    fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+        let keep = match self.touch_filter {
+            Some(f) => f(prop_id),
+            None => is_default_spatial_touch(prop_id, class),
+        };
+        if !keep {
+            return;
+        }
         let idx = (self.touch_seq as usize) & (TOUCH_LOG_CAP - 1);
         if self.touch_log.len() < TOUCH_LOG_CAP {
-            self.touch_log.push((node, prop));
+            self.touch_log.push((node, prop_id));
         } else {
-            self.touch_log[idx] = (node, prop);
+            self.touch_log[idx] = (node, prop_id);
         }
         self.touch_seq = self.touch_seq.wrapping_add(1);
     }
@@ -427,9 +459,9 @@ impl AnimationStore {
                 && m.is_alive()
                 && m.generation == id.generation
             {
-                let (node, prop) = (m.node, m.prop);
+                let (node, prop_id, class) = (m.node, m.prop, m.class);
                 self.touched.push(id);
-                self.record_touch(node, prop);
+                self.record_touch(node, prop_id, class);
             }
         }
         self.set_touched.clear();
