@@ -111,6 +111,16 @@ impl ResolvedModMasks {
     }
 }
 
+#[cfg(feature = "x11")]
+#[derive(Clone, Copy)]
+pub(crate) struct XkbStateSnapshot {
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    groups: [u32; 3],
+    saved_layouts: Option<[u32; 3]>,
+}
+
 /// Owned `xkb_state` handle paired with a retained reference to its [`XkbKeymap`].
 #[derive(Debug)]
 pub struct XkbState {
@@ -118,6 +128,8 @@ pub struct XkbState {
     state: NonNull<xkb_state>,
     modifiers: ModifiersState,
     mod_masks: ResolvedModMasks,
+    #[cfg(feature = "x11")]
+    layouts: Option<[u32; 3]>,
 }
 
 impl XkbState {
@@ -153,6 +165,8 @@ impl XkbState {
             state,
             modifiers: ModifiersState::empty(),
             mod_masks,
+            #[cfg(feature = "x11")]
+            layouts: None,
         };
         this.reload_modifiers();
         this
@@ -273,9 +287,57 @@ impl XkbState {
                 locked_group,
             )
         };
+        #[cfg(feature = "x11")]
+        {
+            self.layouts = Some([depressed_group, latched_group, locked_group]);
+        }
         if mask.contains(xkb_state_component::XKB_STATE_MODS_EFFECTIVE) {
             self.reload_modifiers();
         }
+    }
+
+    /// Temporarily applies `ev_state`'s effective 8-bit X11 modifier mask (`Shift`..`Mod5`) when
+    /// it diverges from the current effective mask, preserving active locked/latched component
+    /// placement and layout groups. Returns `None` when already in sync.
+    #[cfg(feature = "x11")]
+    pub(crate) fn snapshot_and_apply_x11_state(&mut self, ev_state: u16) -> Option<XkbStateSnapshot> {
+        let ev_mods = u32::from(ev_state & 0xff);
+        let effective = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_EFFECTIVE) & 0xff;
+        if ev_mods == effective {
+            return None;
+        }
+        let depressed = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_DEPRESSED);
+        let latched = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_LATCHED);
+        let locked = self.serialize_mods(xkb_state_component::XKB_STATE_MODS_LOCKED);
+        let saved_layouts = self.layouts;
+        let groups = saved_layouts.unwrap_or([0, 0, u32::from((ev_state >> 13) & 0x3)]);
+        let next_locked = locked & ev_mods;
+        let next_latched = latched & ev_mods & !next_locked;
+        let next_depressed = ev_mods & !next_locked & !next_latched;
+        self.update_modifiers(
+            next_depressed,
+            next_latched,
+            next_locked,
+            groups[0],
+            groups[1],
+            groups[2],
+        );
+        Some(XkbStateSnapshot { depressed, latched, locked, groups, saved_layouts })
+    }
+
+    /// Restores the exact depressed/latched/locked modifier masks and layout groups saved by
+    /// [`Self::snapshot_and_apply_x11_state`].
+    #[cfg(feature = "x11")]
+    pub(crate) fn restore_x11_state(&mut self, snap: XkbStateSnapshot) {
+        self.update_modifiers(
+            snap.depressed,
+            snap.latched,
+            snap.locked,
+            snap.groups[0],
+            snap.groups[1],
+            snap.groups[2],
+        );
+        self.layouts = snap.saved_layouts;
     }
 
     fn reload_modifiers(&mut self) {
