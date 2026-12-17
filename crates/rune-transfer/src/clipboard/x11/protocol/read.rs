@@ -13,7 +13,7 @@ use super::super::{
     x11_matches_selection_notify, x11_normalize_text_bytes, x11_selection_atom,
 };
 use super::{INCR_TOTAL_TIMEOUT, READ_TIMEOUT, X11State};
-use crate::clipboard::offer::{SelectionKind, is_plain_text_mime, match_mime};
+use crate::clipboard::offer::{SelectionKind, is_plain_text_mime, read_matching_mime};
 use crate::pipe::timeout_ms;
 
 impl X11State {
@@ -220,7 +220,8 @@ impl X11State {
             }
             return self.read_selection_target(selection, mime, mime, max_bytes);
         }
-        let target_name = match_mime(&offered, mime)?;
-        self.read_selection_target(selection, mime, target_name, max_bytes)
+        read_matching_mime(&offered, mime, |target_name| {
+            self.read_selection_target(selection, mime, target_name, max_bytes)
+        })
     }
 }

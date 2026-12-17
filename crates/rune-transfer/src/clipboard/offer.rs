@@ -443,6 +443,28 @@ pub fn match_mime<'a>(offered: &'a [String], requested: &str) -> Option<&'a str>
     mime::match_offered(offered.iter().map(String::as_str), requested)
 }
 
+/// Reads the first advertised MIME matching `requested` in [`match_mime`] preference order that
+/// returns `Some(bytes)`, preserving exact offered target casing (X11 atoms are case-sensitive)
+/// and deduplicating exact strings so each offered target is queried at most once.
+#[cfg_attr(not(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))), allow(dead_code))]
+pub(super) fn read_matching_mime(
+    offered: &[String],
+    requested: &str,
+    mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut tried: Vec<&str> = Vec::new();
+    while let Some(matched) = mime::match_offered(
+        offered.iter().map(String::as_str).filter(|m| !tried.contains(m)),
+        requested,
+    ) {
+        if let Some(bytes) = read(matched) {
+            return Some(bytes);
+        }
+        tried.push(matched);
+    }
+    None
+}
+
 /// Assembles a [`ClipboardContent`] from `offered` MIME types (`available_formats()`) by reading
 /// only advertised forms (or probing UTF-8/plain text directly when `offered` is empty, e.g. a
 /// legacy X11 client that rejects `TARGETS`).
@@ -463,10 +485,11 @@ pub(super) fn assemble_offered_content(
             })
             .map(rune_core::zeroize::Zeroizing::new)
     } else {
-        match_mime(&offered, MIME_TEXT_UTF8)
-            .and_then(|matched| read_matched(MIME_TEXT_UTF8, matched))
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(rune_core::zeroize::Zeroizing::new)
+        read_matching_mime(&offered, MIME_TEXT_UTF8, |matched| {
+            read_matched(MIME_TEXT_UTF8, matched)
+        })
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(rune_core::zeroize::Zeroizing::new)
     };
     let html = (!offered.is_empty())
         .then(|| match_mime(&offered, MIME_HTML))

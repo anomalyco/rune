@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::offer::{
     MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST, SelectionKind,
     assemble_offered_content, decode_primary_text, match_mime, normalize_offered_types,
-    parse_uri_list_paths, uri_list_from_paths,
+    parse_uri_list_paths, read_matching_mime, uri_list_from_paths,
 };
 use super::windows::{
     WinFormatKind, decode_utf16_nul, encode_utf16_nul, mime_to_win_format, pack_hdrop,
@@ -562,4 +562,82 @@ fn clipboard_content_and_offer_url_round_trip_and_linux_uri_list() {
     .expect("assembled file content");
     assert_eq!(file_read.files(), &[std::path::PathBuf::from("/tmp/doc.pdf")]);
     assert_eq!(file_read.url(), None);
+}
+
+#[test]
+fn assemble_offered_content_falls_back_across_offered_text_aliases() {
+    let arboard = vec![
+        "UTF8_STRING".into(),
+        "text/plain;charset=utf-8".into(),
+        "text/plain;charset=UTF-8".into(),
+        "TARGETS".into(),
+    ];
+
+    // 1. arboard 3.6.1 TARGETS: both text/plain;charset=* atoms return None; falls back to UTF8_STRING.
+    let mut queries = Vec::new();
+    let content = assemble_offered_content(arboard.clone(), false, |req, matched| {
+        assert_eq!(req, MIME_TEXT_UTF8);
+        queries.push(matched.to_owned());
+        (matched == "UTF8_STRING").then(|| b"hello".to_vec())
+    })
+    .expect("fallback to UTF8_STRING");
+    assert_eq!(
+        queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+    assert_eq!(content.text(), "hello");
+
+    // 2. Distinct-case X11 atom: lowercase returns None, uppercase returns Some("upper").
+    let mut case_queries = Vec::new();
+    let upper = assemble_offered_content(arboard.clone(), false, |_, matched| {
+        case_queries.push(matched.to_owned());
+        (matched == "text/plain;charset=UTF-8").then(|| b"upper".to_vec())
+    })
+    .expect("fallback to uppercase charset atom");
+    assert_eq!(case_queries, vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8"]);
+    assert_eq!(upper.text(), "upper");
+
+    // 3. All offered text aliases return None: returns None (all=false) without probing unoffered aliases
+    //    or repeating exact duplicate entries.
+    let mut dup_offered = arboard.clone();
+    dup_offered.push("UTF8_STRING".into());
+    let mut miss_queries = Vec::new();
+    let miss = assemble_offered_content(dup_offered, false, |_, matched| {
+        miss_queries.push(matched.to_owned());
+        None
+    });
+    assert_eq!(miss, None);
+    assert_eq!(
+        miss_queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+
+    // 4. First offered text alias serves Some(b"") (empty text): stops immediately without falling back.
+    let mut empty_queries = Vec::new();
+    let empty = assemble_offered_content(arboard.clone(), false, |_, matched| {
+        empty_queries.push(matched.to_owned());
+        match matched {
+            "text/plain;charset=utf-8" => Some(Vec::new()),
+            "UTF8_STRING" => Some(b"stale".to_vec()),
+            _ => None,
+        }
+    })
+    .expect("served empty text stays Some");
+    assert_eq!(empty_queries, vec!["text/plain;charset=utf-8"]);
+    assert_eq!(empty.text(), "");
+    assert!(empty.has_plain());
+
+    // 5. Direct read_matching_mime (shared with X11 read_format_for) mirrors the same fallback
+    //    for plain text and queries non-plain MIME types only on exact match.
+    let mut direct_queries = Vec::new();
+    let direct = read_matching_mime(&arboard, MIME_TEXT_PLAIN, |matched| {
+        direct_queries.push(matched.to_owned());
+        (matched == "UTF8_STRING").then(|| b"from-utf8".to_vec())
+    });
+    assert_eq!(direct.as_deref(), Some(b"from-utf8".as_slice()));
+    assert_eq!(
+        direct_queries,
+        vec!["text/plain;charset=utf-8", "text/plain;charset=UTF-8", "UTF8_STRING"],
+    );
+    assert_eq!(read_matching_mime(&arboard, "application/x-other", |_| unreachable!()), None);
 }
