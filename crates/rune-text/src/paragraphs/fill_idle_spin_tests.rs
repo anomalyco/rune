@@ -115,7 +115,7 @@ fn fill_exact_0_3_129_0_boundary_with_shifted_waiting_paragraph() {
     let mut line_off = w_idx as u32;
     for p in &mut paras[w_idx..] {
         p.set_placement(y, 0.0, line_off);
-        line_off += u32::from(p.lines);
+        line_off += p.lines;
         y += p.height;
     }
     raw.height = y;
