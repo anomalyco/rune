@@ -29,9 +29,9 @@ use bindings::{
 use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
 use helpers::*;
 use ptr_ident::{
-    build_module_idents, existing_local_idx_param, msl_workgroup_type_size,
-    write_msl_fmod_assign_helpers, write_msl_mat_mul_assign_helpers, write_msl_tex_dims_helpers,
-    write_sizes_struct,
+    build_module_idents, collect_helper_workgroups, existing_local_idx_param,
+    msl_workgroup_type_size, write_msl_fmod_assign_helpers, write_msl_mat_mul_assign_helpers,
+    write_msl_tex_dims_helpers, write_sizes_struct,
 };
 use stage_in::{
     IoStructRoles, RetWrap, collect_f16_consts, collect_io_struct_roles, collect_struct_usage,
@@ -129,6 +129,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) module_ident_owners: HashMap<String, String>,
     pub(super) emit_error: RefCell<Option<WgslError>>,
     pub(super) fn_scopes: Option<HashMap<String, FnScope>>,
+    pub(super) helper_workgroups: HashMap<String, Vec<(String, Type)>>,
     pub(super) helper_names: HashSet<String>,
     pub(super) struct_names: HashSet<String>,
     pub(super) io_structs: HashMap<String, WgslStage>,
@@ -204,6 +205,11 @@ impl<'a> MslWriter<'a> {
         let ext_global_names = alloc_ext_tex_globals(&globals, &mut names);
         let (buffer_structs, uniform_only_structs, shared_uniform_structs) =
             collect_struct_usage(module, &io_structs);
+        let helper_workgroups = if fn_scopes.is_none() {
+            collect_helper_workgroups(module, &helper_names, &workgroup_globals)
+        } else {
+            HashMap::new()
+        };
         Ok(Self {
             module,
             opts,
@@ -222,6 +228,7 @@ impl<'a> MslWriter<'a> {
             module_ident_owners,
             emit_error: RefCell::new(None),
             fn_scopes,
+            helper_workgroups,
             helper_names,
             struct_names,
             io_structs,
@@ -457,7 +464,11 @@ impl<'a> MslWriter<'a> {
             None => (
                 self.globals.clone(),
                 self.private_globals.clone(),
-                if stage.is_some() { self.workgroup_globals.clone() } else { Vec::new() },
+                if stage.is_some() {
+                    self.workgroup_globals.clone()
+                } else {
+                    self.helper_workgroups.get(&f.name).cloned().unwrap_or_default()
+                },
                 self.sizes_buffer,
             ),
         };

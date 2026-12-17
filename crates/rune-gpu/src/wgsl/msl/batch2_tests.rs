@@ -716,3 +716,63 @@ fn main() {
     }
     verify_msl_with_xcrun("issue_8517_module_collisions", &out.source);
 }
+
+#[test]
+fn issue_8518_filtered_entry_point_forwards_workgroup_globals() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+var<workgroup> shared: u32;
+var<workgroup> unused_wg: u32;
+
+fn wg_leaf(delta: u32) -> u32 {
+    shared = shared + delta;
+    return shared;
+}
+
+fn wg_mid(delta: u32) -> u32 {
+    return wg_leaf(delta);
+}
+
+fn wg_shadow(shared: u32) -> u32 {
+    return wg_leaf(shared) + shared;
+}
+
+fn plain(x: u32) -> u32 {
+    return x + 1u;
+}
+
+@compute @workgroup_size(1)
+fn cs_main() {
+    out_buf[0u] = wg_mid(2u) + wg_shadow(3u) + plain(4u);
+}
+
+@compute @workgroup_size(1)
+fn cs_other() {
+    unused_wg = 9u;
+    out_buf[0u] = unused_wg;
+}
+"#;
+    let opts = MslOptions { entry_point: Some("cs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile filtered workgroup helper MSL");
+    assert_eq!(
+        fn_signature(&out.source, "uint wg_leaf("),
+        "uint wg_leaf(uint delta, device uint* out_buf, threadgroup uint& shared)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "uint wg_mid("),
+        "uint wg_mid(uint delta, device uint* out_buf, threadgroup uint& shared)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "uint wg_shadow("),
+        "uint wg_shadow(uint shared, device uint* out_buf, threadgroup uint& _rune_wg_shared_0)"
+    );
+    assert_eq!(fn_signature(&out.source, "uint plain("), "uint plain(uint x, device uint* out_buf)");
+    assert!(out.source.contains("wg_leaf(delta, out_buf, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_leaf(shared, out_buf, _rune_wg_shared_0)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_mid(2u, out_buf, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_shadow(3u, out_buf, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("plain(4u, out_buf)"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("unused_wg"), "unused workgroup leaked:\n{}", out.source);
+    assert!(!out.source.contains("cs_other"), "unused entry point leaked:\n{}", out.source);
+    verify_msl_with_xcrun("issue_8518_filtered_wg_forward", &out.source);
+}
