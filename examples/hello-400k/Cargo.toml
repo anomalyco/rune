@@ -19,7 +19,7 @@ rune = { workspace = true, default-features = false, features = ["direct-vulkan"
 rune = { workspace = true, default-features = false, features = ["direct-dx12", "flat-core"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-vulkan"] }
+rune = { workspace = true, default-features = false, features = ["direct-vulkan", "full-runtime"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Temporary until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`.

@@ -484,7 +484,7 @@ fn manifest_declares_opt_in_heif_feature_outside_default() {
     assert!(!rune_default.iter().any(|f| f == "heif"), "heif must be opt-in in rune");
     assert_eq!(
         parse(&rune_manifest, "heif").expect("rune heif feature"),
-        vec!["rune-image/heif"]
+        vec!["rune-image?/heif"]
     );
 }
 

@@ -264,9 +264,9 @@ class GenApiIndexTests(unittest.TestCase):
             rune_src = root / "crates" / "rune" / "src"
             rune_src.mkdir(parents=True)
             (rune_src / "lib.rs").write_text(
-                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                '#[cfg(feature = "full-runtime")]\n'
                 'mod app;\n'
-                '#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]\n'
+                '#[cfg(feature = "full-runtime")]\n'
                 '#[cfg(feature = "devtools")]\n'
                 'mod playground;\n'
                 '#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]\n'

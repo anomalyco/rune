@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 TARGET_TYPES = ("El", "Cx", "Tx", "App", "AppSpec")
-FULL_RUNTIME_CFG = 'not(all(feature = "flat-core", not(feature = "full-runtime")))'
+FULL_RUNTIME_CFG = 'feature = "full-runtime"'
 TARGET_SET = frozenset(TARGET_TYPES)
 KNOWN_MACROS = frozenset({
     "app_setters", "canvas_handlers", "cx_core_forwarders",

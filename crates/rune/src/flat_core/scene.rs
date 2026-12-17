@@ -5,10 +5,10 @@ use std::ops::Range;
 
 use rune_core::Color;
 use rune_core::cold::SharedBox;
-use rune_el::el::{ClipAxes, ElFlags, PressFn, TextSpec};
-use rune_el::{El, Shadow, Spring};
 use rune_layout::CompactStyle;
+use rune_motion::Spring;
 
+use super::el::{ClipAxes, El, PressFn, Shadow, TextSpec};
 use super::spring::{Prop, SpringParams, SpringTable};
 
 pub(crate) const NO_NODE: u32 = u32::MAX;
@@ -162,23 +162,14 @@ impl FlatScene {
             }
         };
 
-        let (vc, vr) = (el.vis.cold.get(), el.vis.cold.rare_get());
-        let (ec, er) = (el.cold.get(), el.cold.rare_get());
-        let focus = ec.and_then(|c| c.focus.get());
-
-        let inert = inh.inert || el.flags.has(ElFlags::INERT);
-        // Matches `node_press_disabled` (`crates/rune/src/runtime/input/focus/query.rs:325-329`).
-        let self_disabled = focus.is_some_and(|f| f.disabled)
-            || ec.is_some_and(|c| c.a11y.disabled && !c.a11y.disabled_pressable());
-        let disabled = inh.disabled || self_disabled;
+        let inert = inh.inert || el.inert;
+        let disabled = inh.disabled || el.disabled;
 
         // Matches `El::instant_changes` / `El::animated_changes` (`flatten.rs:226-231`,
         // `motion.rs:406-423`): propagates to descendants' geometry even if they set explicit
         // motion, while color springs keep their resolved `motion` spring.
-        let animated_changes = er.is_some_and(|r| r.animated_changes);
-        let instant_geom =
-            el.flags.has(ElFlags::INSTANT_CHANGES) || (inh.instant_geom && !animated_changes);
-        let motion = match er.and_then(|r| r.motion) {
+        let instant_geom = el.instant_geom || (inh.instant_geom && !el.animated_changes);
+        let motion = match el.motion {
             Some(s) if s == Spring::NONE => None,
             Some(s) => Some(SpringParams {
                 duration: s.duration,
@@ -187,39 +178,28 @@ impl FlatScene {
             None => inh.motion,
         };
 
-        let clip_axes = if vc.is_some_and(|c| c.clip_radius.is_some())
-            || vr.is_some_and(|r| r.clip_corners.is_some())
-            || ec.is_some_and(|c| c.scroll.is_some())
-        {
-            Some(ClipAxes::Both)
-        } else {
-            vc.and_then(|c| c.clip.map(|_| c.clip_axes))
-        };
-
-        let o = el.vis.opacity;
+        let o = el.opacity;
         let opacity = inh.opacity * if o.is_finite() { o } else { 1.0 }.clamp(0.0, 1.0);
         let sh0 = self.shadows.len() as u32;
-        if let Some(r) = vr {
-            self.shadows.extend(r.shadows.iter().copied());
-        }
+        self.shadows.extend(el.shadows.iter().copied());
         let np = NodePaint {
-            fill: el.vis.fill,
-            hover: el.vis.hover(),
-            hover_fill: vc.and_then(|c| c.hover_fill),
-            focus_fill: focus.and_then(|f| f.fill),
-            border: el.vis.border(),
-            border_w: el.vis.border_width(),
-            radii: el.vis.radii(),
+            fill: el.fill,
+            hover: el.hover,
+            hover_fill: el.hover_fill,
+            focus_fill: el.focus_fill,
+            border: el.border,
+            border_w: el.border_width,
+            radii: el.radii,
             opacity,
             motion,
             shadows: sh0..self.shadows.len() as u32,
-            clip_axes,
+            clip_axes: el.clip_axes,
             inert,
             disabled,
             instant_geom,
-            focusable: !inert && focus.is_some_and(|f| f.enabled && !f.disabled),
+            focusable: !inert && el.focusable && !el.disabled,
         };
-        let on_press = el.handlers.get().and_then(|hd| hd.on_press.clone());
+        let on_press = el.on_press.take();
         let idx = self.key_hash.len() as u32;
         self.key_hash.push(hash);
         self.parent.push(inh.parent);
@@ -227,7 +207,7 @@ impl FlatScene {
         self.local_rect.push([0.0; 4]);
         self.world_rect.push([0.0; 4]);
         self.clip_rect.push(UNCLIPPED);
-        self.painted_fill.push(el.vis.fill);
+        self.painted_fill.push(el.fill);
         self.paint.push(np);
         self.on_press.push(on_press);
         self.style.push(core::mem::take(&mut el.style));

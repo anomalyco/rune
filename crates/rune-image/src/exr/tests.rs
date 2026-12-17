@@ -252,8 +252,8 @@ fn manifest_declares_opt_in_exr_feature_and_forwards_from_rune() {
         "rune-image Cargo.toml must declare opt-in `exr = [\"dep:rune-exr\"]`"
     );
     assert!(
-        rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image/exr"]"#),
-        "rune Cargo.toml must forward `exr = [\"rune-image/exr\"]`"
+        rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image?/exr"]"#),
+        "rune Cargo.toml must forward `exr = [\"rune-image?/exr\"]`"
     );
     let image_default = image_manifest
         .lines()
