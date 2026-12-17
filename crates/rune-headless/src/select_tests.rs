@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec, WheelEvent, col, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;
@@ -208,7 +208,7 @@ fn select_exposes_wai_aria_roles_controls_active_descendant_and_split_parity() {
 
     let t = find_a11y(&c_tree, "fruit-trigger").expect("open trigger");
     assert!(has_state(t, "expanded"));
-    assert_eq!(t["controls"], serde_json::json!(["fruit-content"]));
+    assert_eq!(t["controls"], rune::rune_json::json!(["fruit-content"]));
 
     let lb = find_a11y(&c_tree, "fruit-content").expect("listbox");
     assert_eq!(lb["role"], "list-box");

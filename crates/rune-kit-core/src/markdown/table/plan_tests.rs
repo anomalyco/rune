@@ -272,7 +272,7 @@ fn selecting_both_boundaries_across_unmounted_rows_copies_full_source() {
 
 #[test]
 fn accessibility_uses_logical_indices_even_when_the_header_is_unmounted() {
-    fn find<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if node["key"] == key {
             return Some(node);
         }

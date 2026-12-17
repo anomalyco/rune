@@ -19,14 +19,14 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -128,7 +128,7 @@ fn segmented_radio_mode_single_select_roving_rtl_and_cross_axis() {
     assert_eq!(s0["role"], "radio-button");
     assert_eq!(s0["position"], 1);
     assert_eq!(s0["shortcut"], "F2");
-    assert_eq!(s0["controls"], serde_json::json!(["chart"]));
+    assert_eq!(s0["controls"], rune::rune_json::json!(["chart"]));
     assert!(has_state(s0, "checked"));
     assert!(has_state(find_a11y(range, "range-item-1").unwrap(), "disabled"));
     assert_eq!(find_a11y(range, "range-item-2").unwrap()["description"], "Last 30 days");
@@ -224,7 +224,7 @@ fn segmented_tabs_mode_delegates_to_tabs_automatic_and_manual() {
     let t0 = find_a11y(auto_list, "auto-tabs-item-0").unwrap();
     assert_eq!(t0["role"], "tab");
     assert!(has_state(t0, "selected") && !has_state(t0, "checked"));
-    assert_eq!(t0["controls"], serde_json::json!(["panel"]));
+    assert_eq!(t0["controls"], rune::rune_json::json!(["panel"]));
     assert_eq!(t0["shortcut"], "F3");
     assert!(t0["description"].is_null());
     assert_eq!(find_a11y(auto_list, "auto-tabs-item-2").unwrap()["description"], "2 alerts");

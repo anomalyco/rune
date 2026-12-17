@@ -88,14 +88,14 @@ fn settle(rt: &mut Runtime<App>) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn a11y_bounds(v: &serde_json::Value) -> [f32; 4] {
+fn a11y_bounds(v: &rune::rune_json::Value) -> [f32; 4] {
     let b = &v["bounds"];
     if let Some(arr) = b.as_array() {
         [

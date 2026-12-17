@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, Runtime, TextEdit, col, row, text_input};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{
     Button, Checkbox, Combobox, ComboboxOption, ComboboxState, Field, Kit, NumberField,
@@ -295,7 +295,7 @@ fn error_announces_assertively_and_attaches_to_control_across_transitions() {
     assert!(has_state(err, "live-assertive"));
 
     // Web accessibility mirror carries the description on the inner textbox and the live error.
-    let mirror: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid web mirror json");
+    let mirror: Vec<Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid web mirror json").into_array().expect("json array");
     assert!(
         mirror.iter().any(|n| n["t"] == "Password" && n["d"] == "Password is required"),
         "web mirror attaches error description to password textbox: {mirror:?}"

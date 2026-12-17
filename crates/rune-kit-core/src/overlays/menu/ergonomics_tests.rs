@@ -3,7 +3,7 @@
 //! `wrap` (#6421), `on_hover` (#6422), and `selected` row state (#6423).
 
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{Button, Kit, Menu, MenuCheckPlacement, MenuEntry, MenuItem, MenuMetrics, State, root};
 

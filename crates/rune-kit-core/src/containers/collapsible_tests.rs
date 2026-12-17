@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use rune::a11y::{Action, Node, NodeId};
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, PaintCommand, Runtime, Spring, col, row, text};
-use serde_json::{Value, json};
+use rune::rune_json::{Value, json};
 
 use super::Collapsible;
 use crate::headless::{Disclosure, DisclosureEffect, DisclosureEvent, DisclosureState};

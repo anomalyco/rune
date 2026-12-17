@@ -2,7 +2,7 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, row, text};
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key { return Some(v); }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }

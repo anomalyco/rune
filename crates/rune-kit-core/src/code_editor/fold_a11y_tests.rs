@@ -1,6 +1,6 @@
 use rune::a11y::Action;
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Runtime, SystemAccent, TextEdit, col, row};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::{CodeEditor, CodeView, FoldLabel, FoldRange, LineNumberGutter, toggle_fold};
 use crate::{Kit, State};

@@ -2,14 +2,14 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn states_of(node: &serde_json::Value) -> Vec<&str> {
+fn states_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut states: Vec<&str> = node["states"]
         .as_array()
         .into_iter()
@@ -21,7 +21,7 @@ fn states_of(node: &serde_json::Value) -> Vec<&str> {
     states
 }
 
-fn actions_of(node: &serde_json::Value) -> Vec<&str> {
+fn actions_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut actions: Vec<&str> = node["actions"]
         .as_array()
         .into_iter()
@@ -32,7 +32,7 @@ fn actions_of(node: &serde_json::Value) -> Vec<&str> {
     actions
 }
 
-fn assert_same_a11y(tree: &serde_json::Value, a: &str, b: &str) {
+fn assert_same_a11y(tree: &rune::rune_json::Value, a: &str, b: &str) {
     let na = find_a11y(tree, a).unwrap_or_else(|| panic!("missing {a}"));
     let nb = find_a11y(tree, b).unwrap_or_else(|| panic!("missing {b}"));
     assert_eq!(na["role"], nb["role"], "{a} vs {b} role");

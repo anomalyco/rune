@@ -861,7 +861,7 @@ fn header_false_omits_chrome_while_preserving_a11y_modal_trap_dismissal_and_sizi
         rt.frame(0.0);
         rt
     };
-    fn find_a11y<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(tree: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if tree.get("key").and_then(|v| v.as_str()) == Some(key) {
             return Some(tree);
         }
@@ -894,14 +894,14 @@ fn header_false_omits_chrome_while_preserving_a11y_modal_trap_dismissal_and_sizi
     assert_eq!(dlg_node["description"].as_str(), Some("Removes the selected item permanently."));
     let states: Vec<&str> = dlg_node["states"]
         .as_array()
-        .map_or(Vec::new(), |s| s.iter().filter_map(serde_json::Value::as_str).collect());
+        .map_or(Vec::new(), |s| s.iter().filter_map(rune::rune_json::Value::as_str).collect());
     assert!(states.contains(&"modal"), "dialog reports modal state: {dlg_node}");
     assert!(find_a11y(&tree, "header").is_none());
     assert!(find_a11y(&tree, "close").is_none());
     assert!(find_a11y(&tree, "behind").is_none(), "background hidden while modal");
     assert!(find_a11y(&tree, "confirm").is_some(), "body controls remain accessible");
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| {
             v["o"] == "dialog"

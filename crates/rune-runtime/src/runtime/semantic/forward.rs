@@ -142,7 +142,7 @@ impl RuntimeCore {
     /// `"accessibility"`.
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[inline]
-    pub fn accessibility_json(&self) -> serde_json::Value {
+    pub fn accessibility_json(&self) -> rune_json::Value {
         (hooks::a11y().accessibility_json)(self.semantic_view())
     }
 

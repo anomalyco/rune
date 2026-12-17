@@ -11,7 +11,7 @@ use rune::{
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
@@ -216,7 +216,7 @@ fn headless_virtualized_table_builder_default_and_explicit_growth() {
     }
 }
 
-fn has_a11y_state(v: &serde_json::Value, state: &str) -> bool {
+fn has_a11y_state(v: &rune::rune_json::Value, state: &str) -> bool {
     v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 

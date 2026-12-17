@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use rune_a11y::Action;
-use serde_json::Value;
+use rune_json::Value;
 
 use super::dump::ACTIONS;
 use crate::{Cx, El, Env, Link, Runtime, TextEdit, col, el, rich, row, text, text_input};
@@ -222,7 +222,7 @@ fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text
     let json = rt.accessibility_json();
     let dumped = find(&json, "opacity").expect("dumped opacity node");
     assert_eq!(dumped["value"], "Mixed");
-    assert_eq!(dumped["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+    assert_eq!(dumped["range"], rune_json::json!([null, 0.0, 100.0, 5.0]));
 
     // Updating to a finite value restores numeric_value in AccessKit and JSON.
     rt.update(|v, _| *v = 45.0);
@@ -233,7 +233,7 @@ fn non_finite_range_value_omits_numeric_value_while_keeping_bounds_step_and_text
     assert_eq!(node.value(), Some("45%"));
     let json = rt.accessibility_json();
     let dumped = find(&json, "opacity").expect("dumped opacity node");
-    assert_eq!(dumped["range"], serde_json::json!([45.0, 0.0, 100.0, 5.0]));
+    assert_eq!(dumped["range"], rune_json::json!([45.0, 0.0, 100.0, 5.0]));
 }
 #[test]
 fn busy_state_appears_in_accessibility_json_only_when_true() {
@@ -266,10 +266,10 @@ fn busy_state_appears_in_accessibility_json_only_when_true() {
 
     let json = rt.accessibility_json();
     let list = find(&json, "list").expect("list node");
-    assert_eq!(list["states"], serde_json::json!(["busy"]));
+    assert_eq!(list["states"], rune_json::json!(["busy"]));
 
     let clip_list = find(&json, "clip-list").expect("clip-list node");
-    assert_eq!(clip_list["states"], serde_json::json!(["busy", "clips"]));
+    assert_eq!(clip_list["states"], rune_json::json!(["busy", "clips"]));
 
     let plain = find(&json, "plain").expect("plain node");
     let explicit_false = find(&json, "explicit-false").expect("explicit-false node");
@@ -284,5 +284,5 @@ fn busy_state_appears_in_accessibility_json_only_when_true() {
     let list = find(&json, "list").expect("list node after clear");
     assert!(list.get("states").is_none(), "cleared busy must omit empty states: {list}");
     let clip_list = find(&json, "clip-list").expect("clip-list node after clear");
-    assert_eq!(clip_list["states"], serde_json::json!(["clips"]));
+    assert_eq!(clip_list["states"], rune_json::json!(["clips"]));
 }

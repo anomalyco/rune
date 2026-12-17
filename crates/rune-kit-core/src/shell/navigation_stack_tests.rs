@@ -75,7 +75,7 @@ pub(super) fn view(s: &App, cx: &mut Cx<App>) -> El {
     stack.build(&k)
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

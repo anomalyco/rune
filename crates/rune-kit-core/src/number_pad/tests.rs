@@ -6,7 +6,7 @@ use rune::{
     col,
 };
 use rune_headless::{DateOrder, DateSegment, DateTimeSegment, TimeSegment};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::{DateField, DateTimeField, Kit, TimeField, glyphs, root};

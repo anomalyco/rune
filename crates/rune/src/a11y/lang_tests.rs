@@ -2,7 +2,7 @@
 //! `accessibility_json()`.
 
 use rune_a11y::{A11yTree, NodeRef, NoopChangeHandler, Role};
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, el, text, text_input};
 

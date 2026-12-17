@@ -454,7 +454,7 @@ fn combobox_option_struct_literal_remains_compatible() {
     assert_eq!((&lit.id, &lit.label, &lit.detail, lit.disabled), (&fluent.id, &fluent.label, &fluent.detail, fluent.disabled));
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(node);
     }

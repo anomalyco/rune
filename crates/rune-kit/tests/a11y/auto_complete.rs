@@ -3,7 +3,7 @@
 use rune::a11y::Action;
 use rune::{AutoComplete, Cx, El, Env, Runtime, TextEdit, col};
 use rune_kit::*;
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::support::*;
 
@@ -77,7 +77,7 @@ fn combobox_search_reports_list_autocomplete_while_triggers_and_select_omit_it()
     assert!(has(search, "focused"));
 
     // Web mirror for non-editable triggers omits "ac".
-    let web_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_items: Vec<Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let trigger = web_items.iter().find(|v| v["o"] == "combobox" && v["t"] == "Model").expect("combo trigger");
     assert!(trigger.get("ac").is_none());
 

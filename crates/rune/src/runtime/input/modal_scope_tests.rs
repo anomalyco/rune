@@ -35,17 +35,17 @@ fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if node["key"] == key { return Some(node); }
     node["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn a11y_states(node: &serde_json::Value) -> Vec<&str> {
+fn a11y_states(node: &rune_json::Value) -> Vec<&str> {
     node["states"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default()
 }
 
 fn web_a11y_has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("valid web a11y json");
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid web a11y json").into_array().expect("json array");
     let suffix = format!("/{key}");
     items.iter().any(|item| item["p"].as_str().is_some_and(|p| p == key || p.ends_with(&suffix)))
 }

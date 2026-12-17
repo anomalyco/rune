@@ -11,7 +11,7 @@ use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, 
 use rune_kit::{Cell, Kit, Table, TableColumn, TableState};
 
 use crate::support::find_all as find;
-use serde_json::Value;
+use rune::rune_json::Value;
 
 const W: f32 = 800.0;
 const H: f32 = 360.0;
@@ -277,7 +277,7 @@ fn wide_10k_by_200_table_windows_columns_aligns_headers_keeps_frozen_pinned_and_
     assert_eq!(a_cell83["columnIndex"], 84);
 
     // Web mirror JSON carries rc, cc, ri, ci for ARIA parity.
-    let web_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid web mirror json");
+    let web_items: Vec<Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid web mirror json").into_array().expect("json array");
     let web_grid = web_items.iter().find(|v| v.get("o").and_then(Value::as_str) == Some("grid")).expect("web grid");
     assert_eq!(web_grid["rc"], 10_001);
     assert_eq!(web_grid["cc"], 200);

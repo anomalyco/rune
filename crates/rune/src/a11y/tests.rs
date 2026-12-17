@@ -1,7 +1,7 @@
 //! The accessibility tree the runtime builds, and the actions it runs.
 
 use rune_a11y::{Action as Ak, ActionData, ActionRequest, Role, TreeId};
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::{Cx, El, Env, GrowthSpec, LiveRegion, Runtime, ScrollSpec, TextEdit, col, row, text, text_input};
 use super::tests_support::{actions, find, states};
@@ -73,7 +73,7 @@ fn controls_report_role_name_value_states_and_actions() {
     assert!(states(more).contains(&"collapsed") && actions(more).contains(&"expand"));
     let volume = find(&tree, "volume").unwrap();
     assert_eq!(volume["role"], "slider");
-    assert_eq!(volume["range"], serde_json::json!([0.0, 0.0, 10.0, 1.0]));
+    assert_eq!(volume["range"], rune_json::json!([0.0, 0.0, 10.0, 1.0]));
     assert!(actions(volume).contains(&"increment"));
     let name = find(&tree, "name").unwrap();
     assert_eq!(name["role"], "text-input");
@@ -671,7 +671,7 @@ fn text_input_preserves_combobox_and_spinbutton_roles_with_text_and_range() {
     let json = rt.accessibility_json();
     let size_j = find(&json, "size").unwrap();
     assert_eq!((size_j["role"].as_str(), size_j["value"].as_str()), (Some("spin-button"), Some("4")));
-    assert_eq!(size_j["range"], serde_json::json!([4.0, 1.0, 16.0, 1.0]));
+    assert_eq!(size_j["range"], rune_json::json!([4.0, 1.0, 16.0, 1.0]));
     assert!(actions(size_j).contains(&"increment") && actions(size_j).contains(&"set-value"));
     let place_j = find(&json, "place").unwrap();
     assert_eq!((place_j["role"].as_str(), place_j["value"].as_str()), (Some("editable-combo-box"), Some("/home")));

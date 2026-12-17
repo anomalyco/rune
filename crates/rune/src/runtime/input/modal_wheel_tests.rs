@@ -10,7 +10,7 @@ fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     (st.offset, st.x.offset)
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if node["key"] == key { return Some(node); }
     node["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }

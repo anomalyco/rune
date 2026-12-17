@@ -87,7 +87,7 @@ fn dialog_close_label_and_close_disabled_reach_accessibility_tree_and_web_mirror
     assert_eq!(said(node(&tree, "close")), ("button", "Fermer"));
     assert!(!has(node(&tree, "close"), "disabled"));
     assert!(can(node(&tree, "close"), "click"));
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(mirror.iter().any(|v| v["k"] == "button" && v["t"] == "Fermer"), "custom close_label reaches web mirror: {mirror:?}");
     assert!(rt.accessibility_action("close", Action::Click, None));
     rt.frame(0.0);
@@ -96,7 +96,7 @@ fn dialog_close_label_and_close_disabled_reach_accessibility_tree_and_web_mirror
     // RTL close_label is preserved verbatim in both trees.
     let rt_rtl = mount_local(Local { open: true, saving: false, label: Some("إغلاق".into()), closes: 0 });
     assert_eq!(said(node(&rt_rtl.accessibility_json(), "close")), ("button", "إغلاق"));
-    let mirror_rtl: Vec<serde_json::Value> = serde_json::from_str(&rt_rtl.a11y_json()).unwrap();
+    let mirror_rtl: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_rtl.a11y_json()).unwrap().into_array().expect("json array");
     assert!(mirror_rtl.iter().any(|v| v["k"] == "button" && v["t"] == "إغلاق"));
 
     // Empty and whitespace-only close_label fall back to "Close" so the button is never unnamed.
@@ -189,7 +189,7 @@ fn menus_read_items_checks_shortcuts_and_submenus() {
     let open_button = node(&tree, "file-button");
     assert!(has(open_button, "expanded") && !has(open_button, "disabled"), "trigger reads expanded while menu is open: {open_button}");
     assert_eq!(open_button["hasPopup"], "menu");
-    assert_eq!(open_button["controls"], serde_json::json!(["file-menu"]));
+    assert_eq!(open_button["controls"], rune::rune_json::json!(["file-menu"]));
     assert!(actions(open_button).is_empty(), "kept menu trigger is inert to actions: {open_button}");
     assert!(!act(&mut rt, "file-button", Action::Click), "kept menu trigger blocks assistive click");
     let menu_node = node(&tree, "file-menu");
@@ -286,7 +286,7 @@ fn a_select_reads_its_name_choice_and_options() {
     let open_trigger = node(&tree, "fruit-trigger");
     assert!(has(open_trigger, "expanded") && !has(open_trigger, "disabled"), "select trigger reads expanded while listbox is open: {open_trigger}");
     assert_eq!(open_trigger["hasPopup"], "listbox");
-    assert_eq!(open_trigger["controls"], serde_json::json!(["fruit-content"]));
+    assert_eq!(open_trigger["controls"], rune::rune_json::json!(["fruit-content"]));
     assert!(actions(open_trigger).is_empty(), "kept select trigger is inert to actions: {open_trigger}");
     assert!(!act(&mut rt, "fruit-trigger", Action::Click), "kept select trigger blocks assistive click");
     assert!(find(&tree, "size-trigger").is_none(), "unrelated select behind open listbox stays pruned");
@@ -314,16 +314,16 @@ fn a_select_exposes_its_selected_value_in_the_web_mirror() {
             .build(&kit(), &mut layers)
     }
     let mut rt = mount(App { chosen: Some("Balanced".into()), ..App::default() }, view);
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let combo = items.iter().find(|v| v["t"] == "Message content preset").expect("select mirrored");
     assert_eq!((combo.get("o"), combo.get("x"), combo.get("v")),
-        (Some(&serde_json::json!("combobox")), Some(&serde_json::json!(false)), Some(&serde_json::json!("Balanced"))));
+        (Some(&rune::rune_json::json!("combobox")), Some(&rune::rune_json::json!(false)), Some(&rune::rune_json::json!("Balanced"))));
 
     rt.update(|s, _| s.chosen = Some("Everything".into()));
     rt.frame(0.0);
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let combo = items.iter().find(|v| v["t"] == "Message content preset").expect("select mirrored");
-    assert_eq!(combo.get("v"), Some(&serde_json::json!("Everything")));
+    assert_eq!(combo.get("v"), Some(&rune::rune_json::json!("Everything")));
 }
 
 fn combobox(s: &App, _: &mut Cx<App>) -> El {
@@ -524,7 +524,7 @@ fn toast_alert_role_live_override_and_custom_children_reach_a11y_and_web_mirror(
     assert_eq!(said(copy), ("button", "Copy details"));
     assert!(can(copy, "focus"));
     no_echo(&tree);
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_alert.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_alert.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["o"] == "alert" && v["t"] == "Export failed"),
         "alert toast role and label reach web mirror: {mirror:?}",
@@ -594,7 +594,7 @@ fn hover_card_role_and_label_reach_accessibility_tree_and_web_mirror() {
     let rt_dialog = mount_local(Some("dialog"), Some("File preview"));
     let tree = rt_dialog.accessibility_json();
     assert_eq!(said(node(&tree, "preview-card")), ("dialog", "File preview"));
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_dialog.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_dialog.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["o"] == "dialog" && v["t"] == "File preview"),
         "HoverCard role and label reach web mirror: {mirror:?}",
@@ -604,7 +604,7 @@ fn hover_card_role_and_label_reach_accessibility_tree_and_web_mirror() {
     let rt_rtl = mount_local(Some("region"), Some("معاينة الملف"));
     let tree = rt_rtl.accessibility_json();
     assert_eq!(said(node(&tree, "preview-card")), ("region", "معاينة الملف"));
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt_rtl.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_rtl.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["g"] == "section" && v["t"] == "معاينة الملف"),
         "RTL HoverCard region label reaches web mirror: {mirror:?}",
@@ -708,11 +708,11 @@ fn step_closed_select_updates_a11y_value_and_web_mirror_while_collapsed() {
     assert!(find(&tree, "fruit-content").is_none());
 
     // Web mirror reflects the updated value while staying collapsed.
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let combo = items.iter().find(|v| v["t"] == "Fruit").expect("select mirrored");
     assert_eq!(
         (combo.get("o"), combo.get("x"), combo.get("v")),
-        (Some(&serde_json::json!("combobox")), Some(&serde_json::json!(false)), Some(&serde_json::json!("Plum")))
+        (Some(&rune::rune_json::json!("combobox")), Some(&rune::rune_json::json!(false)), Some(&rune::rune_json::json!("Plum")))
     );
 }
 
@@ -785,7 +785,7 @@ fn menu_label_and_item_a11y_label_reach_accessibility_tree_and_web_mirror() {
     assert_eq!(said(node(&tree, "export-sub-menu")), ("menu", "Export document"));
     assert_eq!(said(node(&tree, "export-pdf")), ("menu-item", "PDF"));
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["o"] == "menu" && v["t"] == "File actions"),
         "Menu::label reaches web mirror: {mirror:?}",
@@ -808,7 +808,7 @@ fn menu_label_and_item_a11y_label_reach_accessibility_tree_and_web_mirror() {
     let tree_rtl = rt_rtl.accessibility_json();
     assert_eq!(said(node(&tree_rtl, "file-menu")), ("menu", "إجراءات الملف"));
     assert_eq!(said(node(&tree_rtl, "menu-rs")), ("menu-item", "حفظ المستند"));
-    let mirror_rtl: Vec<serde_json::Value> = serde_json::from_str(&rt_rtl.a11y_json()).unwrap();
+    let mirror_rtl: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt_rtl.a11y_json()).unwrap().into_array().expect("json array");
     assert!(mirror_rtl.iter().any(|v| v["o"] == "menu" && v["t"] == "إجراءات الملف"));
     assert!(mirror_rtl.iter().any(|v| v["o"] == "menuitem" && v["t"] == "حفظ المستند"));
 
@@ -857,7 +857,7 @@ fn popup_item_label_with_and_build_list_reach_accessibility_tree_and_web_mirror(
     assert_eq!(said(off), ("list-box-option", "/locked"));
     assert!(has(off, "disabled"));
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(
         mirror.iter().any(|v| v["o"] == "listbox" && v["t"] == "Command completions"),
         "standalone build_list listbox reaches web mirror: {mirror:?}",
@@ -928,14 +928,14 @@ fn select_inside_dialog_keeps_dialog_and_expanded_trigger_readable() {
     assert_eq!(said(trig), ("combo-box", "Fruit"));
     assert!(has(trig, "expanded") && !has(trig, "disabled"));
     assert_eq!(trig["hasPopup"], "listbox");
-    assert_eq!(trig["controls"], serde_json::json!(["fruit-content"]));
+    assert_eq!(trig["controls"], rune::rune_json::json!(["fruit-content"]));
     assert!(actions(trig).is_empty(), "select trigger inside dialog is inert while listbox is open: {trig}");
     assert!(find(&tree, "page-btn").is_none(), "page behind outer dialog stays pruned");
     let list = node(&tree, "fruit-content");
     assert_eq!(said(list), ("list-box", "Fruit"));
     assert!(!has(list, "modal"));
 
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let dlg_i = mirror
         .iter()
         .position(|v| v["k"] == "group" && v["o"] == "dialog" && v["t"] == "Settings")

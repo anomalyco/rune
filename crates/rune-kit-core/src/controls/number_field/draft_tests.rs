@@ -164,7 +164,7 @@ fn kit_number_field_parity_setters_escape_revert_and_preserve_invalid_draft() {
             .child(el().key("away").focusable(true).size(40.0, 20.0))
     }
 
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key { return Some(v); }
         v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
     }

@@ -3,7 +3,7 @@
 //! and static HTML export (`--html`).
 
 use rune_a11y::AriaCurrent as AkAriaCurrent;
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::edit::{Key, KeyEvent, Mods};
 use crate::runtime::web_a11y::A11yMirror;
@@ -168,7 +168,7 @@ fn current_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_html() {
     rt.frame(0.0);
 
     // 1. Web accessibility mirror full snapshot (`a11y_json()`).
-    let items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+    let items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).expect("valid a11y_json").into_array().expect("json array");
     assert_eq!(find_web(&items, "nav-home").get("cu"), Some(&json!("page")));
     assert_eq!(find_web(&items, "href-docs").get("cu"), Some(&json!("page")));
     assert_eq!(find_web(&items, "nav-other").get("cu"), None);
@@ -184,7 +184,7 @@ fn current_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_html() {
 
     rt.update(|s, _| s.active_home = Some(Current::Location));
     rt.frame(0.0);
-    let patch: Value = serde_json::from_str(
+    let patch: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("changing current emits patch"),
     )
     .unwrap();
@@ -194,7 +194,7 @@ fn current_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_html() {
 
     rt.update(|s, _| s.active_home = None);
     rt.frame(0.0);
-    let patch: Value = serde_json::from_str(
+    let patch: Value = rune_json::parse_owned(
         rt.core().web_a11y_patch(&mut mirror).expect("clearing current emits patch"),
     )
     .unwrap();
@@ -207,7 +207,7 @@ fn current_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_html() {
     rt.frame(0.0);
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let focus_home: Value = serde_json::from_str(
+    let focus_home: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy for nav-home"),
     )
     .unwrap();
@@ -217,7 +217,7 @@ fn current_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_html() {
 
     rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
     rt.frame(0.0);
-    let focus_other: Value = serde_json::from_str(
+    let focus_other: Value = rune_json::parse_owned(
         rt.core().web_a11y_focus(&mut mirror).expect("focus proxy for nav-other"),
     )
     .unwrap();

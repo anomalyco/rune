@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, PointerButton, Runtime, Tx, WheelEvent, col, el, row};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{
     Button, Kit, Menu, MenuEntry, MenuEvent, MenuItem, MenuPhase, MenuState, headless::Lens, root,

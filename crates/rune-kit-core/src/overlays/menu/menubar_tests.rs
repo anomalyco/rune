@@ -35,14 +35,14 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     settle(rt);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node.get("states")
         .and_then(|s| s.as_array())
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(state)))
@@ -615,7 +615,7 @@ fn accessibility_tree_exposes_menubar_direct_menuitems_states_and_menu_names() {
     }
 
     assert!(has_state(&children[0], "expanded"));
-    assert_eq!(children[0]["controls"], serde_json::json!(["file-menu"]));
+    assert_eq!(children[0]["controls"], rune::rune_json::json!(["file-menu"]));
     assert!(!has_state(&children[1], "expanded"));
     assert!(has_state(&children[2], "disabled"));
     assert!(children[2].get("controls").is_none());
@@ -634,7 +634,7 @@ fn accessibility_tree_exposes_menubar_direct_menuitems_states_and_menu_names() {
 
     // Web mirror exposes `menubar` and direct `menuitem` roles without `*-trigger` wrappers.
     let web = rt.a11y_json();
-    let web_nodes: Vec<serde_json::Value> = serde_json::from_str(&web).expect("valid web mirror json");
+    let web_nodes: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&web).expect("valid web mirror json").into_array().expect("json array");
     let bar_idx = web_nodes
         .iter()
         .position(|n| n.get("i").and_then(|v| v.as_str()) == Some("main-bar") && n.get("o").and_then(|v| v.as_str()) == Some("menubar"))

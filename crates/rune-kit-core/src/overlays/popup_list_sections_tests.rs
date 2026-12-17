@@ -18,7 +18,7 @@ fn live_el<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<rune::ElementInfo> 
     rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
-fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(node: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("key").and_then(|v| v.as_str()) == Some(key) {
         return Some(node);
     }
@@ -28,7 +28,7 @@ fn find_a11y<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
         .find_map(|c| find_a11y(c, key))
 }
 
-fn contains_role(node: &serde_json::Value, role: &str) -> bool {
+fn contains_role(node: &rune::rune_json::Value, role: &str) -> bool {
     if node.get("role").and_then(|v| v.as_str()) == Some(role) {
         return true;
     }

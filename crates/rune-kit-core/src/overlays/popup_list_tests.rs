@@ -939,11 +939,11 @@ fn on_outside_press_runs_before_on_close_and_supports_conditional_dismiss() {
 #[test]
 fn popup_list_matches_headless_listbox_roles_positions_and_disabled_skip() {
     struct Local { active: Option<usize>, chosen: Vec<String> }
-    fn find_node<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_node<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
         if v["key"] == key { return Some(v); }
         v["children"].as_array()?.iter().find_map(|c| find_node(c, key))
     }
-    fn has_st(n: &serde_json::Value, st: &str) -> bool {
+    fn has_st(n: &rune::rune_json::Value, st: &str) -> bool {
         n["states"].as_array().is_some_and(|a| a.iter().any(|s| s == st))
     }
     fn view(s: &Local, _: &mut Cx<Local>) -> El {
@@ -968,7 +968,7 @@ fn popup_list_matches_headless_listbox_roles_positions_and_disabled_skip() {
     let locked = find_node(&tree, "cmd-option-locked").unwrap();
     let save = find_node(&tree, "cmd-option-save").unwrap();
     assert_eq!(open["role"], find_node(&tree, "hl-item-open").unwrap()["role"]);
-    assert_eq!((&open["position"], &open["description"]), (&serde_json::json!(1), &serde_json::json!("Open file")));
+    assert_eq!((&open["position"], &open["description"]), (&rune::rune_json::json!(1), &rune::rune_json::json!("Open file")));
     assert!(has_st(open, "selected") && !has_st(save, "unselected") && has_st(locked, "disabled"));
     assert!(open["actions"].as_array().is_none_or(|a| !a.iter().any(|v| v == "focus")));
     rt.update(|s, _| s.active = Some(1));

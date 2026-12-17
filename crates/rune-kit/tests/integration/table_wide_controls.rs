@@ -10,7 +10,7 @@ use rune::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, 
 use rune::runtime::ElementInfo;
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, ScrollBars, ScrollFade, col};
 use rune_kit::{Cell, Kit, ScrollBarStyle, Table, TableColumn, TableState};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::support::{find_all, find_key};
 

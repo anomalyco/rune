@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;

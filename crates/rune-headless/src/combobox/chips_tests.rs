@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;

@@ -3,7 +3,7 @@
 //! ensuring native AccessKit matches the web accessibility mirror.
 
 use rune_a11y::{Role, Toggled};
-use serde_json::json;
+use rune_json::json;
 
 use super::tests_support::{ak_node, find, states};
 use crate::runtime::web_a11y::A11yMirror;
@@ -153,8 +153,8 @@ fn option_and_tab_checked_map_to_selected_instead_of_toggled() {
 
     // Web mirror and focus proxy parity for the exact same multi-select listbox scene.
     let mut mirror = A11yMirror::default();
-    let web_items: Vec<serde_json::Value> =
-        serde_json::from_str(rt.web_a11y(&mut mirror).expect("initial web mirror")).unwrap();
+    let web_items: Vec<rune_json::Value> =
+        rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("initial web mirror")).unwrap().into_array().expect("json array");
     let web_item = |label: &str| {
         web_items.iter().find(|v| v["t"] == label).unwrap_or_else(|| panic!("missing {label}: {web_items:?}"))
     };
@@ -169,8 +169,8 @@ fn option_and_tab_checked_map_to_selected_instead_of_toggled() {
 
     rt.update(|_, tx| tx.focus("opt-files", true));
     rt.frame(0.0);
-    let focus_files: serde_json::Value =
-        serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus_files: rune_json::Value =
+        rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(
         (focus_files.get("o"), focus_files.get("t"), focus_files.get("s"), focus_files.get("c")),
         (Some(&json!("option")), Some(&json!("Files")), Some(&json!(true)), None),

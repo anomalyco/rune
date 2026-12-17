@@ -7,14 +7,14 @@ use super::*;
 use crate::containers::table::SortDir;
 use crate::{Kit, TextInput};
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn find_role<'a>(v: &'a serde_json::Value, role: &str) -> Option<&'a serde_json::Value> {
+fn find_role<'a>(v: &'a rune::rune_json::Value, role: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("role").and_then(|r| r.as_str()) == Some(role) {
         return Some(v);
     }

@@ -2,7 +2,7 @@
 //! range selection, comment activation, visual affordances, and AccessKit semantics (#4322).
 
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, Tx, col, el, text_input};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::Kit;

@@ -30,7 +30,7 @@ impl Mirror {
     }
 }
 
-fn find_json<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_json<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

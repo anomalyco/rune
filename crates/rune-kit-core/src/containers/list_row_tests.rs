@@ -1,6 +1,6 @@
 use rune::a11y::Action;
 use rune::{Color, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, el, icon, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::{Badge, Button, ControlSize, IconButton, Keybind, Kit, ListRow, State, Switch};
 

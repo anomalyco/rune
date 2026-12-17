@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use rune::runtime::ElementInfo;
 use rune::{Align, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::{Cell, Kit, Table, TableColumn, TableRowNesting, TableState};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use crate::support::{find_all, settle};
 

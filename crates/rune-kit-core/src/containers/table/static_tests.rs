@@ -8,7 +8,7 @@ use rune::{Align, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use super::{Cell, SortDir, Table, TableColumn, TableRole, TableState};
 use crate::Kit;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
@@ -18,19 +18,19 @@ fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::
         .find_map(|c| find_a11y(c, key))
 }
 
-fn find_a11y_path<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a serde_json::Value> {
+fn find_a11y_path<'a>(v: &'a rune::rune_json::Value, keys: &[&str]) -> Option<&'a rune::rune_json::Value> {
     let (&first, rest) = keys.split_first()?;
     let node = find_a11y(v, first)?;
     if rest.is_empty() { Some(node) } else { find_a11y_path(node, rest) }
 }
 
-fn has_state(v: &serde_json::Value, state: &str) -> bool {
+fn has_state(v: &rune::rune_json::Value, state: &str) -> bool {
     v.get("states")
         .and_then(|s| s.as_array())
         .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(state)))
 }
 
-fn any_a11y(v: &serde_json::Value, pred: &impl Fn(&serde_json::Value) -> bool) -> bool {
+fn any_a11y(v: &rune::rune_json::Value, pred: &impl Fn(&rune::rune_json::Value) -> bool) -> bool {
     if pred(v) {
         return true;
     }

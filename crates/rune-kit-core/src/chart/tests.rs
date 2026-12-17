@@ -142,7 +142,7 @@ fn gaps_read_as_a_dash_whatever_the_format() {
     let mut rt = Runtime::new(Harness::default(), gaps, (420.0, 600.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.settle_all();
-    let tree = serde_json::to_string(&rt.accessibility_json()).unwrap();
+    let tree = rt.accessibility_json().to_string();
     assert!(!tree.contains("NaN"), "no format sees a gap: {tree}");
     assert!(tree.contains("\"cpu –\""), "the hovered readout dashes the gap: {tree}");
     assert!(tree.contains("\"x: –\"") && tree.contains("\"–\""), "so do a bar's item and readout: {tree}");
@@ -177,7 +177,7 @@ fn static_hovered_shows_readout_and_blank_label_is_unnamed() {
     let sbar = els.iter().find(|e| e.key.as_deref() == Some("sbar")).unwrap_or_else(|| panic!("missing sbar"));
     assert_eq!(sline.label, None, "blank chart label must leave group unnamed");
     assert_eq!(sbar.label, None, "empty bar chart label must leave group unnamed");
-    let tree = serde_json::to_string(&rt.accessibility_json()).unwrap_or_else(|e| panic!("json: {e}"));
+    let tree = rt.accessibility_json().to_string();
     assert!(tree.contains("\"CPU 25\""), "static hovered line chart should render readout: {tree}");
     assert!(tree.contains("\"42\""), "static hovered bar chart should render readout: {tree}");
 }
@@ -433,7 +433,7 @@ fn line_chart_auto_fits_x_labels_across_widths_and_keeps_hover_and_a11y() {
     assert_physical_rects_non_overlapping(plot_narrow, &narrow_labels);
 
     // Every label stays in the hover readout and accessible band list even when hidden on the axis.
-    let tree = serde_json::to_string(&rt.accessibility_json()).unwrap();
+    let tree = rt.accessibility_json().to_string();
     assert!(tree.contains("\"12:07\""), "hover readout keeps hidden label: {tree}");
     assert!(tree.contains("\"12:07: CPU 70\""), "band a11y name keeps hidden label: {tree}");
     assert!(tree.contains("\"12:59: CPU 90\""), "last band a11y name kept: {tree}");
@@ -458,7 +458,7 @@ fn line_chart_auto_fits_x_labels_across_widths_and_keeps_hover_and_a11y() {
     settle_fit(&mut rt);
     assert!(rt.elements().into_iter().all(|e| e.key.as_deref() != Some("x-axis")));
     assert!(rendered_x_labels(&rt, "cpu-x-").is_empty());
-    let tree = serde_json::to_string(&rt.accessibility_json()).unwrap();
+    let tree = rt.accessibility_json().to_string();
     assert!(tree.contains("\"12:07\""), "readout survives max_x_labels(0)");
     assert!(tree.contains("\"12:07: CPU 70\""), "a11y survives max_x_labels(0)");
 

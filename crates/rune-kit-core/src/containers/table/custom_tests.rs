@@ -28,7 +28,7 @@ fn find_one<S: 'static>(rt: &Runtime<S>, pred: impl Fn(&ElementInfo) -> bool) ->
     find_all(rt, pred).into_iter().next().expect("expected matching element")
 }
 
-fn a11y_find<'a>(node: &'a serde_json::Value, pred: &dyn Fn(&serde_json::Value) -> bool) -> Option<&'a serde_json::Value> {
+fn a11y_find<'a>(node: &'a rune::rune_json::Value, pred: &dyn Fn(&rune::rune_json::Value) -> bool) -> Option<&'a rune::rune_json::Value> {
     if pred(node) {
         return Some(node);
     }

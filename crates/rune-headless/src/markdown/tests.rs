@@ -4,14 +4,14 @@ use rune::{Cx, El, Env, Key, KeyEvent, LinkHandler, LinkSecondaryHandler, Mods, 
 
 use super::*;
 
-fn find_a11y<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, k: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == k {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, k))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -190,7 +190,7 @@ fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
     use std::cell::Cell;
     use std::collections::HashSet;
 
-    fn collect_keys(v: &serde_json::Value, seen: &mut HashSet<String>) {
+    fn collect_keys(v: &rune::rune_json::Value, seen: &mut HashSet<String>) {
         if let Some(k) = v["key"].as_str() {
             assert!(seen.insert(k.to_owned()), "duplicate element key: {k}");
         }

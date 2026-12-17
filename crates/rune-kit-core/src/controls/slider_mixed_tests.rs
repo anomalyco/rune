@@ -131,7 +131,7 @@ fn press_key(rt: &mut Runtime<MixedHarness>, key: Key) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
@@ -372,12 +372,12 @@ fn mixed_slider_keyboard_a11y_web_mirror_and_disabled_semantics() {
     let json = rt.accessibility_json();
     let dumped = find_a11y(&json, "opacity").expect("dumped opacity node");
     assert_eq!(dumped["value"], "Mixed");
-    assert_eq!(dumped["range"], serde_json::json!([null, 0.0, 100.0, 5.0]));
+    assert_eq!(dumped["range"], rune::rune_json::json!([null, 0.0, 100.0, 5.0]));
 
-    let web_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).expect("web a11y_json");
+    let web_items: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).expect("web a11y_json").into_array().expect("json array");
     let web_slider = web_items
         .iter()
-        .find(|v| v.get("o") == Some(&serde_json::json!("slider")) && v["t"] == "Opacity")
+        .find(|v| v.get("o") == Some(&rune::rune_json::json!("slider")) && v["t"] == "Opacity")
         .expect("web mirror slider");
     assert_eq!(web_slider.get("rg"), None, "web mirror omits aria-valuenow/min/max when mixed");
     assert_eq!(web_slider["vt"], "Mixed", "web mirror preserves aria-valuetext");

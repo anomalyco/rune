@@ -1,5 +1,5 @@
 use rune::{Cx, El, Env, HasPopup, Ime, Key, KeyEvent, Mods, Runtime, col, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::*;
 use crate::root;
@@ -226,7 +226,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(trigger["name"], "Model");
     assert_eq!(trigger["value"], "Fast");
     assert_eq!(trigger["hasPopup"], "listbox");
-    assert_eq!(trigger["controls"], serde_json::json!(["model-content"]));
+    assert_eq!(trigger["controls"], rune::rune_json::json!(["model-content"]));
     assert!(has_state(trigger, "expanded"));
     assert!(trigger.get("autoComplete").is_none());
 
@@ -238,7 +238,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(search["role"], "text-input");
     assert_eq!(search["name"], "Search Model");
     assert_eq!(search["autoComplete"], "list");
-    assert_eq!(search["controls"], serde_json::json!(["model-listbox"]));
+    assert_eq!(search["controls"], rune::rune_json::json!(["model-listbox"]));
     assert_eq!(search["activeDescendant"], "model-option-smart");
     assert!(has_state(search, "focused"));
 

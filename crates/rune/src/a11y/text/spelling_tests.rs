@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use rune_a11y::{Node as AkNode, NodeId as AkId, Role};
-use serde_json::Value;
+use rune_json::Value;
 
 use super::runs;
 use crate::a11y::dump;
@@ -209,7 +209,7 @@ fn spellcheck_skip_and_pills_filter_paint_and_accesskit_runs() {
     // `accessibility_json()` surfaces `spellingErrors` for the field; full run dump marks the run.
     let json = rt.accessibility_json();
     let field_json = find_json(&json, "composer").expect("composer in accessibility_json");
-    assert_eq!(field_json["spellingErrors"], serde_json::json!(["wrnog"]));
+    assert_eq!(field_json["spellingErrors"], rune_json::json!(["wrnog"]));
 
     let full_json = dump::json(&tree, true);
     let full_field = find_json(&full_json, "composer").expect("composer in full dump");
@@ -292,7 +292,7 @@ fn spellcheck_skip_builder_normalization_multiline_and_incremental_a11y_update()
     assert_split_run_invariants(&rt, "notes", "First mispelled line\nSecond anotherr line");
     assert_eq!(
         find_json(&rt.accessibility_json(), "notes").unwrap()["spellingErrors"],
-        serde_json::json!(["mispelled", "anotherr"])
+        rune_json::json!(["mispelled", "anotherr"])
     );
 
     // Skipping the second misspelled word updates both snapshot and incremental AccessKit update.
@@ -304,7 +304,7 @@ fn spellcheck_skip_builder_normalization_multiline_and_incremental_a11y_update()
     assert_eq!(spelling_fill_count(&snap2, "notes"), 1);
     assert_eq!(
         find_json(&rt.accessibility_json(), "notes").unwrap()["spellingErrors"],
-        serde_json::json!(["mispelled"])
+        rune_json::json!(["mispelled"])
     );
 
     // Turning spellcheck off clears all spelling-error runs cleanly.
@@ -533,7 +533,7 @@ fn spellcheck_typing_pause_suppresses_a11y_until_settled() {
     assert_eq!(spelling_fill_count(&snap_settled, "draft"), 1);
     assert_eq!(
         find_json(&rt.accessibility_json(), "draft").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 }
 
@@ -683,7 +683,7 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     assert!(err_segs[0].0.next_on_line().is_some());
     assert_eq!(
         find_json(&rt.accessibility_json(), "big").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 
     // Skipping "wrnog" invalidates `lines_box_print` incrementally and clears marks + a11y error.
@@ -743,7 +743,7 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     assert_eq!(e_errs, vec!["wrnog"]);
     assert_eq!(
         find_json(&ert.accessibility_json(), "trunc").unwrap()["spellingErrors"],
-        serde_json::json!(["wrnog"])
+        rune_json::json!(["wrnog"])
     );
 }
 

@@ -200,7 +200,7 @@ fn cx_press_on_return_activates_kit_buttons_dialog_and_popover_close() {
     assert_eq!(focused_key(&rt).as_deref(), Some("popover-trigger"));
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

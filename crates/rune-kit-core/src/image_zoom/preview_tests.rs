@@ -548,14 +548,14 @@ fn preview_frame_preserves_percentage_sizing_and_selectable_text_without_closing
     assert!(!rt.state.open, "clicking backdrop left of sheet closes PreviewFrame");
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn collect_buttons<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+fn collect_buttons<'a>(v: &'a rune::rune_json::Value, out: &mut Vec<&'a rune::rune_json::Value>) {
     if matches!(v.get("role").and_then(|r| r.as_str()), Some("button" | "default-button")) {
         out.push(v);
     }
@@ -566,7 +566,7 @@ fn collect_buttons<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::V
     }
 }
 
-fn has_action(node: &serde_json::Value, action: &str) -> bool {
+fn has_action(node: &rune::rune_json::Value, action: &str) -> bool {
     node.get("actions")
         .and_then(|a| a.as_array())
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(action)))
@@ -711,8 +711,8 @@ fn preview_controls_bar_and_flanks_expose_no_unnamed_buttons_and_block_backdrop_
 
             // Web a11y mirror exposes the trailing button and must not promote the static
             // leading badge into a button.
-            let web_items: Vec<serde_json::Value> =
-                serde_json::from_str(&rt.a11y_json()).expect("valid web a11y json");
+            let web_items: Vec<rune::rune_json::Value> =
+                rune::rune_json::parse_owned(&rt.a11y_json()).expect("valid web a11y json").into_array().expect("json array");
             assert!(
                 web_items.iter().any(|item| {
                     item.get("k").and_then(|k| k.as_str()) == Some("button")

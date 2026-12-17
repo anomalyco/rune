@@ -325,8 +325,8 @@ fn a11y_label_overrides_trigger_and_region_accessible_name() {
     let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let tree = rt.accessibility_json();
-    let find_node = |root: &serde_json::Value, key: &str| -> serde_json::Value {
-        fn walk(n: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    let find_node = |root: &rune::rune_json::Value, key: &str| -> rune::rune_json::Value {
+        fn walk(n: &rune::rune_json::Value, key: &str) -> Option<rune::rune_json::Value> {
             if n["key"] == key {
                 return Some(n.clone());
             }
@@ -743,8 +743,8 @@ fn grow_header_start_arrow_interactions_keyboard_and_clean_a11y() {
     let tree_str = tree.to_string();
     assert!(tree_str.contains("\"Accessible summary\""));
     assert!(!tree_str.contains(VISUAL_TITLE), "custom title children must remain a11y_hidden: {tree_str}");
-    let find_node = |root: &serde_json::Value, key: &str| -> serde_json::Value {
-        fn walk(n: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    let find_node = |root: &rune::rune_json::Value, key: &str| -> rune::rune_json::Value {
+        fn walk(n: &rune::rune_json::Value, key: &str) -> Option<rune::rune_json::Value> {
             if n["key"] == key {
                 return Some(n.clone());
             }

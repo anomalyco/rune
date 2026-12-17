@@ -116,14 +116,14 @@ fn kit_checked_colours_hold_at_rest_and_under_the_pointer() {
     assert_eq!((control.fill, control.border_color), (base.c.surface_weak, Some(base.c.std_border)));
     assert_eq!(mark.text_color, Some(base.c.std_icon));
 }
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn states_of(node: &serde_json::Value) -> Vec<&str> {
+fn states_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut states: Vec<&str> = node["states"]
         .as_array()
         .into_iter()
@@ -135,7 +135,7 @@ fn states_of(node: &serde_json::Value) -> Vec<&str> {
     states
 }
 
-fn actions_of(node: &serde_json::Value) -> Vec<&str> {
+fn actions_of(node: &rune::rune_json::Value) -> Vec<&str> {
     let mut actions: Vec<&str> = node["actions"]
         .as_array()
         .into_iter()
@@ -236,7 +236,7 @@ fn styled_and_headless_checkbox_match_a11y_and_keyboard_activation() {
     };
 
     let tree = rt.accessibility_json();
-    let assert_same = |tree: &serde_json::Value, a: &str, b: &str| {
+    let assert_same = |tree: &rune::rune_json::Value, a: &str, b: &str| {
         let na = find_a11y(tree, a).unwrap_or_else(|| panic!("missing {a}"));
         let nb = find_a11y(tree, b).unwrap_or_else(|| panic!("missing {b}"));
         assert_eq!(na["role"], nb["role"], "{a} vs {b} role");

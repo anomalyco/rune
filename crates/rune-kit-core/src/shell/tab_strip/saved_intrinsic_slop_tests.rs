@@ -26,7 +26,7 @@ fn has_child<S: 'static>(rt: &rune::Runtime<S>, parent_key: &str, child_key: &st
     rt.elements().into_iter().any(|e| e.key.as_deref() == Some(child_key) && e.path.contains(&needle))
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

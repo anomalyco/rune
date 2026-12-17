@@ -213,10 +213,10 @@ fn unloaded_and_empty_branches_expose_expanded_state_and_actions() {
     assert!(has(empty, "expanded") && can(empty, "collapse"));
 
     // Web accessibility mirror reflects expanded state on empty and loaded branches, and omits it on leaves.
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let web_row = |name: &str| mirror.iter().find(|e| e["o"] == "treeitem" && e["t"] == name).unwrap_or_else(|| panic!("web mirror missing {name:?}: {mirror:?}"));
-    assert_eq!(web_row("unloaded")["x"], serde_json::json!(true));
-    assert_eq!(web_row("empty")["x"], serde_json::json!(true));
+    assert_eq!(web_row("unloaded")["x"], rune::rune_json::json!(true));
+    assert_eq!(web_row("empty")["x"], rune::rune_json::json!(true));
     assert!(web_row("README.md").get("x").is_none());
 
     assert!(act(&mut rt, "empty", Action::Collapse));
@@ -224,7 +224,7 @@ fn unloaded_and_empty_branches_expose_expanded_state_and_actions() {
     let tree = rt.accessibility_json();
     let empty = node(&tree, "empty");
     assert!(has(empty, "collapsed") && can(empty, "expand"));
-    let mirror: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let mirror: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let web_empty = mirror.iter().find(|e| e["o"] == "treeitem" && e["t"] == "empty").unwrap();
-    assert_eq!(web_empty["x"], serde_json::json!(false));
+    assert_eq!(web_empty["x"], rune::rune_json::json!(false));
 }

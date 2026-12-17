@@ -6,7 +6,7 @@
 use rune_a11y::{Action, NodeId, Toggled, TreeUpdate};
 use rune_a11y::{Node, Role};
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::{HashMap, HashSet};
 
@@ -45,8 +45,9 @@ struct Tree<'a> {
 /// (`name`, `value`, `description`, `placeholder`, `url`, `selection`, `chars`) on every node
 /// in `secure` and its descendants while leaving live OS screen-reader trees untouched.
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> Value {
-    json_inner(update, runs, Some(secure))
+#[doc(hidden)] pub fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> serde_json::Value {
+    // Transitional B15 seam for parallel `PR-A8` (`trace/tree.rs`); unwrap in `DEP-18 PR-final`.
+    serde_json::from_str(&json_inner(update, runs, Some(secure)).to_string()).unwrap_or_default()
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -205,7 +206,7 @@ impl Tree<'_> {
             v["customActions"] = Value::Array(
                 n.custom_actions()
                     .iter()
-                    .map(|a| json!({ "id": a.id, "description": a.description }))
+                    .map(|a| json!({ "description": &a.description, "id": &a.id }))
                     .collect(),
             );
         }
@@ -228,6 +229,9 @@ impl Tree<'_> {
         }
         let children: Vec<Value> = n.children().iter().filter_map(|c| self.node(*c, origin, false, secure)).collect();
         if !children.is_empty() { v["children"] = Value::Array(children); }
+        if let Value::Object(entries) = &mut v {
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
         Some(v)
     }
 

@@ -213,7 +213,7 @@ fn icon_button_custom_metrics_drive_size_radius_glyph_hit_area_focus_and_a11y() 
     assert_eq!(rt.stats.commits, commits);
 }
 
-fn find_a11y_by_name<'a>(node: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y_by_name<'a>(node: &'a rune::rune_json::Value, name: &str) -> Option<&'a rune::rune_json::Value> {
     if node.get("name").and_then(|v| v.as_str()) == Some(name) {
         return Some(node);
     }

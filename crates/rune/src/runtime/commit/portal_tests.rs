@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rune_a11y::{Node as AkNode, NodeId as AkId, TreeUpdate};
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::{
     Align, Color, Cx, El, Env, EscapeBand, Key, KeyEvent, Mods, OverlayTarget, Runtime, ScrollSpec,

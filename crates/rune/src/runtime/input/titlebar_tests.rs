@@ -334,16 +334,16 @@ fn headless_chrome_controls_false_hides_system_controls_and_zeroes_edge_insets()
     }
 }
 
-fn a11y_find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn a11y_find<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     if v["key"] == key { return Some(v); }
     v["children"].as_array()?.iter().find_map(|c| a11y_find(c, key))
 }
 
-fn a11y_name<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+fn a11y_name<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a str> {
     a11y_find(v, key).and_then(|n| n["name"].as_str())
 }
 
-fn a11y_states(v: &serde_json::Value, key: &str) -> Vec<String> {
+fn a11y_states(v: &rune_json::Value, key: &str) -> Vec<String> {
     a11y_find(v, key)
         .and_then(|n| n["states"].as_array())
         .map_or_else(Vec::new, |s| s.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())

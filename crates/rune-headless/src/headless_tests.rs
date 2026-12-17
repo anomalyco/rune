@@ -29,14 +29,14 @@ fn press_text<S: 'static>(rt: &mut Runtime<S>, s: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -201,7 +201,7 @@ fn disclosure_state_machine_and_headless_disclosure_aria_and_keyboard() {
     let trig = find_a11y(&tree, "faq-trigger").expect("open trigger");
     let content = find_a11y(&tree, "faq-content").expect("open content");
     assert!(has_state(trig, "expanded"));
-    assert_eq!(trig["controls"], serde_json::json!(["faq-content"]));
+    assert_eq!(trig["controls"], rune::rune_json::json!(["faq-content"]));
     assert_eq!(content["role"], "region");
 
     press_text(&mut rt, " ");
@@ -431,7 +431,7 @@ fn headless_tabs_automatic_and_manual_activation_with_disabled_skip() {
     assert_eq!(find_a11y(&tree, "settings-tablist").unwrap()["role"], "tab-list");
     assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["role"], "tab");
     assert!(has_state(find_a11y(&tree, "settings-tab-0").unwrap(), "selected"));
-    assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["controls"], serde_json::json!(["settings-panel-0"]));
+    assert_eq!(find_a11y(&tree, "settings-tab-0").unwrap()["controls"], rune::rune_json::json!(["settings-panel-0"]));
     assert_eq!(find_a11y(&tree, "settings-panel-0").unwrap()["role"], "tab-panel");
 
     auto_rt.update(|_, tx| tx.focus("settings-tab-0", true));
@@ -517,7 +517,7 @@ fn headless_popover_mounts_anchored_surface_and_dismisses_on_escape_and_outside_
     let non_modal_tree = rt.accessibility_json();
     let trig_open = find_a11y(&non_modal_tree, "pop-btn").expect("non-modal trigger visible");
     assert!(has_state(trig_open, "expanded"));
-    assert_eq!(trig_open["controls"], serde_json::json!(["custom-content"]));
+    assert_eq!(trig_open["controls"], rune::rune_json::json!(["custom-content"]));
     press_key(&mut rt, Key::Escape);
     assert!(!rt.state.open);
 

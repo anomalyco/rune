@@ -2,7 +2,7 @@
 //! setters `multiselectable`, `required`, `has_popup`, `orientation`, `controls`, and `owns`.
 
 use rune_a11y::{Action as Ak, HasPopup as AkHasPopup, Orientation as AkOrientation};
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::edit::Key;
 use crate::runtime::web_a11y::A11yMirror;
@@ -475,7 +475,7 @@ fn web_mirror_and_focus_proxy_reflect_aria_disabled_and_wai_aria_setters() {
     rt.frame(0.0);
 
     let mut mirror = A11yMirror::default();
-    let full: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut mirror).expect("initial mirror")).unwrap();
+    let full: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("initial mirror")).unwrap().into_array().expect("json array");
 
     let pending_item = full.iter().find(|v| v["t"] == "Save").expect("pending button in mirror");
     assert_eq!(pending_item["dis"], true, "web mirror carries aria-disabled: {pending_item}");
@@ -494,20 +494,20 @@ fn web_mirror_and_focus_proxy_reflect_aria_disabled_and_wai_aria_setters() {
     assert_eq!(list_item["or"], "vertical");
 
     // Web mirror press on an aria-disabled button is refused.
-    assert!(!rt.web_a11y_action(&json!({"kind": "a11y_press", "path": pending_path})));
+    assert!(!rt.web_a11y_action(&json!({"kind": "a11y_press", "path": &pending_path})));
     rt.frame(0.0);
     assert_eq!(rt.state.presses, 0);
 
     // Focus proxy reports aria-disabled on pending button and popup/controls/owns on trigger.
     press_key(&mut rt, Key::Tab);
     assert_eq!(focused_key(&rt).as_deref(), Some("pending-btn"));
-    let focus_a: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
+    let focus_a: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy")).unwrap();
     assert_eq!(focus_a["o"], "button");
     assert_eq!(focus_a["dis"], true);
 
     press_key(&mut rt, Key::Tab);
     assert_eq!(focused_key(&rt).as_deref(), Some("popup-btn"));
-    let focus_b: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy 2")).unwrap();
+    let focus_b: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("focus proxy 2")).unwrap();
     assert_eq!(focus_b["hp"], "listbox");
     assert_eq!(focus_b["ct"], "fruit-list");
     assert_eq!(focus_b["ow"], "fruit-list");
@@ -523,7 +523,7 @@ fn web_mirror_and_focus_proxy_reflect_aria_disabled_and_wai_aria_setters() {
         s.open = false;
     });
     rt.frame(0.0);
-    let patch: Value = serde_json::from_str(rt.core().web_a11y_patch(&mut patch_mirror).expect("incremental patch")).unwrap();
+    let patch: Value = rune_json::parse_owned(rt.core().web_a11y_patch(&mut patch_mirror).expect("incremental patch")).unwrap();
     assert!(patch.get("d").is_some(), "closed popup should be removed in patch: {patch}");
     let upserts = patch["u"].as_array().expect("updated buttons in patch");
     let save_u = upserts.iter().find(|v| v["t"] == "Save").expect("Save updated in patch");
@@ -707,7 +707,7 @@ fn anchored_popup_modal_keeps_trigger_and_outer_dialog_readable_while_blocking_i
     // Web mirror parity: trigger stays mirrored with expanded/haspopup/controls, refuses a11y_press,
     // and unrelated page buttons stay hidden.
     let mut mirror = A11yMirror::default();
-    let web_items: Vec<Value> = serde_json::from_str(rt.web_a11y(&mut mirror).expect("web mirror")).unwrap();
+    let web_items: Vec<Value> = rune_json::parse_owned(rt.web_a11y(&mut mirror).expect("web mirror")).unwrap().into_array().expect("json array");
     let web_trigger = web_items.iter().find(|v| v["t"] == "Edit" && v["k"] == "button")
         .unwrap_or_else(|| panic!("menu-button missing in web mirror: {web_items:?}"));
     assert_eq!(web_trigger["x"], true);
@@ -748,7 +748,7 @@ fn anchored_popup_modal_keeps_trigger_and_outer_dialog_readable_while_blocking_i
     assert!(!states(list).contains(&"modal"), "listbox popup must not announce modal state: {list}");
     assert!(!rt.accessibility_action("fruit", Ak::Click, None));
 
-    let web_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let dlg_i = web_items.iter().position(|v| v["k"] == "group" && v["o"] == "dialog" && v["t"] == "Settings")
         .unwrap_or_else(|| panic!("outer dialog missing in web mirror: {web_items:?}"));
     let web_fruit = web_items.iter().find(|v| v["o"] == "combobox" && v["t"] == "Fruit")
@@ -768,7 +768,7 @@ fn anchored_popup_modal_keeps_trigger_and_outer_dialog_readable_while_blocking_i
     let adlg = find(&json, "anchored-dialog").expect("anchored dialog in tree");
     assert!(states(adlg).contains(&"modal"), "anchored dialog announces modal: {adlg}");
     assert!(find(&json, "dialog-trigger").is_none(), "anchored dialog hides its trigger: {json}");
-    let web_items: Vec<Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_items: Vec<Value> = rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     assert!(!web_items.iter().any(|v| v["t"] == "Confirm"), "anchored dialog hides trigger in web mirror: {web_items:?}");
 
     // 4. Other WAI-ARIA popup roles (tree) follow the same rule.

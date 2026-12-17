@@ -5,14 +5,14 @@ use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, TouchPhase, col
 use super::*;
 use crate::{Checkbox, Kit, State};
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v.get("key").and_then(|k| k.as_str()) == Some(key) {
         return Some(v);
     }
     v.get("children")?.as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node.get("states")
         .and_then(|s| s.as_array())
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(state)))
@@ -496,7 +496,7 @@ fn checkboxes_reports_checked_unchecked_mixed_on_treeitem_in_a11y_without_extra_
     assert!(has_state(b_rs, "unchecked"), "unchecked leaf reports unchecked: {b_rs}");
 
     // Web a11y mirror reports aria-checked="mixed" / "true" / "false" on the treeitem nodes.
-    let web_items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let web_items: Vec<rune::rune_json::Value> = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().expect("json array");
     let web_checked = |row_id: &str| {
         let row_path = find_row(&rt, row_id).path;
         web_items

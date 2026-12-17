@@ -68,7 +68,7 @@ fn presented_x<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     rt.presented(key).expect("presented element").0[0]
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }

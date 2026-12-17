@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::render::{Instance, KIND_DASHED, KIND_RECT};
 use rune::{Color, Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el, row, text};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use super::{
     Combobox, ComboboxChipRemove, ComboboxChipState, ComboboxEvent, ComboboxLabels, ComboboxOption,

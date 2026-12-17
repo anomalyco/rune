@@ -20,14 +20,14 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.frame(1.0 / 60.0);
 }
 
-fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
     if v["key"] == key {
         return Some(v);
     }
     v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
 }
 
-fn has_state(node: &serde_json::Value, state: &str) -> bool {
+fn has_state(node: &rune::rune_json::Value, state: &str) -> bool {
     node["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
 }
 
@@ -147,7 +147,7 @@ fn styled_segmented_tabs_and_headless_tabs_agree_on_a11y_and_navigation() {
         assert_eq!(st["name"], ht["name"]);
         assert_eq!(st["position"], i + 1);
         assert_eq!(st["position"], ht["position"]);
-        assert_eq!(st["controls"], serde_json::json!(["shared-panel"]));
+        assert_eq!(st["controls"], rune::rune_json::json!(["shared-panel"]));
         assert_eq!(st["controls"], ht["controls"]);
         assert_eq!(has_state(st, "selected"), i == 0);
         assert_eq!(has_state(st, "selected"), has_state(ht, "selected"));

@@ -255,7 +255,7 @@ fn zero_header_height_removes_band_sticky_overlay_track_offset_and_heading() {
     assert!(find_opt(&rt, "df0/bottom").is_none());
 
     let tree = rt.accessibility_json();
-    fn count_headings(v: &serde_json::Value) -> usize {
+    fn count_headings(v: &rune::rune_json::Value) -> usize {
         let own = usize::from(v.get("role").and_then(|r| r.as_str()) == Some("heading"));
         let kids = v.get("children").and_then(|c| c.as_array()).map_or(0, |a| a.iter().map(count_headings).sum());
         own + kids
