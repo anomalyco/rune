@@ -210,7 +210,7 @@ fn kv(key: &str, value: Value) -> Value {
         Value::Int(n) => json!({"intValue": n.to_string()}),
         Value::Uint(n) => json!({"intValue": n.to_string()}),
         Value::Float(n) => json!({"doubleValue": n}),
-        Value::String(s) => json!({"stringValue": s}),
+        s @ Value::String(_) => json!({"stringValue": s}),
         other => json!({"stringValue": other.to_string()}),
     };
     json!({"key": key, "value": value})
