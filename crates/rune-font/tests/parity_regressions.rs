@@ -488,7 +488,10 @@ fn avar_v2_normalization_clamping_and_validation() {
     // End-to-end FontRef::normalize_coords with avar v2.
     let sfnt = build_sfnt(
         SFNT_TRUETYPE,
-        vec![(tags::FVAR, fvar_bytes), (tags::AVAR, pos_bytes.clone())],
+        vec![
+            (tags::FVAR, fvar_bytes.clone()),
+            (tags::AVAR, pos_bytes.clone()),
+        ],
     );
     let font = FontRef::from_data(&sfnt).unwrap();
     let mut vec_out = Vec::new();

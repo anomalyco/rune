@@ -321,7 +321,8 @@ fn sbix_strike_selection_and_outer_bearings() {
         tags::SBIX,
         build_sbix(1, &[(48, &[Some((0, 0, sbix_type::PNG, &png48))])]),
     ));
-    let f_trunc = FontRef::from_data(&build_sfnt(t_trunc)).unwrap();
+    let trunc_bytes = build_sfnt(t_trunc);
+    let f_trunc = FontRef::from_data(&trunc_bytes).unwrap();
     let g_trunc =
         select_bitmap_glyph(&f_trunc, BitmapFormat::Sbix, Some(48.0), GlyphId(0)).unwrap();
     assert_eq!((g_trunc.bearing_x, g_trunc.bearing_y), (77.0, 0.0));
