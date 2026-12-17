@@ -28,6 +28,7 @@ pub(crate) struct FixupTransition {
     pub(crate) layer: u32,
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
+    pub(crate) first_use_barrier: bool,
 }
 
 /// Planned global `VkMemoryBarrier` emitted ahead of a command buffer when `assumed_initial` is
@@ -130,6 +131,12 @@ where
                 }
             } else if cur.layout != tr.assumed_initial.layout || cur.has_write_access() {
                 let src_stage = resolve_src_stage(cur.stage, cur.access);
+                if tr.first_use_barrier
+                    && cur == tr.assumed_initial
+                    && tr.assumed_initial.stage == src_stage
+                {
+                    continue;
+                }
                 let dst_stage = if tr.assumed_initial.stage.is_empty() {
                     vk::PipelineStageFlags::ALL_COMMANDS
                 } else {
@@ -195,6 +202,7 @@ pub(crate) fn build_interleaved_layout_fixups(
                     layer: tr.layer,
                     assumed_initial: tr.assumed_initial,
                     final_state: tr.final_state,
+                    first_use_barrier: tr.first_use_barrier,
                 })
                 .collect()
         })

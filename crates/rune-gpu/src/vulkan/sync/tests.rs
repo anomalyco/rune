@@ -29,7 +29,13 @@ fn make_transition(
         layer,
         assumed_initial,
         final_state,
+        first_use_barrier: false,
     }
+}
+
+fn with_first_use_barrier(mut tr: FixupTransition) -> FixupTransition {
+    tr.first_use_barrier = true;
+    tr
 }
 
 #[test]
@@ -183,6 +189,124 @@ fn fixup_interleaved_batch_handles_same_layout_write_hazard_and_second_cb_undefi
         undef_after_write_plans[1].memory_barriers[0].src_stage,
         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
     );
+}
+
+#[test]
+fn fixup_skips_duplicate_write_barrier_only_when_first_use_barrier_matches() {
+    let color = state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let general = state_for_layout(vk::ImageLayout::GENERAL);
+    let sampled = state_for_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let xfer_dst = state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+    // (a) Same write layout + matching stage/access + first_use_barrier -> skipped (no preamble).
+    let reused_color = plan_batch_layout_fixups(
+        &[vec![with_first_use_barrier(make_transition(10, 0x400, 0, 0, color, color))]],
+        |_, _, _| color,
+    );
+    assert!(reused_color[0].is_empty(), "matching first-use barrier must suppress duplicate fixup");
+
+    // (b) Same write layout without a first-use barrier (e.g. in-pass GENERAL binding) -> kept.
+    let no_first_barrier = plan_batch_layout_fixups(
+        &[vec![make_transition(11, 0x401, 0, 0, general, general)]],
+        |_, _, _| general,
+    );
+    assert!(no_first_barrier[0].memory_barriers.is_empty());
+    assert_eq!(no_first_barrier[0].image_barriers.len(), 1);
+    assert_eq!(no_first_barrier[0].image_barriers[0].barrier.old_layout, vk::ImageLayout::GENERAL);
+    assert_eq!(no_first_barrier[0].image_barriers[0].barrier.new_layout, vk::ImageLayout::GENERAL);
+
+    // (c) Changed snapshot layout -> fixup kept even when first_use_barrier is set.
+    let changed_layout = plan_batch_layout_fixups(
+        &[vec![with_first_use_barrier(make_transition(12, 0x402, 0, 0, color, color))]],
+        |_, _, _| sampled,
+    );
+    assert_eq!(changed_layout[0].image_barriers.len(), 1);
+    assert_eq!(changed_layout[0].image_barriers[0].barrier.old_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    assert_eq!(changed_layout[0].image_barriers[0].barrier.new_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+
+    // (d) Different access mask or different stage mask -> fixup kept.
+    let diff_access = ImageAccessState { access: vk::AccessFlags::MEMORY_WRITE, ..color };
+    let diff_access_plans = plan_batch_layout_fixups(
+        &[vec![with_first_use_barrier(make_transition(13, 0x403, 0, 0, color, color))]],
+        |_, _, _| diff_access,
+    );
+    assert_eq!(diff_access_plans[0].image_barriers.len(), 1);
+    assert_eq!(diff_access_plans[0].image_barriers[0].barrier.src_access_mask, vk::AccessFlags::MEMORY_WRITE);
+
+    let diff_stage = ImageAccessState { stage: vk::PipelineStageFlags::ALL_COMMANDS, ..color };
+    let diff_stage_plans = plan_batch_layout_fixups(
+        &[vec![with_first_use_barrier(make_transition(14, 0x404, 0, 0, color, color))]],
+        |_, _, _| diff_stage,
+    );
+    assert_eq!(diff_stage_plans[0].image_barriers.len(), 1);
+    assert_eq!(diff_stage_plans[0].image_barriers[0].src_stage, vk::PipelineStageFlags::ALL_COMMANDS);
+
+    // (e) Empty stage or TOP_OF_PIPE paired with non-empty write access -> fixup kept.
+    for (key, stage) in [
+        (15usize, vk::PipelineStageFlags::empty()),
+        (16usize, vk::PipelineStageFlags::TOP_OF_PIPE),
+    ] {
+        let invalid_src = ImageAccessState {
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            stage,
+            access: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        };
+        let plans = plan_batch_layout_fixups(
+            &[vec![with_first_use_barrier(make_transition(key, 0x405, 0, 0, invalid_src, color))]],
+            |_, _, _| invalid_src,
+        );
+        assert_eq!(plans[0].image_barriers.len(), 1);
+        assert_eq!(plans[0].image_barriers[0].src_stage, vk::PipelineStageFlags::ALL_COMMANDS);
+    }
+
+    // (f) assumed_initial = UNDEFINED with prior write -> global VkMemoryBarrier still emitted.
+    let undef_plans = plan_batch_layout_fixups(
+        &[vec![with_first_use_barrier(make_transition(
+            17,
+            0x406,
+            0,
+            0,
+            ImageAccessState::UNDEFINED,
+            xfer_dst,
+        ))]],
+        |_, _, _| color,
+    );
+    assert!(undef_plans[0].image_barriers.is_empty());
+    assert_eq!(undef_plans[0].memory_barriers.len(), 1);
+    assert_eq!(undef_plans[0].memory_barriers[0].src_stage, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT);
+
+    // (g) Multi-CB batch cb0 -> cb1: skipped when matching + first_use_barrier, kept otherwise.
+    let multi_skipped = plan_batch_layout_fixups(
+        &[
+            vec![make_transition(18, 0x407, 0, 0, ImageAccessState::UNDEFINED, xfer_dst)],
+            vec![with_first_use_barrier(make_transition(18, 0x407, 0, 0, xfer_dst, xfer_dst))],
+        ],
+        |_, _, _| ImageAccessState::UNDEFINED,
+    );
+    assert!(multi_skipped[0].is_empty());
+    assert!(multi_skipped[1].is_empty(), "cb1 first-use barrier covers matching cb0 final write state");
+
+    let multi_differing = plan_batch_layout_fixups(
+        &[
+            vec![make_transition(19, 0x408, 0, 0, ImageAccessState::UNDEFINED, color)],
+            vec![with_first_use_barrier(make_transition(19, 0x408, 0, 0, xfer_dst, xfer_dst))],
+        ],
+        |_, _, _| ImageAccessState::UNDEFINED,
+    );
+    assert!(multi_differing[0].is_empty());
+    assert_eq!(multi_differing[1].image_barriers.len(), 1);
+    assert_eq!(multi_differing[1].image_barriers[0].barrier.old_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    assert_eq!(multi_differing[1].image_barriers[0].barrier.new_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+    let multi_missing = plan_batch_layout_fixups(
+        &[
+            vec![make_transition(20, 0x409, 0, 0, ImageAccessState::UNDEFINED, xfer_dst)],
+            vec![make_transition(20, 0x409, 0, 0, xfer_dst, xfer_dst)],
+        ],
+        |_, _, _| ImageAccessState::UNDEFINED,
+    );
+    assert!(multi_missing[0].is_empty());
+    assert_eq!(multi_missing[1].image_barriers.len(), 1);
 }
 
 #[test]
