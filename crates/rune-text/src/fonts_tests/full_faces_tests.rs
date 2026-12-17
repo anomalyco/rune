@@ -413,11 +413,13 @@ fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_
 
 #[test]
 fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() {
-    let (mut ts, demand) = web_like_text_system(&[PLEX], ("MissingSans", "IBM Plex Mono"));
+    // Covered ASCII/Latin/Greek/Cyrillic/punctuation text stays on cut-Inter without fetching.
+    let (mut ts, demand) = web_like_text_system_with(&[], ("MissingSans", "MissingMono"), false);
     assert!(ts.font_state.has_embedded_inter);
     assert!(!demand.is_requested());
 
-    let layout = ts.layout_rich("Hello fallback", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    let covered = "Hello\n\tcafé Ω Привет € → ⌘";
+    let layout = ts.layout_rich(covered, &[], TextStyle::new(14.0, 400.0), 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
             PositionedItem::GlyphRun(gr) => {
@@ -427,7 +429,18 @@ fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() 
         })
     });
     assert!(used_cut_inter, "missing primary sans must resolve to a cached cut-Inter blob");
-    assert!(demand.is_requested(), "falling back to cut-Inter must latch full-Inter demand");
+    assert!(!demand.is_requested(), "text inside web/first subset must not latch full-Inter demand");
+
+    // Polytonic Greek (`U+1F00`) outside `web/first` latches full-Inter demand on the cut-Inter run.
+    let _ = ts.layout_rich("Hello \u{1F00}", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(demand.is_requested(), "uncovered U+1F00 on cut-Inter fallback must latch full-Inter demand");
+
+    // Decomposed combining mark (`U+0301`) is outside `web/first` and must also latch.
+    let (mut ts_comb, demand_comb) = web_like_text_system(&[PLEX], ("Inter", "IBM Plex Mono"));
+    let _ = ts_comb.layout_rich("Hello\n\tcafé Ω Привет € → ⌘", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(!demand_comb.is_requested(), "precomposed covered text under Inter must stay idle");
+    let _ = ts_comb.layout_rich("e\u{0301}", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(demand_comb.is_requested(), "combining acute U+0301 outside web/first must latch");
 }
 
 #[test]
@@ -506,16 +519,22 @@ fn embedded_inter_demand_invokes_fetcher_hook_once_for_late_frame2_or_frame1_dem
     assert_eq!(calls.load(Ordering::Acquire), 0, "hook must stay idle when Frame 1 never used Inter");
 
     let inter_style = TextStyle::new(14.0, 400.0).family(Family::Named("Inter"));
-    let _ = ts.layout_rich("Frame 2 uses Inter", &[], inter_style, 2.0, None);
-    assert!(demand.is_requested());
-    assert_eq!(calls.load(Ordering::Acquire), 1, "late Frame 2 Inter run must invoke hook once");
+    let _ = ts.layout_rich("Frame 2 uses Inter café", &[], inter_style, 2.0, None);
+    assert!(!demand.is_requested(), "covered Inter text must not latch full-Inter demand");
+    assert_eq!(calls.load(Ordering::Acquire), 0);
 
-    let _ = ts.layout_rich("Frame 3 uses Inter again", &[], inter_style, 2.0, None);
+    let _ = ts.layout_rich("Frame 2 \u{1EBF} Inter", &[], inter_style, 2.0, None);
+    assert!(demand.is_requested());
+    assert_eq!(calls.load(Ordering::Acquire), 1, "late Frame 2 uncovered Inter run must invoke hook once");
+
+    let _ = ts.layout_rich("Frame 3 \u{1EBF} Inter again", &[], inter_style, 2.0, None);
     assert_eq!(calls.load(Ordering::Acquire), 1, "subsequent Inter runs must not re-invoke hook");
 
     // Frame 1 demand before hook installation: installing the post-Frame-1 hook fires it at once.
     let (mut ts2, demand2) = web_like_text_system(&[PLEX], ("Inter", "IBM Plex Mono"));
     let _ = ts2.layout_rich("Frame 1 uses Inter", &[], TextStyle::new(14.0, 400.0), 2.0, None);
+    assert!(!demand2.is_requested(), "covered Frame 1 Inter text must not latch");
+    let _ = ts2.layout_rich("Frame 1 \u{1EBF} Inter", &[], TextStyle::new(14.0, 400.0), 2.0, None);
     assert!(demand2.is_requested());
 
     let immediate_calls = Arc::new(AtomicUsize::new(0));
@@ -671,9 +690,9 @@ fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
         "custom mono run must not spuriously demand full Inter",
     );
 
-    // Shaping sans text hits bundled cut-Inter and latches full-Inter demand.
+    // Shaping covered sans text hits bundled cut-Inter without latching full-Inter demand.
     let sans = TextStyle::new(14.0, 400.0).family(Family::Sans);
-    let layout = ts.layout_rich("Hello Inter", &[], sans, 2.0, None);
+    let layout = ts.layout_rich("Hello Inter\n\tcafé Ω Привет € → ⌘", &[], sans, 2.0, None);
     let used_cut_inter = layout.lines().any(|line| {
         line.items().any(|item| match item {
             PositionedItem::GlyphRun(gr) => {
@@ -683,5 +702,8 @@ fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
         })
     });
     assert!(used_cut_inter, "sans text must shape with bundled cut-Inter");
-    assert!(demand.is_requested(), "cut-Inter usage must latch full-Inter demand");
+    assert!(!demand.is_requested(), "covered cut-Inter usage must not latch full-Inter demand");
+
+    let _ = ts.layout_rich("Hello \u{1EBF}", &[], sans, 2.0, None);
+    assert!(demand.is_requested(), "uncovered U+1EBF under Inter must latch full-Inter demand");
 }
