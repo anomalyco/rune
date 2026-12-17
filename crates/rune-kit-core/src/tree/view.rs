@@ -52,6 +52,7 @@ trait TreeBind {
     fn bind_viewport_layout(&self, viewport: El, row_height: f32) -> El;
     fn bind_background_menu(&self, target: El) -> El;
     fn bind_root_key(&self, root: El, rtl: bool) -> El;
+    fn bind_edit_focus(&self, sentinel: El, tree_key: String, id: String) -> El;
 }
 
 struct TreeHandlers<S, T> {
@@ -230,11 +231,12 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
 
     fn bind_root_key(&self, root: El, rtl: bool) -> El {
         let (get, get_mut, label) = (self.get.clone(), self.get_mut.clone(), self.label.clone());
-        let (on_select, on_select_with, on_open, on_toggle, checkboxes) = (
+        let (on_select, on_select_with, on_open, on_toggle, on_rename_cancel, checkboxes) = (
             self.on_select.clone(),
             self.on_select_with.clone(),
             self.on_open.clone(),
             self.on_toggle.clone(),
+            self.on_rename_cancel.clone(),
             self.checkboxes.clone(),
         );
         root.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
@@ -243,6 +245,16 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
                 m.editing().is_some_and(|id| m.visible_row(id).is_some())
             };
             if editing_visible {
+                if !tx.text_focused()
+                    && ev.key == Key::Escape
+                    && ev.mods == rune::Mods::NONE
+                    && let Some(id) = get_mut(s).cancel_edit()
+                {
+                    if let Some(f) = &on_rename_cancel {
+                        f(s, &id, tx);
+                    }
+                    return true;
+                }
                 return false;
             }
             if let Some((get_chk, set_chk)) = &checkboxes
@@ -289,6 +301,20 @@ impl<S: 'static, T: 'static> TreeBind for TreeHandlers<S, T> {
             }
         })
     }
+
+    fn bind_edit_focus(&self, sentinel: El, tree_key: String, id: String) -> El {
+        let get_mut = self.get_mut.clone();
+        sentinel.on_mount(move |s: &mut S, tx: &mut Tx| {
+            let m = get_mut(s);
+            if m.is_editing(&id) && m.visible_row(&id).is_some() && m.take_edit_focus_request() {
+                let ed_key = super::editing::editor_key(&tree_key);
+                tx.scroll_into_view_in(tree_key.clone(), id.clone());
+                tx.focus_when_shown_in(tree_key.clone(), ed_key, false);
+            } else {
+                tx.live_only();
+            }
+        })
+    }
 }
 
 #[derive(Default)]
@@ -305,12 +331,12 @@ impl TreeCore {
         tree_key: String,
         count: usize,
         cursor: Option<String>,
-        is_editing: bool,
+        editing_id: Option<String>,
         k: &Kit,
         bind: &dyn TreeBind,
     ) -> El {
         let style = self.style.unwrap_or_else(|| TreeStyle::from_kit(k));
-        let edit_kit = is_editing.then(|| Rc::new(k.clone()));
+        let edit_kit = editing_id.is_some().then(|| Rc::new(k.clone()));
         let rows = bind.bind_virtual_rows(
             &tree_key,
             col().key("rows").w_full().growth(GrowthSpec::default()),
@@ -334,6 +360,15 @@ impl TreeCore {
             Some(bar) => crate::ScrollBar::scroll_bar_styled(viewport, bar),
             None => viewport,
         };
+        let edit_focus = editing_id.map(|id| {
+            let sentinel = el()
+                .key(format!("{tree_key}-edit-focus-{id}"))
+                .absolute(0.0, 0.0)
+                .size(0.0, 0.0)
+                .a11y_hidden()
+                .inert();
+            bind.bind_edit_focus(sentinel, tree_key.clone(), id)
+        });
         // Focus stays on the tree; the row under the cursor is what a screen reader follows.
         let mut root = rune_headless::tree::aria_tree(
             col().key(tree_key),
@@ -348,7 +383,11 @@ impl TreeCore {
         if style.guides_hover.is_some() {
             root = k.apply_hover_motion(root.hover_group());
         }
-        bind.bind_root_key(root, self.rtl).child(viewport)
+        let mut root = bind.bind_root_key(root, self.rtl).child(viewport);
+        if let Some(sentinel) = edit_focus {
+            root = root.child(sentinel);
+        }
+        root
     }
 }
 
@@ -505,12 +544,12 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     /// or [`crate::Sidebar::body`]).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
-        let (key, count, cursor, is_editing) = (
+        let (key, count, cursor, editing_id) = (
             model.meta.key_str().to_owned(),
             model.visible_len(),
             model.cursor().map(str::to_owned),
-            model.editor().is_some(),
+            model.editing().map(str::to_owned),
         );
-        self.core.build(key, count, cursor, is_editing, k, &self.handlers)
+        self.core.build(key, count, cursor, editing_id, k, &self.handlers)
     }
 }

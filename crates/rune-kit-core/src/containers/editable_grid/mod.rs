@@ -54,6 +54,8 @@
 mod render;
 mod view;
 #[cfg(test)]
+mod guard_tests;
+#[cfg(test)]
 mod tests;
 
 use rune::{Align, Color, El, TextStyle};
@@ -118,15 +120,40 @@ impl GridColumn {
         self
     }
 
-    /// Sets a fixed column width in points.
+    /// Sets a fixed column width in points. Non-finite values are ignored; negative values clamp
+    /// to `0.0`.
     pub fn width(mut self, w: f32) -> Self {
-        self.width = GridWidth::Fixed(w.max(0.0));
+        if w.is_finite() {
+            self.width = GridWidth::Fixed(w.max(0.0));
+        }
         self
     }
 
-    /// Sets a flex share of remaining horizontal space (weight `1.0` by default).
+    /// Sets a flex share of remaining horizontal space (weight `1.0` by default). Non-finite
+    /// values are ignored; negative values clamp to `0.0`.
     pub fn flex(mut self, weight: f32) -> Self {
-        self.width = GridWidth::Flex(weight.max(0.0));
+        if weight.is_finite() {
+            self.width = GridWidth::Flex(weight.max(0.0));
+        }
+        self
+    }
+
+    /// Minimum width in points (`64.0` by default). Non-finite values are ignored; negative values
+    /// clamp to `0.0`.
+    pub fn min(mut self, w: f32) -> Self {
+        if w.is_finite() {
+            self.min = w.max(0.0);
+        }
+        self
+    }
+
+    /// Maximum width in points (`f32::INFINITY` by default). Accepts finite values or
+    /// `f32::INFINITY` (clamping negative values to `0.0`); `NaN` and `f32::NEG_INFINITY` are
+    /// ignored.
+    pub fn max(mut self, w: f32) -> Self {
+        if w.is_finite() || w == f32::INFINITY {
+            self.max = w.max(0.0);
+        }
         self
     }
 
@@ -137,10 +164,6 @@ impl GridColumn {
     }
 
     builder_setters! {
-        /// Minimum width in points (`64.0` by default).
-        [max0] min(w: f32) => min;
-        /// Maximum width in points (`f32::INFINITY` by default).
-        [max0] max(w: f32) => max;
         /// Horizontal alignment for header and cell content.
         [set] align(a: Align) => align;
         /// Whether cells in this column can be edited (`true` by default).
@@ -217,25 +240,32 @@ impl GridColumn {
         &self.placeholder
     }
 
+    fn effective_max(&self) -> f32 {
+        if self.max.is_finite() { self.max.max(self.min) } else { f32::INFINITY }
+    }
+
     /// Sizes `el` to this column's width or flex weight, honoring any resized `override_width`.
     pub(super) fn size_el(&self, el: El, override_width: Option<f32>) -> El {
+        let eff_max = self.effective_max();
         let el = match override_width {
-            Some(w) => el.w(clamp_column_width(w, self.min, self.max)),
+            Some(w) => el.w(clamp_column_width(w, self.min, eff_max)),
             None => match self.width {
-                GridWidth::Fixed(w) => el.w(clamp_column_width(w, self.min, self.max)),
+                GridWidth::Fixed(w) => el.w(clamp_column_width(w, self.min, eff_max)),
                 GridWidth::Flex(g) => el.w(0.0).grow(g).shrink(),
             },
         };
         let el = el.min_w(self.min);
-        if self.max.is_finite() { el.max_w(self.max) } else { el }
+        if eff_max.is_finite() { el.max_w(eff_max) } else { el }
     }
 
     /// Converts this column into a headless [`TableColumnSpec`].
     pub(super) fn to_spec(&self) -> TableColumnSpec {
+        let eff_max = self.effective_max();
+        let max_bound = if eff_max.is_finite() { eff_max } else { 2000.0_f32.max(self.min) };
         let mut spec = TableColumnSpec::new(self.id.clone(), self.accessible_label())
             .sortable(self.sortable)
             .resizable(self.resizable)
-            .width_bounds(self.min, if self.max.is_finite() { self.max } else { 2000.0 });
+            .width_bounds(self.min, max_bound);
         if let GridWidth::Fixed(w) = self.width {
             spec = spec.default_width(w);
         }
