@@ -575,6 +575,9 @@ fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep
         assert_all_unmasked(&rt, &format!("{tag} settled '1117'"));
 
         // 4. `Tx::settle()` and `Tx::settle_keep_scroll()` land both mid-flight and new updates at (0.0, 0.0).
+        // Under Windfoil smoothing (Linux/Windows default), text leaving a sub-pixel glide runs one
+        // `RasterPath::Landing` frame (`PathEffect::PlaceMasks` -> `AnimSource::SCALE_SETTLE`) to
+        // place resting atlas masks before `rt.animating` clears; the fade mask clears immediately.
         rt.update(|s, _| s.0 = "2228".to_owned());
         for _ in 0..8 {
             rt.frame(1.0 / 120.0);
@@ -582,8 +585,12 @@ fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep
         assert!(glyph_vertical_fades(&rt).iter().any(|&(top, bot)| top > 1.0 && bot > 1.0));
         rt.update(|_, tx| tx.settle());
         rt.frame(1.0 / 120.0);
-        assert!(!rt.animating);
         assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle()"));
+        if rt.animating {
+            rt.frame(1.0 / 120.0);
+            assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle() landed"));
+        }
+        assert!(!rt.animating);
 
         rt.update(|s, _| s.0 = "13339".to_owned());
         for _ in 0..14 {
@@ -592,8 +599,12 @@ fn resting_wheels_omit_vertical_fade_mask_while_rolling_and_entering_wheels_keep
         assert!(glyph_vertical_fades(&rt).iter().any(|&(top, bot)| top > 1.0 && bot > 1.0));
         rt.update(|_, tx| tx.settle_keep_scroll());
         rt.frame(1.0 / 120.0);
-        assert!(!rt.animating);
         assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle_keep_scroll()"));
+        if rt.animating {
+            rt.frame(1.0 / 120.0);
+            assert_all_unmasked(&rt, &format!("{tag} mid-flight tx.settle_keep_scroll() landed"));
+        }
+        assert!(!rt.animating);
 
         rt.update(|s, tx| {
             s.0 = "24450".to_owned();
