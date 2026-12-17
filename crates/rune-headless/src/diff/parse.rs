@@ -7,16 +7,32 @@ use std::fmt::{self, Write};
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
-/// Strips 7-bit ANSI CSI (`ESC [ ...`), OSC (`ESC ] ...`, terminated by `BEL` or `ST` `ESC \`),
-/// and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from `patch`, returning [`Cow::Borrowed`]
-/// without allocating when no `ESC` (`0x1b`) byte is present.
+fn skip_string_terminated(bytes: &[u8], start: usize, allow_bel: bool) -> usize {
+    let mut j = start;
+    while j < bytes.len() {
+        if allow_bel && bytes[j] == 0x07 {
+            return j + 1;
+        }
+        if bytes[j] == 0x1b {
+            return if bytes.get(j + 1) == Some(&b'\\') { j + 2 } else { j };
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Strips 7-bit ANSI/ECMA-48 escape sequences from `patch`, returning [`Cow::Borrowed`] without
+/// allocating when no `ESC` (`0x1b`) byte is present: CSI (`ESC [ ...`), OSC (`ESC ] ...`,
+/// terminated by `BEL` or `ST` `ESC \`), `DCS`/`SOS`/`PM`/`APC` (`ESC P`/`X`/`^`/`_`, terminated
+/// by `ST` `ESC \`), `nF` intermediate sequences (`ESC 0x20..=0x2f ... 0x30..=0x7e`), and
+/// two-byte `Fp`/`Fe`/`Fs` sequences (`ESC 0x30..=0x7e`).
 ///
-/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI sequence, or an unterminated
-/// OSC sequence at EOF) are dropped without panicking; an unterminated OSC sequence followed by
-/// another `ESC` (other than `ESC \`) stops before that `ESC` so the next escape is handled
-/// normally. A bare `ESC` followed by a non-Fe byte (outside `0x40..=0x5f`) is preserved
-/// verbatim. Every slice boundary falls on an ASCII byte (`< 0x80`) or EOF, so slicing stays on
-/// valid UTF-8 character boundaries when escapes contain or sit beside multi-byte text.
+/// Truncated escapes (such as a trailing `ESC`, an unterminated CSI/`nF` sequence, or an
+/// unterminated string sequence at EOF) are dropped without panicking; an unterminated string
+/// sequence followed by another `ESC` (other than `ESC \`) stops before that `ESC` so the next
+/// escape is handled normally. A bare `ESC` followed by a byte outside `0x20..=0x7e` (such as a
+/// C0 control, `0x7f`, or a UTF-8 lead byte) is preserved verbatim. Every slice boundary falls on
+/// or right after an ASCII byte (`< 0x80`) or at EOF, staying on valid UTF-8 character boundaries.
 pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
     let bytes = patch.as_bytes();
     let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
@@ -44,24 +60,19 @@ pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
                 }
                 j
             }
-            Some(b']') => {
+            Some(b']') => skip_string_terminated(bytes, i + 2, true),
+            Some(b'P' | b'X' | b'^' | b'_') => skip_string_terminated(bytes, i + 2, false),
+            Some(0x20..=0x2f) => {
                 let mut j = i + 2;
-                while j < bytes.len() {
-                    if bytes[j] == 0x07 {
-                        j += 1;
-                        break;
-                    }
-                    if bytes[j] == 0x1b {
-                        if bytes.get(j + 1) == Some(&b'\\') {
-                            j += 2;
-                        }
-                        break;
-                    }
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
                     j += 1;
                 }
                 j
             }
-            Some(0x40..=0x5f) => i + 2,
+            Some(0x30..=0x7e) => i + 2,
             None => i + 1,
             Some(_) => {
                 i += 1;
@@ -450,6 +461,10 @@ fn unquote(p: &str) -> String {
             continue;
         }
         match it.next() {
+            Some(b'a') => bytes.push(0x07),
+            Some(b'b') => bytes.push(0x08),
+            Some(b'f') => bytes.push(0x0c),
+            Some(b'v') => bytes.push(0x0b),
             Some(b'n') => bytes.push(b'\n'),
             Some(b't') => bytes.push(b'\t'),
             Some(b'r') => bytes.push(b'\r'),
