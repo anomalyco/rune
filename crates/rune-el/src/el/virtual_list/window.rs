@@ -184,7 +184,7 @@ impl VirtualList {
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
         if pinned {
-            return cur.end != rows;
+            return cur.end != rows || self.passed || self.viewport_uncovered(0.0, true);
         }
         // A shared-viewport list scrolled past its trailing overscan still holding mounted rows
         // (or a pinned header) must request a window pass so those offscreen rows evict cleanly.

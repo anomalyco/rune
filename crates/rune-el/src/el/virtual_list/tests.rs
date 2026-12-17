@@ -294,3 +294,109 @@ fn non_sole_virtual_list_without_tail_never_passes_and_clamps_stale_offset() {
     v.select(3800.0, false, None);
     assert!(v.range.is_empty());
 }
+
+#[test]
+fn pinned_needs_mounted_window_triggers_on_empty_passed_or_underfilled_ranges() {
+    let mut v = VirtualList { viewport: 200.0, indexed: true, ..Default::default() };
+    v.set_estimate(20.0);
+    v.set_overscan(clamp_virtual_overscan(0.0, 0.0));
+    v.set_keys((0..20).map(|i| format!("r{i}")).collect(), 0, None);
+    let rows = v.row_count();
+    assert_eq!(rows, 20);
+
+    // Properly covered pinned window (10..20 = 200 pt for 200 pt viewport) stays settled.
+    v.select(0.0, true, None);
+    assert_eq!(v.range, 10..20);
+    assert!(!v.passed());
+    assert!(!v.viewport_uncovered(0.0, true));
+    assert!(!v.needs_mounted_window(0.0, true));
+    assert!(!v.needs_window(0.0, true));
+
+    // Stale empty range (`rows..rows`) hiding mountable rows requests remount and converges.
+    v.range = rows..rows;
+    assert!(v.viewport_uncovered(0.0, true));
+    assert!(v.needs_mounted_window(0.0, true));
+    assert!(v.needs_window(0.0, true));
+    v.select(0.0, true, None);
+    assert_eq!(v.range, 10..20);
+    assert!(!v.needs_mounted_window(0.0, true));
+    assert!(!v.needs_window(0.0, true));
+
+    // Stale `passed` flag (both on an empty tail range and on a covered range) requests remount
+    // and converges once `locate` + `select` re-pin the list.
+    for stale in [rows..rows, 10..20] {
+        v.range = stale;
+        v.passed = true;
+        assert!(v.needs_mounted_window(0.0, true));
+        assert!(v.needs_window(0.0, true));
+        let (off, pin) = v.locate(0.0, true);
+        assert!(pin);
+        assert!(!v.passed());
+        v.select(off, pin, None);
+        assert_eq!(v.range, 10..20);
+        assert!(!v.needs_mounted_window(off, pin));
+        assert!(!v.needs_window(off, pin));
+    }
+
+    // Under-filled pinned range ending at `rows` (15..20 = 100 pt < 200 pt viewport) remounts.
+    v.range = 15..rows;
+    assert!(v.viewport_uncovered(0.0, true));
+    assert!(v.needs_mounted_window(0.0, true));
+    assert!(v.needs_window(0.0, true));
+    v.select(0.0, true, None);
+    assert_eq!(v.range, 10..20);
+    assert!(!v.needs_mounted_window(0.0, true));
+
+    // Shrinking a mounted row past the top of a previously exact pinned window also triggers.
+    v.set_height("r19", 10.0);
+    assert!(v.viewport_uncovered(0.0, true));
+    assert!(v.needs_mounted_window(0.0, true));
+    v.set_height("r19", 20.0);
+    assert!(!v.needs_mounted_window(0.0, true));
+
+    // Zero-height viewport with zero overscan yields a legitimate empty `rows..rows` window and
+    // must converge to `false` (no repeated remounts).
+    v.viewport = 0.0;
+    v.select(0.0, true, None);
+    assert_eq!(v.range, rows..rows);
+    assert!(!v.viewport_uncovered(0.0, true));
+    assert!(!v.needs_mounted_window(0.0, true));
+    assert!(!v.needs_window(0.0, true));
+
+    // Zero-height viewport with default overscan and `PinnedFirst` also leaves `rows..rows` and
+    // must converge to `false` without spinning.
+    let mut v_def = VirtualList { viewport: 0.0, indexed: true, ..Default::default() };
+    v_def.set_estimate(20.0);
+    v_def.set_keys((0..20).map(|i| format!("r{i}")).collect(), 0, None);
+    let empty = HashSet::default();
+    v_def.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
+    assert_eq!(v_def.range, rows..rows);
+    assert!(!v_def.needs_mounted_window(0.0, true));
+    assert!(!v_def.needs_window(0.0, true));
+
+    // Bottom padding filling the viewport (`pad_bottom >= viewport`) with zero overscan yields a
+    // legitimate empty `rows..rows` window and converges to `false`; 1 pt of row exposure mounts.
+    let mut v_pad = VirtualList { viewport: 200.0, pad_bottom: 250.0, indexed: true, ..Default::default() };
+    v_pad.set_estimate(20.0);
+    v_pad.set_overscan(clamp_virtual_overscan(0.0, 0.0));
+    v_pad.set_keys((0..20).map(|i| format!("r{i}")).collect(), 0, None);
+    v_pad.select(0.0, true, None);
+    assert_eq!(v_pad.range, rows..rows);
+    assert!(!v_pad.viewport_uncovered(0.0, true));
+    assert!(!v_pad.needs_mounted_window(0.0, true));
+    assert!(!v_pad.needs_window(0.0, true));
+    v_pad.pad_bottom = 200.0;
+    v_pad.select(0.0, true, None);
+    assert_eq!(v_pad.range, rows..rows);
+    assert!(!v_pad.needs_mounted_window(0.0, true));
+    v_pad.pad_bottom = 199.0;
+    assert!(v_pad.needs_mounted_window(0.0, true));
+    v_pad.select(0.0, true, None);
+    assert_eq!(v_pad.range, 19..20);
+    assert!(!v_pad.needs_mounted_window(0.0, true));
+
+    // Once empty (`rows == 0`), pinned does not request a window.
+    v.viewport = 200.0;
+    v.set_keys(Vec::new(), 1, None);
+    assert!(!v.needs_mounted_window(0.0, true));
+}
