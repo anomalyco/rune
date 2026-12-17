@@ -460,6 +460,7 @@ fn compositor_samples_native_surface_in_effect_slot_and_reuses_cache_across_adop
             assert_eq!(imported.planes().len(), 1);
             self.seen_revs.push(imported.revision());
             if self.device_key != Some(f.device_key()) {
+                crate::gpu::register_wgsl_compiler();
                 let shader = f.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                     label: Some("comp-surface-test"),
                     source: rune_gpu::ShaderSource::Wgsl(
@@ -649,6 +650,7 @@ fn worker_builds_on(gpu: Gpu) -> (Vec<u32>, bool) {
     let worker = std::thread::spawn({
         let finished = Arc::clone(&finished);
         move || handle.with(|device, queue| {
+            crate::gpu::register_wgsl_compiler();
             let module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("double"), source: rune_gpu::ShaderSource::Wgsl(DOUBLE.into()) });
             // SAFETY: no data, so nothing for the backend to trust.
             #[allow(unsafe_code)]
