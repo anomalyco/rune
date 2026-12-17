@@ -52,7 +52,7 @@ const _: () = {
 
 /// One window's published text, cursor area, and findings waiting for the runtime.
 #[derive(Default)]
-struct Window {
+#[doc(hidden)] pub struct Window {
     #[doc(hidden)] pub text: Option<ImeText>,
     /// The focused field's logical IME caret/clause rect `[x, y, w, h]` and fallback scale.
     #[doc(hidden)] pub cursor_area: Option<([f32; 4], f64)>,

@@ -759,7 +759,7 @@ fn record_native_views_synced(key: (winit::window::WindowId, u64), current_empty
     #[doc(hidden)] pub submission_ok: Option<bool>,
 }
 
-type PollOut = Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>;
+#[doc(hidden)] pub type PollOut = Result<rune_gpu::PollStatus, rune_gpu::health::PollFailed>;
 
 impl FrameIdleWait {
     fn latch_lost(&mut self) -> bool {

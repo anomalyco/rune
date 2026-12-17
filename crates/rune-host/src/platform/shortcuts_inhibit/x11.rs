@@ -59,7 +59,7 @@ fn xlib_fns() -> Option<&'static XlibFns> {
     .as_ref()
 }
 
-enum NativeConnection {
+#[doc(hidden)] pub enum NativeConnection {
     Xlib(*mut c_void),
     Xcb(*mut c_void),
 }

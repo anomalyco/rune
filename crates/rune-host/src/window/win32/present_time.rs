@@ -267,7 +267,7 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
 
 /// Mode of [`DxgiPresentTracker`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
+#[doc(hidden)] pub enum State {
     /// No in-flight tracked presents; idle with no wake deadline.
     #[default]
     Idle,

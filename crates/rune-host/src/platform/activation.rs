@@ -50,14 +50,14 @@ mod links;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TokenOwner {
+#[doc(hidden)] pub enum TokenOwner {
     Window(Attempt),
     ExternalLink(Attempt),
     Flash(Attempt),
 }
 
 #[derive(Default)]
-struct QueueState {
+#[doc(hidden)] pub struct QueueState {
     registry_sync_done: bool,
     activation_globals: Vec<u32>,
     activation_global_name: Option<u32>,

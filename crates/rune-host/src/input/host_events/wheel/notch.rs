@@ -55,7 +55,7 @@ use super::{clean_zero, is_pinch_wheel_mods};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
-enum UniqueK {
+#[doc(hidden)] pub enum UniqueK {
     None,
     One(i32),
     Ambiguous,

@@ -52,11 +52,11 @@ const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
 
 /// Buffers the compositor released since the last look: (pool, slot).
 #[derive(Default)]
-struct State {
+#[doc(hidden)] pub struct State {
     released: Vec<(u32, usize)>,
 }
 
-struct Pool {
+#[doc(hidden)] pub struct Pool {
     id: u32,
     pool: WlShmPool,
     map: *mut u8,
@@ -79,7 +79,7 @@ struct Pool {
     latest: Option<usize>,
 }
 
-struct Slot {
+#[doc(hidden)] pub struct Slot {
     busy: bool,
     stale: Stale,
 }

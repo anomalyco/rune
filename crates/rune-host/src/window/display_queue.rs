@@ -139,13 +139,13 @@ impl Drop for DisplayQueueWatch {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct Callbacks {
+#[doc(hidden)] pub struct Callbacks {
     #[doc(hidden)] pub pending: Box<dyn FnMut() -> bool>,
     #[doc(hidden)] pub dispatch: Box<dyn FnMut()>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct Entry {
+#[doc(hidden)] pub struct Entry {
     #[doc(hidden)] pub id: u64,
     /// `None` while this watch's `pending` or `dispatch` closure is currently running.
     callbacks: Option<Callbacks>,
@@ -153,7 +153,7 @@ struct Entry {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct Registry {
+#[doc(hidden)] pub struct Registry {
     next_id: u64,
     #[doc(hidden)] pub closed: bool,
     entries: Vec<Entry>,

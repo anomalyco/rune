@@ -34,14 +34,14 @@ use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
 /// callbacks against the same state after an embedded engine replaces them, without storing a
 /// `wgpu::Device` or `Arc<Gpu>` inside `Renderer`.
 #[cfg(not(target_arch = "wasm32"))]
-type TerminalLatches = Arc<Mutex<Vec<Arc<super::loss_latch::GpuLossLatch>>>>;
+#[doc(hidden)] pub type TerminalLatches = Arc<Mutex<Vec<Arc<super::loss_latch::GpuLossLatch>>>>;
 
 /// One-shot wake hooks registered by `GpuLossPolicy::Recover` hosts on a [`Gpu`]'s shared
 /// [`GpuCallbacks`]. Drained once when the device is reported lost unintentionally, so idle
 /// `Recover` windows wake promptly to recreate their device and surface.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct RecoverWakes {
+#[doc(hidden)] pub struct RecoverWakes {
     next_id: u64,
     #[doc(hidden)] pub fired: bool,
     #[doc(hidden)] pub hooks: Vec<(u64, crate::runtime::Waker)>,

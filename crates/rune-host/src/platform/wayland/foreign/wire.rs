@@ -38,7 +38,7 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct QueueState {
+#[doc(hidden)] pub struct QueueState {
     #[doc(hidden)] pub handles: FxHashMap<ObjectId, String>,
 }
 
@@ -115,7 +115,7 @@ impl Drop for DisplayExporter {
 }
 
 /// One window's export: its state, display key, foreign `wl_surface`, and active export proxy.
-struct Export {
+#[doc(hidden)] pub struct Export {
     state: State,
     #[doc(hidden)] pub display_ptr: usize,
     #[doc(hidden)] pub dead: Option<Rc<Cell<bool>>>,

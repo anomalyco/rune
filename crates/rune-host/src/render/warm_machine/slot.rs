@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::*;
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-struct Inner<T> {
+#[doc(hidden)] pub struct Inner<T> {
     state: State,
     payload: Option<T>,
     running_hardware_only: bool,

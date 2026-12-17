@@ -22,7 +22,7 @@ const TURN_MS: u32 = 16;
 
 #[cfg(feature = "desktop-shell")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ModalPhase {
+#[doc(hidden)] pub enum ModalPhase {
     #[default]
     Idle,
     Active,
@@ -113,7 +113,7 @@ impl Drop for TurnGuard {
 }
 
 #[cfg(not(feature = "desktop-shell"))]
-struct Turns;
+#[doc(hidden)] pub struct Turns;
 
 #[cfg(feature = "desktop-shell")]
 #[allow(unsafe_code)]

@@ -171,7 +171,7 @@ impl<S> std::ops::Deref for Requests<S> {
 
 /// Deferred overlay builders queued by `AppHandle::overlay`, closed once the owning host ends.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-enum OverlayQueue {
+#[doc(hidden)] pub enum OverlayQueue {
     Open(Vec<crate::overlay::OverlayBuilder>),
     Closed,
 }
@@ -183,7 +183,7 @@ impl Default for OverlayQueue {
     }
 }
 
-struct SharedCoreId(u64);
+#[doc(hidden)] pub struct SharedCoreId(u64);
 
 impl Default for SharedCoreId {
     fn default() -> Self {

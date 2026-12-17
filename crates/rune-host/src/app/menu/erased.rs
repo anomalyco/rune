@@ -13,7 +13,7 @@ use crate::{Tx, TxHandler};
 
 use super::items::{ItemKind, ItemMeta, MenuAction, MenuItem, MenuItemAction};
 
-type ErasedMenuActionFn = Arc<dyn Fn(StateAccess<'_>, &mut Tx) + Send + Sync>;
+#[doc(hidden)] pub type ErasedMenuActionFn = Arc<dyn Fn(StateAccess<'_>, &mut Tx) + Send + Sync>;
 
 /// Opaque, cheaply cloneable, `Send + Sync` type-erased action handler for native menu items
 /// ([`MenuItem::with_handler`], [`MenuItem::about_with_handler`], [`ErasedMenuItem`]).

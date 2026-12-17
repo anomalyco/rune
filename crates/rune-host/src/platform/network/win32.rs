@@ -116,7 +116,7 @@ fn probe_windows_network() -> NetworkStatus {
     )
 }
 
-struct WatchContext {
+#[doc(hidden)] pub struct WatchContext {
     alive: AtomicBool,
     gate: Mutex<NetworkGate>,
     emit: NetworkEmit,

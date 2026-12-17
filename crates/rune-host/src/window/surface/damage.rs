@@ -110,7 +110,7 @@ impl GlyphAtlas {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Shape {
+#[doc(hidden)] pub struct Shape {
     #[doc(hidden)] pub size: (u32, u32),
     #[doc(hidden)] pub clear: [f32; 4],
     #[doc(hidden)] pub swap: u64,
@@ -394,7 +394,7 @@ fn all_glyphs_covered(instances: &[Instance], rects: &[[u32; 4]], size: (u32, u3
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PresentShape {
+#[doc(hidden)] pub struct PresentShape {
     #[doc(hidden)] pub size: (u32, u32),
     #[doc(hidden)] pub swap: u64,
     atlas_resets: u64,

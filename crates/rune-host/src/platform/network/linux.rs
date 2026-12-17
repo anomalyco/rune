@@ -73,7 +73,7 @@ fn probe_linux_network() -> NetworkStatus {
     classify_linux_snapshot(&routes_v4, &routes_v6, &ifaces)
 }
 
-struct OwnedFd(libc::c_int);
+#[doc(hidden)] pub struct OwnedFd(libc::c_int);
 
 impl Drop for OwnedFd {
     fn drop(&mut self) {

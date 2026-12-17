@@ -140,7 +140,7 @@ impl TokenSource {
 }
 
 #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
-struct InFlightToken {
+#[doc(hidden)] pub struct InFlightToken {
     source: TokenSource,
     state: crate::platform::layer_shell_machine::activation::State,
     reply: Option<TokenReply>,

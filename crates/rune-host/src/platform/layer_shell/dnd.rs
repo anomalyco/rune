@@ -43,12 +43,12 @@ const LAYER_SEAT_ID: u32 = 0;
 /// `wl_surface.enter` / `leave` / `preferred_buffer_scale` on the icon never mutate overlay state.
 #[doc(hidden)] pub struct DragIconSurfaceTag;
 
-struct ReadReply {
+#[doc(hidden)] pub struct ReadReply {
     attempt: Attempt,
     outcome: ReadOutcome,
 }
 
-struct LiveSource {
+#[doc(hidden)] pub struct LiveSource {
     source: WlDataSource,
     icon: Option<DragIconSurface>,
     writers: Vec<ActiveWriter>,

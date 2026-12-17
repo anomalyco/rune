@@ -41,7 +41,7 @@ use staging::{
     stage_file_item, stage_image, stage_promise_fallback, text_from_pasteboard,
 };
 
-struct Dest {
+#[doc(hidden)] pub struct Dest {
     /// Identifies one window's registration so a late promise from a closed window cannot land in
     /// a later window allocated at the same content view address.
     #[doc(hidden)] pub token: u64,

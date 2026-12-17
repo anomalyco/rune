@@ -5,7 +5,7 @@
 use super::{DEFAULT_DOUBLE_CLICK_MS, clamp_double_click_ms, left_to_app};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CacheState<T> {
+#[doc(hidden)] pub enum CacheState<T> {
     /// No worker started yet.
     Unstarted,
     /// Worker is reading the platform setting; `timed_out` records that at least one caller

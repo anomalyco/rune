@@ -400,7 +400,7 @@ impl ClipboardWorker {
 }
 
 /// User data of the clipboard's `wl_data_source` (a drag's is its `DragId`).
-struct ClipboardSource;
+#[doc(hidden)] pub struct ClipboardSource;
 
 impl QueueState {
     #[doc(hidden)] pub fn drop_clipboard(&mut self, lost: bool) {

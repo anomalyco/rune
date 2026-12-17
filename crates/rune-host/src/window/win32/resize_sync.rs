@@ -35,7 +35,7 @@ use crate::time::Instant;
 /// Fields drop in declaration order: the copy-model swap chain and shared render-target ring drop
 /// before the D3D11 device they were opened on, and `DragDevice::drop` flushes and trims DXGI so
 /// idle windows retain zero D3D11 memory.
-struct ActiveDragGpu {
+#[doc(hidden)] pub struct ActiveDragGpu {
     swap_chain: Option<DxgiDragSwapChain>,
     #[doc(hidden)] pub ring: DragTargetRing,
     #[doc(hidden)] pub device: DragDevice,

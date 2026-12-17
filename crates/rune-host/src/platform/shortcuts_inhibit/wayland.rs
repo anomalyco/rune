@@ -25,7 +25,7 @@ use crate::platform::layer_shell::SharedGlobals;
 use super::{AcquireError, ShortcutsInhibitStatus};
 
 #[derive(Default)]
-struct InhibitState {
+#[doc(hidden)] pub struct InhibitState {
     active: bool,
 }
 

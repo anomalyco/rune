@@ -25,7 +25,7 @@ use super::dead::classify_turn_error;
 }
 
 #[derive(Default)]
-struct SyncState {
+#[doc(hidden)] pub struct SyncState {
     answered: bool,
 }
 
@@ -44,7 +44,7 @@ impl Dispatch<WlCallback, ()> for SyncState {
     }
 }
 
-enum Phase {
+#[doc(hidden)] pub enum Phase {
     Pending(WlCallback),
     Answered,
     Failed,

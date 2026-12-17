@@ -17,7 +17,7 @@ use crate::time::Instant;
 /// Why a pending retry deadline was armed, so a shown overlay uncovering can clear only an
 /// occlusion retry without dropping other retry or pacing waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetryCause {
+#[doc(hidden)] pub enum RetryCause {
     /// An occluded surface miss (`Missed::Occluded`).
     Occluded,
     /// A non-occlusion miss, hidden refresh, or unpaced timer-frame deadline.
@@ -25,7 +25,7 @@ enum RetryCause {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Retry {
+#[doc(hidden)] pub struct Retry {
     at: Instant,
     cause: RetryCause,
 }

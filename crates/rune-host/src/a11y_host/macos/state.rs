@@ -279,14 +279,14 @@ impl AppAxMode {
     }
 }
 
-struct WindowEntry {
+#[doc(hidden)] pub struct WindowEntry {
     id: u64,
     #[doc(hidden)] pub shared: Weak<Shared>,
     #[doc(hidden)] pub direct_view_active: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
-struct RegistryInner {
+#[doc(hidden)] pub struct RegistryInner {
     #[doc(hidden)] pub mode: AppAxMode,
     next_id: u64,
     #[doc(hidden)] pub windows: Vec<WindowEntry>,

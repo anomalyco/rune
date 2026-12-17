@@ -22,7 +22,7 @@ use crate::platform::layer_shell_machine::keymap_cache::KeymapCache;
     #[doc(hidden)] pub mod_masks: ResolvedModMasks,
 }
 
-struct ThreadCache {
+#[doc(hidden)] pub struct ThreadCache {
     cache: KeymapCache<CompiledKeymap>,
     #[cfg(any(test, feature = "test-hooks"))]
     compiles: usize,

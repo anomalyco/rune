@@ -59,7 +59,7 @@ impl<S: 'static> crate::App<S> {
 /// Explicit phase of [`EdrWatch`]; makes armed-but-clean states unrepresentable.
 #[cfg(any(test, feature = "test-hooks", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum WatchPhase {
+#[doc(hidden)] pub enum WatchPhase {
     /// Last committed headroom matches the latest observed display notification.
     #[default]
     Clean,

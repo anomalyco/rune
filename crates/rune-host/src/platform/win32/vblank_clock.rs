@@ -403,7 +403,7 @@ impl OutputBindingState {
     fn signal_done(&self);
 }
 
-struct ProbeState {
+#[doc(hidden)] pub struct ProbeState {
     requested_gen: u64,
     requested_epoch: u64,
     #[doc(hidden)] pub result: Option<ProbeResult>,

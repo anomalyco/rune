@@ -172,7 +172,7 @@ thread_local! {
 }
 
 #[derive(Default)]
-struct QueueState {
+#[doc(hidden)] pub struct QueueState {
     #[doc(hidden)] pub destroyed: FxHashSet<ObjectId>,
     done_callbacks: FxHashSet<ObjectId>,
 }
@@ -199,7 +199,7 @@ impl Dispatch<ZxdgImportedV2, ()> for QueueState {
 
 /// Shared per-display `zxdg_importer_v2` + `xdg_wm_dialog_v1` controller reused across windows
 /// and recreate cycles.
-struct DisplayTransient {
+#[doc(hidden)] pub struct DisplayTransient {
     fq: ForeignQueue<QueueState, Arc<AtomicBool>>,
     importer: Option<ZxdgImporterV2>,
     wm_dialog: Option<XdgWmDialogV1>,

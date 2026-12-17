@@ -71,7 +71,7 @@ use crate::machine::Effects;
 #[doc(hidden)] pub enum AxisSource { Wheel, Finger, Continuous, WheelTilt }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct AxisAccum { absolute: f64, #[doc(hidden)] pub value120: i32, #[doc(hidden)] pub discrete: i32, #[doc(hidden)] pub stop: bool }
+#[doc(hidden)] pub struct AxisAccum { absolute: f64, #[doc(hidden)] pub value120: i32, #[doc(hidden)] pub discrete: i32, #[doc(hidden)] pub stop: bool }
 
 impl AxisAccum {
     fn has_motion(self) -> bool { self.value120 != 0 || self.discrete != 0 || self.absolute != 0.0 }

@@ -114,7 +114,7 @@ use crate::render::residency::{
 }
 
 #[derive(Default)]
-struct ResidencySlot {
+#[doc(hidden)] pub struct ResidencySlot {
     #[doc(hidden)] pub residency: Option<WindowResidency>,
     #[doc(hidden)] pub usage: Option<GpuResourceUsage>,
     /// From the same walk as `residency`, and `Some` only while it is. Boxed, so a window that

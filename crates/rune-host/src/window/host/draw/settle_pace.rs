@@ -71,7 +71,7 @@ use crate::window::surface::poll_pace::{self, REFRESH_TTL, VSyncGrid};
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    enum FrameWakeKind {
+    #[doc(hidden)] pub enum FrameWakeKind {
         #[default]
         External,
         SelfImmediate,

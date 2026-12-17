@@ -129,7 +129,7 @@ use crate::app::{App, AppSpec, DevState, RuntimeConfig, Shared};
     (spec, state, shared, runtime, dev_state)
 }
 
-struct WriteJob {
+#[doc(hidden)] pub struct WriteJob {
     entries: Vec<(String, Vec<u8>)>,
     #[doc(hidden)] pub ack: Option<mpsc::Sender<bool>>,
 }

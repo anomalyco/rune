@@ -82,12 +82,12 @@ thread_local! {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[doc(hidden)] pub type DeliverFn = Box<dyn FnOnce(String, String, bool)>;
 
-enum DisplaySlot {
+#[doc(hidden)] pub enum DisplaySlot {
     Unavailable,
     Live(Box<Controller>),
 }
 
-struct QueueState {
+#[doc(hidden)] pub struct QueueState {
     machine: State,
     manager: Option<ZwpPrimarySelectionDeviceManagerV1>,
     manager_global_name: Option<u32>,
@@ -458,7 +458,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, SourceId> for QueueState {
     }
 }
 
-struct Controller {
+#[doc(hidden)] pub struct Controller {
     display_ptr: usize,
     liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,

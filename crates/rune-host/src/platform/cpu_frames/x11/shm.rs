@@ -90,7 +90,7 @@ const SHM_GROWTH_DIV: usize = 4;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingTransfer {
+#[doc(hidden)] pub struct PendingTransfer {
     seg: shm::Seg,
     first_seq: u16,
     #[doc(hidden)] pub last_seq: u16,

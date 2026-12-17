@@ -344,7 +344,7 @@ impl BackdropSeam for RealBackdropSeam {
 
 /// Cached `DWMWA_NCRENDERING_POLICY` state for one live native `HWND`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum AppliedNcRendering {
+#[doc(hidden)] pub enum AppliedNcRendering {
     /// Never written on this `HWND`; Windows' default (`DWMNCRP_USEWINDOWSTYLE`) applies.
     #[default]
     Untouched,

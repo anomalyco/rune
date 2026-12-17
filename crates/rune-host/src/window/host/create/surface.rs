@@ -703,7 +703,7 @@ impl Host {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReattachErrorKind {
+#[doc(hidden)] pub enum ReattachErrorKind {
     Failed,
     NoSoftware,
     Suspended,

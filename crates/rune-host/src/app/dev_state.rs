@@ -67,9 +67,9 @@
 #[doc(hidden)] pub const DESKTOP_MAX_FILE_BYTES: usize = DESKTOP_HEADER_LEN + DESKTOP_MAX_BODY_BYTES;
 
 #[cfg(any(debug_assertions, test, feature = "test-hooks", feature = "hot"))]
-type SaveFn<S> = Box<dyn Fn(&S) -> Vec<u8>>;
+#[doc(hidden)] pub type SaveFn<S> = Box<dyn Fn(&S) -> Vec<u8>>;
 #[cfg(any(debug_assertions, test, feature = "test-hooks", feature = "hot"))]
-type RestoreFn<S> = Box<dyn Fn(&mut S, Vec<u8>)>;
+#[doc(hidden)] pub type RestoreFn<S> = Box<dyn Fn(&mut S, Vec<u8>)>;
 
 /// Save and restore callbacks registered by [`App::dev_state`](crate::App::dev_state).
 #[cfg(any(debug_assertions, test, feature = "test-hooks", feature = "hot"))]

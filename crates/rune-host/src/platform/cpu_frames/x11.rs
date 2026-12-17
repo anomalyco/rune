@@ -148,7 +148,7 @@ enum ShmPresent {
     Fallback,
 }
 
-enum Backing {
+#[doc(hidden)] pub enum Backing {
     /// Process-private heap buffer uploaded over the X11 socket via disjoint `PutImage` strips.
     Heap(Vec<u8>),
     /// Live MIT-SHM segment attached read-only on the X server; `len` is the active frame byte

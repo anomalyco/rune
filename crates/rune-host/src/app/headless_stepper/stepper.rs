@@ -45,7 +45,7 @@ pub struct HeadlessStepper<S: 'static> {
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-struct StepperInner<S: 'static> {
+#[doc(hidden)] pub struct StepperInner<S: 'static> {
     rt: Box<Runtime<S>>,
     #[doc(hidden)] pub shared: Arc<crate::app::Shared<S>>,
     wake: HeadlessWake,

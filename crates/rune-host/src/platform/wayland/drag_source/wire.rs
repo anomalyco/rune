@@ -31,7 +31,7 @@ use crate::platform::wayland::pipe_write::{MAX_PIPE_WRITE_BYTES, PIPE_WRITE_TIME
 
 #[doc(hidden)] pub type Done = Box<dyn FnOnce(DragOutcome)>;
 
-struct LiveSource {
+#[doc(hidden)] pub struct LiveSource {
     source: WlDataSource,
     icon: Option<DragIconSurface>,
     writers: Vec<ActiveWriter>,

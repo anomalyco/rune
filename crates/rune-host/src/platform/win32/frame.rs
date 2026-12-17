@@ -183,7 +183,7 @@ impl DragHitSync {
     }
 }
 
-struct DragRegionsState {
+#[doc(hidden)] pub struct DragRegionsState {
     #[doc(hidden)] pub hits: RefCell<Vec<DragHit>>,
     #[doc(hidden)] pub caption_dblclk: CaptionDoubleClickGuard,
 }
@@ -247,7 +247,7 @@ fn hit_code(
     client(screen_to_client(hwnd, lparam)) as LRESULT
 }
 
-struct DragRegionsHook(Rc<DragRegionsState>);
+#[doc(hidden)] pub struct DragRegionsHook(Rc<DragRegionsState>);
 
 impl Win32ChromeHook for DragRegionsHook {
     fn around_message(

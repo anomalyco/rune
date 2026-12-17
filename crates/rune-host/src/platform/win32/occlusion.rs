@@ -52,7 +52,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 }
 
 /// Where this thread's desktop is, against the one the user sees.
-enum Desktop {
+#[doc(hidden)] pub enum Desktop {
     /// It's the one the user sees.
     Shown,
     /// The user's, behind the lock screen or a secure desktop (the input desktop can't be read).

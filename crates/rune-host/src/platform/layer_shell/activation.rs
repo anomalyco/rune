@@ -22,7 +22,7 @@ use super::dead::classify_turn_error;
 use super::globals::SharedGlobals;
 
 #[derive(Default)]
-struct Answer(Option<String>);
+#[doc(hidden)] pub struct Answer(Option<String>);
 
 impl Dispatch<XdgActivationTokenV1, ()> for Answer {
     fn event(answer: &mut Self, _: &XdgActivationTokenV1, event: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {

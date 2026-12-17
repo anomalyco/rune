@@ -333,7 +333,7 @@ impl IosIdleInhibit {
 }
 
 #[derive(Default)]
-struct ViewOriginEntry {
+#[doc(hidden)] pub struct ViewOriginEntry {
     id: usize,
     #[doc(hidden)] pub step_depth: usize,
     pump_origins: VecDeque<bool>,
@@ -544,7 +544,7 @@ mod imp {
         Ok(app)
     }
 
-    struct UiApplicationBackend;
+    #[doc(hidden)] pub struct UiApplicationBackend;
 
     impl IdleTimerBackend for UiApplicationBackend {
         fn is_idle_timer_disabled(&mut self) -> Result<bool, &'static str> {

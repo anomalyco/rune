@@ -31,7 +31,7 @@ use std::time::Duration;
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-type LiveDisplayMap =
+#[doc(hidden)] pub type LiveDisplayMap =
     rune_core::fx::FxHashMap<usize, std::sync::Arc<std::sync::atomic::AtomicBool>>;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

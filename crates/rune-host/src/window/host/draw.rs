@@ -162,7 +162,7 @@ impl Host {
 }
 
 #[derive(Default)]
-struct FrameState {
+#[doc(hidden)] pub struct FrameState {
     #[doc(hidden)] pub hidden: bool,
     #[doc(hidden)] pub live_resize: bool,
     #[doc(hidden)] pub corners: f32,

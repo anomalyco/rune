@@ -63,7 +63,7 @@ const _: () = {
 
 /// Thread-bound `!Send + !Sync` RAII STA apartment guard. Declared LAST in [`ComObjects`] so every
 /// COM interface pointer releases strictly before `CoUninitialize`.
-struct ComApartment(ComApartmentState, PhantomData<*const ()>);
+#[doc(hidden)] pub struct ComApartment(ComApartmentState, PhantomData<*const ()>);
 
 impl ComApartment {
     fn enter() -> Option<Self> {
@@ -98,7 +98,7 @@ struct ApartmentGuard<T> {
 
 /// Owned COM objects for one window's `IFrameworkInputPane` registration. Field order guarantees
 /// `pane` drops strictly before `apartment`.
-struct ComObjects {
+#[doc(hidden)] pub struct ComObjects {
     cookie: Option<u32>,
     pane: ComPtr<IFrameworkInputPane>,
     apartment: Rc<ComApartment>,
@@ -120,7 +120,7 @@ impl Drop for ComObjects {
     }
 }
 
-struct Shared {
+#[doc(hidden)] pub struct Shared {
     hwnd: HWND,
     state: State,
     wake_pending: bool,

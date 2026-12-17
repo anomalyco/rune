@@ -46,7 +46,7 @@ fn next_nonzero(counter: &mut u64) -> u64 {
 /// Per-generation off-thread wake latch. Replacing, detaching, or dropping a surface zeroes
 /// `active_ticket` and drops the controller's handle to this latch, so callbacks from an older
 /// surface generation can never touch or poison a newer generation's latch.
-struct GenLatch {
+#[doc(hidden)] pub struct GenLatch {
     /// Active retry ticket for this surface generation (`0` when detached, replaced, or dropped).
     active_ticket: Arc<AtomicU64>,
     /// Largest ticket for which this latch already enqueued a `WakeEvent::FrameSlot`.

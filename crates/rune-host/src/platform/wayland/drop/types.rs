@@ -266,7 +266,7 @@ impl OfferSet {
     windows: FxHashMap<SurfaceId, WindowEntry>,
 }
 
-struct WindowEntry {
+#[doc(hidden)] pub struct WindowEntry {
     token: WindowToken,
     steps: Vec<FileStep>,
 }

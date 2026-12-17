@@ -18,7 +18,7 @@ use crate::time::Instant;
 /// `WH_MOUSE_LL` runs before Windows updates the system cursor position, so a `GetCursorPos`
 /// query right after the hook wakes the main thread can still return the pre-move point.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum HookState {
+#[doc(hidden)] pub enum HookState {
     /// No unconfirmed hook move; `GetCursorPos` is authoritative.
     #[default]
     Idle,
@@ -108,19 +108,19 @@ impl HookTracker {
     Backend(String),
 }
 
-type DesktopSink = Arc<dyn Fn(RawPointerSample) + Send + Sync>;
-type DesktopSinks = Arc<Mutex<Vec<DesktopSink>>>;
-type Observers = Arc<Mutex<Vec<Arc<Observer>>>>;
-type Tracker = Arc<Mutex<HookTracker>>;
+#[doc(hidden)] pub type DesktopSink = Arc<dyn Fn(RawPointerSample) + Send + Sync>;
+#[doc(hidden)] pub type DesktopSinks = Arc<Mutex<Vec<DesktopSink>>>;
+#[doc(hidden)] pub type Observers = Arc<Mutex<Vec<Arc<Observer>>>>;
+#[doc(hidden)] pub type Tracker = Arc<Mutex<HookTracker>>;
 
-struct HookContext {
+#[doc(hidden)] pub struct HookContext {
     observers: Observers,
     #[doc(hidden)] pub tracker: Tracker,
     desktop_sinks: DesktopSinks,
 }
 
 #[derive(Default)]
-struct Service {
+#[doc(hidden)] pub struct Service {
     observers: Observers,
     desktop_sinks: DesktopSinks,
     #[doc(hidden)] pub tracker: Tracker,

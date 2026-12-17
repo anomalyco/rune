@@ -9,7 +9,7 @@ use rune_objc::app_kit::NSView;
 use rune_objc::{NSPoint, NSRect, NSSize, NSString, Retained, msg_send};
 use rune_core::fx::FxHashMap;
 
-struct Region {
+#[doc(hidden)] pub struct Region {
     rect: [f32; 4],
     text: String,
     tag: isize,
@@ -26,7 +26,7 @@ struct Region {
 /// Hashable key for a non-NaN snapped rect, canonicalizing `-0.0` to `+0.0` so key equality
 /// matches `f32` equality.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct RectKey([u32; 4]);
+#[doc(hidden)] pub struct RectKey([u32; 4]);
 
 impl RectKey {
     fn of(r: [f32; 4]) -> Option<Self> {

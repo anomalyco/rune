@@ -122,7 +122,7 @@ impl RegistryWire for BindWire<'_> {
     }
 }
 
-struct PendingBindInner {
+#[doc(hidden)] pub struct PendingBindInner {
     liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     owned: bool,

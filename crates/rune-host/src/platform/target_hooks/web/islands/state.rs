@@ -9,9 +9,9 @@ use crate::el::Tx;
 
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 
-type MutateHook = Box<dyn Fn(u64)>;
-type SharedPanicFallback<S> = Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>;
-type SharedOnPanic<S> = Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>;
+#[doc(hidden)] pub type MutateHook = Box<dyn Fn(u64)>;
+#[doc(hidden)] pub type SharedPanicFallback<S> = Rc<dyn Fn(&S, &crate::PanicReport, &mut crate::Cx<S>) -> crate::El>;
+#[doc(hidden)] pub type SharedOnPanic<S> = Rc<dyn Fn(&mut S, &crate::PanicReport, &mut Tx)>;
 
 /// Single-threaded shared state cell owned by a primary web app and all of its shared-state
 /// [`crate::WebIsland<S>`] canvases.

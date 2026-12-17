@@ -19,7 +19,7 @@ use rune_win32::core::{GUID, PCWSTR};
 
 use super::{take_out_ptr, wide_from_raw};
 
-type RawFn = *const c_void;
+#[doc(hidden)] pub type RawFn = *const c_void;
 
 #[doc(hidden)] pub const CLSID_D2D1_BLEND: Guid = Guid::from_u128(0x81c5b77b_13f8_4cdd_ad20_c890547ac65d);
 #[doc(hidden)] pub const CLSID_D2D1_COLOR_MATRIX: Guid =
@@ -73,7 +73,7 @@ unsafe impl ComInterface for IGraphicsEffectD2D1Interop {
 }
 
 #[repr(C)]
-struct IPropertyValueStaticsVtbl {
+#[doc(hidden)] pub struct IPropertyValueStaticsVtbl {
     base: IInspectableVtbl,
     _before_u32: [RawFn; 5],
     CreateUInt32: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
@@ -84,7 +84,7 @@ struct IPropertyValueStaticsVtbl {
         unsafe extern "system" fn(*mut c_void, u32, *const f32, *mut *mut c_void) -> HResult,
     _after: [RawFn; 11],
 }
-struct IPropertyValueStatics;
+#[doc(hidden)] pub struct IPropertyValueStatics;
 unsafe impl ComInterface for IPropertyValueStatics {
     type Vtbl = IPropertyValueStaticsVtbl;
     const IID: Guid = Guid::from_u128(0x629bdbc8_d932_4ff4_96b9_8d96c5c1e858);

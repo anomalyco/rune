@@ -67,7 +67,7 @@ impl AcquireError {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)]
-enum PlatformGuard {
+#[doc(hidden)] pub enum PlatformGuard {
     #[default]
     None,
     #[cfg(target_os = "macos")]

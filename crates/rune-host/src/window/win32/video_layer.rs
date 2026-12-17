@@ -86,7 +86,7 @@ use rune_gpu::win_com::IDCompositionVisual;
 
 /// The place a clip's frame was drawn at; equal two frames running means it held still.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
+#[doc(hidden)] pub struct Place {
     image: [f32; 4],
     node: [f32; 4],
     radii: [f32; 4],
@@ -109,7 +109,7 @@ struct Place {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct LogWhy {
+#[doc(hidden)] pub struct LogWhy {
     #[doc(hidden)] pub running: bool,
     #[doc(hidden)] pub refused: bool,
     #[doc(hidden)] pub isolated: bool,

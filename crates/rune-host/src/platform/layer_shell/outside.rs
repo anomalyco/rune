@@ -41,7 +41,7 @@ use crate::{OutsideArea, OutsideHoleFrame, WaylandLayer};
 }
 
 /// Live Wayland protocol objects for an active catcher surface on one output.
-struct CatcherObjects {
+#[doc(hidden)] pub struct CatcherObjects {
     surface: WlSurface,
     layer: ZwlrLayerSurfaceV1,
     viewport: WpViewport,
@@ -62,7 +62,7 @@ impl CatcherObjects {
 }
 
 /// Per-output catcher lifecycle, gesture, and protocol state.
-struct CatcherSlot {
+#[doc(hidden)] pub struct CatcherSlot {
     output: u32,
     id: u64,
     lifecycle: outside_machine::LifecycleState,

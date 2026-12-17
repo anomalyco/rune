@@ -22,7 +22,7 @@ pub enum MenuLocation {
     Dock,
 }
 
-type Location = MenuLocation;
+#[doc(hidden)] pub type Location = MenuLocation;
 
 /// Normalizes an explicit menu access key, rejecting control characters, whitespace, and `&`
 /// (which cannot serve as a Win32 mnemonic prefix).

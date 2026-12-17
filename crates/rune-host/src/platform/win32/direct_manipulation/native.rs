@@ -56,7 +56,7 @@ const _: () = assert!(RPC_E_CHANGED_MODE_HR == RPC_E_CHANGED_MODE);
 
 /// Thread-bound `!Send + !Sync` RAII STA apartment guard. Declared LAST in [`ComObjects`] so every
 /// COM interface pointer releases strictly before `CoUninitialize`.
-struct ComApartment(ComApartmentState, PhantomData<*const ()>);
+#[doc(hidden)] pub struct ComApartment(ComApartmentState, PhantomData<*const ()>);
 
 impl ComApartment {
     fn enter() -> Option<Self> {
@@ -99,7 +99,7 @@ struct ResetArgs {
 
 /// Owned COM objects for one window's viewport. Field declaration order ensures child interfaces
 /// (`content`, `viewport`, `update_manager`, `manager`) release before `apartment` drops.
-struct ComObjects {
+#[doc(hidden)] pub struct ComObjects {
     hwnd: HWND,
     cookie: Option<u32>,
     activated: bool,
@@ -139,7 +139,7 @@ impl Drop for ComObjects {
     }
 }
 
-struct Shared {
+#[doc(hidden)] pub struct Shared {
     machine: State,
     pending: Vec<GestureStep>,
     viewport_size: (i32, i32),

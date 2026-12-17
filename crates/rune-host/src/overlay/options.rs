@@ -10,7 +10,7 @@ use crate::{Align, Cx, El, ScreenEdge};
 mod configured;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum DisplayIdInner {
+#[doc(hidden)] pub enum DisplayIdInner {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     Monitor {
         handle: winit::monitor::MonitorHandle,

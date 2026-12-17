@@ -97,7 +97,7 @@ static LIVE: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
     lock(&LIVE).upgrade().filter(|gpu| !gpu.is_lost())
 }
 
-type PrepareFn = Box<dyn FnOnce(&rune_gpu::Device) + Send>;
+#[doc(hidden)] pub type PrepareFn = Box<dyn FnOnce(&rune_gpu::Device) + Send>;
 type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
 
 /// Starts making a device with `features` (whichever the adapter has) and the renderer,

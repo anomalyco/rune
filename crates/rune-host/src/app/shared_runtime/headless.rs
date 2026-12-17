@@ -254,7 +254,7 @@ impl<S: 'static> HeadlessSharedWindows<S> {
     }
 }
 
-struct HeadlessSecondaryWindow<S: 'static> {
+#[doc(hidden)] pub struct HeadlessSecondaryWindow<S: 'static> {
     #[doc(hidden)] pub key: String,
     #[doc(hidden)] pub core: RuntimeCore,
     #[doc(hidden)] pub poll: Option<fn(&mut S, f64, &mut Tx) -> bool>,

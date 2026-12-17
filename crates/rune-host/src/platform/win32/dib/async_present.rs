@@ -40,14 +40,14 @@ impl SendHwnd {
 // `destroy_own_windows`).
 unsafe impl Send for SendHwnd {}
 
-struct CompletedPresent {
+#[doc(hidden)] pub struct CompletedPresent {
     front: Dib,
     outcome: PresentOutcome,
 }
 
 /// Worker thread + completion slot. Declaration order is critical: `worker` drops first (joining
 /// the thread) before `completed` drops any returned `front: Dib`.
-struct WorkerChannel {
+#[doc(hidden)] pub struct WorkerChannel {
     worker: PresentWorker,
     completed: Arc<Mutex<Option<CompletedPresent>>>,
     failed_wake: Arc<AtomicBool>,

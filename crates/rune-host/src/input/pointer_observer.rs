@@ -51,7 +51,7 @@ impl FollowMode {
 /// only wakes its owner when it reaches the next one.
 #[cfg_attr(all(not(any(test, feature = "test-hooks")), target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Presence {
+#[doc(hidden)] pub enum Presence {
     /// Off the canvas, and in no display yet.
     #[default]
     Outside,
@@ -114,7 +114,7 @@ impl Presence {
 
 #[cfg_attr(all(not(any(test, feature = "test-hooks")), target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
-struct Sample {
+#[doc(hidden)] pub struct Sample {
     canvas: [i32; 4],
     displays: Vec<[i32; 4]>,
     follow: FollowMode,

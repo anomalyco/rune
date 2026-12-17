@@ -275,7 +275,7 @@ mod external_link {
     /// window.
     #[doc(hidden)] pub const MAX_IN_FLIGHT: usize = 16;
 
-    struct PendingLink<T> {
+    #[doc(hidden)] pub struct PendingLink<T> {
         attempt: Attempt,
         deadline: Instant,
         link: T,
@@ -889,7 +889,7 @@ impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGu
     fn named(&self, title: &'static str);
 }
 
-struct NoopShortcutsCore;
+#[doc(hidden)] pub struct NoopShortcutsCore;
 
 impl ShortcutsCoreHost for NoopShortcutsCore {
     fn as_any(&self) -> &dyn Any {

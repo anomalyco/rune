@@ -153,7 +153,7 @@ const MAX_RETIRED_SOURCES: usize = 8;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OfferEntry {
+#[doc(hidden)] pub struct OfferEntry {
     #[doc(hidden)] pub id: OfferId,
     #[doc(hidden)] pub mimes: Vec<String>,
 }
@@ -193,7 +193,7 @@ impl OfferEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SeatState {
+#[doc(hidden)] pub struct SeatState {
     pending_offers: VecDeque<OfferEntry>,
     #[doc(hidden)] pub selection: Option<OfferEntry>,
     selection_order: u64,
@@ -201,7 +201,7 @@ struct SeatState {
 
 /// What our owned source holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Content {
+#[doc(hidden)] pub enum Content {
     /// Its text, handed over when it was claimed or since provided.
     Ready { text: Arc<str>, bytes: Arc<[u8]> },
     /// Nothing yet: the text is built only when a peer (or a middle click of our own) asks for
@@ -211,14 +211,14 @@ enum Content {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OwnedSource {
+#[doc(hidden)] pub struct OwnedSource {
     #[doc(hidden)] pub id: SourceId,
     #[doc(hidden)] pub seat: SeatId,
     content: Content,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RetiredSource {
+#[doc(hidden)] pub struct RetiredSource {
     #[doc(hidden)] pub id: SourceId,
     #[doc(hidden)] pub seat: SeatId,
     /// `None` for a source retired before its text was built: the selection it stood for is
@@ -227,7 +227,7 @@ struct RetiredSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ActiveRead {
+#[doc(hidden)] pub struct ActiveRead {
     #[doc(hidden)] pub attempt: Attempt,
     #[doc(hidden)] pub target: String,
     #[doc(hidden)] pub encoding: TextEncoding,

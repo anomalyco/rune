@@ -359,7 +359,7 @@ fn triangle_taps(src_len: u32, dst_len: u32) -> (Vec<(usize, usize, usize)>, Vec
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct Entry<T> {
+#[doc(hidden)] pub struct Entry<T> {
     #[doc(hidden)] pub key: (CursorImage, u32),
     /// `None` when the image didn't decode or the OS refused it: the arrow shows.
     #[doc(hidden)] pub cursor: Option<T>,

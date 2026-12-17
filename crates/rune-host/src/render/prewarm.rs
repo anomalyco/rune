@@ -19,7 +19,7 @@ const FORMAT: rune_gpu::TextureFormat = rune_gpu::TextureFormat::Bgra8Unorm;
 }
 
 #[derive(Default)]
-enum State {
+#[doc(hidden)] pub enum State {
     #[default]
     Idle,
     Running(JoinHandle<Option<Prewarmed>>, crate::CpuFirst),
@@ -222,7 +222,7 @@ impl Slot {
 /// out its handle, and a new, discarded or cancelled one forgets the last handle.
 #[doc(hidden)] pub struct Prepared(Mutex<(Handle, u64)>);
 
-enum Handle {
+#[doc(hidden)] pub enum Handle {
     Unmade(Vec<Prepare>),
     Made(GpuHandle),
 }

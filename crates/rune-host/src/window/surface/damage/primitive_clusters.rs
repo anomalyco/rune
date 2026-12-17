@@ -135,7 +135,7 @@ fn anchor_matches(old_mid: &[Instance], oi: usize, new_mid: &[Instance], ni: usi
 }
 
 #[derive(Clone, Copy)]
-struct ClipStack {
+#[doc(hidden)] pub struct ClipStack {
     #[doc(hidden)] pub prefix: Option<[u32; 4]>,
     clips: [[u32; 4]; MAX_LAYER_DEPTH],
     depth: usize,
@@ -184,7 +184,7 @@ impl ClipStack {
 }
 
 #[derive(Clone, Copy)]
-struct BinCtx {
+#[doc(hidden)] pub struct BinCtx {
     w2: u64,
     h2: u64,
     max_area: u64,
@@ -375,7 +375,7 @@ fn collapse_overlaps(rects: &mut Vec<[u32; 4]>) {
     pub is_reordered: bool,
 }
 
-struct WalkState {
+#[doc(hidden)] pub struct WalkState {
     #[doc(hidden)] pub buckets: [Option<[u32; 4]>; GRID * GRID],
     old_stack: ClipStack,
     new_stack: ClipStack,

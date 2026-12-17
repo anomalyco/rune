@@ -12,8 +12,8 @@ use super::{
     QuitReason, step_with_cleanup,
 };
 
-type WakeRequest = Arc<dyn Fn() -> bool + Send + Sync>;
-type DecisionCallback = Box<dyn FnOnce(bool) + Send>;
+#[doc(hidden)] pub type WakeRequest = Arc<dyn Fn() -> bool + Send + Sync>;
+#[doc(hidden)] pub type DecisionCallback = Box<dyn FnOnce(bool) + Send>;
 
 static REQUEST: Mutex<QuitConsentState> = Mutex::new(QuitConsentState::Idle);
 static HAS_HOOKS: AtomicBool = AtomicBool::new(false);

@@ -213,7 +213,7 @@ fn signed_us_diff(shown: Instant, target: Instant) -> i32 {
 /// `Tx::after_presented`, synchronized under one mutex so turning the watch off once drained
 /// never races a Metal presented handler.
 #[derive(Default)]
-struct CallbackBuffer {
+#[doc(hidden)] pub struct CallbackBuffer {
     entries: VecDeque<(u64, f64)>,
     watch: bool,
 }

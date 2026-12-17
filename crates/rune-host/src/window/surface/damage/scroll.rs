@@ -68,14 +68,14 @@ const MIN_BLIT_PCT_DEN: u64 = 6;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MatchKind {
+#[doc(hidden)] pub enum MatchKind {
     Stationary,
     Shifted,
     FlatResized,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Tag {
+#[doc(hidden)] pub enum Tag {
     #[default]
     Unmatched,
     Stationary(u32),
@@ -84,7 +84,7 @@ enum Tag {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Pair {
+#[doc(hidden)] pub struct Pair {
     old_idx: u32,
     new_idx: u32,
     kind: MatchKind,

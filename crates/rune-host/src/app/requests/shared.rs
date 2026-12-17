@@ -3,7 +3,7 @@
 
 use super::*;
 
-enum SharedWindowQueue<S: 'static> {
+#[doc(hidden)] pub enum SharedWindowQueue<S: 'static> {
     Open(Vec<(crate::SharedWindowSpec<S>, crate::WindowHandle)>),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Closed,

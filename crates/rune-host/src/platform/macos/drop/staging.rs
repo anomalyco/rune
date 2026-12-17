@@ -564,7 +564,7 @@ impl StagedEntry {
 
 /// Where a `PendingDrop` stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Join {
+#[doc(hidden)] pub enum Join {
     /// Receivers are still being asked for their files, so more pieces may be expected.
     Registering,
     /// Every piece is expected: the drop lands when the last one finishes.

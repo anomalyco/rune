@@ -27,7 +27,7 @@ pub enum DisplayEvent {
 
 /// Stable identity key for diffing two snapshots of connected displays.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DisplayKey<'a> {
+#[doc(hidden)] pub enum DisplayKey<'a> {
     Native(crate::NativeDisplayId),
     Synthetic(u64),
     Fallback(Option<&'a str>, usize),
@@ -130,7 +130,7 @@ fn display_changed(a: &Display, b: &Display) -> bool {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[allow(clippy::large_enum_variant)]
 #[derive(Default)]
-enum PlatformWatch {
+#[doc(hidden)] pub enum PlatformWatch {
     #[default]
     None,
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

@@ -21,7 +21,7 @@ use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
 use super::take_out_ptr;
 
-type RawFn = *const c_void;
+#[doc(hidden)] pub type RawFn = *const c_void;
 
 #[doc(hidden)] pub const CLSID_FILE_OPEN_DIALOG: Guid =
     Guid::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);

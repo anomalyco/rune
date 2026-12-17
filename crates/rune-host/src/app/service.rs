@@ -416,7 +416,7 @@ mod cold_launch {
 
     #[doc(hidden)] pub type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
 
-    struct ListenerEntry<T, F> {
+    #[doc(hidden)] pub struct ListenerEntry<T, F> {
         id: u64,
         filter: F,
         sink: Sink<T>,
@@ -424,7 +424,7 @@ mod cold_launch {
 
     /// Shared four-state cold-launch funnel used by incoming URLs/files/args/shares, macOS
     /// `NSServices`, and iOS remote notifications.
-    enum Funnel<T, F> {
+    #[doc(hidden)] pub enum Funnel<T, F> {
         /// Before `prepare`: deliveries are buffered for the first matching listener.
         Unprepared { kept: Vec<T> },
         /// The platform handler is installed; deliveries wait for the first matching listener.
@@ -440,7 +440,7 @@ mod cold_launch {
         Closed,
     }
 
-    struct FunnelState<T, F> {
+    #[doc(hidden)] pub struct FunnelState<T, F> {
         funnel: Funnel<T, F>,
         next: u64,
     }

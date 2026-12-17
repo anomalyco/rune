@@ -10,7 +10,7 @@ use rune_core::com::{ComInterface, ComPtr, ComResult, FreeThreaded, Guid, HResul
 
 use super::{AgileTypedEventHandler, WinColor};
 
-type RawFn = *const c_void;
+#[doc(hidden)] pub type RawFn = *const c_void;
 
 #[doc(hidden)] pub const UI_COLOR_TYPE_ACCENT_DARK1: i32 = 4;
 #[doc(hidden)] pub const UI_COLOR_TYPE_ACCENT_LIGHT2: i32 = 7;
@@ -34,7 +34,7 @@ unsafe impl ComInterface for IUISettings {
 unsafe impl FreeThreaded for IUISettings {}
 
 #[repr(C)]
-struct IUISettings2Vtbl {
+#[doc(hidden)] pub struct IUISettings2Vtbl {
     base: IInspectableVtbl,
     TextScaleFactor: unsafe extern "system" fn(*mut c_void, *mut f64) -> HResult,
     TextScaleFactorChanged: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HResult,

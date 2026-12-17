@@ -51,7 +51,7 @@ const NO_SESSION: &str = "event loop: no window server session (no one is logged
 #[doc(hidden)] pub static RAISED_QOS_REL: AtomicI32 = AtomicI32::new(0);
 /// Whether the event loop has read what the session thread found.
 static TAKEN: AtomicBool = AtomicBool::new(false);
-struct LaunchRoleCoordinator {
+#[doc(hidden)] pub struct LaunchRoleCoordinator {
     #[doc(hidden)] pub state: LaunchRoleState,
     #[doc(hidden)] pub active_windows: Vec<u64>,
 }

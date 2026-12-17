@@ -38,7 +38,7 @@ use super::{CompositorFrame, Host};
     #[doc(hidden)] pub menus: &'a dyn NativeMenuGuard,
 }
 
-struct CachedTarget {
+#[doc(hidden)] pub struct CachedTarget {
     gpu_ptr: usize,
     size: (u32, u32),
     format: rune_gpu::TextureFormat,

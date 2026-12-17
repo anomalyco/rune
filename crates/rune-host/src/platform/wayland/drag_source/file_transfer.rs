@@ -362,7 +362,7 @@ mod dbus {
         session: OnceLock<Option<ActiveSession>>,
     }
 
-    struct ActiveSession {
+    #[doc(hidden)] pub struct ActiveSession {
         live: Mutex<Option<(Connection, String)>>,
         key_bytes: Arc<[u8]>,
     }

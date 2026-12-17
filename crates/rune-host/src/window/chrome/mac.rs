@@ -60,7 +60,7 @@ pub fn style_mask_full_screen(window: &Window) -> bool {
 }
 
 #[derive(Default)]
-struct TitlebarObservers {
+#[doc(hidden)] pub struct TitlebarObservers {
     window_ptr: usize,
     container_ptr: usize,
     tokens: Vec<Retained<AnyObject>>,
@@ -95,7 +95,7 @@ unsafe fn add_notification_observer(
     })
 }
 
-struct KvoCallback {
+#[doc(hidden)] pub struct KvoCallback {
     thread: std::thread::ThreadId,
     #[doc(hidden)] pub state: Rc<Cell<super::full_screen::State>>,
     #[doc(hidden)] pub changed: Rc<Cell<bool>>,

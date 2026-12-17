@@ -44,7 +44,7 @@ mod native {
     use crate::a11y::{Actions, Activation, Shared};
     use super::{app, state};
 
-    struct MacActivation {
+    #[doc(hidden)] pub struct MacActivation {
         inner: Activation,
         #[doc(hidden)] pub direct_view_active: Arc<AtomicBool>,
     }
@@ -56,7 +56,7 @@ mod native {
         }
     }
 
-    struct AdapterState {
+    #[doc(hidden)] pub struct AdapterState {
         #[doc(hidden)] pub adapter: rune_a11y::macos::Adapter,
         #[doc(hidden)] pub activation: MacActivation,
     }
@@ -302,7 +302,7 @@ mod native {
     /// Transparency) changed: the runtime reads them again at once, as Windows' `WM_SETTINGCHANGE`
     /// does (`windows.rs`), rather than at the window's next activation. Also re-evaluates any
     /// deferred `NSApplication` accessibility deactivation once VoiceOver / Switch Control turns off.
-    struct DisplayOptions {
+    #[doc(hidden)] pub struct DisplayOptions {
         center: Option<Retained<NSNotificationCenter>>,
         token: Option<Retained<AnyObject>>,
     }

@@ -17,7 +17,7 @@ fn oversize(args: std::fmt::Arguments<'_>) -> String {
 }
 
 /// One GPU subtree capture awaiting its non-blocking `map_async` readback completion.
-struct InFlightCapture {
+#[doc(hidden)] pub struct InFlightCapture {
     id: u64,
     readback: rune_staging::Readback,
     bgra: bool,

@@ -237,7 +237,7 @@ impl HiddenPace {
 /// What a [`TimerFrame`] step asks of its host.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimerFrameEffect {
+#[doc(hidden)] pub enum TimerFrameEffect {
     /// Only a due timer or resting producer-only app wake asked for the frame deciding now.
     DrawQuiet(QuietOrigin),
 }

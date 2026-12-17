@@ -22,7 +22,7 @@ use rune_core::fx::FxHashMap;
     not(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))),
     allow(dead_code)
 )]
-struct PoolSlot<T> {
+#[doc(hidden)] pub struct PoolSlot<T> {
     #[doc(hidden)] pub current: Option<Weak<T>>,
     /// Previously cached entries evicted or replaced while still strongly held by callers, kept
     /// weakly so `close(key, ...)` reaches every live instance created for `key`.

@@ -3,7 +3,7 @@
 //! invalidation, and compile-failure preservation tests run headless on every host.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct KeymapKey {
+#[doc(hidden)] pub struct KeymapKey {
     #[doc(hidden)] pub len: usize,
     hash: rune_core::blake3::Hash,
 }

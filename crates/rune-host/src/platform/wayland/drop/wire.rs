@@ -243,9 +243,9 @@ fn with_window_seats(window: &winit::window::Window, mut f: impl FnMut(&mut Queu
     serial::wire::shutdown();
 }
 
-struct WorkerReply { #[doc(hidden)] pub seat: u32, attempt: Attempt, #[doc(hidden)] pub outcome: ReadOutcome }
+#[doc(hidden)] pub struct WorkerReply { #[doc(hidden)] pub seat: u32, attempt: Attempt, #[doc(hidden)] pub outcome: ReadOutcome }
 
-struct SeatDevice {
+#[doc(hidden)] pub struct SeatDevice {
     #[doc(hidden)] pub seat: WlSeat,
     #[doc(hidden)] pub device: WlDataDevice,
     #[doc(hidden)] pub pending: OfferSet,

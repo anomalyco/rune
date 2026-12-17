@@ -95,7 +95,7 @@ impl RetiredCpu {
     #[doc(hidden)] pub own_frame: bool,
 }
 
-type HandoverRejected = (
+#[doc(hidden)] pub type HandoverRejected = (
     Arc<Window>,
     Option<crate::a11y_host::Adapter>,
     Option<crate::platform::wayland::transient::TransientGuard>,

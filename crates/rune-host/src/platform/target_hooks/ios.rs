@@ -548,7 +548,7 @@ impl PreparedIosApp {
 }
 
 #[allow(clippy::type_complexity)]
-type IosAppInit = Box<dyn FnOnce(&mut dyn FnMut(MobileIncomingSinks)) -> PreparedIosApp>;
+#[doc(hidden)] pub type IosAppInit = Box<dyn FnOnce(&mut dyn FnMut(MobileIncomingSinks)) -> PreparedIosApp>;
 
 /// Deferred, type-erased iOS [`App`] preserving `platform::ios`'s pre-`init` startup sequence
 /// (main-thread check, optional `embed::prewarm()`, and `incoming::prepare()` /

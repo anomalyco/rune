@@ -49,7 +49,7 @@ use crate::time::Instant;
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test, feature = "test-hooks"))]
-struct Pending {
+#[doc(hidden)] pub struct Pending {
     /// The line without its closing brace.
     #[doc(hidden)] pub line: String,
     #[doc(hidden)] pub present: Present,

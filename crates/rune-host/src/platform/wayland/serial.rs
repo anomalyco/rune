@@ -37,14 +37,14 @@ use crate::platform::wayland::drop::machine::SurfaceId;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PressEntry {
+#[doc(hidden)] pub struct PressEntry {
     #[doc(hidden)] pub surface: Option<SurfaceId>,
     #[doc(hidden)] pub serial: u32,
     order: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InputEntry {
+#[doc(hidden)] pub struct InputEntry {
     #[doc(hidden)] pub surface: Option<SurfaceId>,
     #[doc(hidden)] pub serial: u32,
     #[doc(hidden)] pub kind: InputKind,
@@ -52,7 +52,7 @@ struct InputEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct SeatSerials {
+#[doc(hidden)] pub struct SeatSerials {
     has_pointer: bool,
     has_touch: bool,
     has_keyboard: bool,

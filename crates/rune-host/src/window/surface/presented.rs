@@ -11,7 +11,7 @@ use crate::runtime::{Runtime, RuntimeCore};
     comp.is_some_and(|c| c.animating())
 }
 
-type DigestKey = (u64, u64, u64, usize);
+#[doc(hidden)] pub type DigestKey = (u64, u64, u64, usize);
 
 const DIGEST_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const DIGEST_K1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -169,7 +169,7 @@ fn same_element_shader(
 /// Mirrors the `PartialEq` fields of [`crate::NativeViewDraw`] (excluding `weak` and `punch_at`)
 /// locally so `window::surface` stays decoupled from `crate::native_view` across all targets,
 /// including `wasm32`, `ios`, and `android` where `window::shell_hooks` is not compiled.
-struct NativeViewStamp {
+#[doc(hidden)] pub struct NativeViewStamp {
     #[doc(hidden)] pub id: rune_motion::NodeId,
     view_id: NativeViewId,
     #[doc(hidden)] pub rect: [f32; 4],
@@ -251,7 +251,7 @@ impl NativeViewStamp {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct PresentedMeta {
+#[doc(hidden)] pub struct PresentedMeta {
     #[doc(hidden)] pub clear: [f32; 4],
     #[doc(hidden)] pub fade_stops: [u32; 2],
     #[doc(hidden)] pub size: (u32, u32),

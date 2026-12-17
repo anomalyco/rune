@@ -128,7 +128,7 @@ fn scroll_beats_area(
 }
 
 /// Outcome of the pre-diff hinted scroll probe.
-enum PreplanScroll {
+#[doc(hidden)] pub enum PreplanScroll {
     None(scroll::ScrollPlanContext),
     /// Provably cheaper than partial damage with zero suffix occluders: return immediately.
     FastAccept(scroll::ScrollPlan, Option<usize>),

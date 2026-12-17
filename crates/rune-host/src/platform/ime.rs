@@ -116,7 +116,7 @@
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
-struct ActiveKeyDown {
+#[doc(hidden)] pub struct ActiveKeyDown {
     key_down: KeyDown,
     #[doc(hidden)] pub commit: Option<String>,
 }

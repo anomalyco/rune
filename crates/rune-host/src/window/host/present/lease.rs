@@ -151,7 +151,7 @@ fn norm_f32_bits(v: f32) -> u32 {
     if v == 0.0 { 0 } else { v.to_bits() }
 }
 
-struct LeaseInner<R> {
+#[doc(hidden)] pub struct LeaseInner<R> {
     pose_state: PoseFastPathState,
     pose_telemetry: PoseTelemetry,
     target_size_px: [u32; 2],

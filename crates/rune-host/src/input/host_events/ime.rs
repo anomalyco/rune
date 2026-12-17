@@ -35,7 +35,7 @@ mod events;
 /// `Ime::Disabled`), used to suppress steady repeated notifications while idle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum PlatformIme {
+#[doc(hidden)] pub enum PlatformIme {
     #[default]
     Disabled,
     Enabled,

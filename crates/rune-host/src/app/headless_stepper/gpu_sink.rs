@@ -304,7 +304,7 @@ impl AcquiredGpuFrame {
     }
 }
 
-struct PendingGpuFrame {
+#[doc(hidden)] pub struct PendingGpuFrame {
     frame: CapturedGpuFrame,
     ready: Arc<AtomicBool>,
 }

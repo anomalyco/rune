@@ -102,7 +102,7 @@ mod native {
     const LLKHF_INJECTED_MASK: u32 = 0x10;
     const LLKHF_ALTDOWN_MASK: u32 = 0x20;
 
-    struct HookContext {
+    #[doc(hidden)] pub struct HookContext {
         hwnd: HWND,
         wake: Arc<dyn Fn() + Send + Sync>,
         queue: RefCell<Vec<InterceptedKey>>,

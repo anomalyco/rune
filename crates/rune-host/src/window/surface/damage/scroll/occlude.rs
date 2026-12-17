@@ -109,14 +109,14 @@ impl RemainderRects {
 }
 
 #[derive(Clone, Copy, Default)]
-struct LayerClipEntry {
+#[doc(hidden)] pub struct LayerClipEntry {
     begin: u32,
     end: u32,
     clip: Option<[u32; 4]>,
 }
 
 /// Fixed-capacity inline stack of open enclosing layers during reverse occluder collection.
-struct LayerClipStack {
+#[doc(hidden)] pub struct LayerClipStack {
     entries: [LayerClipEntry; MAX_OCCLUDER_LAYER_DEPTH],
     len: usize,
     overflow_depth: usize,

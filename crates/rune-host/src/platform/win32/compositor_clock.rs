@@ -34,7 +34,7 @@ use crate::runtime::Waker;
 #[doc(hidden)] pub const COMPOSITOR_WAIT_TIMEOUT_MS: u32 = 50;
 
 /// `DWORD STDAPICALLTYPE DCompositionWaitForCompositorClock(UINT count, const HANDLE* handles, DWORD timeoutInMs)`.
-type WaitForCompositorClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
+#[doc(hidden)] pub type WaitForCompositorClockFn = unsafe extern "system" fn(u32, *const HANDLE, u32) -> u32;
 
 /// Pure Windows build gate for `DCompositionWaitForCompositorClock` (Windows 11 build >= 22000).
 #[inline]
@@ -149,7 +149,7 @@ impl<B: ClockBackend + ?Sized> ClockBackend for std::sync::Arc<B> {
     }
 }
 
-struct Win32ClockBackend {
+#[doc(hidden)] pub struct Win32ClockBackend {
     ctrl_event: HANDLE,
     wait_fn: WaitForCompositorClockFn,
 }
@@ -250,7 +250,7 @@ impl ClockBackend for Win32ClockBackend {
     }
 }
 
-struct HubState {
+#[doc(hidden)] pub struct HubState {
     next_id: u64,
     #[doc(hidden)] pub subscribers: Vec<(u64, Waker)>,
     #[doc(hidden)] pub shutdown: bool,
@@ -431,7 +431,7 @@ fn global_hub_lazy() -> Option<&'static Arc<HubInner<Win32ClockBackend>>> {
 /// thread parks in `WaitForSingleObject(ctrl_event, INFINITE)` with zero idle wakeups.
 #[doc(hidden)] pub struct ClockSubscription(ClockSubscriptionInner);
 
-enum ClockSubscriptionInner {
+#[doc(hidden)] pub enum ClockSubscriptionInner {
     Dcomp { hub: Arc<HubInner<Win32ClockBackend>>, id: u64 },
     Vblank { _sub: super::vblank_clock::VblankSubscription },
 }

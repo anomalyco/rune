@@ -478,7 +478,7 @@ fn switch_output(state: &mut LifecycleState, out: u32, protocols_available: bool
 
 /// Active pointer/touch contact tracking on the catcher surface.
 #[derive(Clone, Debug, Default, PartialEq)]
-enum Contact {
+#[doc(hidden)] pub enum Contact {
     #[default]
     Idle,
     /// Exactly one pointer button is held on the catcher (started outside holes), with no touch.

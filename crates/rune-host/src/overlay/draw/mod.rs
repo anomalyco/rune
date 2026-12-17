@@ -19,7 +19,7 @@ use warm::{deliver_layer_ime, sync_layer_ime};
 #[cfg(any(test, feature = "test-hooks"))]
 use warm::layer_resize_scale;
 
-struct PreparedOverlayFrame {
+#[doc(hidden)] pub struct PreparedOverlayFrame {
     #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
     #[doc(hidden)] pub view: rune_gpu::TextureView,
     encoder: rune_gpu::CommandEncoder,
@@ -30,7 +30,7 @@ struct PreparedOverlayFrame {
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
-struct OverlayFrame<'a> {
+#[doc(hidden)] pub struct OverlayFrame<'a> {
     #[doc(hidden)] pub core: &'a mut OverlayCore,
     #[doc(hidden)] pub app: &'a mut dyn OverlayApp,
     event_loop: Option<&'a ActiveEventLoop>,

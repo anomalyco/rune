@@ -20,10 +20,10 @@ use crate::present::{
 }
 
 #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
-type LiveResources = MetalLeaseResources;
+#[doc(hidden)] pub type LiveResources = MetalLeaseResources;
 
 #[cfg(any(not(feature = "metal-backend"), feature = "test-gpu-noop"))]
-type LiveResources = ();
+#[doc(hidden)] pub type LiveResources = ();
 
 /// Live lease handle stored on macOS [`crate::window::host::Host`].
 #[doc(hidden)] pub struct ActiveMetalPoseLease {

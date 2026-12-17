@@ -96,12 +96,12 @@ impl SavedState {
     Oversized(usize),
 }
 
-type SaveStateFn<S> = Box<dyn FnMut(&S) -> Vec<u8>>;
-type RestoreStateFn<S> = Box<dyn FnMut(&mut S, &[u8])>;
+#[doc(hidden)] pub type SaveStateFn<S> = Box<dyn FnMut(&S) -> Vec<u8>>;
+#[doc(hidden)] pub type RestoreStateFn<S> = Box<dyn FnMut(&mut S, &[u8])>;
 
 /// Non-generic initial/staged saved-state byte buffer backing [`SavedStateHooks<S>`].
 #[derive(Default)]
-struct SavedStateBuffer {
+#[doc(hidden)] pub struct SavedStateBuffer {
     initial: Option<Vec<u8>>,
     from_staged: bool,
 }

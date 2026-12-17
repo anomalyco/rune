@@ -211,7 +211,7 @@ fn build_opacity_animation(
 }
 
 #[derive(Clone, Debug)]
-struct AppliedSpinner {
+#[doc(hidden)] pub struct AppliedSpinner {
     #[doc(hidden)] pub id: NodeId,
     clip_pt: [f64; 4],
     body_pt: [f64; 4],
@@ -265,7 +265,7 @@ impl AppliedSpinner {
     }
 }
 
-struct SpinnerSlot {
+#[doc(hidden)] pub struct SpinnerSlot {
     #[doc(hidden)] pub id: NodeId,
     clip_layer: Retained<AnyObject>,
     body_layer: Retained<AnyObject>,

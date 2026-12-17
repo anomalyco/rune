@@ -215,7 +215,7 @@ impl Shown {
 /// A window's frame buffer, as big as the window's display (or the window, if larger): a new one
 /// has the first frame's rows touched on a worker while that frame is laid out, then it's the
 /// window's for every size that fits, with one row length.
-enum Buffer {
+#[doc(hidden)] pub enum Buffer {
     /// Being touched; `capacity` is its size.
     Touching(Prefault, (u32, u32)),
     Ready(Dib),
@@ -686,7 +686,7 @@ struct Win32CpuFrame {
 }
 
 #[derive(Default, PartialEq, Eq)]
-enum CpuRender {
+#[doc(hidden)] pub enum CpuRender {
     #[default]
     Drawn,
     Unchanged,

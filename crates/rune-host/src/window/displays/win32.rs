@@ -29,7 +29,7 @@ static CLASS_NAME: [u16; 17] = {
     wide
 };
 
-struct WatcherState {
+#[doc(hidden)] pub struct WatcherState {
     queued: Arc<AtomicBool>,
     wake: Waker,
 }

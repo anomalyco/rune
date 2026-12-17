@@ -226,7 +226,7 @@ mod native {
         static kCFRunLoopCommonModes: *const c_void;
     }
 
-    struct TapContext {
+    #[doc(hidden)] pub struct TapContext {
         tap: std::cell::Cell<*mut c_void>,
         window_addr: usize,
         active: AtomicBool,

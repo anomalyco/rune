@@ -61,7 +61,7 @@ impl RemoteNotificationFetchResult {
     }
 }
 
-type FetchCallback = Box<dyn FnOnce(RemoteNotificationFetchResult) + Send>;
+#[doc(hidden)] pub type FetchCallback = Box<dyn FnOnce(RemoteNotificationFetchResult) + Send>;
 
 /// Linear, `Send + Sync` completion token passed to
 /// [`crate::App::on_remote_notification`] for iOS background / silent push deliveries
@@ -143,14 +143,14 @@ impl fmt::Debug for RemoteNotificationCompletion {
 #[doc(hidden)] pub type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
 
 #[cfg_attr(not(any(target_os = "ios", test, feature = "test-hooks")), allow(dead_code))]
-enum ChannelState<T> {
+#[doc(hidden)] pub enum ChannelState<T> {
     Buffering(Vec<T>),
     Listening(Vec<(u64, Sink<T>)>),
     Closed,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test, feature = "test-hooks")), allow(dead_code))]
-struct ChannelInner<T> {
+#[doc(hidden)] pub struct ChannelInner<T> {
     state: ChannelState<T>,
     next: u64,
 }
@@ -274,7 +274,7 @@ impl<T: Send + 'static> Drop for ChannelGuard<T> {
 
 /// Non-generic queue and subscription owner shared across all `RemoteNotificationHost<S>`.
 #[cfg_attr(not(any(target_os = "ios", test, feature = "test-hooks")), allow(dead_code))]
-struct RemoteNotificationQueues {
+#[doc(hidden)] pub struct RemoteNotificationQueues {
     pending_tokens: Arc<Mutex<VecDeque<Result<Vec<u8>, String>>>>,
     pending_notifications: Arc<Mutex<VecDeque<IncomingRemoteNotification>>>,
     token_guard: Option<ChannelGuard<Result<Vec<u8>, String>>>,

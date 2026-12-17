@@ -420,7 +420,7 @@ fn round_ms(ms: f64) -> f64 {
 
 #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
 #[derive(Default)]
-struct StageSpan {
+#[doc(hidden)] pub struct StageSpan {
     depth: u32,
     begin: Option<Instant>,
     total_ms: f64,

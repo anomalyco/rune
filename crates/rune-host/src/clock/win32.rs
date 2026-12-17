@@ -30,7 +30,7 @@ fn current_tz_fingerprint() -> (i32, i32) {
     )
 }
 
-struct WatcherState {
+#[doc(hidden)] pub struct WatcherState {
     tz_fingerprint: Cell<(i32, i32)>,
     emit: ClockEmit,
     read_tz: fn() -> (i32, i32),

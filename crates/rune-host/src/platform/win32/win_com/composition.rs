@@ -20,7 +20,7 @@ use rune_win32::core::BOOL;
 
 use super::{AgileTypedEventHandler, WinColor, take_out_ptr};
 
-type RawFn = *const c_void;
+#[doc(hidden)] pub type RawFn = *const c_void;
 
 #[doc(hidden)] pub const LOAD_STATUS_SUCCESS: i32 = 0;
 #[doc(hidden)] pub const LOAD_STATUS_PENDING: i32 = 2;

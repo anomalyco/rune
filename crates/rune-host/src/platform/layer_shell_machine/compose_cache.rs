@@ -99,12 +99,12 @@ impl<T: Clone> TableCache<T> {
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum Lookup<T> { Ready(Option<T>), Pending }
 
-enum JobState<S> { Running, Done(Compiled<S>), Empty }
+#[doc(hidden)] pub enum JobState<S> { Running, Done(Compiled<S>), Empty }
 
-struct Job<S> { #[doc(hidden)] pub locale: Box<str>, shared: Arc<(Mutex<JobState<S>>, Condvar)> }
+#[doc(hidden)] pub struct Job<S> { #[doc(hidden)] pub locale: Box<str>, shared: Arc<(Mutex<JobState<S>>, Condvar)> }
 
 /// Wakes waiters if a worker thread exits unexpectedly before writing `JobState::Done`.
-struct FinishGuard<S>(Option<Arc<(Mutex<JobState<S>>, Condvar)>>);
+#[doc(hidden)] pub struct FinishGuard<S>(Option<Arc<(Mutex<JobState<S>>, Condvar)>>);
 impl<S> Drop for FinishGuard<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.0.take() {

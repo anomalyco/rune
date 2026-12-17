@@ -142,7 +142,7 @@ impl Watch {
     use super::{DesktopSetting, Watch};
 
     /// What the dispatch thread hears, in order.
-    enum Dispatch {
+    #[doc(hidden)] pub enum Dispatch {
         Add(u64, Watch),
         Remove(u64),
         Value { namespace: String, key: String, value: DesktopSetting },

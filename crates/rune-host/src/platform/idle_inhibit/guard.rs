@@ -94,7 +94,7 @@ pub const fn keep_awake_supported(scope: KeepAwakeScope) -> bool {
 
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform guards for their Drop impls.
-enum GuardInner {
+#[doc(hidden)] pub enum GuardInner {
     #[default]
     Released,
     #[cfg(target_os = "macos")]

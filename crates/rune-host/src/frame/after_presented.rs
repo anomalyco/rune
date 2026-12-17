@@ -35,7 +35,7 @@ pub use rune_el::frame::after_presented::PresentedOutcome;
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum TrackedWait {
+#[doc(hidden)] pub enum TrackedWait {
     /// Waiting on one or more Wayland `wp_presentation_feedback` sequences on a live, shown
     /// surface. Superseding commits on the same shown surface append their sequence so a
     /// `discarded` event for the superseded commit carries the batch forward rather than firing
@@ -77,7 +77,7 @@ impl TrackedWait {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct InFlight {
+#[doc(hidden)] pub struct InFlight {
     wait: TrackedWait,
     #[doc(hidden)] pub ids: InlineU64s,
 }

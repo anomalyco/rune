@@ -147,7 +147,7 @@ fn bind_dxgi_output(target: MonitorKey) -> Option<BoundDxgiOutput> {
     })
 }
 
-struct OwnedEvent(HANDLE);
+#[doc(hidden)] pub struct OwnedEvent(HANDLE);
 
 // SAFETY: Win32 manual-reset event handles are thread-safe kernel objects.
 #[allow(unsafe_code)]
@@ -184,7 +184,7 @@ impl Drop for OwnedEvent {
     }
 }
 
-struct Win32DoneSignal(Arc<OwnedEvent>);
+#[doc(hidden)] pub struct Win32DoneSignal(Arc<OwnedEvent>);
 
 impl DoneSignal for Win32DoneSignal {
     fn signal_done(&self) {
@@ -192,7 +192,7 @@ impl DoneSignal for Win32DoneSignal {
     }
 }
 
-struct Win10VblankBackend {
+#[doc(hidden)] pub struct Win10VblankBackend {
     ctrl_event: OwnedEvent,
     done_event: Arc<OwnedEvent>,
     probe: Arc<ProbeCore<Win32DoneSignal>>,

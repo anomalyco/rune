@@ -102,7 +102,7 @@ impl Over {
 
 /// Wire lifecycle of the post-`closed` `wl_display.sync` callback within `State`.
 #[derive(Default)]
-enum CloseSyncState {
+#[doc(hidden)] pub enum CloseSyncState {
     #[default]
     Idle,
     /// Waiting for `wl_callback.done` on this proxy.

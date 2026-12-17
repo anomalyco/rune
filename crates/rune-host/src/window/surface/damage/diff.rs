@@ -36,7 +36,7 @@ use layers::{
 /// those (whole-pixel rects and clips). Unmixed, a scrolled list's thousands of instances fell in
 /// a few long probe chains.
 #[derive(Default)]
-struct Hashed(u64);
+#[doc(hidden)] pub struct Hashed(u64);
 
 impl Hasher for Hashed {
     fn finish(&self) -> u64 { self.0 }

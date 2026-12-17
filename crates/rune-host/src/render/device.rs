@@ -655,7 +655,7 @@ impl Gpu {
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CachedGpuMeta {
+#[doc(hidden)] pub struct CachedGpuMeta {
     #[doc(hidden)] pub device_type: rune_gpu::DeviceType,
     max_texture_dim_2d: u32,
 }

@@ -353,7 +353,7 @@ impl Target {
 }
 
 #[repr(C)]
-struct TargetCom {
+#[doc(hidden)] pub struct TargetCom {
     #[doc(hidden)] pub vtbl: *const IDropTargetVtbl,
     #[doc(hidden)] pub refs: AtomicU32,
     #[doc(hidden)] pub inner: Target,

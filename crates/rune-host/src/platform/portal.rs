@@ -135,7 +135,7 @@ static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
         Cancelled,
     }
 
-    struct SubGuard<'a> {
+    #[doc(hidden)] pub struct SubGuard<'a> {
         conn: &'a Connection,
         sub: Option<SubscriptionId>,
     }

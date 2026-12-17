@@ -10,7 +10,7 @@ use rune_core::com::{ComInterface, Guid, HResult, IUnknownVtbl};
 use rune_win32::Win32::Foundation::{HWND, RECT};
 use rune_win32::core::BOOL;
 
-type RawFn = *const c_void;
+#[doc(hidden)] pub type RawFn = *const c_void;
 
 #[doc(hidden)] pub const CLSID_DIRECT_MANIPULATION_MANAGER: Guid =
     Guid::from_u128(0x54e211b6_3650_4f75_8334_fa359598e1c5);

@@ -64,7 +64,7 @@ impl MenuTheme {
     }
 }
 
-struct Uxtheme {
+#[doc(hidden)] pub struct Uxtheme {
     #[doc(hidden)] pub set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32,
     #[doc(hidden)] pub flush_menu_themes: unsafe extern "system" fn(),
 }
@@ -76,7 +76,7 @@ struct Uxtheme {
     fn flush_menu_themes(&mut self);
 }
 
-struct RealUxthemeSeam;
+#[doc(hidden)] pub struct RealUxthemeSeam;
 
 impl UxthemeSeam for RealUxthemeSeam {
     fn set_preferred_app_mode(&mut self, mode: i32) {
@@ -102,7 +102,7 @@ impl UxthemeSeam for RealUxthemeSeam {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ModeActions {
+#[doc(hidden)] pub struct ModeActions {
     set_mode: Option<i32>,
     #[doc(hidden)] pub refresh: bool,
     flush: bool,

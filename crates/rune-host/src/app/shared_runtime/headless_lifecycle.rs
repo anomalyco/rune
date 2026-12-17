@@ -38,13 +38,13 @@ impl HeadlessCleanupOutcome {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum HeadlessCleanupEvent {
+#[doc(hidden)] pub enum HeadlessCleanupEvent {
     Poll { now: f64 },
     SessionEnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeadlessCleanupEffect {
+#[doc(hidden)] pub enum HeadlessCleanupEffect {
     FinishExit,
 }
 

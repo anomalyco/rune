@@ -512,7 +512,7 @@ fn linux_iface_is_usable(iface: &LinuxIfaceInfo) -> bool {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants own RAII platform monitors for their Drop impls.
-enum PlatformNetworkWatch {
+#[doc(hidden)] pub enum PlatformNetworkWatch {
     #[default]
     None,
     #[cfg(target_os = "macos")]

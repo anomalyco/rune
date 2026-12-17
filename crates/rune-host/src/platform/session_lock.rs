@@ -54,14 +54,14 @@ use crate::app::shell_hooks::SessionLockEvent;
     #[doc(hidden)] pub refused: Arc<AtomicBool>,
 }
 
-struct ActiveWireLock {
+#[doc(hidden)] pub struct ActiveWireLock {
     #[doc(hidden)] pub lock_id: u64,
     #[doc(hidden)] pub lock: ExtSessionLockV1,
     alive: Arc<AtomicBool>,
     #[doc(hidden)] pub refused: Arc<AtomicBool>,
 }
 
-struct SharedLockInner {
+#[doc(hidden)] pub struct SharedLockInner {
     state: State,
     next_lock_id: u64,
     next_surface_id: u64,
@@ -178,14 +178,14 @@ impl SharedSessionLock {
 struct LockTag(u64);
 struct UnlockSyncTag(u64);
 
-enum QueuedWireEvent {
+#[doc(hidden)] pub enum QueuedWireEvent {
     Locked(u64),
     Finished(u64),
     UnlockSyncDone(u64),
 }
 
 #[derive(Default)]
-struct LockQueueState {
+#[doc(hidden)] pub struct LockQueueState {
     events: VecDeque<QueuedWireEvent>,
 }
 

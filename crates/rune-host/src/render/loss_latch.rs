@@ -219,7 +219,7 @@ pub enum GpuLossPolicy {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-type WakeHook = Arc<dyn Fn(&str) + Send + Sync>;
+#[doc(hidden)] pub type WakeHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Identifier for a wake hook registered on [`GpuLossLatch`]. `WakeId(0)` represents a hook that
 /// fired immediately because the latch was already failed and was never stored.
@@ -245,7 +245,7 @@ impl Drop for WakeGuard {
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct WakeList {
+#[doc(hidden)] pub struct WakeList {
     next_id: u64,
     #[doc(hidden)] pub hooks: Vec<(u64, WakeHook)>,
 }

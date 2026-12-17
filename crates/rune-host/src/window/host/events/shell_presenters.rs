@@ -390,7 +390,7 @@ static FILE_DIALOG_WINDOW_HIDDEN: OnceLock<fn(&Window)> = OnceLock::new();
     }
 }
 
-type FileDialogNewFn = fn(Waker, bool) -> Box<dyn FileDialogPresenter>;
+#[doc(hidden)] pub type FileDialogNewFn = fn(Waker, bool) -> Box<dyn FileDialogPresenter>;
 static FILE_DIALOG_HOST: OnceLock<FileDialogNewFn> = OnceLock::new();
 static FILE_DIALOG_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
@@ -933,7 +933,7 @@ impl ClipboardClient for ClipboardSlot {
     }
 }
 
-type ClipboardWatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send>;
+#[doc(hidden)] pub type ClipboardWatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send>;
 
 static CLIPBOARD_WATCH_HOST: OnceLock<ClipboardWatchSubscribeFn> = OnceLock::new();
 

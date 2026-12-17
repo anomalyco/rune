@@ -138,7 +138,7 @@ impl OutputTransform {
 )]
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
-struct TrackedRaw {
+#[doc(hidden)] pub struct TrackedRaw {
     version: u32,
     #[doc(hidden)] pub staged: RawOutput,
     #[doc(hidden)] pub committed: Option<RawOutput>,

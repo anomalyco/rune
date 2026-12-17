@@ -16,9 +16,9 @@ pub enum GpuEvent {
     Drew,
 }
 
-type Hook = Box<dyn Fn(GpuEvent) + Send + Sync>;
+#[doc(hidden)] pub type Hook = Box<dyn Fn(GpuEvent) + Send + Sync>;
 
-struct ReadyInstant(OnceLock<crate::time::Instant>);
+#[doc(hidden)] pub struct ReadyInstant(OnceLock<crate::time::Instant>);
 
 impl ReadyInstant {
     const fn new() -> Self {

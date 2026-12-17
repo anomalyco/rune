@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[doc(hidden)] pub const DND_ACTION_MOVE: u32 = 2;
 #[doc(hidden)] pub const DND_ACTION_ASK: u32 = 4;
 
-type LazyFn = Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>;
+#[doc(hidden)] pub type LazyFn = Arc<dyn Fn() -> Option<Arc<[u8]>> + Send + Sync>;
 
 /// Shared on-demand payload producer used for promised files (`text/uri-list`); compares equal
 /// by pointer identity.

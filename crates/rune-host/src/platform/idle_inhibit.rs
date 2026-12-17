@@ -47,7 +47,7 @@ use machine::{Effect, Event, State, step};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[derive(Default)]
 #[allow(dead_code)] // Variants hold RAII platform guards for their Drop impls.
-enum PlatformGuard {
+#[doc(hidden)] pub enum PlatformGuard {
     #[default]
     None,
     #[cfg(target_os = "macos")]

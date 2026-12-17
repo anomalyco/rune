@@ -195,7 +195,7 @@ use crate::runtime::Waker;
 /// paired with a `StopSignal` so `arm`, `disarm`, and `Drop` wake `poll(2)` immediately with zero
 /// idle wakeups.
 #[cfg(unix)]
-struct FdInputSource {
+#[doc(hidden)] pub struct FdInputSource {
     #[doc(hidden)] pub fd: std::os::fd::RawFd,
     wake_signal: Option<crate::platform::wayland::pipe::unix::StopSignal>,
 }
@@ -283,7 +283,7 @@ impl InputSource for FdInputSource {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct Shared {
+#[doc(hidden)] pub struct Shared {
     #[doc(hidden)] pub state: Mutex<State>,
     #[doc(hidden)] pub changed: Condvar,
     /// Monotonic event-loop turn counter incremented lock-free on every `LayerSurface::turn`.
