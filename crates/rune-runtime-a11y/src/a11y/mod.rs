@@ -16,6 +16,7 @@ pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 #[doc(hidden)] pub mod config;
 #[doc(hidden)]
 pub use config::env_a11y_disabled;
+use config::log;
 #[doc(hidden)] pub use rune_runtime::a11y::covered;
 #[doc(hidden)] pub mod dump;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
