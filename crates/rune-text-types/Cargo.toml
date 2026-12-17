@@ -1,0 +1,19 @@
+[package]
+name = "rune-text-types"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "POD text styling, spans, direction, locale, shape-key hashing, icon handles, and layout query traits for Rune."
+
+[lib]
+# Re-exported doc examples reference `rune_text::` / `rune::`, which `rune-text-types` cannot
+# depend on without a cycle.
+doctest = false
+
+[dependencies]
+rune-core = { workspace = true }
+rune-motion = { workspace = true }
+rune-unicode = { workspace = true }
+
+[lints]
+workspace = true

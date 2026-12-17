@@ -662,5 +662,4 @@ const _: fn() = || {
 };
 
 #[cfg(test)]
-#[path = "positioned_tests.rs"]
 mod tests;

@@ -77,38 +77,8 @@ pub(crate) fn present_families(
     names.iter().copied().filter(|name| aliases.resolve_id(collection, name).is_some()).collect()
 }
 
-/// Parses a CSS family list, falling back to one literal family name when CSS parsing yields
-/// nothing (for hidden family names such as `.SF NS` that are not CSS identifiers).
-pub(super) fn css_or_named(list: &str) -> Vec<FontFamilyName<'_>> {
-    let parsed: Vec<FontFamilyName<'_>> = FontFamilyName::parse_css_list(list).flatten().collect();
-    if parsed.is_empty() && !list.trim().is_empty() && !list.contains(',') {
-        vec![FontFamilyName::named(list)]
-    } else {
-        parsed
-    }
-}
-
-/// Parses an explicit emoji family setting: a CSS family list when it contains a comma or outer
-/// quotes, or a single literal family name otherwise (so names with spaces, digits, or leading
-/// dots such as `"Twemoji 17"` or `".Apple Color Emoji UI"` work without CSS quoting).
-pub(crate) fn emoji_family_list(list: &str) -> Vec<FontFamilyName<'_>> {
-    let trimmed = list.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    if trimmed.contains(',')
-        || (trimmed.len() >= 2
-            && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-                || (trimmed.starts_with('\'') && trimmed.ends_with('\''))))
-    {
-        css_or_named(trimmed)
-            .into_iter()
-            .filter(|f| matches!(f, FontFamilyName::Named(_)))
-            .collect()
-    } else {
-        vec![FontFamilyName::named(trimmed)]
-    }
-}
+pub(super) use rune_text_types::font_types::css_or_named;
+pub(crate) use rune_text_types::font_types::emoji_family_list;
 
 /// Whether the slot `list` names a family the collection has, or `ui-monospace`, whose
 /// families load with the text that asks for them (`family_list` then falls back to sans).

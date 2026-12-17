@@ -2,9 +2,9 @@
 //! `text-system`).
 //!
 //! Exports the same root symbols and hidden submodules as `text-full` (`exports.rs` plus
-//! `TextSystem`, `engine`, `fonts`, `icon`, `outline`, `profile`, and `segmenter`) without
-//! depending on `harfrust`, `skrifa`, `read-fonts`, `font-types`, `rune-unicode`, `rune-svg`, or
-//! `rune-justify`:
+//! `TextSystem`, `engine`, `fonts`, `icon`, `outline`, `profile`, and `segmenter`), reusing the
+//! canonical POD definitions from `rune-text-types` without depending on `rune-font`, `rune-svg`,
+//! or `rune-justify`:
 //! - With `feature = "text-system"`, [`TextSystem`] delegates shaping and `R8Unorm` glyph-mask
 //!   rasterization to [`crate::system_text::SystemTextEngine`] and packs glyphs into a lazily
 //!   allocated single-page `2048 × 2048` shelf [`Atlas`] implementing
@@ -15,11 +15,9 @@
 #![forbid(unsafe_code)]
 
 mod atlas;
-mod block;
 mod cache;
 mod cursor;
 mod deco;
-mod dir;
 mod dynicon;
 mod emit;
 #[doc(hidden)]
@@ -32,21 +30,15 @@ mod hash;
 #[doc(hidden)]
 pub mod icon;
 mod layout;
-#[doc(hidden)]
-pub mod locales;
 mod measure;
 mod measurer;
 #[doc(hidden)]
 pub mod outline;
 mod paragraphs;
-mod positioned;
 #[doc(hidden)]
 pub mod profile;
 mod raster;
-pub mod segmenter;
 mod shaping;
-mod span;
-mod styles;
 mod sysicons;
 mod system;
 mod views;
@@ -54,14 +46,99 @@ mod views;
 #[cfg(all(test, not(feature = "text-full"), feature = "lite-api"))]
 mod tests;
 
+use rune_text_types::block;
+#[doc(hidden)]
+pub use rune_text_types::locale as locales;
+use rune_text_types::positioned;
+use rune_text_types::span as styles;
+
+mod dir {
+    use std::borrow::Cow;
+
+    pub use rune_text_types::direction::{
+        Direction, Flow, TextDir, first_strong_char, paragraph_ranges,
+    };
+
+    pub fn collapse_whitespace(s: &str) -> Cow<'_, str> {
+        let trimmed = s.trim();
+        let mut needs_alloc = trimmed.len() != s.len();
+        if !needs_alloc {
+            let mut prev_ws = false;
+            for c in trimmed.chars() {
+                if c.is_whitespace() {
+                    if c != ' ' || prev_ws {
+                        needs_alloc = true;
+                        break;
+                    }
+                    prev_ws = true;
+                } else {
+                    prev_ws = false;
+                }
+            }
+        }
+        if !needs_alloc {
+            return Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(trimmed.len());
+        let mut prev_ws = false;
+        for c in trimmed.chars() {
+            if c.is_whitespace() {
+                if !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(c);
+                prev_ws = false;
+            }
+        }
+        Cow::Owned(out)
+    }
+
+    pub fn collapse_whitespace_owned(s: String) -> String {
+        match collapse_whitespace(&s) {
+            Cow::Borrowed(_) => s,
+            Cow::Owned(owned) => owned,
+        }
+    }
+}
+
+pub mod segmenter {
+    pub use rune_text_types::segmenter::{
+        GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary,
+        floor_grapheme_boundary, grapheme_indices, graphemes, next_grapheme_boundary,
+        non_complex_word_starts, prev_grapheme_boundary, split_word_bound_indices, word_ends,
+        word_starts_for_lengths, words,
+    };
+
+    #[doc(hidden)]
+    pub fn install() {}
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn first_frame_presented() {}
+}
+
+mod span {
+    #[doc(hidden)]
+    pub type BareIcon = rune_text_types::BareIcon<rune_image::pixels::Pixels>;
+    pub type PillChip = rune_text_types::PillChip<rune_image::pixels::Pixels>;
+
+    pub use rune_text_types::span::{
+        CertifiedSpans, ColorSpan, Ink, PillMetrics, Replace, Span, SpanProof, SpanProofStats,
+        TextHighlight, flatten_color_spans, flatten_spans, is_hidden_size, record_spans_converted,
+        replaced_pill_index, reset_span_proof_stats, span_proof_stats,
+    };
+}
+
 pub use atlas::{ATLAS_SIZE, Atlas, AtlasCpuResidency, QueuedFill};
-pub use cache::{
-    AtlasBacking, AtlasPage, GLIDE_PHASES, GlyphQuad, MAX_OVERFLOW_PAGES, PathGlyph, fill_bench,
-    mask_cache,
-};
 pub use block::{
     Block, CodeBlockLayout, CodeLineGeometry, MAX_HEADING_LEVEL, MAX_LIST_LEVEL,
     code_digits_for_count, code_run_digits,
+};
+pub use cache::{
+    AtlasBacking, AtlasPage, GLIDE_PHASES, GlyphQuad, MAX_OVERFLOW_PAGES, PathGlyph, fill_bench,
+    mask_cache,
 };
 pub use cursor::{
     Cursor, cursor_from_point, cursor_geometry, line_edge, move_line, range_boxes, space_ahead,
@@ -87,6 +164,7 @@ pub use engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
     InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign,
 };
+pub use flow::{Piece, Pieces, TextFlow};
 pub use fontdb::blob::FontBlob;
 pub use fontdb::collection::FontCollection;
 pub use fontdb::woff2::{
@@ -145,7 +223,6 @@ pub use measurer::{
     PlainWrap, TextMeasureRequest, TextMeasurer, TextWidth, VisualCluster,
 };
 pub use outline::{Outline, OutlineBacking};
-pub use flow::{Piece, Pieces, TextFlow};
 pub use paragraphs::{
     AsciiLine, BlockLine, Hit, Paragraph, ParagraphLayout, PlacedLineWidget, ResolvedParagraph,
     ResolvedParagraphs, TextLayout, common_end, common_start,
@@ -157,6 +234,8 @@ pub use raster::{
 };
 pub use rune_core::Affinity;
 pub use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock, PlaybackSample};
+#[doc(hidden)]
+pub use rune_text_types::{EditFlow, EditFlowRef, EditParagraph, EditPiece, VisualLineLayout};
 pub use segmenter::word_ends;
 pub use span::{
     BareIcon, CertifiedSpans, ColorSpan, Ink, PillChip, PillMetrics, Replace, Span, SpanProof,

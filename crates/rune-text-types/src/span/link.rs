@@ -1,6 +1,6 @@
 //! Pressable inline link byte ranges ([`Link`]) and state overrides ([`LinkPaint`]).
 
-use crate::*;
+use rune_core::color::Color;
 
 /// A pressable byte range of a text element: a link, an @mention, a file chip. Attach with
 /// `El::link` and handle with `El::on_link`. Its resting

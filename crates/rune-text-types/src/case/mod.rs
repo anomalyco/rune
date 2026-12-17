@@ -265,5 +265,4 @@ impl Source {
 }
 
 #[cfg(test)]
-#[path = "case_tests.rs"]
 mod tests;

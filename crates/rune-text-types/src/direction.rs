@@ -43,7 +43,7 @@ pub enum Flow {
 
 impl Flow {
     /// A laid-out paragraph's flow: its bidi base level.
-    pub fn of_layout(layout: &crate::BrokenParagraph) -> Flow {
+    pub fn of_layout(layout: &(impl crate::edit::EditParagraph + ?Sized)) -> Flow {
         if layout.is_rtl() { Flow::Rtl } else { Flow::Ltr }
     }
 

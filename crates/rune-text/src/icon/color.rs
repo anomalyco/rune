@@ -87,17 +87,7 @@ impl Kind {
     }
 }
 
-/// Classification of an icon on the hot paint path (single cached lookup).
-#[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IconKind {
-    /// Static monochrome icon drawn from the glyph atlas.
-    Mono,
-    /// Monochrome SMIL animated icon drawn from double-buffered glyph atlas tiles.
-    AnimatedMono,
-    /// Static multi-colour icon drawn via `color_icon`.
-    Color,
-}
+pub use rune_text_types::icon::IconKind;
 
 struct Entry {
     pixels: Option<Pixels>,

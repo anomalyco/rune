@@ -637,7 +637,7 @@ fn resolve_metrics_in(
     let (val, inserted) = cache.get_or_insert_with(key, || {
         let Ok(fr) = FontRef::from_index(blob.data(), index) else { return (FontMetrics::fallback(font_size), 1000.0); };
         let m = fr.scaled_metrics(Some(font_size), coords);
-        (FontMetrics::from_scaled_metrics(&m, font_size), f32::from(m.units_per_em).max(1.0))
+        (super::font_metrics_from_scaled(&m, font_size), f32::from(m.units_per_em).max(1.0))
     });
     *grew |= inserted;
     *val

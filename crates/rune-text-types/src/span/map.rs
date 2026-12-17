@@ -5,40 +5,45 @@ use std::cell::Cell;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     static SPAN_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn take_span_scan_steps() -> usize {
-    SPAN_SCAN_STEPS.with(|c| c.replace(0))
+#[doc(hidden)]
+pub fn take_span_scan_steps() -> usize {
+    #[cfg(any(test, debug_assertions))]
+    {
+        SPAN_SCAN_STEPS.with(|c| c.replace(0))
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        0
+    }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 #[inline]
-pub(crate) fn count_span_step() {
+pub fn count_span_step() {
+    #[cfg(any(test, debug_assertions))]
     SPAN_SCAN_STEPS.with(|c| c.set(c.get() + 1));
 }
-
-#[cfg(not(test))]
-#[inline]
-pub(crate) fn count_span_step() {}
 
 /// Sorted, non-overlapping `(start, end, value)` byte intervals where later input entries win on
 /// overlap. Queries advance a cursor in O(1) amortized time when offsets are monotonic and fall
 /// back to binary search when an offset moves backwards (such as bidi runs).
-pub(crate) struct SpanMap<T> {
+#[doc(hidden)]
+pub struct SpanMap<T> {
     entries: Vec<(usize, usize, T)>,
     cursor: Cell<usize>,
 }
 
 impl<T> SpanMap<T> {
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self { entries: Vec::new(), cursor: Cell::new(0) }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
@@ -46,7 +51,7 @@ impl<T> SpanMap<T> {
 impl<T: Copy> SpanMap<T> {
     /// Builds a [`SpanMap`] from `(range, value)` entries in precedence order (later wins).
     /// Already-sorted, non-overlapping input takes a single linear pass with no sorting.
-    pub(crate) fn new(iter: impl IntoIterator<Item = (Range<usize>, T)>) -> Self {
+    pub fn new(iter: impl IntoIterator<Item = (Range<usize>, T)>) -> Self {
         let iter = iter.into_iter();
         // Reserve the iterator's lower bound up front (exact for slices and `Vec`s); empty
         // ranges dropped below only leave spare capacity.
@@ -91,7 +96,7 @@ impl<T: Copy> SpanMap<T> {
     }
 
     /// The value covering byte offset `at`, if any.
-    pub(crate) fn get(&self, at: usize) -> Option<T> {
+    pub fn get(&self, at: usize) -> Option<T> {
         if self.entries.is_empty() {
             return None;
         }
@@ -101,7 +106,7 @@ impl<T: Copy> SpanMap<T> {
     }
 
     /// Whether any entry overlaps the non-empty byte range `range`.
-    pub(crate) fn overlaps(&self, range: Range<usize>) -> bool {
+    pub fn overlaps(&self, range: Range<usize>) -> bool {
         if range.is_empty() || self.entries.is_empty() {
             return false;
         }
@@ -112,7 +117,7 @@ impl<T: Copy> SpanMap<T> {
 
     /// Visits the maximal contiguous sub-ranges of `range` with constant coverage (`Some(v)`
     /// where an entry covers it, `None` for uncovered gaps), in ascending byte order.
-    pub(crate) fn for_each_in(&self, range: Range<usize>, mut f: impl FnMut(Range<usize>, Option<T>)) {
+    pub fn for_each_in(&self, range: Range<usize>, mut f: impl FnMut(Range<usize>, Option<T>)) {
         if range.is_empty() {
             return;
         }
@@ -149,7 +154,8 @@ impl<T: Copy> SpanMap<T> {
 
 /// Flattens unsorted or overlapping `(start, end, value)` entries into sorted, non-overlapping
 /// intervals where higher input index wins, in O(n log n) time, appending into `out`.
-pub(crate) fn flatten_into<K: Ord + Copy, T: Copy>(input: &[(K, K, T)], out: &mut Vec<(K, K, T)>) {
+#[doc(hidden)]
+pub fn flatten_into<K: Ord + Copy, T: Copy>(input: &[(K, K, T)], out: &mut Vec<(K, K, T)>) {
     let mut bounds = Vec::with_capacity(input.len() * 2);
     let mut order: Vec<usize> = Vec::with_capacity(input.len());
     for (i, &(a, b, _)) in input.iter().enumerate() {
@@ -194,5 +200,5 @@ pub(crate) fn flatten_into<K: Ord + Copy, T: Copy>(input: &[(K, K, T)], out: &mu
 }
 
 #[cfg(test)]
-#[path = "span_map_tests.rs"]
+#[path = "map_tests.rs"]
 mod tests;

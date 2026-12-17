@@ -28,6 +28,11 @@ impl<'a> Piece<'a> {
     }
 
     /// Whether it shares the text's full authored byte/span space rather than a split paragraph.
+    #[inline]
+    pub(in crate::paragraphs) const fn isolates(&self) -> &'a [(u32, u32)] {
+        self.isolates
+    }
+
     pub fn is_whole(&self) -> bool {
         self.whole
     }

@@ -153,28 +153,40 @@ impl ParagraphLayout {
     }
 
     pub fn note_edit_hint(
-        _ptr: usize,
-        _len: usize,
-        _model_id: u64,
-        _rev: u64,
-        _text_hash: u64,
-        _last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
-    ) {}
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        text_hash: u64,
+        last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        rune_text_types::edit::hints::note_edit_hint(ptr, len, model_id, rev, text_hash, last_edit);
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn note_preedit_hint(
-        _ptr: usize,
-        _len: usize,
-        _model_id: u64,
-        _rev: u64,
-        _text_hash: u64,
-        _preedit: (u64, u32, u32, u32),
-        _last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
-    ) {}
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        text_hash: u64,
+        preedit: (u64, u32, u32, u32),
+        last_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        rune_text_types::edit::hints::note_preedit_hint(
+            ptr, len, model_id, rev, text_hash, preedit, last_edit,
+        );
+    }
 
-    pub fn certify_edit_hint_shape(_ptr: usize, _len: usize, _content_hash: u64, _shape_key: u64) {}
-    pub fn hint_content_hash(_content: &str) -> Option<u64> { None }
-    pub fn evict_model_edit_hints(_model_id: u64) {}
+    pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {
+        rune_text_types::edit::hints::certify_edit_hint_shape(ptr, len, content_hash, shape_key);
+    }
+    pub fn hint_content_hash(content: &str) -> Option<u64> {
+        rune_text_types::edit::hints::hint_content_hash(content)
+    }
+    pub fn evict_model_edit_hints(model_id: u64) {
+        rune_text_types::edit::hints::evict_model_edit_hints(model_id);
+    }
     #[inline] pub const fn id(&self) -> NonZeroU64 { self.id }
     #[inline] pub fn waiting(&self) -> bool { false }
     #[inline] pub const fn span_proof(&self) -> SpanProof { self.span_proof }
@@ -324,12 +336,16 @@ pub struct BlockLine {
     pub last: bool,
 }
 
-#[doc(hidden)]
-pub fn common_start(a: &[u8], b: &[u8]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
+pub use rune_text_types::edit::hints::{common_end, common_start};
 
-#[doc(hidden)]
-pub fn common_end(a: &[u8], b: &[u8]) -> usize {
-    a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count()
+impl rune_text_types::VisualLineLayout for TextLayout {
+    #[inline]
+    fn visual_line(&self, caret: usize, affinity: Affinity) -> (usize, usize) {
+        self.view().visual_line(caret, affinity)
+    }
+
+    #[inline]
+    fn at_visual_edge(&self, caret: usize, affinity: Affinity, top: bool) -> bool {
+        self.view().at_visual_edge(caret, affinity, top)
+    }
 }

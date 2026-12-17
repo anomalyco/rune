@@ -430,6 +430,8 @@ pub use crate::raster::support::note_dual_source;
 #[doc(hidden)]
 pub use crate::raster::support::with_dual_source_for_test;
 pub use rune_core::Affinity;
+#[doc(hidden)]
+pub use rune_text_types::{EditFlow, EditFlowRef, EditParagraph, EditPiece, VisualLineLayout};
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;

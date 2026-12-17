@@ -43,10 +43,7 @@ pub(crate) fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
     f(&s.to_lowercase())
 }
 
-/// Allocates the Unicode-lowercased form of `s`, taking the fast ASCII path when `s.is_ascii()`.
-pub(crate) fn to_lowercase_owned(s: &str) -> String {
-    if s.is_ascii() { s.to_ascii_lowercase() } else { s.to_lowercase() }
-}
+pub(crate) use rune_text_types::font_types::to_lowercase_owned;
 
 /// Returns whether `s.to_lowercase() == raw.to_lowercase()`, where `non_ascii_lower` is
 /// `(!raw.is_ascii()).then(|| raw.to_lowercase())`. Uses a zero-allocation ASCII fast path

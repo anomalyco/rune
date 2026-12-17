@@ -4,8 +4,8 @@
 use std::borrow::Cow;
 
 use super::{FontFamilyName, parse_css_feature_list, parse_css_variation_list};
-use crate::engine::{Feature, Variation};
-use crate::fonts::locale::GenericFamily;
+use crate::engine_types::{Feature, Variation};
+use crate::locale::GenericFamily;
 
 #[test]
 fn css_family_list_handles_quoted_unquoted_generics_and_escapes() {

@@ -24,6 +24,7 @@ text-full = [
     "dep:rune-objc",
     "dep:rune-paint",
     "dep:rune-svg",
+    "dep:rune-text-types",
     "dep:rune-unicode",
     "dep:rune-win32",
     "rune-image/runtime",
@@ -44,20 +45,22 @@ text-system-core = [
     "dep:rune-win32",
 ]
 # Non-`text-full` `exports.rs` / `TextSystem` compatibility surface (`lite_api`) and
-# `rune_paint::atlas` bridge impls without `rune-font`, `rune-unicode`, `rune-svg`, or
-# `rune-justify`. Enabled alongside `text-system-core` by
-# `text-system`, and by `rune` / `rune-el` so non-`text-full` builds retain inert stubs; compiled
-# out whenever `text-full` is enabled.
+# `rune_paint::atlas` bridge impls without `rune-font`, `rune-svg`, or `rune-justify`
+# (reusing the shared POD definitions from `rune-text-types`). Enabled alongside
+# `text-system-core` by `text-system`, and by `rune` / `rune-el` so non-`text-full` builds retain
+# inert stubs; compiled out whenever `text-full` is enabled.
 lite-api = [
     "dep:rune-core",
     "dep:rune-image",
     "dep:rune-motion",
     "dep:rune-paint",
+    "dep:rune-text-types",
 ]
 # Opt-in lean OS-native text shaper (`text-system-core`) paired with the non-`text-full`
-# `TextSystem` / `Atlas` compatibility surface (`lite-api`). Intended for minimal builds using
-# `--no-default-features --features text-system` without `rune-font`, `rune-unicode`, or
-# `bytemuck` dependencies.
+# `TextSystem` / `Atlas` compatibility surface (`lite-api`). Note that `lite-api` enables
+# `rune-paint` (and thus `bytemuck`) plus `rune-text-types` (and thus `rune-unicode`); enable
+# `text-system-core` alone to omit `bytemuck`, `rune-paint`, `rune-image`, `rune-text-types`, and
+# `rune-unicode`.
 text-system = ["text-system-core", "lite-api"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
@@ -112,6 +115,7 @@ rune-justify = { workspace = true, optional = true }
 rune-motion = { workspace = true, optional = true }
 rune-paint = { workspace = true, optional = true }
 rune-svg = { workspace = true, optional = true }
+rune-text-types = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
 

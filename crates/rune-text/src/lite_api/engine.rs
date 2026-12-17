@@ -11,239 +11,7 @@ pub use super::views::{
     VisualRunClusters,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum Alignment {
-    #[default]
-    Start = 0,
-    End = 1,
-    Left = 2,
-    Center = 3,
-    Right = 4,
-    Justify = 5,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AlignmentOptions {
-    pub align_when_overflowing: bool,
-    pub last_line_alignment: Option<Alignment>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BaseDirection {
-    #[default]
-    Auto = 0,
-    Ltr = 1,
-    Rtl = 2,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct BidiLevel(u8);
-
-impl BidiLevel {
-    pub const MAX: Self = Self(125);
-    #[inline] pub const fn new(level: u8) -> Self { Self(level) }
-    #[inline] pub const fn to_u8(self) -> u8 { self.0 }
-    #[inline] pub const fn is_ltr(self) -> bool { self.0 & 1 == 0 }
-    #[inline] pub const fn is_rtl(self) -> bool { self.0 & 1 == 1 }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BoundingBox {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-}
-
-impl BoundingBox {
-    #[inline]
-    pub const fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
-        Self { x0, y0, x1, y1 }
-    }
-    #[inline] pub fn width(self) -> f32 { self.x1 - self.x0 }
-    #[inline] pub fn height(self) -> f32 { self.y1 - self.y0 }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BreakReason {
-    #[default]
-    None = 0,
-    Regular = 1,
-    Explicit = 2,
-    Emergency = 3,
-}
-
-impl BreakReason {
-    #[inline]
-    pub const fn from_bits(bits: u8) -> Self {
-        match bits & 0b11 {
-            1 => Self::Regular,
-            2 => Self::Explicit,
-            3 => Self::Emergency,
-            _ => Self::None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Feature {
-    pub tag: [u8; 4],
-    pub value: u16,
-}
-
-impl Feature {
-    #[inline]
-    pub const fn new(tag: [u8; 4], value: u16) -> Self { Self { tag, value } }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Variation {
-    pub tag: [u8; 4],
-    pub value: f32,
-}
-
-impl Variation {
-    #[inline]
-    pub const fn new(tag: [u8; 4], value: f32) -> Self { Self { tag, value } }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LineHeight {
-    FontSizeRelative(f32),
-    Absolute(f32),
-    MetricsRelative(f32),
-}
-
-impl Default for LineHeight {
-    #[inline]
-    fn default() -> Self { Self::FontSizeRelative(1.0) }
-}
-
-impl LineHeight {
-    pub fn resolve(self, font_size: f32, metrics: &FontMetrics, quantize: bool) -> f32 {
-        let raw = match self {
-            Self::FontSizeRelative(m) => font_size * m,
-            Self::Absolute(px) => px,
-            Self::MetricsRelative(m) => (metrics.ascent + metrics.descent + metrics.leading) * m,
-        };
-        if quantize { raw.round() } else { raw }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AlignmentBaseline {
-    #[default]
-    Baseline,
-    TextTop,
-    TextBottom,
-    Middle,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum BaselineShift {
-    #[default]
-    Zero,
-    Length(f32),
-    Sub,
-    Super,
-    Top,
-    Bottom,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VerticalAlign {
-    pub alignment: AlignmentBaseline,
-    pub shift: BaselineShift,
-}
-
-impl VerticalAlign {
-    pub const BASELINE: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Zero };
-    pub const MIDDLE: Self = Self { alignment: AlignmentBaseline::Middle, shift: BaselineShift::Zero };
-    pub const TEXT_TOP: Self = Self { alignment: AlignmentBaseline::TextTop, shift: BaselineShift::Zero };
-    pub const TEXT_BOTTOM: Self = Self { alignment: AlignmentBaseline::TextBottom, shift: BaselineShift::Zero };
-    pub const TOP: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Top };
-    pub const BOTTOM: Self = Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Bottom };
-    pub const fn length(px: f32) -> Self {
-        Self { alignment: AlignmentBaseline::Baseline, shift: BaselineShift::Length(px) }
-    }
-    pub const fn is_line_relative(self) -> bool {
-        matches!(self.shift, BaselineShift::Top | BaselineShift::Bottom)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FontMetrics {
-    pub ascent: f32,
-    pub descent: f32,
-    pub leading: f32,
-    pub underline_offset: f32,
-    pub underline_size: f32,
-    pub strikethrough_offset: f32,
-    pub strikethrough_size: f32,
-    pub cap_height: Option<f32>,
-    pub x_height: Option<f32>,
-}
-
-impl FontMetrics {
-    pub const fn fallback(font_size: f32) -> Self {
-        Self {
-            ascent: font_size * 0.8,
-            descent: font_size * 0.2,
-            leading: 0.0,
-            underline_offset: font_size * 0.12,
-            underline_size: (font_size * 0.07),
-            strikethrough_offset: font_size * 0.3,
-            strikethrough_size: (font_size * 0.07),
-            cap_height: Some(font_size * 0.7),
-            x_height: Some(font_size * 0.5),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum InlineBoxKind {
-    #[default]
-    InFlow,
-    OutOfFlow,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct InlineBox {
-    pub id: u64,
-    pub index: usize,
-    pub width: f32,
-    pub height: f32,
-    pub baseline: Option<f32>,
-    pub kind: InlineBoxKind,
-    pub vertical_align: VerticalAlign,
-    pub keep_with_prev: bool,
-    pub keep_with_next: bool,
-    pub transparent_break: bool,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<InlineBox>() == 48);
-
-impl InlineBox {
-    pub const fn new(id: u64, index: usize, width: f32, height: f32) -> Self {
-        Self {
-            id,
-            index,
-            width,
-            height,
-            baseline: None,
-            kind: InlineBoxKind::InFlow,
-            vertical_align: VerticalAlign::BASELINE,
-            keep_with_prev: false,
-            keep_with_next: false,
-            transparent_break: false,
-        }
-    }
-}
+pub use rune_text_types::engine_types::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -540,4 +308,52 @@ impl BrokenParagraph {
     #[inline] pub fn clear_inline_masks(&self) {}
     #[inline] pub fn has_inline_mask_stamp(&self) -> bool { false }
     #[inline] pub fn placed_inline_mask_count(&self) -> usize { 0 }
+}
+
+impl rune_text_types::EditParagraph for BrokenParagraph {
+    #[inline]
+    fn is_rtl(&self) -> bool {
+        BrokenParagraph::is_rtl(self)
+    }
+
+    #[inline]
+    fn has_rtl_runs(&self) -> bool {
+        self.shaped.runs.iter().any(|r| r.bidi_level.is_rtl())
+    }
+
+    #[inline]
+    fn caret(&self, at: usize, side: rune_core::Affinity, size: f32) -> BoundingBox {
+        super::cursor::Cursor::from_byte_index(self, at, side).geometry(self, size)
+    }
+
+    #[inline]
+    fn move_line(&self, byte: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
+        super::cursor::move_line(self, byte, down, goal)
+    }
+
+    #[inline]
+    fn line_edge_with_affinity(
+        &self,
+        byte: usize,
+        side: rune_core::Affinity,
+        end: bool,
+    ) -> (usize, rune_core::Affinity) {
+        super::cursor::line_edge_with_affinity(self, byte, side, end)
+    }
+
+    #[inline]
+    fn visual_step(
+        &self,
+        at: usize,
+        side: rune_core::Affinity,
+        right: bool,
+        word: bool,
+    ) -> Option<(usize, rune_core::Affinity)> {
+        super::cursor::visual_step(self, at, side, right, word)
+    }
+
+    #[inline]
+    fn space_ahead(&self, at: usize, side: rune_core::Affinity, right: bool) -> bool {
+        super::cursor::space_ahead(self, at, side, right)
+    }
 }

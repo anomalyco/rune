@@ -1,0 +1,457 @@
+//! Rasterization mode, subpixel order, glyph effect, and Apple pipeline PODs plus runtime hooks.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Glyph key tag base for Windfoil outline-drawn modes (`FontSmoothing::outline_key`).
+#[doc(hidden)]
+pub const WINDFOIL_KEY: u8 = 0x40;
+/// Glyph key tag for a stroked outline mask (`GlyphEffect::Stroke`).
+#[doc(hidden)]
+pub const STROKE_KEY: u8 = 0x20;
+/// Glyph key tag for a drop-shadow mask (`GlyphEffect::Shadow`).
+#[doc(hidden)]
+pub const SHADOW_KEY: u8 = 0x21;
+
+static CLASSIC_SMOOTHING_HOOK: OnceLock<fn() -> FontSmoothing> = OnceLock::new();
+#[cfg(target_os = "macos")]
+static USER_SMOOTHING_HOOK: OnceLock<fn() -> bool> = OnceLock::new();
+static DUAL_SOURCE_HOOK: OnceLock<fn() -> Option<bool>> = OnceLock::new();
+/// What the last renderer said about outline glyphs: 0 nothing yet, 1 drawn, 2 unavailable.
+static OUTLINES: AtomicU8 = AtomicU8::new(0);
+#[cfg(target_os = "macos")]
+static ALLOWED: OnceLock<bool> = OnceLock::new();
+static USER_SMOOTHING_QUERIED: AtomicBool = AtomicBool::new(false);
+
+/// Registers the platform fallback used by [`FontSmoothing::classic`] off macOS and Windows
+/// (for example browser `navigator.platform` detection on `wasm32-unknown-unknown`).
+#[doc(hidden)]
+pub fn register_classic_smoothing_hook(hook: fn() -> FontSmoothing) {
+    let _ = CLASSIC_SMOOTHING_HOOK.set(hook);
+}
+
+/// Registers the macOS `AppleFontSmoothing` preference reader (invoked lazily on first
+/// `FontSmoothing::On.pipeline()` call, never during registration).
+#[doc(hidden)]
+pub fn register_user_smoothing_hook(_hook: fn() -> bool) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = USER_SMOOTHING_HOOK.set(_hook);
+    }
+}
+
+/// Registers the renderer dual-source blending query backing [`FontSmoothing::support`].
+#[doc(hidden)]
+pub fn register_dual_source_hook(hook: fn() -> Option<bool>) {
+    let _ = DUAL_SOURCE_HOOK.set(hook);
+}
+
+/// Updates the outline-shader availability code (`0` untried, `1` drawn, `2` unavailable)
+/// backing [`FontSmoothing::support`].
+#[doc(hidden)]
+#[inline]
+pub fn set_outlines_state(value: u8) {
+    OUTLINES.store(value, Ordering::Relaxed);
+}
+
+fn smoothing_allowed_by_user() -> bool {
+    USER_SMOOTHING_QUERIED.store(true, Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(&allowed) = ALLOWED.get() {
+            return allowed;
+        }
+        match USER_SMOOTHING_HOOK.get() {
+            Some(&hook) => *ALLOWED.get_or_init(hook),
+            None => true,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    true
+}
+
+/// Whether the host macOS `AppleFontSmoothing` preference has been queried in this process.
+#[doc(hidden)]
+pub fn user_font_smoothing_queried() -> bool {
+    USER_SMOOTHING_QUERIED.load(Ordering::Relaxed)
+}
+
+/// Cached value of `smoothing_allowed_by_user` if already queried in this process, without
+/// triggering a `CFPreferences` lookup otherwise.
+#[doc(hidden)]
+pub fn cached_smoothing_allowed_by_user() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        ALLOWED.get().copied()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        USER_SMOOTHING_QUERIED.load(Ordering::Relaxed).then_some(true)
+    }
+}
+
+/// Which stages of CoreGraphics' glyph pipeline run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ApplePipeline {
+    /// The colour-keyed outline dilation: CoreText's font smoothing.
+    pub dilate: bool,
+    /// CoreGraphics' curve flattening; off, the analytic rasterizer flattens.
+    pub flatten: bool,
+    /// The y autohinter at integer ppem 7–18 with zero vertical phase.
+    pub hint: bool,
+}
+
+impl ApplePipeline {
+    /// CoreText with font smoothing on, the macOS default.
+    pub const SMOOTHED: ApplePipeline = ApplePipeline { dilate: true, flatten: true, hint: true };
+    /// CoreText with smoothing off (`CGContextSetShouldSmoothFonts(false)`, a browser's
+    /// `-webkit-font-smoothing: antialiased`): it still flattens and autohints.
+    pub const UNSMOOTHED: ApplePipeline = ApplePipeline { dilate: false, flatten: true, hint: true };
+
+    /// A glyph key's tag for this pipeline.
+    #[doc(hidden)]
+    pub fn bits(self) -> u8 {
+        (self.dilate as u8) | (self.flatten as u8) << 1 | (self.hint as u8) << 2
+    }
+}
+
+/// How glyphs are rasterised and placed: CoreGraphics' glyph pipeline (`On`, `Off`), DirectWrite
+/// (`DirectWrite`, `ClearType`), or GPU outline rendering (`Windfoil`, `WindfoilChromium`, `Slug`,
+/// `HintedGpu`, `Hinted`, `WindfoilRgb`). Set app-wide with `App::font_smoothing`, or at run time
+/// with `Tx::set_font_smoothing`, which redraws with glyphs rasterised for the new mode.
+///
+/// The default is [`FontSmoothing::On`] on macOS and in a Mac's browser, and
+/// [`FontSmoothing::WindfoilChromium`] everywhere else (Windows, Linux, iOS, the web); every mode
+/// can be chosen on every OS. `On` and `Off` work on any OS (they are arithmetic on outlines, not
+/// calls into CoreText): both floor pens to CoreGraphics' subpixel steps (`quantisation_steps`),
+/// flatten curves and hint small sizes as CoreGraphics does. Windows blend in sRGB-encoded space,
+/// as CoreGraphics does, unless the app sets `App::srgb_blend`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FontSmoothing {
+    /// Text that matches CoreText's with font smoothing on (macOS's default): the pipeline plus
+    /// font smoothing's outline dilation, which grows outlines by a radius set by the text
+    /// colour's luminance and the device ppem ([`ApplePipeline::SMOOTHED`]). The default on
+    /// macOS, and on the web in a Mac's browser, which draws the page's own text this way. On
+    /// macOS it draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0).
+    On,
+    /// Text that matches CoreText with font smoothing off, which is what macOS browsers draw
+    /// for `-webkit-font-smoothing: antialiased`: the pipeline without the dilation
+    /// ([`ApplePipeline::UNSMOOTHED`]). Lighter than `On`. Linux and the web other than a Mac's
+    /// browser drew with it before `Windfoil`.
+    Off,
+    /// Text that matches Chromium's on Windows: DirectWrite rasterises each glyph as Skia asks it
+    /// to (the rendering mode the font's `gasp` table picks, its hints, grayscale antialiasing),
+    /// pens sit on quarter pixels, and Skia's text gamma and contrast weigh the coverage by the
+    /// text's luminance. Elsewhere, without DirectWrite, it draws as `Off`.
+    DirectWrite,
+    /// Rune's own text with CoreText's weight, the same on every platform: each
+    /// glyph's exact pixel coverage from its outline (Windfoil's box filter), grown by CoreText's
+    /// font smoothing dilation (times `TEXT_WEIGHT`, so its ink matches CoreText's), with
+    /// coverage drawn as is and pens on quarter pixels. Masks at rest are filled on the GPU by the
+    /// shader that draws text whose scale moves (zooms, presence scales, text flights) straight
+    /// from its outlines, so it stays sharp and doesn't change when it lands. Where the renderer
+    /// can't draw outlines, the CPU fills the same masks and moving text draws from them.
+    Windfoil,
+    /// Windfoil with Chromium's weight, and the default everywhere but macOS and a Mac's browser:
+    /// each glyph's exact box coverage of its outline, with no dilation, drawn through Skia's
+    /// text gamma (the luminance-keyed exponent `Off` takes off macOS), as Chromium's grayscale
+    /// text weighs. Off macOS a face that carries TrueType hints (IBM Plex Mono, Segoe UI) runs
+    /// them vertically where its `gasp` asks, as DirectWrite does for Chromium; a face without
+    /// (Inter) draws its design outline. Pens on quarter pixels in x and whole pixels in y, as
+    /// Chromium places them. At rest and in motion it draws as
+    /// `Windfoil` does (GPU-filled masks, outlines while its scale moves, the CPU's fill where the
+    /// renderer has no outline shader).
+    WindfoilChromium,
+    /// Slug's coverage (Lengyel): the winding along a horizontal and a vertical ray through each
+    /// pixel, each spread over the pixel's width, averaged; of the design outline, through Skia's
+    /// text gamma. Drawn by the same shader and store as Windfoil, so it needs the renderer's
+    /// Windfoil shader: without it the CPU fills Windfoil's box coverage instead.
+    Slug,
+    /// FreeType's light autohint (skrifa's) moves the outline's heights onto the pixel grid at
+    /// each size, then Windfoil's box coverage, through Skia's text gamma. Pens on quarter pixels.
+    HintedGpu,
+    /// What Chromium draws on Linux: the light-autohinted outline (FreeType's `hintslight`) on
+    /// whole-pixel pens, with grayscale box coverage through Skia's text gamma. On Windows
+    /// Chromium's text is `DirectWrite`'s.
+    Hinted,
+    /// `WindfoilChromium` per subpixel: Windfoil's box over each third of a pixel, red to blue,
+    /// blended channel by channel (dual-source blending), as ClearType draws. Inside layers, and
+    /// where the GPU can't blend that way, it draws as `WindfoilChromium`.
+    WindfoilRgb,
+    /// Windows only: DirectWrite's ClearType (`CLEARTYPE_3x1`, Skia's gamma per channel),
+    /// blended channel by channel, as Chromium draws text on an opaque background. Inside layers,
+    /// and where the GPU can't blend that way, it draws as `DirectWrite`.
+    ClearType,
+}
+
+impl Default for FontSmoothing {
+    fn default() -> Self {
+        match FontSmoothing::classic() {
+            FontSmoothing::On => FontSmoothing::On,
+            _ => FontSmoothing::WindfoilChromium,
+        }
+    }
+}
+
+impl FontSmoothing {
+    /// The mode this OS drew with before `Windfoil`: `On` on macOS and in a Mac's browser,
+    /// `DirectWrite` on Windows and `Off` elsewhere. Where it's `On` it stays the default; an
+    /// app's setting offers it as the way back elsewhere.
+    pub fn classic() -> FontSmoothing {
+        // macOS only, not iOS: `On` reproduces CoreGraphics as measured on a Mac, not on iOS.
+        if cfg!(target_os = "macos") {
+            FontSmoothing::On
+        } else if cfg!(target_os = "windows") {
+            FontSmoothing::DirectWrite
+        } else if let Some(hook) = CLASSIC_SMOOTHING_HOOK.get() {
+            hook()
+        } else {
+            FontSmoothing::Off
+        }
+    }
+}
+
+impl FontSmoothing {
+    /// The CoreGraphics stages glyphs rasterise with: all of them for `On`, all but the
+    /// dilation for `Off` (and for `DirectWrite` where DirectWrite can't draw a glyph). On macOS
+    /// `On` draws as `Off` when the user turned smoothing off (`AppleFontSmoothing` 0), as AppKit
+    /// and SwiftUI then do.
+    pub fn pipeline(self) -> ApplePipeline {
+        match self {
+            FontSmoothing::On => self.pipeline_with_user_smoothing(smoothing_allowed_by_user()),
+            _ => self.pipeline_with_user_smoothing(true),
+        }
+    }
+
+    /// [`Self::pipeline`] with macOS's `AppleFontSmoothing` user setting supplied explicitly
+    /// (`true` ignores a host `AppleFontSmoothing = 0`, as deterministic headless snapshots do).
+    #[doc(hidden)]
+    pub fn pipeline_with_user_smoothing(self, user_smoothing_allowed: bool) -> ApplePipeline {
+        match self {
+            FontSmoothing::On if !user_smoothing_allowed => ApplePipeline::UNSMOOTHED,
+            FontSmoothing::On | FontSmoothing::Windfoil => ApplePipeline::SMOOTHED,
+            _ => ApplePipeline::UNSMOOTHED,
+        }
+    }
+
+    /// How a mode drawn from outlines (`text/windfoil.rs`) draws them; None for the others.
+    #[doc(hidden)]
+    pub fn look(self) -> Option<Look> {
+        let chromium = |coverage, hint, whole_pens| Look { macos_weight: false, coverage, hint, whole_pens };
+        Some(match self {
+            FontSmoothing::Windfoil => Look { macos_weight: true, coverage: Coverage::Box, hint: OutlineHint::CoreGraphics, whole_pens: false },
+            FontSmoothing::WindfoilChromium => chromium(Coverage::Box, OutlineHint::DirectWrite, false),
+            FontSmoothing::Slug => chromium(Coverage::Slug, OutlineHint::None, false),
+            FontSmoothing::HintedGpu => chromium(Coverage::Box, OutlineHint::Auto, false),
+            FontSmoothing::Hinted => chromium(Coverage::Box, OutlineHint::Auto, true),
+            FontSmoothing::WindfoilRgb => chromium(Coverage::Rgb, OutlineHint::DirectWrite, false),
+            FontSmoothing::On | FontSmoothing::Off | FontSmoothing::DirectWrite | FontSmoothing::ClearType => return None,
+        })
+    }
+
+    /// The glyph key tag of an outline-drawn mode's masks: one per mode, so none share masks.
+    #[doc(hidden)]
+    pub fn outline_key(self) -> Option<u8> {
+        let n = match self {
+            FontSmoothing::Windfoil => 0,
+            FontSmoothing::WindfoilChromium => 1,
+            FontSmoothing::Slug => 2,
+            FontSmoothing::HintedGpu => 3,
+            FontSmoothing::Hinted => 4,
+            FontSmoothing::WindfoilRgb => 5,
+            FontSmoothing::On | FontSmoothing::Off | FontSmoothing::DirectWrite | FontSmoothing::ClearType => return None,
+        };
+        Some(WINDFOIL_KEY | n)
+    }
+
+    /// Whether it draws subpixel masks, three coverages a pixel.
+    #[doc(hidden)]
+    pub fn lcd(self) -> bool {
+        matches!(self, FontSmoothing::WindfoilRgb | FontSmoothing::ClearType)
+    }
+
+    /// What a subpixel mode draws as while subpixel text can't draw here (`lcd_ok` false): its
+    /// grayscale twin. Every other mode draws as itself.
+    #[doc(hidden)]
+    pub fn drawn(self, lcd_ok: bool) -> FontSmoothing {
+        match self {
+            FontSmoothing::WindfoilRgb if !lcd_ok => FontSmoothing::WindfoilChromium,
+            FontSmoothing::ClearType if !lcd_ok => FontSmoothing::DirectWrite,
+            mode => mode,
+        }
+    }
+}
+
+/// How an outline-drawn mode draws a glyph ([`FontSmoothing::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct Look {
+    /// CoreText's dilation (times `TEXT_WEIGHT`) and coverage as is; otherwise no dilation and
+    /// Skia's text gamma.
+    pub macos_weight: bool,
+    pub coverage: Coverage,
+    pub hint: OutlineHint,
+    /// Pens on whole pixels rather than quarters.
+    pub whole_pens: bool,
+}
+
+/// The coverage function the outline shader integrates (`outline.wgsl`, the instance's `border.w`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Coverage {
+    Box = 0,
+    Slug = 1,
+    /// The box over each subpixel in RGB order: three coverages a pixel. A mask's fill takes 3,
+    /// one subpixel a texel.
+    Rgb = 2,
+    /// The box over each subpixel in BGR order: three coverages a pixel with flipped horizontal
+    /// subpixel offsets (`+1/3, 0, -1/3`).
+    Bgr = 4,
+}
+
+/// What moves an outline onto the pixel grid before its coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum OutlineHint {
+    None,
+    /// CoreGraphics' y autohint, applied in the shader.
+    CoreGraphics,
+    /// FreeType's light autohint (skrifa), baked into the glyph's record at its size.
+    Auto,
+    /// What DirectWrite does for Chromium on Windows: a face with TrueType hints runs them
+    /// vertically where its `gasp` table asks for grid fitting, baked into the record at its
+    /// size; a face without hints draws its design outline. Off on macOS, where Chromium's text
+    /// (CoreText's) isn't hinted.
+    DirectWrite,
+}
+
+/// Whether `mode` draws as named here.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmoothingSupport {
+    Yes,
+    /// It draws, as the reason says, not quite as named.
+    Fallback(&'static str),
+    /// It can't draw here: the reason, in a line.
+    No(&'static str),
+}
+
+impl FontSmoothing {
+    /// Every mode, in the order a setting lists them.
+    pub const ALL: [FontSmoothing; 10] = [
+        FontSmoothing::Windfoil,
+        FontSmoothing::WindfoilChromium,
+        FontSmoothing::Slug,
+        FontSmoothing::WindfoilRgb,
+        FontSmoothing::HintedGpu,
+        FontSmoothing::Hinted,
+        FontSmoothing::DirectWrite,
+        FontSmoothing::ClearType,
+        FontSmoothing::On,
+        FontSmoothing::Off,
+    ];
+
+    /// Whether this machine draws `self` as named, and if not, why in a line.
+    pub fn support(self) -> SmoothingSupport {
+        let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
+        let no_dual = DUAL_SOURCE_HOOK.get().and_then(|f| f()) == Some(false);
+        match self {
+            FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
+            FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),
+            FontSmoothing::WindfoilRgb | FontSmoothing::ClearType if no_dual || outlines_out => {
+                SmoothingSupport::Fallback("This GPU can't blend subpixel text (dual-source blending), so it draws grayscale")
+            }
+            FontSmoothing::Slug if outlines_out => SmoothingSupport::No("Slug draws on the GPU, and this renderer can't build its shader"),
+            _ if outlines_out && self.look().is_some() => {
+                SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
+            }
+            _ => SmoothingSupport::Yes,
+        }
+    }
+}
+
+/// Per-glyph mask effect rasterized into the alpha atlas (`TextSystem::set_glyph_effect`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub enum GlyphEffect {
+    /// Stroked glyph outline expanding `width_px` device pixels outward from the contour (centred
+    /// stroke width `2.0 * width_px` with round joins and caps) so drawing it behind the fill
+    /// yields a crisp `width_px` outline with no interior seam.
+    Stroke { width_px: f32 },
+    /// Glyph silhouette (unioned with `stroke_px` when positive), optionally blurred by CSS blur
+    /// radius `blur_px` (`sigma = blur_px * 0.5`).
+    Shadow { stroke_px: f32, blur_px: f32 },
+}
+
+impl GlyphEffect {
+    #[doc(hidden)]
+    pub fn key_bits(self) -> (u8, u32) {
+        match self {
+            GlyphEffect::Stroke { width_px } => (STROKE_KEY, u32::from(quantize_px(width_px)) << 16),
+            GlyphEffect::Shadow { stroke_px, blur_px } => {
+                let s = u32::from(quantize_px(stroke_px));
+                let b = u32::from(quantize_px(blur_px));
+                (SHADOW_KEY, (s << 16) | b)
+            }
+        }
+    }
+}
+
+/// Quantizes a non-negative device-pixel radius/width to 1/16th px steps so sub-ulp float noise
+/// hits the same atlas cache entry.
+#[inline]
+fn quantize_px(px: f32) -> u16 {
+    if !px.is_finite() || px <= 0.0 { 0 } else { (px * 16.0).round().clamp(1.0, 65535.0) as u16 }
+}
+
+/// Horizontal subpixel layout of the target display for LCD subpixel text rendering
+/// ([`FontSmoothing::WindfoilRgb`](crate::FontSmoothing::WindfoilRgb),
+/// [`FontSmoothing::ClearType`](crate::FontSmoothing::ClearType)).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SubpixelOrder {
+    /// Standard horizontal RGB stripe (`R` left, `G` center, `B` right).
+    #[default]
+    Rgb,
+    /// Reversed horizontal BGR stripe (`B` left, `G` center, `R` right), common on 4K/TV/OLED/IPS
+    /// panels and 180°-rotated RGB monitors.
+    Bgr,
+    /// No horizontal RGB/BGR stripe (ClearType disabled, flat/non-stripe panel, or vertical
+    /// `vrgb`/`vbgr` orientation). LCD modes fall back to their grayscale twin
+    /// (`WindfoilChromium` / `DirectWrite`).
+    Flat,
+}
+
+impl SubpixelOrder {
+    /// Whether this order swaps the red and blue subpixel channels relative to RGB.
+    #[inline]
+    pub const fn is_bgr(self) -> bool {
+        matches!(self, Self::Bgr)
+    }
+
+    /// Whether horizontal 3x1 LCD subpixel rendering should be used on this panel.
+    #[inline]
+    pub const fn allows_lcd(self) -> bool {
+        !matches!(self, Self::Flat)
+    }
+
+    #[doc(hidden)]
+    pub const fn to_tag(self) -> u8 {
+        match self {
+            Self::Rgb => 1,
+            Self::Bgr => 2,
+            Self::Flat => 3,
+        }
+    }
+
+    #[doc(hidden)]
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Rgb),
+            2 => Some(Self::Bgr),
+            3 => Some(Self::Flat),
+            _ => None,
+        }
+    }
+}

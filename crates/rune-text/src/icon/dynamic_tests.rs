@@ -71,6 +71,7 @@ fn static_icon_source_matches_static_path_without_refcount_or_size_growth() {
 
 #[test]
 fn restricted_svg_admission_accepts_valid_and_rejects_hostile() {
+    crate::install_text_type_hooks();
     let ok = Icon::from_restricted_svg(
         "plugin-check",
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M2 8l4 4 8-8" stroke="currentColor" fill="none"/></svg>"#,

@@ -12,7 +12,7 @@ use super::span::PillChip;
 use super::styles::SpanBoxRun;
 use super::views::{GlyphRunView, LineView};
 
-pub const SPAN_RADIUS: f32 = 4.0;
+pub use rune_text_types::span::SPAN_RADIUS;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Deco {

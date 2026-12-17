@@ -13,54 +13,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Horizontal subpixel layout of the target display for LCD subpixel text rendering
-/// ([`FontSmoothing::WindfoilRgb`](crate::FontSmoothing::WindfoilRgb),
-/// [`FontSmoothing::ClearType`](crate::FontSmoothing::ClearType)).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SubpixelOrder {
-    /// Standard horizontal RGB stripe (`R` left, `G` center, `B` right).
-    #[default]
-    Rgb,
-    /// Reversed horizontal BGR stripe (`B` left, `G` center, `R` right), common on 4K/TV/OLED/IPS
-    /// panels and 180°-rotated RGB monitors.
-    Bgr,
-    /// No horizontal RGB/BGR stripe (ClearType disabled, flat/non-stripe panel, or vertical
-    /// `vrgb`/`vbgr` orientation). LCD modes fall back to their grayscale twin
-    /// (`WindfoilChromium` / `DirectWrite`).
-    Flat,
-}
-
-impl SubpixelOrder {
-    /// Whether this order swaps the red and blue subpixel channels relative to RGB.
-    #[inline]
-    pub const fn is_bgr(self) -> bool {
-        matches!(self, Self::Bgr)
-    }
-
-    /// Whether horizontal 3x1 LCD subpixel rendering should be used on this panel.
-    #[inline]
-    pub const fn allows_lcd(self) -> bool {
-        !matches!(self, Self::Flat)
-    }
-
-    const fn to_tag(self) -> u8 {
-        match self {
-            Self::Rgb => 1,
-            Self::Bgr => 2,
-            Self::Flat => 3,
-        }
-    }
-
-    const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Self::Rgb),
-            2 => Some(Self::Bgr),
-            3 => Some(Self::Flat),
-            _ => None,
-        }
-    }
-}
+pub use rune_text_types::raster::SubpixelOrder;
 
 /// Per-`TextSystem` subpixel order resolution state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

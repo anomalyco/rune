@@ -10,7 +10,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -21,15 +20,15 @@ use rune_core::tok::Family;
 use rune_font::{FontRef, name_id};
 
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
-use crate::layout::hash::KeyHasher;
-use crate::layout::span::{LIGATURES_OFF, parse_css_features, push_feature};
+use crate::layout::span::{LIGATURES_OFF, parse_css_features};
 use crate::layout::span_map::SpanMap;
 use crate::{SpanStyle, TextSystem, measure};
 
-/// Canonical per-font-family OpenType feature map: lowercase family name -> deduplicated
-/// `(4-byte tag, value)` list.
-#[doc(hidden)]
-pub type FamilyFeatureMap = BTreeMap<String, Vec<([u8; 4], u16)>>;
+pub use rune_text_types::font_types::{
+    FamilyFeatureMap, build_family_feature_map, normalize_family_feature_key,
+    normalize_feature_list,
+};
+pub(crate) use rune_text_types::font_types::family_features_map_hash;
 
 /// Maximum cached `(blob_id, face_index)` -> family defaults entries per `TextSystem`.
 const MAX_BLOB_CACHE: usize = 512;
@@ -40,73 +39,6 @@ pub(crate) struct FamilyFeatureOverride {
     pub(crate) range: Range<usize>,
     pub(crate) features: Vec<FontFeature>,
     pub(crate) is_mono: bool,
-}
-
-/// Normalizes a font family name for per-family feature lookup: trims whitespace, strips matching
-/// single or double CSS quotes, and folds to Unicode lowercase. Returns `None` for empty names.
-#[doc(hidden)]
-pub fn normalize_family_feature_key(family: &str) -> Option<String> {
-    let mut s = family.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        s = s[1..s.len() - 1].trim();
-    }
-    if s.is_empty() {
-        return None;
-    }
-    Some(to_lowercase_owned(s))
-}
-
-/// Deduplicates `(tag, value)` pairs with later values winning on identical 4-byte tags.
-#[doc(hidden)]
-pub fn normalize_feature_list(
-    features: impl IntoIterator<Item = ([u8; 4], u16)>,
-) -> Vec<([u8; 4], u16)> {
-    let mut out = Vec::new();
-    for (tag, value) in features {
-        push_feature(&mut out, tag, value);
-    }
-    out
-}
-
-/// Builds a normalized [`FamilyFeatureMap`] from `(family, css_features)` pairs. Entries with an
-/// empty family name or empty parsed CSS feature list remove any earlier entry for that family.
-#[doc(hidden)]
-pub fn build_family_feature_map<F, C>(entries: impl IntoIterator<Item = (F, C)>) -> FamilyFeatureMap
-where
-    F: AsRef<str>,
-    C: AsRef<str>,
-{
-    let mut map = FamilyFeatureMap::new();
-    for (family, css) in entries {
-        let Some(key) = normalize_family_feature_key(family.as_ref()) else {
-            continue;
-        };
-        let feats = parse_css_features(css.as_ref());
-        if feats.is_empty() {
-            map.remove(&key);
-        } else {
-            map.insert(key, feats);
-        }
-    }
-    map
-}
-
-/// Deterministic 64-bit hash of `map`, returning `0` iff `map` is empty so empty maps keep
-/// plain cache keys bit-identical with zero overhead.
-pub(crate) fn family_features_map_hash(map: &FamilyFeatureMap) -> u64 {
-    if map.is_empty() {
-        return 0;
-    }
-    let mut h = KeyHasher::default();
-    0x6661_6d66_6561_7401u64.hash(&mut h);
-    for (family, feats) in map {
-        family.hash(&mut h);
-        feats.hash(&mut h);
-    }
-    let v = h.finish();
-    if v == 0 { 1 } else { v }
 }
 
 #[derive(Default)]

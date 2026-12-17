@@ -130,14 +130,16 @@ impl Block {
     }
 
     /// Left indent and right padding in device px reserved during line breaking for this block.
-    pub(crate) fn pad_px(self, font_size: f32, scale: f32) -> [f32; 2] {
+    #[doc(hidden)]
+    pub fn pad_px(self, font_size: f32, scale: f32) -> [f32; 2] {
         let indent = (self.indent_pt(font_size) * scale).round();
         let right = if self == Block::Code { indent } else { 0.0 };
         [indent, right]
     }
 
     /// Left indent and right padding in device px, applying [`CodeBlockLayout`] for [`Block::Code`].
-    pub(crate) fn pad_px_with(self, font_size: f32, scale: f32, code: CodeBlockLayout, digits: u8) -> [f32; 2] {
+    #[doc(hidden)]
+    pub fn pad_px_with(self, font_size: f32, scale: f32, code: CodeBlockLayout, digits: u8) -> [f32; 2] {
         if self == Block::Code {
             let g = code.line_geometry(font_size, scale, digits);
             [g.text_x, g.right_pad]
@@ -295,11 +297,13 @@ impl CodeBlockLayout {
         CodeLineGeometry { text_x, right_pad: pad_x_px, number_right_x, divider_x: Some(divider_x) }
     }
 
-    pub(crate) fn pad_x_bits(self) -> Option<u32> {
+    #[doc(hidden)]
+    pub fn pad_x_bits(self) -> Option<u32> {
         self.pad_x.map(|v| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() })
     }
 
-    pub(crate) fn hash_bits(self, h: &mut impl std::hash::Hasher) {
+    #[doc(hidden)]
+    pub fn hash_bits(self, h: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         let pad_y_bits = self.pad_y.map(|v| if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() });
         let margin_bits = if self.margin_y == 0.0 { 0.0f32.to_bits() } else { self.margin_y.to_bits() };

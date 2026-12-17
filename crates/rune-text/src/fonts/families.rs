@@ -95,12 +95,7 @@ thread_local! {
     static CHOSEN: RefCell<Chosen> = const { RefCell::new(Chosen { epoch: 0, families: None, emoji: None }) };
 }
 
-/// Normalizes an optional emoji family name: trims surrounding whitespace and turns empty strings
-/// into `None`.
-#[doc(hidden)]
-pub fn normalize_emoji_family(family: Option<&str>) -> Option<String> {
-    family.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
+pub use rune_text_types::font_types::normalize_emoji_family;
 
 /// Chooses `sans` and `mono` for every window on this thread. Choosing the families already
 /// chosen changes nothing.

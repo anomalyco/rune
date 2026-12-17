@@ -1876,10 +1876,20 @@ dependencies = [
  "rune-objc",
  "rune-paint",
  "rune-svg",
+ "rune-text-types",
  "rune-unicode",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "rune-text-types"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-motion",
+ "rune-unicode",
 ]
 
 [[package]]

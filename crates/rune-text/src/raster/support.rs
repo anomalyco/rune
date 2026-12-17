@@ -1,30 +1,24 @@
-//! Which [`FontSmoothing`] modes this machine draws as named: DirectWrite and ClearType need
-//! Windows, the modes drawn from outlines need the renderer's Windfoil shader, which a renderer
-//! reports when it builds or fails to build it (`note_outlines`), and subpixel text needs
-//! dual-source blending (`note_dual_source`). An app's setting lists every mode with this.
-
-use std::sync::atomic::{AtomicU8, Ordering};
+//! Which [`FontSmoothing`](crate::FontSmoothing) modes this machine draws as named: forwards
+//! outline-shader and dual-source blending state into `rune_text_types::raster`.
 
 use rune_paint::atlas::dual_source_state;
-#[doc(hidden)]
-pub use rune_paint::atlas::{note_dual_source, with_dual_source_for_test};
+pub use rune_text_types::raster::SmoothingSupport;
 
-use super::coretext_match::FontSmoothing;
 use crate::outline::Support as Outlines;
 
-/// Whether `mode` draws as named here.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmoothingSupport {
-    Yes,
-    /// It draws, as the reason says, not quite as named.
-    Fallback(&'static str),
-    /// It can't draw here: the reason, in a line.
-    No(&'static str),
+#[doc(hidden)]
+#[inline]
+pub fn note_dual_source(yes: bool) {
+    crate::install_text_type_hooks();
+    rune_paint::atlas::note_dual_source(yes);
 }
 
-/// What the last renderer said about outline glyphs: 0 nothing yet, 1 drawn, 2 unavailable.
-static OUTLINES: AtomicU8 = AtomicU8::new(0);
+#[doc(hidden)]
+#[inline]
+pub fn with_dual_source_for_test<R>(yes: bool, f: impl FnOnce() -> R) -> R {
+    crate::install_text_type_hooks();
+    rune_paint::atlas::with_dual_source_for_test(yes, f)
+}
 
 /// Whether subpixel text can draw: outline mask fills are backed (`Drawn` or CPU `MasksOnly`)
 /// and dual-source blending is supported.
@@ -33,48 +27,15 @@ pub(crate) fn lcd_ok(outlines: Outlines) -> bool {
     outlines.queues_fills() && dual
 }
 
-/// Records what a GPU renderer can do with outlines, for [`FontSmoothing::support`].
+/// Records what a GPU renderer can do with outlines, for `FontSmoothing::support`.
 /// `MasksOnly` comes from the CPU painter and leaves GPU shader status untouched.
 pub(crate) fn note_outlines(support: Outlines) {
+    crate::install_text_type_hooks();
     let value = match support {
         Outlines::Untried => 0,
         Outlines::Drawn => 1,
         Outlines::Unavailable => 2,
         Outlines::MasksOnly => return,
     };
-    OUTLINES.store(value, Ordering::Relaxed);
-}
-
-impl FontSmoothing {
-    /// Every mode, in the order a setting lists them.
-    pub const ALL: [FontSmoothing; 10] = [
-        FontSmoothing::Windfoil,
-        FontSmoothing::WindfoilChromium,
-        FontSmoothing::Slug,
-        FontSmoothing::WindfoilRgb,
-        FontSmoothing::HintedGpu,
-        FontSmoothing::Hinted,
-        FontSmoothing::DirectWrite,
-        FontSmoothing::ClearType,
-        FontSmoothing::On,
-        FontSmoothing::Off,
-    ];
-
-    /// Whether this machine draws `self` as named, and if not, why in a line.
-    pub fn support(self) -> SmoothingSupport {
-        let outlines_out = OUTLINES.load(Ordering::Relaxed) == 2;
-        let no_dual = dual_source_state() == Some(false);
-        match self {
-            FontSmoothing::DirectWrite if !cfg!(target_os = "windows") => SmoothingSupport::No("DirectWrite is Windows only"),
-            FontSmoothing::ClearType if !cfg!(target_os = "windows") => SmoothingSupport::No("ClearType is Windows only"),
-            FontSmoothing::WindfoilRgb | FontSmoothing::ClearType if no_dual || outlines_out => {
-                SmoothingSupport::Fallback("This GPU can't blend subpixel text (dual-source blending), so it draws grayscale")
-            }
-            FontSmoothing::Slug if outlines_out => SmoothingSupport::No("Slug draws on the GPU, and this renderer can't build its shader"),
-            _ if outlines_out && self.look().is_some() => {
-                SmoothingSupport::Fallback("This renderer can't build the outline shader: the CPU fills the same coverage, and moving text scales its masks")
-            }
-            _ => SmoothingSupport::Yes,
-        }
-    }
+    rune_text_types::raster::set_outlines_state(value);
 }

@@ -1,12 +1,13 @@
 //! Inline element slots and padded span boxes.
 
-use crate::Color;
+use rune_core::color::Color;
 
 use super::nonneg_pt;
 
 /// Tags the inline boxes around padded [`SpanBox`] ranges: the rest of the id is the box's index
 /// shifted left once, with the low bit set on the trailing spacer.
-pub(crate) const SPAN_BOX: u64 = 1 << 61;
+#[doc(hidden)]
+pub const SPAN_BOX: u64 = 1 << 61;
 
 /// Tags in-flow element [`InlineBox`] slots: the lower bits carry the index into the slice of
 /// [`InlineBoxRun`]s passed to shaping.

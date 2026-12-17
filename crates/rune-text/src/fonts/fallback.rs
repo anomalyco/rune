@@ -159,28 +159,7 @@ pub(crate) fn is_collision_guarded_symbol(ch: char) -> bool {
     )
 }
 
-/// Dedicated keyboard modifier and key-symbol glyphs
-/// (`⌘ ⇧ ⌥ ⌃ ⏎ ↩ ↵ ⌫ ⌦ ⎋ ⇥ ⇤ ⇪ ⇞ ⇟ ⌤ ⌧ ⏏`).
-///
-/// Plain directional arrows (`← → ↑ ↓ ↖ ↘`) are excluded so prose (`"A → B"`) stays in the
-/// primary sans face, directional arrows stay consistent with `↗ ↙ ↔ ↕ ↪`, and plain arrows
-/// never trigger eager system symbol fallback loading.
-pub fn is_keyboard_symbol(ch: char) -> bool {
-    matches!(
-        ch,
-        '⌘' | '⇧' | '⌥' | '⌃'
-            | '⏎' | '↩' | '↵'
-            | '⌫' | '⌦' | '⎋'
-            | '⇥' | '⇤' | '⇪'
-            | '⇞' | '⇟' | '⌤' | '⌧' | '⏏'
-    )
-}
-
-/// Whether `ch` is an emoji or other pictograph (`Extended_Pictographic`), as ZWJ sequences
-/// join.
-pub fn is_pictographic(ch: char) -> bool {
-    rune_unicode::is_extended_pictographic(ch)
-}
+pub use rune_text_types::font_types::{is_keyboard_symbol, is_pictographic};
 
 /// Whether grapheme `g` draws as an emoji: `U+FE0F`, a character emoji by default
 /// (`Emoji_Presentation`: ✅ ⚡ 🔥, not ☺ ✓ ©), a skin tone, a keycap, a flag or a tag
