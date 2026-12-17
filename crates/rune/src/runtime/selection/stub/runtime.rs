@@ -248,7 +248,6 @@ impl RuntimeCore {
         pub(crate) fn copy_text(&self, _app: &dyn ViewDriver) -> Option<String> = None;
         pub(in crate::runtime) fn default_link_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         pub(in crate::runtime) fn dispatch_link_hover(&mut self, _a: &mut dyn AppDriver, _p: &str, _u: Option<&str>, _r: Option<[f32; 4]>, _tx: &mut Tx) -> bool = false;
-        pub(in crate::runtime) fn dispatch_text_hover_offset(&mut self, _a: &mut dyn AppDriver, _p: &str, _o: Option<usize>, _tx: &mut Tx) -> bool = false;
         pub(in crate::runtime) fn field_selection_boxes_in(&self, _nodes: &[Node]) -> FieldSelection = None;
         pub(in crate::runtime) fn field_selection_read_moved(&self) -> bool = false;
         pub(in crate::runtime) fn find_highlight(&self, _key: &str) -> Option<(f32, f32)> = None;
@@ -266,7 +265,6 @@ impl RuntimeCore {
         pub(in crate::runtime) fn highlight_target_in(&self, _n: &[Node], _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         pub(in crate::runtime) fn highlight_target_with(&self, _n: &[Node], _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         pub(in crate::runtime) fn hovered_link(&self) -> Option<(NodeId, usize)> = None;
-        pub(crate) fn inline_icon_boxes(&self, _i: usize, _rect: [f32; 4]) -> Vec<(usize, [f32; 4])> = Vec::new();
         pub(crate) fn input_at_visual_edge(&self, _key: &str, _top: bool) -> Option<bool> = None;
         pub(crate) fn input_caret(&self, _key: &str) -> Option<[f32; 4]> = None;
         pub(in crate::runtime) fn input_drag_selects(&self, _i: usize, _from: (f32, f32), _to: (f32, f32)) -> bool = false;
@@ -282,7 +280,6 @@ impl RuntimeCore {
         pub(crate) fn is_caret_row_stops_host(&self, _n: &Node) -> bool = false;
         pub(in crate::runtime) fn is_selectable(&self, _i: usize) -> bool = false;
         pub(in crate::runtime) fn is_selection_menu_blocked(&self, _i: usize) -> bool = false;
-        pub(in crate::runtime) fn is_text_hidden(&self, _i: usize) -> bool = false;
         pub(in crate::runtime) fn laid_edge_scroll(&mut self, _app: &dyn ViewDriver) -> EdgeLaid = EdgeLaid::default();
         pub(in crate::runtime) fn link_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         pub(crate) fn link_boxes(&self, _i: usize, _rect: [f32; 4]) -> Vec<(usize, [f32; 4])> = Vec::new();
@@ -296,7 +293,6 @@ impl RuntimeCore {
         pub(in crate::runtime) fn link_key(&mut self, _a: &mut dyn AppDriver, _i: usize, _tx: &mut Tx) -> bool = false;
         pub(in crate::runtime) fn link_states(&self, _i: usize) -> (Option<usize>, Option<usize>, Option<usize>) = (None, None, None);
         pub(in crate::runtime) fn marker_anchor_at(&self, _x: f32, _y: f32) -> Option<usize> = None;
-        pub(in crate::runtime) fn node_glyph_offset_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         pub(crate) fn open_selection_text_menu(&mut self, _a: &mut dyn AppDriver) -> bool = false;
         pub(crate) fn open_selection_text_menu_at(&mut self, _a: &mut dyn AppDriver, _anchor: (f32, f32)) -> bool = false;
         pub(in crate::runtime) fn press_link(&mut self, _a: &mut dyn AppDriver, _p: &str, _k: usize, _tx: &mut Tx) -> bool = false;
@@ -321,11 +317,8 @@ impl RuntimeCore {
         pub(in crate::runtime) fn selection_state_snapshot(&self, _app: &dyn ViewDriver) -> (Option<Rc<TextSelection>>, Option<Rc<LazyVirtualSelection>>) = (None, None);
         pub(crate) fn set_virtual_selection(&mut self, _a: VirtualSelectionEndpoint, _f: VirtualSelectionEndpoint) -> bool = false;
         pub(crate) fn set_virtual_selection_ui_hidden(&mut self, _g: &str, _h: bool) -> bool = false;
-        pub(in crate::runtime) fn shown_box(&self, _j: usize) -> Option<[f32; 4]> = None;
-        pub(in crate::runtime) fn span_boxes_indexed(&self, _n: &Node, _r: [f32; 4], _z: f32, _s: impl IntoIterator<Item = (usize, u32, u32)>) -> Vec<(usize, [f32; 4])> = Vec::new();
         pub(crate) fn step_selection_copy(&self, _a: &dyn ViewDriver, _j: &mut SelectionCopyJob, _b: SelectionCopyBudget) -> SelectionCopyStep = SelectionCopyStep::Invalidated(SelectionCopyInvalidated::Finished);
         pub(in crate::runtime) fn take_unfroze_dirty(&mut self) -> bool = false;
-        pub(in crate::runtime) fn text_index_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         pub(crate) fn text_line(&self, _key: &str, _byte: usize) -> Option<TextLine> = None;
         pub(crate) fn text_selection(&self) -> Option<(&str, Range<usize>)> = None;
         pub(crate) fn touch_handle_drag(&mut self, _a: &mut dyn AppDriver, _x: f32, _y: f32) -> bool = false;
@@ -539,9 +532,9 @@ pub(crate) mod selectable {
     }
 
     pub(crate) mod virtual_selection {
-        pub(crate) use rune_el::runtime::pins::{
-            OffscreenText, PinnedSelection, Pins, PinsEvent, Scope, Source,
-        };
+        #[cfg(feature = "virtual-list")]
+        pub(crate) use rune_el::runtime::pins::Source;
+        pub(crate) use rune_el::runtime::pins::{OffscreenText, Pins, Scope};
         pub(crate) use rune_el::runtime::virtual_selection_host::VirtualEnd;
 
         stub_voids! {
@@ -689,10 +682,10 @@ pub(crate) mod selectable {
                     .filter(|s| !element_path::is_unkeyed_segment(s)))
     }
 
+    pub(in crate::runtime) use crate::runtime::selection::geom::{group_bands, pick_band_text};
+
     stub_fns! {
         pub(in crate::runtime) fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> = ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2));
-        pub(in crate::runtime) fn group_bands(_b: &[(usize, [f32; 4])]) -> Vec<(f32, f32, usize, usize)> = Vec::new();
-        pub(in crate::runtime) fn pick_band_text(_b: &[(usize, [f32; 4])], _bands: &[(f32, f32, usize, usize)], _a: Option<usize>, _x: f32, _y: f32) -> Option<usize> = None;
     }
     stub_voids! {
         pub(in crate::runtime) fn push_selection(_o: &mut Vec<Instance>, _sr: &mut Vec<usize>, _f: TextFlow<'_>, _a: usize, _b: usize, _or: [f32; 2], _k: f32, _fi: [f32; 4], _s: f32, _c: [f32; 4], _fa: [f32; 4], _j: usize);

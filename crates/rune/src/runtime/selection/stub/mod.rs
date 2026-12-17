@@ -25,6 +25,8 @@ macro_rules! stub_voids {
     };
 }
 
+#[path = "geom.rs"]
+mod geom;
 #[path = "runtime.rs"]
 mod runtime;
 
@@ -42,10 +44,10 @@ pub(crate) mod blink {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub(crate) struct CaretFingerprint {
-        node: NodeId,
-        anchor: usize,
-        focus: usize,
-        upstream: bool,
+        pub(crate) node: NodeId,
+        pub(crate) anchor: usize,
+        pub(crate) focus: usize,
+        pub(crate) upstream: bool,
     }
 
     impl CaretFingerprint {
@@ -530,8 +532,13 @@ pub(crate) mod link_menu {
 pub(in crate::runtime) mod links {
     use crate::color::Color;
     use crate::el::TextSpec;
-    use crate::runtime::{text_height, text_width, text_x_flow, text_y};
+    use crate::runtime::{Node, text_height, text_width, text_x_flow, text_y};
     use crate::text::{PaintedDeco, Piece, TextFlow};
+
+    #[inline]
+    pub(in crate::runtime) fn link_count(_n: &Node) -> usize {
+        0
+    }
 
     #[derive(Clone, Copy, Default)]
     pub(in crate::runtime) struct LinkFx;

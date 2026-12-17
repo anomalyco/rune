@@ -512,7 +512,7 @@ required-features = ["frame-profile"]
 
 [[example]]
 name = "long_note"
-required-features = ["frame-profile"]
+required-features = ["frame-profile", "text-edit"]
 
 
 [[example]]

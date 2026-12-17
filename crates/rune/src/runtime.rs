@@ -274,6 +274,7 @@ pub use selection::touch_ui::{
     TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
 };
 pub use selection::field_lines::TextLine;
+#[cfg(any(feature = "text-selection", test))]
 pub(crate) use selection::highlight_reads::HighlightReadRequest;
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;

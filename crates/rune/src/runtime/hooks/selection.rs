@@ -526,17 +526,23 @@ impl RuntimeCore {
     #[cfg(any(target_os = "linux", test))]
     #[inline]
     pub(in crate::runtime) fn note_primary_selection(&mut self, app: &mut dyn AppDriver) {
+        #[cfg(any(feature = "text-selection", test))]
         if let Some(h) = selection() {
             (h.note_primary_selection)(self, app);
         }
+        #[cfg(not(any(feature = "text-selection", test)))]
+        self.note_primary_selection_impl(app);
     }
 
     #[cfg(any(target_os = "linux", test))]
     #[inline]
     pub(crate) fn serve_primary(&mut self, app: &mut dyn AppDriver) {
+        #[cfg(any(feature = "text-selection", test))]
         if let Some(h) = selection() {
             (h.serve_primary)(self, app);
         }
+        #[cfg(not(any(feature = "text-selection", test)))]
+        self.serve_primary_impl(app);
     }
 
     #[cfg(any(target_os = "ios", target_os = "windows", test))]
