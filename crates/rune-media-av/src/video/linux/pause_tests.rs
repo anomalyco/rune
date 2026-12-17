@@ -7,25 +7,29 @@ use super::state::{
 #[test]
 fn pause_drops_queued_frame_only_when_idle_and_unheld() {
     // Plain pause discards an unconsumed frame that would otherwise jump forward later.
-    assert!(should_drop_queued_frame_on_pause(false, false, false));
-    // Active seek, queued paused seek/step, and a held initial `pts == 0` frame stay intact.
-    assert!(!should_drop_queued_frame_on_pause(true, false, false));
-    assert!(!should_drop_queued_frame_on_pause(false, true, false));
-    assert!(!should_drop_queued_frame_on_pause(false, false, true));
+    assert!(should_drop_queued_frame_on_pause(false, false, false, false));
+    // Active seek, queued paused seek/step, held initial `pts == 0` frame, and EOS stay intact.
+    assert!(!should_drop_queued_frame_on_pause(true, false, false, false));
+    assert!(!should_drop_queued_frame_on_pause(false, true, false, false));
+    assert!(!should_drop_queued_frame_on_pause(false, false, true, false));
+    assert!(!should_drop_queued_frame_on_pause(false, false, false, true));
 
     for seeking in [false, true] {
         for has_pending_seek in [false, true] {
             for holding_first_frame in [false, true] {
-                let expected = !seeking && !has_pending_seek && !holding_first_frame;
-                assert_eq!(
-                    should_drop_queued_frame_on_pause(
-                        seeking,
-                        has_pending_seek,
-                        holding_first_frame,
-                    ),
-                    expected,
-                    "seeking={seeking} has_pending_seek={has_pending_seek} holding={holding_first_frame}",
-                );
+                for eos in [false, true] {
+                    let expected = !seeking && !has_pending_seek && !holding_first_frame && !eos;
+                    assert_eq!(
+                        should_drop_queued_frame_on_pause(
+                            seeking,
+                            has_pending_seek,
+                            holding_first_frame,
+                            eos,
+                        ),
+                        expected,
+                        "seeking={seeking} has_pending_seek={has_pending_seek} holding={holding_first_frame} eos={eos}",
+                    );
+                }
             }
         }
     }
@@ -35,16 +39,16 @@ fn pause_drops_queued_frame_only_when_idle_and_unheld() {
 fn pause_respects_first_frame_latch_until_cleared() {
     let now = rune_core::time::now();
     let mut latch = FirstFrameLatch::new(Kind::Video);
-    assert!(should_drop_queued_frame_on_pause(false, false, latch.is_holding()));
+    assert!(should_drop_queued_frame_on_pause(false, false, latch.is_holding(), false));
 
     assert!(latch.on_frame_queued(now));
     assert!(latch.is_holding());
-    assert!(!should_drop_queued_frame_on_pause(false, false, latch.is_holding()));
+    assert!(!should_drop_queued_frame_on_pause(false, false, latch.is_holding(), false));
 
     // Non-zero seek clears the hold; clearing on park also allows dropping queued frames.
     latch.clear();
     assert!(!latch.is_holding());
-    assert!(should_drop_queued_frame_on_pause(false, false, latch.is_holding()));
+    assert!(should_drop_queued_frame_on_pause(false, false, latch.is_holding(), false));
 }
 
 #[test]

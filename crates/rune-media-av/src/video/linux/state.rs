@@ -617,12 +617,12 @@ pub(super) fn should_wake_on_video_frame(
     !undrawn && !had_queued_frame
 }
 
-/// Whether pausing should discard an unconsumed `latest_frame` (preserves seeks and held first frame).
+/// Whether pausing should discard an unconsumed `latest_frame` (preserves seeks, held first frame, EOS).
 #[inline]
 pub(super) const fn should_drop_queued_frame_on_pause(
-    seeking: bool, has_pending_seek: bool, holding_first_frame: bool,
+    seeking: bool, has_pending_seek: bool, holding_first_frame: bool, eos: bool,
 ) -> bool {
-    !seeking && !has_pending_seek && !holding_first_frame
+    !seeking && !has_pending_seek && !holding_first_frame && !eos
 }
 
 /// Whether `AsyncDone` expects a preroll pull (snapshot before clearing `prerolling_unpark`).

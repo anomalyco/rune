@@ -495,6 +495,7 @@ impl WorkerHandle {
                         s.seeking,
                         s.pending_seek.is_some(),
                         s.first_frame_hold.is_holding(),
+                        s.eos,
                     )
                 {
                     stale = s.latest_frame.take();

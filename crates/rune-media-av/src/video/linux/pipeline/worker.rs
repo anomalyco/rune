@@ -611,7 +611,7 @@ pub(super) fn run_worker(
                     s.position_at = None;
                     s.undrawn_paused = undrawn;
                     s.undrawn_suppressed = undrawn;
-                    if !undrawn && should_drop_queued_frame_on_pause(s.seeking, s.pending_seek.is_some(), s.first_frame_hold.is_holding()) { s.latest_frame.take() } else { None }
+                    if !undrawn && should_drop_queued_frame_on_pause(s.seeking, s.pending_seek.is_some(), s.first_frame_hold.is_holding(), s.eos) { s.latest_frame.take() } else { None }
                 };
                 drop(stale);
                 continue;
@@ -713,7 +713,8 @@ pub(super) fn run_worker(
             if let Some(sample) = sample {
                 match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle, &p.plane_pool) {
                     Ok(SampleUnpack::Frame { frame, caps, pts }) => {
-                        let caps_changed = run.video_caps != Some(caps);
+                        let prev_caps = run.video_caps;
+                        let caps_changed = prev_caps != Some(caps);
                         run.video_caps = Some(caps);
                         let seek_cleared = run.seeking;
                         run.seeking = false;
@@ -722,27 +723,26 @@ pub(super) fn run_worker(
                                 .query_position_ns()
                                 .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
                         }));
-                        run.parked_position = pos;
                         let new_meta = caps_changed.then(|| run.build_meta(p));
                         let sample_now = rune_core::time::now();
-                        let (should_wake, discarded) = {
+                        let (kept, should_wake, to_drop) = {
                             let mut s = lock(&ch.state);
                             if should_keep_live_video_frame(s.want_playing, seek_cleared, s.seeking) {
-                                let had_queued = s.latest_frame.is_some();
                                 let undrawn = sample_now.saturating_duration_since(s.last_pulled_at) > UNDRAWN_PAUSE;
-                                s.latest_frame = Some((frame, pos));
+                                let displaced = s.latest_frame.replace((frame, pos)).map(|(f, _)| f);
                                 s.position = pos;
                                 s.seeking = false;
                                 s.position_at = (!s.first_frame_hold.on_frame_queued(sample_now)).then_some(sample_now);
                                 if let Some(meta) = new_meta {
                                     s.meta = Some(meta);
                                 }
-                                (should_wake_on_video_frame(had_queued, undrawn, new_meta.is_some(), seek_cleared), None)
+                                (true, should_wake_on_video_frame(displaced.is_some(), undrawn, new_meta.is_some(), seek_cleared), displaced)
                             } else {
-                                (false, Some(frame))
+                                (false, false, Some(frame))
                             }
                         };
-                        drop(discarded);
+                        drop(to_drop);
+                        if kept { run.parked_position = pos; } else { run.video_caps = prev_caps; }
                         if should_wake {
                             wake_owner(&weak, kind);
                         }
