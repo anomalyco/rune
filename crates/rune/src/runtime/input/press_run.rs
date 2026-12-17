@@ -114,6 +114,7 @@ impl PressRun {
     pub(in crate::runtime) fn clear(&mut self) { self.last = None; }
 
     /// Ends the run unless its last press was on `path`.
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn keep_on(&mut self, path: Option<&str>) {
         if self.last.as_ref().is_some_and(|l| Some(l.path.as_str()) != path) { self.last = None; }
     }

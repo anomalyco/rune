@@ -131,6 +131,7 @@ impl capture::PointerState {
     /// Live window-point position of a single pending touch finger, or `None` once it pans, drags,
     /// triggers long-press, cancels, or lifts.
     #[inline]
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn touch_pending_pos(&self) -> Option<(f32, f32)> { self.touch.pending_pos() }
 
     #[inline]

@@ -635,6 +635,7 @@ impl TreeState {
 
     /// Direct child of `parent` before `end` whose path equals `path`.
     #[inline]
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn direct_child_by_path(
         &self,
         parent: usize,

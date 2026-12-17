@@ -36,6 +36,7 @@ impl RuntimeCore {
     /// Whether a `TabFilterCtx` (used by `caret_row_stops`) permits exiting Rune focus at a
     /// boundary under `preserve_host_focus(true)`.
     #[inline]
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn tab_ctx_exits_host(
         &self,
         ctx: &crate::runtime::selectable::caret_browse::TabFilterCtx,

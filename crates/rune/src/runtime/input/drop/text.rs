@@ -133,6 +133,7 @@ impl RuntimeCore {
     }
 
     /// Whether an explicit `El::on_drop_text` target sits under window point `(x, y)`.
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn has_explicit_text_drop_at(&self, x: f32, y: f32) -> bool {
         let chain = self.drop_hit_chain(Some((x, y)));
         self.text_target_in_chain(&chain).is_some()

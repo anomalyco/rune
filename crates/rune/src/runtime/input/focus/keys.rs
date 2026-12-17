@@ -284,6 +284,7 @@ impl RuntimeCore {
         self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::None, tx);
     }
 
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn focus_and_reveal_ring(&mut self, app: &mut dyn AppDriver, target: usize, ring: bool, tx: &mut Tx) {
         self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::None, tx);
     }
@@ -294,6 +295,7 @@ impl RuntimeCore {
         self.focus_and_reveal_inner(app, target, true, link_focus::LinkFocusEntry::Enter { backward }, tx);
     }
 
+    #[cfg_attr(not(any(feature = "text-selection", test)), allow(dead_code))]
     pub(in crate::runtime) fn focus_and_reveal_links_ring(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, ring: bool, tx: &mut Tx) {
         self.focus_and_reveal_inner(app, target, ring, link_focus::LinkFocusEntry::Enter { backward }, tx);
     }
