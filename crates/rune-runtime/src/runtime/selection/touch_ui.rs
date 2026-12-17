@@ -68,13 +68,58 @@ impl RuntimeCore {
     /// in window points (after zoom). Returns `None` when nothing has a touch-selectable caret or
     /// range.
     #[doc(hidden)] pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
-        if let Some(snap) = self.field_touch_selection_snapshot() {
+        if let Some(snap) = self.field_touch_selection_snapshot(true) {
             return Some(snap);
         }
-        self.selectable_touch_selection_snapshot()
+        self.selectable_touch_selection_snapshot(true)
     }
 
-    fn field_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+    /// Like [`Self::touch_selection_snapshot`], omitting `content_rect` (always `[0.0; 4]`) so
+    /// callers that only sync handle anchors skip full-range `range_boxes` walks.
+    #[doc(hidden)] pub fn touch_selection_handles(&self) -> Option<TouchSelectionSnapshot> {
+        if let Some(snap) = self.field_touch_selection_snapshot(false) {
+            return Some(snap);
+        }
+        self.selectable_touch_selection_snapshot(false)
+    }
+
+    /// Returns `(kind, revision)` matching [`Self::touch_selection_snapshot`] without running
+    /// caret or `range_boxes` queries for standard text layouts.
+    #[doc(hidden)] pub fn touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> {
+        if let Some(kind_rev) = self.field_touch_selection_kind_and_rev() {
+            return Some(kind_rev);
+        }
+        self.selectable_touch_selection_kind_and_rev()
+    }
+
+    fn field_touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> {
+        let i = self.focused_index()?;
+        if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
+            return None;
+        }
+        let n = &self.tree.nodes[i];
+        let inp = n.input.as_deref()?;
+        n.text_spec()?;
+        if !inp.edit.focused || inp.edit.preedit().is_some() {
+            return None;
+        }
+        let (a, b) = inp.edit.range();
+        if a == b && self.is_node_read_only(i) {
+            return None;
+        }
+        if inp.geometry.is_some() {
+            return self.field_touch_selection_snapshot(false).map(|s| (s.kind, s.revision));
+        }
+        n.text_layout()?;
+        let kind = if a == b {
+            TouchSelectionKind::FieldCaret
+        } else {
+            TouchSelectionKind::FieldRange
+        };
+        Some((kind, self.edit.touch_selection_rev))
+    }
+
+    fn field_touch_selection_snapshot(&self, include_content_rect: bool) -> Option<TouchSelectionSnapshot> {
         let i = self.focused_index()?;
         if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
@@ -106,6 +151,7 @@ impl RuntimeCore {
             };
             return self.geometry_field_touch_snapshot(
                 g, inp, spec, (a, b), base_rect, z, turn, clip, zoom, read_only, secure,
+                include_content_rect,
             );
         }
         let laid = n.text_layout()?;
@@ -131,7 +177,7 @@ impl RuntimeCore {
         if a == b {
             let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
             let start = anchor_at(byte, inp.edit.affinity);
-            let content_rect = if start.visible {
+            let content_rect = if include_content_rect && start.visible {
                 [start.x, start.top, start.x, start.bottom]
             } else {
                 [0.0; 4]
@@ -150,19 +196,25 @@ impl RuntimeCore {
         let (da, db) = inp.edit.display_selection_range(a, b);
         let start = anchor_at(da, crate::text::Affinity::Downstream);
         let end = anchor_at(db, crate::text::Affinity::Upstream);
-        let mut content: Option<[f32; 4]> = None;
-        for (bb, _) in flow.range_boxes(da, db, true) {
-            let r = [
-                ox + (bb.x0 / s) * z,
-                oy + (bb.y0 / s) * z,
-                ox + (bb.x1 / s) * z,
-                oy + (bb.y1 / s) * z,
-            ];
-            content = union_rect(content, intersect(r, clip));
-        }
-        let content_rect = content
-            .map(|r| scale_rect(r, zoom))
-            .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)));
+        let content_rect = if include_content_rect {
+            let mut content: Option<[f32; 4]> = None;
+            if clip[0] < clip[2] && clip[1] < clip[3] {
+                for (bb, _) in flow.range_boxes(da, db, true) {
+                    let r = [
+                        ox + (bb.x0 / s) * z,
+                        oy + (bb.y0 / s) * z,
+                        ox + (bb.x1 / s) * z,
+                        oy + (bb.y1 / s) * z,
+                    ];
+                    content = union_rect(content, intersect(r, clip));
+                }
+            }
+            content
+                .map(|r| scale_rect(r, zoom))
+                .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)))
+        } else {
+            [0.0; 4]
+        };
         Some(TouchSelectionSnapshot {
             kind: TouchSelectionKind::FieldRange,
             start,
@@ -189,6 +241,7 @@ impl RuntimeCore {
         zoom: f32,
         read_only: bool,
         secure: bool,
+        include_content_rect: bool,
     ) -> Option<TouchSelectionSnapshot> {
         use crate::el::TextGeometryLine;
         use crate::text::Affinity;
@@ -217,7 +270,7 @@ impl RuntimeCore {
                 .map(|(_, c)| c)
                 .or_else(|| TextGeometryLine::caret(g, content, byte))?;
             let start = to_anchor(c);
-            let content_rect = if start.visible {
+            let content_rect = if include_content_rect && start.visible {
                 [start.x, start.top, start.x, start.bottom]
             } else {
                 [0.0; 4]
@@ -247,40 +300,44 @@ impl RuntimeCore {
         };
         let start = to_anchor(start_c);
         let end = to_anchor(end_c);
-        let mut content_box: Option<[f32; 4]> = None;
-        if da < db {
-            for l in g {
-                let lo = da.max(l.range.start);
-                let hi = db.min(l.range.end);
-                if lo >= hi || l.range.start > l.range.end || l.range.end > len {
-                    continue;
-                }
-                let one = std::slice::from_ref(l);
-                let (Some(a_c), Some(b_c)) = (
-                    TextGeometryLine::caret(one, content, lo),
-                    TextGeometryLine::caret_end(one, content, hi),
-                ) else {
-                    continue;
-                };
-                let x0 = rect[0] + a_c[0].min(b_c[0]) * z;
-                let x1 = rect[0] + a_c[0].max(b_c[0]) * z;
-                let top = rect[1] + a_c[1] * z;
-                let bot = top + if a_c[2] > 0.0 { a_c[2] } else { line_h } * z;
-                if x1 <= x0 || bot <= top {
-                    continue;
-                }
-                let r = match turn {
-                    Some(t) => t.bbox([x0, top, x1, bot].map(|v| v * s)).map(|v| v / s),
-                    None => [x0, top, x1, bot],
-                };
-                if r.iter().all(|v| v.is_finite()) {
-                    content_box = union_rect(content_box, intersect(r, clip));
+        let content_rect = if include_content_rect {
+            let mut content_box: Option<[f32; 4]> = None;
+            if da < db && clip[0] < clip[2] && clip[1] < clip[3] {
+                for l in g {
+                    let lo = da.max(l.range.start);
+                    let hi = db.min(l.range.end);
+                    if lo >= hi || l.range.start > l.range.end || l.range.end > len {
+                        continue;
+                    }
+                    let one = std::slice::from_ref(l);
+                    let (Some(a_c), Some(b_c)) = (
+                        TextGeometryLine::caret(one, content, lo),
+                        TextGeometryLine::caret_end(one, content, hi),
+                    ) else {
+                        continue;
+                    };
+                    let x0 = rect[0] + a_c[0].min(b_c[0]) * z;
+                    let x1 = rect[0] + a_c[0].max(b_c[0]) * z;
+                    let top = rect[1] + a_c[1] * z;
+                    let bot = top + if a_c[2] > 0.0 { a_c[2] } else { line_h } * z;
+                    if x1 <= x0 || bot <= top {
+                        continue;
+                    }
+                    let r = match turn {
+                        Some(t) => t.bbox([x0, top, x1, bot].map(|v| v * s)).map(|v| v / s),
+                        None => [x0, top, x1, bot],
+                    };
+                    if r.iter().all(|v| v.is_finite()) {
+                        content_box = union_rect(content_box, intersect(r, clip));
+                    }
                 }
             }
-        }
-        let content_rect = content_box
-            .map(|r| scale_rect(r, zoom))
-            .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)));
+            content_box
+                .map(|r| scale_rect(r, zoom))
+                .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)))
+        } else {
+            [0.0; 4]
+        };
         Some(TouchSelectionSnapshot {
             kind: TouchSelectionKind::FieldRange,
             start,
@@ -293,7 +350,20 @@ impl RuntimeCore {
         })
     }
 
-    fn selectable_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
+    fn selectable_touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> {
+        if self.is_selection_ui_hidden() || self.pointer.touch_in_select_drag() {
+            return None;
+        }
+        let h = self.selection_holder_end()?;
+        let f = self.focus_holder_end(h)?;
+        let sel = self.edit.selectable.phase.selection()?;
+        if h == f && sel.anchor == sel.focus {
+            return None;
+        }
+        Some((TouchSelectionKind::SelectableRange, self.edit.touch_selection_rev))
+    }
+
+    fn selectable_touch_selection_snapshot(&self, include_content_rect: bool) -> Option<TouchSelectionSnapshot> {
         if self.is_selection_ui_hidden() || self.pointer.touch_in_select_drag() { return None; }
         let h = self.selection_holder_end()?;
         let f = self.focus_holder_end(h)?;
@@ -311,17 +381,24 @@ impl RuntimeCore {
         };
         let start = self.selectable_end_anchor(start_end, start_byte, crate::text::Affinity::Downstream);
         let end = self.selectable_end_anchor(end_end, end_byte, crate::text::Affinity::Upstream);
-        let zoom = self.host.zoom.k;
-        let mut content: Option<[f32; 4]> = None;
-        for (i, a, b) in self.selection_ranges() {
-            let clip = self.node_visible_clip(i, None);
-            self.for_each_selectable_box(i, a, b, |r| {
-                content = union_rect(content, intersect(r, clip));
-            });
-        }
-        let content_rect = content
-            .map(|r| scale_rect(r, zoom))
-            .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)));
+        let content_rect = if include_content_rect {
+            let zoom = self.host.zoom.k;
+            let mut content: Option<[f32; 4]> = None;
+            for (i, a, b) in self.selection_ranges() {
+                let clip = self.node_visible_clip(i, None);
+                if clip[0] >= clip[2] || clip[1] >= clip[3] {
+                    continue;
+                }
+                self.for_each_selectable_box(i, a, b, |r| {
+                    content = union_rect(content, intersect(r, clip));
+                });
+            }
+            content
+                .map(|r| scale_rect(r, zoom))
+                .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)))
+        } else {
+            [0.0; 4]
+        };
         Some(TouchSelectionSnapshot {
             kind: TouchSelectionKind::SelectableRange,
             start,

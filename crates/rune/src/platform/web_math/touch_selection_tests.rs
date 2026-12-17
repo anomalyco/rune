@@ -126,3 +126,70 @@ fn parse_handle_and_menu_anchor_view_respect_zoom_and_fallbacks() {
     let end_only = range_snap(TouchSelectionKind::SelectableRange, HandleAnchor::hidden(), e, [0.0; 4]);
     assert_eq!(menu_anchor_view(&end_only, 2.0), (100.0, 10.0));
 }
+
+#[test]
+fn fast_sync_helpers_match_full_sync_exhaustively() {
+    let s = anchor(10.0, 20.0, 36.0, true);
+    let e = anchor(140.0, 80.0, 96.0, true);
+    let h = HandleAnchor::hidden();
+    let caret = TouchSelectionSnapshot {
+        kind: TouchSelectionKind::FieldCaret,
+        start: s,
+        end: None,
+        content_rect: [10.0, 20.0, 10.0, 36.0],
+        editable: true,
+        can_copy: false,
+        can_select_all: true,
+        revision: 3,
+    };
+    let snaps = [
+        None,
+        Some(caret),
+        Some(range_snap(TouchSelectionKind::FieldRange, s, e, [10.0, 20.0, 140.0, 96.0])),
+        Some(range_snap(TouchSelectionKind::FieldRange, s, h, [10.0, 20.0, 50.0, 36.0])),
+        Some(range_snap(TouchSelectionKind::FieldRange, h, e, [90.0, 80.0, 140.0, 96.0])),
+        Some(range_snap(TouchSelectionKind::FieldRange, h, h, [0.0; 4])),
+        Some(range_snap(TouchSelectionKind::SelectableRange, s, e, [10.0, 20.0, 140.0, 96.0])),
+    ];
+    let visible_pose = WebTouchHandlesPose { visible: true, start: s, end: e };
+
+    for sent_visible in [false, true] {
+        for touch_owned in [false, true] {
+            for dragging in [None, Some(Handle::Start), Some(Handle::End), Some(Handle::Caret)] {
+                let base = WebTouchSelectionState {
+                    touch_owned,
+                    dragging,
+                    sent: if sent_visible { visible_pose } else { WebTouchHandlesPose::default() },
+                };
+                for touch_select_active in [false, true] {
+                    assert_eq!(
+                        base.needs_snapshot(touch_select_active),
+                        touch_select_active || touch_owned || dragging.is_some(),
+                    );
+                    for hide_during_hold_drag in [false, true] {
+                        for snap in snaps {
+                            let mut expected = base.clone();
+                            let expected_pose = expected.sync(snap, touch_select_active, hide_during_hold_drag);
+
+                            let mut actual = base.clone();
+                            let actual_pose = if !actual.needs_snapshot(touch_select_active) {
+                                actual.sync_hidden()
+                            } else if hide_during_hold_drag {
+                                actual.sync_kind_hidden(snap.map(|x| x.kind), touch_select_active)
+                            } else {
+                                let handles_only = snap.map(|x| TouchSelectionSnapshot { content_rect: [0.0; 4], ..x });
+                                actual.sync(handles_only, touch_select_active, false)
+                            };
+
+                            assert_eq!(
+                                (actual_pose, actual),
+                                (expected_pose, expected),
+                                "mismatch for sent={sent_visible} owned={touch_owned} drag={dragging:?} active={touch_select_active} hide={hide_during_hold_drag} snap={snap:?}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

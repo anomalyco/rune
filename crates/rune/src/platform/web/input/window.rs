@@ -215,12 +215,12 @@ impl Running {
                         .then(|| self.app.map_window_point((tx / surf_scale) as f32, (ty / surf_scale) as f32))
                         .flatten();
                     let rt = self.app.rt();
-                    let before = rt.touch_selection_snapshot();
-                    let had_range = before.is_some_and(|s| matches!(
-                        s.kind,
+                    let before = rt.touch_selection_kind_and_rev();
+                    let had_range = before.is_some_and(|(k, _)| matches!(
+                        k,
                         crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                     ));
-                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                    touch_end_range_before = Some((had_range, before.map(|(_, rev)| rev), was_select_drag));
                     touch_end_guard = Some((
                         rt.touch_suppresses_activation(),
                         rt.touch_release_is_moved_gesture(touch.id, release_pos),
@@ -286,12 +286,12 @@ impl Running {
             }
             self.commit_requests(window);
             if let Some((had_range, rev_before, ended_select_drag)) = touch_end_range_before {
-                let after = self.app.rt().touch_selection_snapshot();
-                let has_range = after.is_some_and(|s| matches!(
-                    s.kind,
+                let after = self.app.rt().touch_selection_kind_and_rev();
+                let has_range = after.is_some_and(|(k, _)| matches!(
+                    k,
                     crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
                 ));
-                if has_range && (ended_select_drag || !had_range || after.map(|s| s.revision) != rev_before) {
+                if has_range && (ended_select_drag || !had_range || after.map(|(_, rev)| rev) != rev_before) {
                     self.input.touch_selection.note_touch_selection();
                 }
             }

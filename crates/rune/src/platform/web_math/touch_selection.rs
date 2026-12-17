@@ -62,6 +62,38 @@ impl WebTouchSelectionState {
         self.dragging.is_some()
     }
 
+    /// Whether [`Self::sync`] needs any selection snapshot or kind from `RuntimeCore`.
+    #[inline]
+    pub(crate) fn needs_snapshot(&self, touch_select_active: bool) -> bool {
+        touch_select_active || self.touch_owned || self.dragging.is_some()
+    }
+
+    /// Fast path for [`Self::sync`] when [`Self::needs_snapshot`] is `false`.
+    #[inline]
+    pub(crate) fn sync_hidden(&mut self) -> Option<WebTouchHandlesPose> {
+        debug_assert!(!self.touch_owned && self.dragging.is_none());
+        self.commit_pose(WebTouchHandlesPose::default())
+    }
+
+    /// Equivalent to [`Self::sync`] when `hide_during_hold_drag` is `true`, needing only `kind`.
+    pub(crate) fn sync_kind_hidden(
+        &mut self,
+        kind: Option<TouchSelectionKind>,
+        touch_select_active: bool,
+    ) -> Option<WebTouchHandlesPose> {
+        let is_range = matches!(
+            kind,
+            Some(TouchSelectionKind::SelectableRange | TouchSelectionKind::FieldRange)
+        );
+        self.dragging = None;
+        if !is_range {
+            self.touch_owned = false;
+        } else if touch_select_active {
+            self.touch_owned = true;
+        }
+        self.commit_pose(WebTouchHandlesPose::default())
+    }
+
     /// Clears touch-handle state on window blur or document hide, returning the hidden pose when
     /// handles were previously visible.
     pub(crate) fn on_hide_or_blur(&mut self) -> Option<WebTouchHandlesPose> {

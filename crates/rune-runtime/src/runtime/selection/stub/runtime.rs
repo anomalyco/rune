@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use rune_el::runtime::text_selection::LazyVirtualSelection;
 use rune_el::runtime::toolbar::OnPress;
+use rune_el::runtime::touch_ui::TouchSelectionKind;
 
 use self::selectable::caret_browse::TabFilterCtx;
 use self::selectable::edge_scroll::EdgeLaid;
@@ -323,6 +324,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn text_selection(&self) -> Option<(&str, Range<usize>)> = None;
         #[doc(hidden)] pub fn touch_handle_drag(&mut self, _a: &mut dyn AppDriver, _x: f32, _y: f32) -> bool = false;
         #[doc(hidden)] pub fn touch_handle_grab(&mut self, _h: Handle, _x: f32, _y: f32) -> bool = false;
+        #[doc(hidden)] pub fn touch_selection_handles(&self) -> Option<TouchSelectionSnapshot> = None;
+        #[doc(hidden)] pub fn touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> = None;
         #[doc(hidden)] pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn touch_selection_snapshot_in(&self, _n: &[Node], _r: Option<&[SelectedRange]>) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn try_virtual_document_copy(&self) -> Option<String> = None;
