@@ -842,3 +842,60 @@ fn partial_list_and_quote_endpoints_and_missing_image_alt_text_copy_cleanly() {
     assert!(!partial.contains("First list alpha"), "{partial}");
     assert!(!partial.contains("target end."), "{partial}");
 }
+
+#[test]
+fn windowed_copy_parses_chunked_streaming_list_endpoints() {
+    let mut doc = String::from("# Start\n\n");
+    for i in 0..40 {
+        writeln!(doc, "- Item {i:02}").unwrap();
+    }
+    doc.push('\n');
+    for i in 2..38 {
+        writeln!(doc, "Middle paragraph {i:02}.\n").unwrap();
+    }
+    for i in 0..40 {
+        if i > 0 {
+            doc.push('\n');
+        }
+        write!(doc, "- Tail {i:02}").unwrap();
+    }
+
+    let style = MarkdownStyle::neutral(false).text_width(400.0);
+    let mut rt = Runtime::new(
+        (doc, style),
+        |(src, s): &(String, MarkdownStyle), _| {
+            col()
+                .key("vp")
+                .size(400.0, 160.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    Markdown::new(src.as_str())
+                        .key("md")
+                        .streaming(true)
+                        .reveal(0.0)
+                        .selectable(true)
+                        .windowed(true)
+                        .render(s),
+                )
+        },
+        (400.0, 160.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    let vblocks_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks path")
+        .path;
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/g0/c1/i33/#1/b0", "Item ".len());
+    let end = VirtualSelectionEndpoint::new(&vblocks_path, "b38", "#0/g0/c1/i34/#1/b0", "Tail 3".len());
+    assert!(rt.set_virtual_selection(start, end));
+    let partial = copy_cmd(&mut rt);
+    assert!(partial.starts_with("33\n- Item 34"), "{partial}");
+    assert!(partial.contains("Middle paragraph 10."), "{partial}");
+    assert!(partial.contains("- Tail 33\n- Tail 3"), "{partial}");
+    assert!(partial.ends_with("Tail 3"), "{partial}");
+    assert!(!partial.contains("Item 32"), "{partial}");
+    assert!(!partial.contains("Tail 35"), "{partial}");
+}

@@ -25,8 +25,10 @@ pub(in crate::markdown) const MAX_TABLE_PARSED_CELLS: usize = 1 << 18;
 
 /// Maximum nested flex containers on targets without `rune-taffy` stack continuation (`wasm32`,
 /// `ios` 1 MiB main thread, `android` 2 MiB `NativeActivity` thread, etc.). `770` preserves all
-/// `255` nested lists (`765`), `1` quote + `255` lists (`767`), and `10` quotes + `250` lists
-/// (`770`), while capping pure `<blockquote>` nesting at `385` (`770` flex containers).
+/// `255` nested lists (`765`, or `767` with the `+2` `g{}`/`c{}` streaming chunk wrappers on a
+/// top-level list), `1` quote + `255` lists (`767`), and `10` quotes + `250` lists (`770`; quoted
+/// and nested lists are not chunked), while capping pure `<blockquote>` nesting at `385` (`770`
+/// flex containers).
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 const MAX_UNGUARDED_LAYOUT_DEPTH: usize = 770;
 
@@ -190,9 +192,11 @@ impl Builder {
         {
             let cur: usize = self.stack[1..]
                 .iter()
-                .map(|(c, _, _)| match c {
+                .enumerate()
+                .map(|(idx, (c, _, _))| match c {
                     Container::Quote => 2,
-                    Container::List { .. } => 1,
+                    // A top-level streaming list (> 32 items) adds `g{}` + `c{}` chunk wrappers.
+                    Container::List { .. } => if idx == 0 { 3 } else { 1 },
                     Container::Item(_) => 2,
                     Container::Table(_) => 2,
                     Container::Root => 0,

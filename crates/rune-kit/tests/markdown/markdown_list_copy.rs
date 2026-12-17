@@ -408,3 +408,114 @@ fn mixed_direction_markdown_lists_place_each_item_marker_beside_its_own_text() {
     assert!(ctrl0[0] > body0[0] + body0[2] - 1.0, "Arabic task checkbox sits on right: ctrl={ctrl0:?} body={body0:?}");
     assert!(ctrl1[0] + ctrl1[2] <= body1[0] + 1.0, "English task checkbox sits on left: ctrl={ctrl1:?} body={body1:?}");
 }
+
+#[test]
+fn copy_source_slices_items_across_streaming_list_chunk_boundaries() {
+    let mut src = String::new();
+    for i in 0..40 {
+        if i == 33 {
+            src.push_str("- **Item 33**\n  - *Sub 0*\n  - `Sub 1`\n");
+        } else {
+            src.push_str(&format!("- **Item {i}**\n"));
+        }
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let k = Kit::neutral(true);
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .selectable(true)
+                .copy_source(true)
+                .build(&k)
+                .key("note");
+            col().w_full().padding(10.0).child(md)
+        },
+        (480.0, 2400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    let copy_now = |rt: &mut Runtime<String>| {
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 60.0);
+        clip.content().map(|c| c.text().to_owned()).unwrap_or_default()
+    };
+
+    // Single whole item inside chunk c0.
+    let i30_path = elem(&rt, "note/b0/g0/c0/i30/#1/b0").path;
+    rt.update(|_, tx| tx.select_all_text(i30_path));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "- **Item 30**");
+
+    // Range spanning the c0 -> c1 chunk boundary (i30..=i32).
+    let r30 = elem(&rt, "note/b0/g0/c0/i30/#1/b0").rect;
+    let r32 = elem(&rt, "note/b0/g0/c1/i32/#1/b0").rect;
+    let from = (r30[0] + 0.5, r30[1] + r30[3] / 2.0);
+    let to = (r32[0] + r32[2] - 1.0, r32[1] + r32[3] / 2.0);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "- **Item 30**\n- **Item 31**\n- **Item 32**");
+
+    // Nested list item inside chunked item i33.
+    let sub0 = elem(&rt, "note/b0/g0/c1/i33/#1/b1/i0/#1/b0").path;
+    rt.update(|_, tx| tx.select_all_text(sub0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(copy_now(&mut rt), "  - *Sub 0*");
+}
+
+#[test]
+fn readonly_task_marker_drag_works_inside_chunked_streaming_list() {
+    let mut src = String::new();
+    for i in 0..40 {
+        src.push_str(&format!("- [ ] Task {i:02}\n"));
+    }
+    let mut rt = Runtime::new(
+        src,
+        |s: &String, _| {
+            let k = Kit::neutral(true);
+            let md = Markdown::new(s.as_str())
+                .streaming(true)
+                .reveal(0.0)
+                .selectable(true)
+                .copy_source(true)
+                .on_task(|_: &mut String, _, _, _| {})
+                .tasks_read_only()
+                .build(&k)
+                .key("note");
+            col().w_full().padding(10.0).child(md)
+        },
+        (480.0, 2400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    let ctrl = elem(&rt, "note/b0/g0/c0/i0/control").rect;
+    let body = elem(&rt, "note/b0/g0/c0/i0/#1/b0").rect;
+    let from = (ctrl[0] + ctrl[2] * 0.5, ctrl[1] + ctrl[3] * 0.5);
+    let to = (body[0] + body[2] - 1.0, body[1] + body[3] * 0.5);
+    rt.pointer_move(from.0, from.1);
+    rt.pointer_down(from.0, from.1);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+        rt.frame(1.0 / 60.0);
+    }
+    rt.pointer_up(to.0, to.1);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(clip.content().map(|c| c.text().to_owned()).as_deref(), Some("- [ ] Task 00"));
+}
