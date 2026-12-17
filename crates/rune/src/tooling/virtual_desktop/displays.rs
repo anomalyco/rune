@@ -3,7 +3,7 @@
 //! `{"displays":[{"id":1,"frame":[0,0,1512,982],"scale":2,"primary":true}],"pointer":[800,400],"events":[]}`.
 //! Frames and the pointer are points in one global, top-left space (macOS display bounds).
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::{DisplayTarget, windows::PlaceRequest};
 
@@ -72,7 +72,7 @@ impl VirtualDesktop {
     pub fn from_script_sized(script: Option<&Value>, scale: f64, size: Option<(f64, f64)>) -> Result<Self, String> {
         let mut desktop = Self::single(scale);
         if let Some((w, h)) = size { desktop.displays[0].frame = [0.0, 0.0, w, h]; }
-        let Some(Value::Object(script)) = script else {
+        let Some(script) = script.filter(|v| v.is_object()) else {
             validate_display(0, desktop.displays[0].frame, desktop.displays[0].scale)?;
             return Ok(desktop);
         };
@@ -187,7 +187,7 @@ impl VirtualDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use rune_json::json;
     use crate::{Align, DisplayId, NativeDisplayId, OverlayPlacement, ScreenEdge};
 
     #[test]

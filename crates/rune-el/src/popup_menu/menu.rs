@@ -1,5 +1,5 @@
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::PopupMenuStyle;
 use crate::Shortcut;
@@ -241,7 +241,7 @@ impl PopupMenu {
     fn entries_json(&self) -> Value {
         let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
             PopupEntry::Item(item) => {
-                let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
+                let mut v = json!({ "id": &item.id, "title": &item.title, "enabled": item.enabled, "checked": item.checked });
                 if item.destructive { v["destructive"] = true.into(); }
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }

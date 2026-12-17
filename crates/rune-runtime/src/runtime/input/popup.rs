@@ -305,13 +305,13 @@ impl RuntimeCore {
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn popup_json(&self) -> Option<serde_json::Value> {
+    #[doc(hidden)] pub fn popup_json(&self) -> Option<rune_json::Value> {
         let request = self.host.popups.front()?;
         let mut v = request.menu.to_json();
         v["open"] = self.host.popups.is_open().into();
         v["anchor"] = match &request.anchor {
-            PopupAnchor::Key(key) => serde_json::json!({ "key": key }),
-            PopupAnchor::Point(x, y) => serde_json::json!({ "x": x, "y": y }),
+            PopupAnchor::Key(key) => rune_json::json!({ "key": key }),
+            PopupAnchor::Point(x, y) => rune_json::json!({ "x": x, "y": y }),
         };
         v["queued"] = (self.host.popups.len() - 1).into();
         Some(v)

@@ -161,8 +161,8 @@ impl PhotoPickerOptions {
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn to_json(&self) -> serde_json::Value {
-        let mut v = serde_json::json!({
+    #[doc(hidden)] pub fn to_json(&self) -> rune_json::Value {
+        let mut v = rune_json::json!({
             "kind": "photos",
             "filter": self.filter.name(),
             "representation": self.representation.name(),

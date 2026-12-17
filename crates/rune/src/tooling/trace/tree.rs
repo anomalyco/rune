@@ -1,6 +1,6 @@
 //! Element-tree JSON for headless snapshots.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 #[cfg(test)]
 use crate::runtime::Runtime;
@@ -13,7 +13,7 @@ fn r3(v: f32) -> f64 {
 
 #[cfg(test)]
 #[inline(always)]
-pub(crate) fn tree_json<S>(rt: &Runtime<S>, real_t: f64) -> Value {
+pub(crate) fn tree_json<S>(rt: &Runtime<S>, real_t: f64) -> serde_json::Value {
     tree_json_core(rt.core(), real_t)
 }
 
@@ -28,7 +28,12 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
     })
 }
 
-pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
+/// Transitional B13 wrapper for PR-A7 until DEP-18 PR-final.
+pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> serde_json::Value {
+    serde_json::from_str(&tree_rune_json_core(rt, real_t).to_string()).unwrap_or_default()
+}
+
+pub(crate) fn tree_rune_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
     #[cfg(feature = "media")]
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
@@ -42,7 +47,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         .map(|e| {
             let secure = rt.element_is_secure(&e.path);
             let mut v = json!({
-                "path": e.path,
+                "path": &e.path,
                 "role": e.role,
                 "rect": e.rect.map(r2),
                 "opacity": (e.opacity * 1000.0).round() / 1000.0,
@@ -199,15 +204,15 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
         || rt.system_reduced_transparency()
         || rt.system_increased_contrast()
     {
-        let mut prefer = serde_json::Map::new();
+        let mut prefer = Vec::new();
         if rt.system_reduced_motion() {
-            prefer.insert("reduce_motion".into(), true.into());
+            prefer.push(("reduce_motion".into(), true.into()));
         }
         if rt.system_reduced_transparency() {
-            prefer.insert("reduce_transparency".into(), true.into());
+            prefer.push(("reduce_transparency".into(), true.into()));
         }
         if rt.system_increased_contrast() {
-            prefer.insert("increase_contrast".into(), true.into());
+            prefer.push(("increase_contrast".into(), true.into()));
         }
         tree["prefer"] = Value::Object(prefer);
     }
@@ -244,8 +249,10 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     if rt.help_tooltip_is_secure() {
         secure_a11y.insert(crate::a11y::tree::TOOLTIP.0);
     }
-    tree["accessibility"] =
-        crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y);
+    tree["accessibility"] = rune_json::parse_owned(
+        &crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y).to_string(),
+    )
+    .unwrap_or(Value::Null);
     tree
 }
 

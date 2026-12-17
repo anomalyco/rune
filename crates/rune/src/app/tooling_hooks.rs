@@ -377,7 +377,7 @@ pub struct Playground<S: 'static> {
         )),
         allow(dead_code)
     )]
-    manifest: fn(Self, &crate::AppSpec<S>) -> serde_json::Value,
+    manifest: fn(Self, &crate::AppSpec<S>) -> rune_json::Value,
     _state: std::marker::PhantomData<fn(S) -> S>,
 }
 
@@ -390,7 +390,7 @@ impl<S: 'static> Playground<S> {
         shortcut: Option<crate::Shortcut>,
         attach: AttachPlayground<S>,
         attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
-        manifest: fn(Self, &crate::AppSpec<S>) -> serde_json::Value,
+        manifest: fn(Self, &crate::AppSpec<S>) -> rune_json::Value,
     ) -> Self {
         Self {
             inner: Box::new(spec),
@@ -455,7 +455,7 @@ impl<S: 'static> Playground<S> {
         allow(dead_code)
     )]
     #[inline]
-    pub(crate) fn into_manifest(self, spec: &crate::AppSpec<S>) -> serde_json::Value {
+    pub(crate) fn into_manifest(self, spec: &crate::AppSpec<S>) -> rune_json::Value {
         (self.manifest)(self, spec)
     }
 }

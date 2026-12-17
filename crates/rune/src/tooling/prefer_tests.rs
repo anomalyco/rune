@@ -4,10 +4,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::args::{Args, LivePrefs, PreferPrefs};
-use super::{parse_script, script_input, tree_json};
+use super::{parse_script, script_input, tree_rune_json};
 use crate::{AppSpec, Color, Cx, El, Env, Runtime, col, el, memo};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,8 +77,8 @@ fn headless_runtime_defaults_and_initial_overrides_flow_into_cx_and_tree() {
     assert!(!with_defaults.system_reduced_transparency());
     assert_eq!(with_defaults.system_text_scale(), 1.0);
 
-    let plain_tree = tree_json(&plain, 0.0);
-    let default_tree = tree_json(&with_defaults, 0.0);
+    let plain_tree = tree_rune_json(&plain, 0.0);
+    let default_tree = tree_rune_json(&with_defaults, 0.0);
     assert_eq!(plain_tree.to_string(), default_tree.to_string());
     assert!(default_tree.get("prefer").is_none());
     assert!(default_tree.get("text_scale").is_none());
@@ -109,7 +109,7 @@ fn headless_runtime_defaults_and_initial_overrides_flow_into_cx_and_tree() {
     assert!(rt.system_reduced_transparency());
     assert_eq!(rt.system_text_scale(), 1.3);
 
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert_eq!(tree["reduced_motion"], true);
     assert_eq!(
         tree["prefer"],
@@ -162,7 +162,7 @@ fn script_events_update_preferences_dynamically_and_invalidate_memos() {
     let mut rt = Runtime::new(state.clone(), view, (400.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(state.borrow().0, 1);
-    assert_eq!(element_by_key(&tree_json(&rt, 0.0), "glass")["backdropBlur"], 12.0);
+    assert_eq!(element_by_key(&tree_rune_json(&rt, 0.0), "glass")["backdropBlur"], 12.0);
 
     let events = parse_script(json!([
         { "t": 0.1, "prefer": { "reduce_motion": true, "reduce_transparency": true } },
@@ -176,7 +176,7 @@ fn script_events_update_preferences_dynamically_and_invalidate_memos() {
         let (core, mut app) = rt.split_mut();
         assert!(script_input(core, &mut app, &ev.kind, (0.0, 0.0)));
         rt.frame(1.0 / 60.0);
-        tree_json(&rt, t)
+        tree_rune_json(&rt, t)
     };
 
     let t1 = apply(&events[0], 0.1);
@@ -206,7 +206,7 @@ fn script_events_update_preferences_dynamically_and_invalidate_memos() {
     assert!(script_input(core, &mut app, &events[4].kind, (0.0, 0.0)));
     assert!(script_input(core, &mut app, &events[5].kind, (0.0, 0.0)));
     rt.frame(1.0 / 60.0);
-    let t5 = tree_json(&rt, 0.5);
+    let t5 = tree_rune_json(&rt, 0.5);
     assert!(t5.get("prefer").is_none());
     assert!(t5.get("text_scale").is_none());
     assert_eq!(t5["reduced_motion"], false);
@@ -379,7 +379,7 @@ fn headless_try_run_applies_cli_flags_and_mid_run_script_events() {
         ]))
         .try_run()
         .unwrap();
-    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cli_tree).unwrap()).unwrap();
+    let parsed: Value = rune_json::parse_owned(&std::fs::read_to_string(&cli_tree).unwrap()).unwrap();
     assert_eq!(parsed["reduced_motion"], true);
     assert_eq!(
         parsed["prefer"],
@@ -416,7 +416,7 @@ fn headless_try_run_applies_cli_flags_and_mid_run_script_events() {
 
     let read_tree = |idx: usize| -> Value {
         let path = super::tree_at_path(&base_tree, idx);
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        rune_json::parse_owned(&std::fs::read_to_string(path).unwrap()).unwrap()
     };
     let t0 = read_tree(0);
     assert!(t0.get("prefer").is_none());

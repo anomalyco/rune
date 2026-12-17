@@ -158,7 +158,7 @@ fn pick_file_and_save_file_work_with_both_path_and_handle_resolvers() {
     assert!(!rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "open", "handles": true, "title": "Pick", "filters": [{ "name": "Text", "extensions": ["txt"] }] })
+        rune_json::json!({ "kind": "open", "title": "Pick", "filters": [{ "name": "Text", "extensions": ["txt"] }], "handles": true })
     );
     rt.resolve_file_dialog(Some(PathBuf::from("/docs/notes.txt"))).unwrap();
     assert!(!rt.file_dialog_handles());
@@ -209,8 +209,8 @@ fn pick_files_delivers_multiple_handles_and_rejects_pathless_handles_on_path_dia
     });
     assert!(rt.file_dialog_handles());
     assert!(rt.file_dialog_multiple());
-    assert_eq!(rt.file_dialog_json().unwrap()["handles"], serde_json::json!(true));
-    assert_eq!(rt.file_dialog_json().unwrap()["multiple"], serde_json::json!(true));
+    assert_eq!(rt.file_dialog_json().unwrap()["handles"], rune_json::json!(true));
+    assert_eq!(rt.file_dialog_json().unwrap()["multiple"], rune_json::json!(true));
     rt.resolve_file_dialog_handles(Some(vec![
         FileHandle::from_bytes("a.bin", vec![1; 22]),
         FileHandle::from_bytes("b.bin", vec![2; 64]),

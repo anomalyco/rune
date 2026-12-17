@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::tooling::{FrameTiming, Trace};
 use crate::{Cx, Env, Runtime};
@@ -47,7 +47,7 @@ fn trace_separates_virtual_video_decode_ms_from_cpu_ms_without_leaking() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 4);
 
@@ -104,7 +104,7 @@ fn zero_delta_settle_pass_preserves_and_accumulates_video_decode_ms() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 2);
     assert!((frames[0]["quality"]["decode_ms"].as_f64().unwrap() - 10.0).abs() < 1e-9);
@@ -173,7 +173,7 @@ fn headless_video_trace_records_decode_ms_and_scales_drawn_size() {
     let frames: Vec<Value> = text
         .lines()
         .skip(1)
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| rune_json::parse_owned(line).unwrap())
         .collect();
     assert_eq!(frames.len(), 3);
     assert!(frames[0]["quality"]["decode_ms"].as_f64().is_some_and(|d| d > 0.0));
@@ -208,7 +208,7 @@ fn trace_omits_non_finite_target_ms_and_guards_crop_scale() {
             }
         }
         let text = std::fs::read_to_string(&tmp.0).unwrap();
-        let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["cropOriginPt"], expected, "scale={scale}");
         assert!(lines[1].get("target_ms").is_none());

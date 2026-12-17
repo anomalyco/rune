@@ -265,11 +265,11 @@ impl DialogState {
 impl Pending {
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn to_json(&self) -> serde_json::Value {
+    #[doc(hidden)] pub fn to_json(&self) -> rune_json::Value {
         if let Some(photos) = &self.photos { return photos.to_json(); }
         let o = &self.options;
-        let filters: Vec<_> = o.filters.iter().map(|(name, ext)| serde_json::json!({ "name": name, "extensions": ext })).collect();
-        let mut v = serde_json::json!({ "kind": self.kind.name(), "title": o.title, "filters": filters });
+        let filters: Vec<_> = o.filters.iter().map(|(name, ext)| rune_json::json!({ "name": name, "extensions": ext })).collect();
+        let mut v = rune_json::json!({ "kind": self.kind.name(), "title": &o.title, "filters": filters });
         if self.multiple { v["multiple"] = true.into(); }
         if self.handles { v["handles"] = true.into(); }
         if let Some(dir) = &o.directory { v["directory"] = dir.display().to_string().into(); }
@@ -282,7 +282,7 @@ impl Pending {
         if let Some(msg) = &o.message { v["message"] = msg.clone().into(); }
         let usable = choice::usable_checkboxes(&o.checkboxes);
         if !usable.is_empty() {
-            let cbs: Vec<_> = usable.into_iter().map(|cb| serde_json::json!({ "id": cb.id, "label": cb.label, "checked": cb.checked })).collect();
+            let cbs: Vec<_> = usable.into_iter().map(|cb| rune_json::json!({ "id": &cb.id, "label": &cb.label, "checked": cb.checked })).collect();
             v["checkboxes"] = cbs.into();
         }
         v

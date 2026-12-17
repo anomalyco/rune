@@ -111,7 +111,7 @@ fn catalog_capture_listing_never_initializes_app_state_or_gpu() {
     let file = dir.join("stories.json");
     let a = args(&["--list-stories", file.to_str().unwrap()]);
     headless(app, a);
-    let listed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let listed: Value = rune_json::parse_owned(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(listed[0]["path"], "Test/Delayed");
     assert_eq!(listed[0]["variants"], json!(["Small"]));
     assert_eq!(listed[0]["triggers"], json!([["r", "Replay"]]));
@@ -138,7 +138,7 @@ fn catalog_capture_real_loop_waits_for_after_and_writes_cropped_outputs_and_side
         "--strip", strip.to_str().unwrap(), "--clip-out", clip.to_str().unwrap(), "--trace", trace.to_str().unwrap(),
         "--snap", snap.to_str().unwrap(), "--tree", tree.to_str().unwrap(), "--script", script.to_str().unwrap()]);
     headless(app(), a);
-    let info: Value = serde_json::from_slice(&std::fs::read(&clip).unwrap()).unwrap();
+    let info: Value = rune_json::parse_owned(&std::fs::read_to_string(&clip).unwrap()).unwrap();
     let n = info["framesWritten"].as_u64().unwrap();
     assert!((15..41).contains(&n), "wait for the 1.2s timer then idle tail: {info}");
     assert!(info["idleAtFrame"].as_u64().unwrap() >= 12);
@@ -154,10 +154,10 @@ fn catalog_capture_real_loop_waits_for_after_and_writes_cropped_outputs_and_side
     assert_eq!(std::fs::read_dir(&out).unwrap().count() as u64, n);
     assert_eq!(crate::tooling::test_png::dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
     assert_eq!(crate::tooling::test_png::dimensions(&snap).unwrap(), (21, 13));
-    let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
     assert!(tree["t"].as_f64().unwrap() < 4.0);
     let trace_text = std::fs::read_to_string(&trace).unwrap();
-    let header: Value = serde_json::from_str(trace_text.lines().next().unwrap()).unwrap();
+    let header: Value = rune_json::parse_owned(trace_text.lines().next().unwrap()).unwrap();
     assert_eq!(header["cropPx"], info["cropPx"]);
     assert_eq!(header["cropOriginPt"][0], info["cropPx"][0].as_f64().unwrap());
     std::fs::remove_dir_all(dir).unwrap();
@@ -174,7 +174,7 @@ fn catalog_capture_continuous_timer_stops_at_cap() {
     let clip = dir.join("clip.json");
     headless(app, args(&["--playground", "Test/Delayed", "--fps", "10", "--scale", "1",
         "--out", out.to_str().unwrap(), "--until-idle", "0.1", "--max-duration", "0.5", "--clip-out", clip.to_str().unwrap()]));
-    let info: Value = serde_json::from_slice(&std::fs::read(clip).unwrap()).unwrap();
+    let info: Value = rune_json::parse_owned(&std::fs::read_to_string(clip).unwrap()).unwrap();
     assert_eq!(info["framesWritten"], 6);
     assert_eq!(info["idleAtFrame"], Value::Null);
     std::fs::remove_dir_all(dir).unwrap();
@@ -202,13 +202,13 @@ fn catalog_capture_video_has_even_crop_all_keyframes_and_requested_container_rat
             "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration:frame=key_frame",
             "-of", "json"]).arg(&video).output().unwrap();
         assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
-        let v: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let v: Value = rune_json::parse_owned(std::str::from_utf8(&probe.stdout).unwrap()).unwrap();
         assert_eq!(v["streams"][0]["width"], expected.0);
         assert_eq!(v["streams"][0]["height"], expected.1);
         assert_eq!(v["streams"][0]["r_frame_rate"], "60/1");
         assert_eq!(v["streams"][0]["nb_frames"], "4");
         assert!(v["frames"].as_array().unwrap().iter().all(|f| f["key_frame"] == 1));
-        let meta: Value = serde_json::from_slice(&std::fs::read(clip).unwrap()).unwrap();
+        let meta: Value = rune_json::parse_owned(&std::fs::read_to_string(clip).unwrap()).unwrap();
         assert_eq!(meta["framesWritten"], 4);
         assert_eq!(meta["durationSec"], 4.0 / 60.0);
         assert_eq!(meta["pixelSize"], json!([expected.0, expected.1]));
@@ -226,7 +226,7 @@ fn catalog_capture_listing_omits_absent_and_disabled_playgrounds_and_creates_par
         let dir = dir(name);
         let file = dir.join("nested/stories.json");
         headless(app, args(&["--list-stories", file.to_str().unwrap()]));
-        let listed: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let listed: Value = rune_json::parse_owned(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(listed, json!([]));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -281,10 +281,10 @@ fn catalog_capture_start_waits_for_scripted_target_and_keeps_trace_crop_header()
             "--trace", trace.to_str().unwrap(), "--clip-out", clip.to_str().unwrap()]));
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
     assert_eq!(crate::tooling::test_png::dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
-    let info: Value = serde_json::from_slice(&std::fs::read(clip).unwrap()).unwrap();
+    let info: Value = rune_json::parse_owned(&std::fs::read_to_string(clip).unwrap()).unwrap();
     assert_eq!(info["cropPx"], json!([40, 20, 22, 14]));
     let text = std::fs::read_to_string(trace).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
     assert_eq!(lines[0]["cropPx"], info["cropPx"]);
     assert_eq!(lines[0]["cropOriginPt"], json!([40.0, 20.0]));
     let times: Vec<_> = lines.iter().filter_map(|line| line["t"].as_f64()).collect();
@@ -310,7 +310,7 @@ fn catalog_capture_early_snapshot_preserves_chrome_and_nested_tree_placement() {
             "--scale", "1", "--fps", "10", "--chrome"];
         input.extend(timing);
         headless(app, args(&input));
-        let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         assert_eq!(tree["placed"]["frame"], json!([30.0, 40.0, 120.0, 60.0]));
         assert!(tree["t"].as_f64().unwrap() < 1.0);
         captures.push(crate::tooling::test_png::open(snap).unwrap());
@@ -337,7 +337,7 @@ fn catalog_capture_idle_waits_for_chained_layout_actions() {
     headless(crate::App::new(AppSpec::new("layout chain", (100.0, 60.0), || 0, chained)),
         args(&["--until-idle", "0", "--max-duration", "2", "--fps", "10", "--scale", "1",
             "--tree", tree.to_str().unwrap()]));
-    let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
     assert!(tree["elements"].as_array().unwrap().iter().any(|el| el["key"] == "step-3"));
     assert!(tree["t"].as_f64().unwrap() < 2.0, "the chain settles before the cap");
     std::fs::remove_dir_all(dir).unwrap();

@@ -1,8 +1,8 @@
 //! Tests for `rune::scene_hover`, `rune::scene_focus` and `--script` `focus_key`.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
-use crate::tooling::{Kind, ScriptEvent, parse_script, script_input, tree_json};
+use crate::tooling::{Kind, ScriptEvent, parse_script, script_input, tree_rune_json};
 use crate::{Anim, App, AppSpec, Color, Curve, Cx, Easing, El, Env, Playground, Runtime, Transition, Tx, col, el, row};
 
 #[derive(Default)]
@@ -146,7 +146,7 @@ fn scene_hover_places_pointer_settles_tracks_and_fires_on_hover_change_on_frame_
 
     assert_eq!(rt.state.hovered_row, Some(1), "on_hover_change fired for row-1");
     assert!(!rt.animating, "slow hover_motion and group_motion tracks settled on frame 0");
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert!(tree["pointer"]["at"].is_array(), "pointer placed at shown centre of row-1");
     let row0 = find_el(&tree, "row-0");
     let row1 = find_el(&tree, "row-1");
@@ -162,7 +162,7 @@ fn scene_focus_applies_focus_and_respects_ring_flag() {
     let mut rt_ring = runtime_for_scene(Some("focus-row-2-ring"));
     rt_ring.frame(0.0);
     assert_eq!(rt_ring.state.focused_row, Some(2));
-    let tree_ring = tree_json(&rt_ring, 0.0);
+    let tree_ring = tree_rune_json(&rt_ring, 0.0);
     let row2 = find_el(&tree_ring, "row-2");
     assert_eq!(row2["focused"], true);
     assert_eq!(row2["focusVisible"], true);
@@ -171,7 +171,7 @@ fn scene_focus_applies_focus_and_respects_ring_flag() {
     let mut rt_no_ring = runtime_for_scene(Some("focus-row-2-no-ring"));
     rt_no_ring.frame(0.0);
     assert_eq!(rt_no_ring.state.focused_row, Some(2));
-    let tree_no_ring = tree_json(&rt_no_ring, 0.0);
+    let tree_no_ring = tree_rune_json(&rt_no_ring, 0.0);
     let row2_no = find_el(&tree_no_ring, "row-2");
     assert_eq!(row2_no["focused"], true);
     assert_eq!(row2_no["focusVisible"], false);
@@ -183,7 +183,7 @@ fn scene_hover_and_scene_focus_compose_and_last_call_wins() {
     rt.frame(0.0);
     assert_eq!(rt.state.hovered_row, Some(0));
     assert_eq!(rt.state.focused_row, Some(2));
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert_eq!(find_el(&tree, "row-0")["hover"].as_f64(), Some(1.0));
     assert_eq!(find_el(&tree, "row-0")["focused"], false);
     assert_eq!(find_el(&tree, "row-2")["focused"], true);
@@ -193,7 +193,7 @@ fn scene_hover_and_scene_focus_compose_and_last_call_wins() {
     overridden.frame(0.0);
     assert_eq!(overridden.state.hovered_row, Some(2));
     assert_eq!(overridden.state.focused_row, Some(1));
-    let otree = tree_json(&overridden, 0.0);
+    let otree = tree_rune_json(&overridden, 0.0);
     assert_eq!(find_el(&otree, "row-2")["hover"].as_f64(), Some(1.0));
     assert_eq!(find_el(&otree, "row-1")["focused"], true);
     assert_eq!(find_el(&otree, "row-1")["focusVisible"], true);
@@ -205,7 +205,7 @@ fn scene_hover_and_scene_focus_unknown_keys_are_safe_no_ops() {
     rt.frame(0.0);
     assert_eq!(rt.state.hovered_row, None);
     assert_eq!(rt.state.focused_row, None);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert!(tree["pointer"].is_null());
     for i in 0..3 {
         let r = find_el(&tree, &format!("row-{i}"));
@@ -250,7 +250,7 @@ fn script_focus_key_parses_defaults_ring_true_and_focuses_without_tab_counts() {
         assert!(script_input(core, &mut app, &events[0].kind, (0.0, 0.0)));
     }
     rt.frame(0.0);
-    let t0 = tree_json(&rt, 0.0);
+    let t0 = tree_rune_json(&rt, 0.0);
     assert_eq!(find_el(&t0, "row-2")["focused"], true);
     assert_eq!(find_el(&t0, "row-2")["focusVisible"], true);
 
@@ -259,7 +259,7 @@ fn script_focus_key_parses_defaults_ring_true_and_focuses_without_tab_counts() {
         assert!(script_input(core, &mut app, &events[1].kind, (0.0, 0.0)));
     }
     rt.frame(0.0);
-    let t1 = tree_json(&rt, 0.0);
+    let t1 = tree_rune_json(&rt, 0.0);
     assert_eq!(find_el(&t1, "row-1")["focused"], true);
     assert_eq!(find_el(&t1, "row-1")["focusVisible"], false);
 
@@ -272,7 +272,7 @@ fn script_focus_key_parses_defaults_ring_true_and_focuses_without_tab_counts() {
         assert!(script_input(core, &mut app, &missing[0].kind, (0.0, 0.0)));
     }
     rt_missing.frame(0.0);
-    let tm = tree_json(&rt_missing, 0.0);
+    let tm = tree_rune_json(&rt_missing, 0.0);
     assert_eq!(find_el(&tm, "row-0")["focused"], false);
     assert_eq!(find_el(&tm, "row-1")["focused"], false);
     assert_eq!(find_el(&tm, "row-2")["focused"], false);
@@ -299,7 +299,7 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let htree: Value = serde_json::from_str(&std::fs::read_to_string(&hover_tree).unwrap()).unwrap();
+    let htree: Value = rune_json::parse_owned(&std::fs::read_to_string(&hover_tree).unwrap()).unwrap();
     assert_eq!(find_el(&htree, "row-1")["hover"].as_f64(), Some(1.0));
     assert_eq!(find_el(&htree, "toolbar-1")["opacity"].as_f64(), Some(1.0));
     assert_eq!(find_el(&htree, "badge-1")["opacity"].as_f64(), Some(1.0));
@@ -318,13 +318,13 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let ftree: Value = serde_json::from_str(&std::fs::read_to_string(&focus_tree).unwrap()).unwrap();
+    let ftree: Value = rune_json::parse_owned(&std::fs::read_to_string(&focus_tree).unwrap()).unwrap();
     assert_eq!(find_el(&ftree, "row-2")["focused"], true);
     assert_eq!(find_el(&ftree, "row-2")["focusVisible"], true);
 
     // 3. --script with focus_key focuses row-2 at t = 0 without Tab presses.
     let script_path = dir.join("focus.script.json");
-    std::fs::write(&script_path, serde_json::to_string(&json!([
+    std::fs::write(&script_path, rune_json::to_string(&json!([
         { "t": 0.0, "focus_key": "row-2" }
     ])).unwrap()).unwrap();
     let script_tree = dir.join("script_focus.json");
@@ -337,7 +337,7 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
         ].map(String::from))
         .try_run()
         .unwrap();
-    let stree: Value = serde_json::from_str(&std::fs::read_to_string(&script_tree).unwrap()).unwrap();
+    let stree: Value = rune_json::parse_owned(&std::fs::read_to_string(&script_tree).unwrap()).unwrap();
     assert_eq!(find_el(&stree, "row-2")["focused"], true);
     assert_eq!(find_el(&stree, "row-2")["focusVisible"], true);
 

@@ -59,9 +59,9 @@ impl Share {
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn to_json(&self) -> serde_json::Value {
+    #[doc(hidden)] pub fn to_json(&self) -> rune_json::Value {
         let files: Vec<_> = self.files.iter().map(|f| f.display().to_string()).collect();
-        serde_json::json!({ "title": self.title, "text": self.text, "url": self.url, "files": files })
+        rune_json::json!({ "title": self.title.as_deref(), "text": self.text.as_deref(), "url": self.url.as_deref(), "files": files })
     }
 }
 

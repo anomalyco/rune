@@ -4,14 +4,14 @@ use winit::event::{DeviceId, MouseScrollDelta, TouchPhase};
 use super::*;
 use crate::tooling::{Kind, Pos, load_script};
 
-fn script(events: serde_json::Value) -> WindowScript { WindowScript::new(load_script(&events), crate::time::now()) }
+fn script(events: rune_json::Value) -> WindowScript { WindowScript::new(load_script(&events), crate::time::now()) }
 fn secs(s: f64) -> Duration { Duration::from_secs_f64(s) }
 fn times(due: &[Ev]) -> Vec<f64> { due.iter().map(|e| e.t).collect() }
 
 #[test]
 fn events_fire_at_their_wall_clock_time_from_the_first_frame() {
     let t0 = crate::time::now();
-    let mut s = WindowScript::new(load_script(&serde_json::json!([
+    let mut s = WindowScript::new(load_script(&rune_json::json!([
         {"t": 0.0, "type": "move", "x": 10, "y": 20},
         {"t": 0.5, "type": "move", "x": 30, "y": 40},
         {"t": 1.25, "type": "mark", "name": "end"},
@@ -36,7 +36,7 @@ fn events_fire_at_their_wall_clock_time_from_the_first_frame() {
 fn an_idle_gap_asks_for_nothing_until_the_next_event() {
     // The window sleeps across the gap: no event is due, and the loop's only wake from the
     // replay is the next event's time.
-    let mut s = script(serde_json::json!([
+    let mut s = script(rune_json::json!([
         {"t": 0.0, "type": "move", "x": 1, "y": 1},
         {"t": 6.2, "type": "move", "x": 2, "y": 2},
     ]));
@@ -53,7 +53,7 @@ fn an_idle_gap_asks_for_nothing_until_the_next_event() {
 
 #[test]
 fn a_stopped_replay_runs_nothing_more_and_is_never_done() {
-    let mut s = script(serde_json::json!([
+    let mut s = script(rune_json::json!([
         {"t": 0.0, "type": "move", "key": "missing"},
         {"t": 0.1, "type": "move", "x": 1, "y": 1},
     ]));
@@ -69,7 +69,7 @@ fn a_stopped_replay_runs_nothing_more_and_is_never_done() {
 
 #[test]
 fn a_tap_replays_as_its_move_down_and_up() {
-    let mut s = script(serde_json::json!([{"t": 0.0, "type": "tap", "x": 5, "y": 6}]));
+    let mut s = script(rune_json::json!([{"t": 0.0, "type": "tap", "x": 5, "y": 6}]));
     let t0 = crate::time::now();
     s.start(t0);
     let kinds: Vec<_> = s.take_due(t0 + secs(1.0)).into_iter().map(|e| e.kind).collect();
@@ -135,7 +135,7 @@ fn the_system_pointer_passes_without_a_script_and_is_dropped_with_one() {
 #[test]
 fn a_window_that_never_draws_says_so_instead_of_staying_silent() {
     let t0 = crate::time::now();
-    let mut s = WindowScript::new(load_script(&serde_json::json!([{"t": 0.0, "type": "move", "x": 1, "y": 1}])), t0);
+    let mut s = WindowScript::new(load_script(&rune_json::json!([{"t": 0.0, "type": "move", "x": 1, "y": 1}])), t0);
     let mut fed = 0;
     assert_eq!(s.replay(t0 + secs(9.9), |_, _, _| { fed += 1; Ok(((0.0, 0.0), true)) }), Turn::default(), "still waiting for a frame");
     let turn = s.replay(t0 + secs(10.0), |_, _, _| { fed += 1; Ok(((0.0, 0.0), true)) });
@@ -173,7 +173,7 @@ fn a_hover_the_script_set_survives_the_system_s_leave() {
 
 #[test]
 fn a_turn_prints_marks_done_and_errors_with_both_times() {
-    let mut s = script(serde_json::json!([
+    let mut s = script(rune_json::json!([
         {"t": 0.0, "type": "move", "x": 4, "y": 4},
         {"t": 0.0, "type": "mark", "name": "moved"},
         {"t": 0.2, "type": "move", "x": 6, "y": 6},
@@ -186,13 +186,13 @@ fn a_turn_prints_marks_done_and_errors_with_both_times() {
     assert_eq!(s.replay(t0 + secs(0.25), &mut step), Turn { lines: vec!["rune-script-done 0.2 0.250".into()], ran: true });
     assert_eq!(fed, vec![0.0, 0.2], "the mark feeds nothing");
 
-    let mut s = script(serde_json::json!([{"t": 0.0, "type": "move", "key": "gone"}, {"t": 0.1, "type": "move", "x": 1, "y": 1}]));
+    let mut s = script(rune_json::json!([{"t": 0.0, "type": "move", "key": "gone"}, {"t": 0.1, "type": "move", "x": 1, "y": 1}]));
     s.start(t0);
     let turn = s.replay(t0 + secs(1.0), |_, _, _| Err("no element with key \"gone\"".into()));
     assert_eq!(turn, Turn { lines: vec!["rune-script-error 0 1.000 no element with key \"gone\"".into()], ran: false });
     assert_eq!(s.next_at(), None, "an error ends the replay");
 
-    let mut s = script(serde_json::json!([{"t": 0.0, "menu": "Edit/Copy"}]));
+    let mut s = script(rune_json::json!([{"t": 0.0, "menu": "Edit/Copy"}]));
     s.start(t0);
     let turn = s.replay(t0, |_, _, _| Ok(((0.0, 0.0), false)));
     assert!(turn.lines[0].starts_with("rune-script-error 0 0.000 a window does not replay Menu("), "{:?}", turn.lines);
@@ -281,7 +281,7 @@ fn the_system_pointer_is_dropped_and_everything_else_passes() {
 #[test]
 fn window_script_ignores_await_key_and_replays_following_event() {
     let t0 = crate::time::now();
-    let mut s = WindowScript::new(load_script(&serde_json::json!([
+    let mut s = WindowScript::new(load_script(&rune_json::json!([
         {"t": 0.1, "type": "move", "key": "btn", "wait_s": 5.0}
     ])), t0);
     s.start(t0);
@@ -309,7 +309,7 @@ fn window_script_replays_drag_toward_and_resets_cached_target_between_drags() {
     rt.frame(0.0);
     let t0 = crate::time::now();
     let mut s = WindowScript::new(
-        load_script(&serde_json::json!([
+        load_script(&rune_json::json!([
             {"t": 0.0, "type": "drag", "key": "a", "to": "b", "dur": 0.02},
             {"t": 0.1, "type": "drag", "key": "b", "to": "c", "dur": 0.02},
         ])),
@@ -354,7 +354,7 @@ fn window_script_replays_wheel_momentum_and_stamps_scheduled_event_times() {
     rt.frame(0.0);
 
     let mut s = WindowScript::new(
-        load_script(&serde_json::json!([
+        load_script(&rune_json::json!([
             {"t": 0.050, "focus": false},
             {"t": 0.060, "prefer": {"reduce_motion": true}},
             {"t": 0.080, "type": "key", "name": "Down"},
@@ -438,7 +438,7 @@ fn window_script_stamps_coalesced_drag_times_from_scheduled_instants() {
     rt.frame(0.0);
 
     let mut s = WindowScript::new(
-        load_script(&serde_json::json!([
+        load_script(&rune_json::json!([
             {"t": 0.000, "type": "down", "x": 20, "y": 20},
             {"t": 0.020, "type": "move", "x": 50, "y": 20},
             {"t": 0.050, "type": "move", "x": 90, "y": 20},

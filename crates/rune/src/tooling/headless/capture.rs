@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::tooling::{Args, Ev, Trace};
 use crate::tooling::record::DecodedFrame;

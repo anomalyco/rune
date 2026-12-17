@@ -1,5 +1,5 @@
 //! Idle-stop state and the machine-readable clip sidecar.
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::tooling::{Args, Ev, Kind};
 use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
@@ -53,8 +53,8 @@ pub(super) fn write(
         _ => None,
     }).collect();
     let mut value = json!({
-        "scene": args.scene, "story": args.playground.as_ref().and_then(|s| s.as_deref()),
-        "variant": args.variant, "sizePt": [state.size.0, state.size.1], "scale": state.scale,
+        "scene": args.scene.as_deref(), "story": args.playground.as_ref().and_then(|s| s.as_deref()),
+        "variant": args.variant.as_deref(), "sizePt": [state.size.0, state.size.1], "scale": state.scale,
         "pixelSize": [pixel_size.0, pixel_size.1], "cropPx": state.clip_crop.get(),
         "fps": args.fps, "videoFps": args.video_rate(), "framesWritten": frames,
         "durationSec": frames as f64 / args.video_rate(),
@@ -67,7 +67,7 @@ pub(super) fn write(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| crate::tooling::path_error(parent, &e))?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
+    std::fs::write(path, rune_json::to_vec_pretty(&value).map_err(|e| e.to_string())?)
         .map_err(|e| crate::tooling::path_error(path, &e))
 }
 
@@ -98,10 +98,10 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     }
     let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.tree {
-        let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
+        let mut tree = crate::tooling::tree_rune_json_core(rt, k as f64 * state.dt);
         if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
         if let Some(outcome) = state.settle_outcome { tree["settle"] = outcome.to_json(); }
-        crate::tooling::apply_tree_hook(&mut tree);
+        crate::tooling::apply_rune_tree_hook(&mut tree);
         crate::tooling::try_write_tree_file(path, &tree.to_string())?;
     }
     Ok(())

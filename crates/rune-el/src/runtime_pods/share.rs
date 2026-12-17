@@ -217,7 +217,7 @@ impl Sharing {
         any(test, feature = "test-helpers")
     ))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub fn to_json(&self) -> Option<serde_json::Value> {
+    pub fn to_json(&self) -> Option<rune_json::Value> {
         match &self.state {
             State::Idle => None,
             State::Requested(p) | State::Showing(p) => Some(p.share.to_json()),

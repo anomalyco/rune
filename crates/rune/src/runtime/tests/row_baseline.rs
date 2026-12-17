@@ -38,7 +38,7 @@ fn painted_first_baseline<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
     oy + base_px / s
 }
 
-fn tree_el<'a>(tree: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+fn tree_el<'a>(tree: &'a rune_json::Value, key: &str) -> &'a rune_json::Value {
     tree["elements"]
         .as_array()
         .expect("elements array")
@@ -164,7 +164,7 @@ fn mixed_size_row_chip_and_nested_container_align_at_1x_and_2x() {
         );
 
         // `--tree` JSON emits matching resolved window-point baselines.
-        let tree = crate::tooling::tree_json(&rt, 0.0);
+        let tree = crate::tooling::tree_rune_json(&rt, 0.0);
         let jt = tree_el(&tree, "title")["baseline"].as_f64().expect("title baseline") as f32;
         let jw = tree_el(&tree, "word")["baseline"].as_f64().expect("word baseline") as f32;
         let jct = tree_el(&tree, "chip-text")["baseline"].as_f64().expect("chip-text baseline") as f32;
@@ -452,7 +452,7 @@ fn non_baseline_rows_unchanged_and_no_text_falls_back_to_bottom_edge() {
     assert!(((bbt[1] - rbb[1]) - (bet[1] - rbe[1])).abs() <= 0.01);
 
     // Plain non-text leaves omit `baseline` from `--tree`.
-    let tree = crate::tooling::tree_json(&rt, 0.0);
+    let tree = crate::tooling::tree_rune_json(&rt, 0.0);
     assert!(tree_el(&tree, "bb-short").get("baseline").is_none());
 }
 
@@ -494,7 +494,7 @@ fn system_text_scale_and_mixed_scripts_stay_baseline_aligned_and_secure_omits_tr
         assert!((bl - ba).abs() <= 0.5, "ts={ts}: latin={bl} vs arabic={ba}");
     }
 
-    let tree = crate::tooling::tree_json(&rt, 0.0);
+    let tree = crate::tooling::tree_rune_json(&rt, 0.0);
     assert!(tree_el(&tree, "sec-text").get("baseline").is_none());
     assert!(tree_el(&tree, "sec-in").get("baseline").is_none());
 }

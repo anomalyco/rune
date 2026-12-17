@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::app::WindowRequest;
 use crate::desktop::Slot;
@@ -347,7 +347,7 @@ impl Member for Window {
     fn backdrop_dark(&self) -> Option<bool> { self.app.rt().backdrop_dark() }
 
     fn tree(&self, t: f64) -> Value {
-        let mut tree = crate::tooling::tree_json_core(self.app.rt(), t);
+        let mut tree = crate::tooling::tree_rune_json_core(self.app.rt(), t);
         if let Some(placed) = &self.placed { tree["placed"] = placed.clone(); }
         tree
     }

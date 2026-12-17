@@ -92,7 +92,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(!rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images",
             "representation": "compatible",
@@ -126,7 +126,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     assert!(rt.file_dialog_multiple());
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "images-and-videos",
             "representation": "current",
@@ -147,7 +147,7 @@ fn pick_photos_tree_json_and_handle_resolution() {
     });
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "photos",
             "filter": "videos",
             "representation": "compatible",
@@ -165,7 +165,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
     let mut rt = new_rt();
 
     // Parse real JSON script events (`file-dialog` with `paths`, empty `paths`, and cancel).
-    let parsed = crate::tooling::try_parse_script(serde_json::json!([
+    let parsed = crate::tooling::try_parse_script(rune_json::json!([
         { "t": 0.1, "type": "file-dialog", "paths": ["/photos/a.jpg", "/photos/b.png", "/photos/c.jpg"] },
         { "t": 0.2, "type": "file-dialog", "paths": [] },
         { "t": 0.3, "type": "file-dialog-cancel" },
@@ -177,7 +177,7 @@ fn pick_photos_headless_script_file_dialog_paths_and_cancel() {
         let opts = PhotoPickerOptions::new().selection_limit(NonZeroUsize::new(3));
         tx.pick_photos(opts, |s: &mut PhotoState, res, _| s.results.push(res));
     });
-    assert_eq!(rt.file_dialog_json().unwrap()["kind"], serde_json::json!("photos"));
+    assert_eq!(rt.file_dialog_json().unwrap()["kind"], rune_json::json!("photos"));
     if let crate::tooling::Kind::FileDialogFiles(paths) = &parsed[0].kind {
         rt.resolve_file_dialog_files(Some(paths.clone())).unwrap();
     } else {

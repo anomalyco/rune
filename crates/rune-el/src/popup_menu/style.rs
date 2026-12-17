@@ -3,7 +3,7 @@
 //! and ignore it.
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use serde_json::{Map, Value};
+use rune_json::Value;
 
 use crate::Color;
 
@@ -70,21 +70,21 @@ impl PopupMenuStyle {
     /// can't parse on its own and keeps the default.
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub fn to_json(&self) -> Value {
-        let mut v = Map::new();
+        let mut v = Vec::new();
         let colors = [("bg", self.background), ("fg", self.text), ("muted", self.muted), ("line", self.separator), ("hover", self.highlight)];
         for (name, color) in colors {
-            if let Some(c) = color { v.insert(name.into(), c.hex().into()); }
+            if let Some(c) = color { v.push((name.into(), c.hex().into())); }
         }
         if let Some(family) = self.font_family.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-            v.insert("fontFamily".into(), family.into());
+            v.push(("fontFamily".into(), family.into()));
         }
         // Zero-sized text would hide the items.
         for (name, length) in [("fontSize", self.font_size), ("lineHeight", self.line_height)] {
-            if let Some(x) = length.filter(|x| x.is_finite() && *x > 0.0) { v.insert(name.into(), x.into()); }
+            if let Some(x) = length.filter(|x| x.is_finite() && *x > 0.0) { v.push((name.into(), x.into())); }
         }
         let lengths = [("padding", self.padding), ("radius", self.corner_radius), ("itemRadius", self.item_corner_radius)];
         for (name, length) in lengths {
-            if let Some(x) = length.filter(|x| x.is_finite()) { v.insert(name.into(), x.max(0.0).into()); }
+            if let Some(x) = length.filter(|x| x.is_finite()) { v.push((name.into(), x.max(0.0).into())); }
         }
         Value::Object(v)
     }

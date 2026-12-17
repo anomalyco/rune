@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::AnyWindowSpec;
 use crate::render::{Gpu, OFFSCREEN_FORMAT_LINEAR, Renderer};
@@ -409,9 +409,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 tree["windows"] = (0..desk.members.len()).map(|i| {
                     let f = desk.snapshot(i, real_t);
                     json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
-                }).collect();
-                crate::tooling::apply_tree_hook(&mut tree);
-                let text = serde_json::to_string_pretty(&tree).unwrap();
+                }).collect::<Vec<_>>().into();
+                crate::tooling::apply_rune_tree_hook(&mut tree);
+                crate::tooling::sanitize_non_finite(&mut tree);
+                let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap {
                     crate::tooling::try_write_tree_file(base, &text).map_err(StartError::Headless)?;
                 }

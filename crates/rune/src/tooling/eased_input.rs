@@ -1,7 +1,7 @@
 //! Script inputs a hand eases over a duration, one step a frame.
 use super::{Ev, Kind, Pos};
 use crate::runtime::RuntimeCore;
-use serde_json::Value;
+use rune_json::Value;
 
 /// The longest a gesture may be eased over, and the most steps it may take: every step is its own
 /// event, so a `dur` of 1e300 (or of an hour) built an unbounded event list.
@@ -152,7 +152,7 @@ pub(crate) fn step_resize(rt: &mut RuntimeCore, from: &mut (f32, f32), (dw, dh):
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use rune_json::json;
 
     /// Which gesture the child run below eases, so one child per gesture proves its message.
     const GESTURE_ENV: &str = "RUNE_EASED_INPUT_GESTURE";

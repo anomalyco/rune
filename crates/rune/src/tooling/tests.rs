@@ -24,7 +24,7 @@ fn trace_annotations_from_hidden_poll_survive_idle_catch_up_once() {
     assert_eq!(rt.events, ["hidden:ready"]);
     assert_eq!(rt.frame.trace_channels().unwrap()["shell.width"], ("position", 40.0));
     rt.scene.take_trace().unwrap().flush().unwrap();
-    let lines: Vec<Value> = buffer.contents().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    let lines: Vec<Value> = buffer.contents().lines().map(|s| rune_json::parse_owned(s).unwrap()).collect();
     assert_eq!(lines.iter().filter(|line| line["ev"] == json!(["hidden:ready"])).count(), 1);
 }
 
@@ -67,7 +67,7 @@ fn trace_annotations_reach_both_writers_once() {
     let tooling = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     for text in [tooling, buffer.contents()] {
-        let lines: Vec<Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let lines: Vec<Value> = text.lines().map(|s| rune_json::parse_owned(s).unwrap()).collect();
         let chip = lines[1]["m"].as_array().unwrap().iter().find(|m| m["nm"] == "chip:Area").unwrap();
         assert_eq!(chip["cls"], "gpui");
         assert_eq!(chip["host"], "pill");
@@ -116,15 +116,15 @@ fn native_traces_add_target_and_present_times_without_changing_other_fields() {
     let timed = run("timed", true);
     let strip = |text: &str| -> Vec<Value> {
         text.lines().map(|l| {
-            let mut v: Value = serde_json::from_str(l).unwrap();
-            for key in ["target_ms", "present_ms", "present_dt_ms"] { v.as_object_mut().unwrap().remove(key); }
+            let mut v: Value = rune_json::parse_owned(l).unwrap();
+            for key in ["target_ms", "present_ms", "present_dt_ms"] { v.remove(key); }
             if let Some(q) = v.get_mut("quality") { q["cpu_ms"] = 0.into(); }
             v
         }).collect()
     };
     assert_eq!(strip(&plain), strip(&timed), "present timing only adds fields");
     assert!(!plain.contains("present_ms") && !plain.contains("target_ms"), "untimed frames keep the old format");
-    let frames: Vec<Value> = timed.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frames: Vec<Value> = timed.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     assert_eq!(frames.len(), 3, "every held line is written when the trace ends");
     assert_eq!(frames[1]["target_ms"], 8.333);
     assert_eq!(frames[1]["present_ms"], 28.333);
@@ -289,7 +289,7 @@ fn window_resizes_move_the_headless_viewport_on_the_virtual_clock() {
         let tree = dir.join(format!("{name}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "1", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec).init(move || instant), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -319,7 +319,7 @@ fn a_scripted_resize_steps_the_viewport_with_the_hand() {
         let tree = dir.join(format!("{at}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "1", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -345,7 +345,7 @@ fn fit_content_height_follows_the_content() {
         let tree = dir.join(format!("{name}.json"));
         let args = ["--script", script.to_str().unwrap(), "--scale", "2", "--fps", "60", "--at", at, "--tree", tree.to_str().unwrap()];
         headless(crate::App::new(spec).fit_content_height(), Args::parse_from(args.map(String::from).into()));
-        let tree: Value = serde_json::from_str(&std::fs::read_to_string(tree).unwrap()).unwrap();
+        let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(tree).unwrap()).unwrap();
         let size = tree["viewport"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
         (size[0], size[1])
     };
@@ -436,7 +436,7 @@ fn video_streams_every_frame_into_ffmpeg() {
                 "-show_entries", "stream=codec_name,width,height,nb_read_frames,r_frame_rate", "-of", "json"])
             .arg(&path).output().unwrap();
         assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
-        let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let probe: Value = rune_json::parse_owned(std::str::from_utf8(&probe.stdout).unwrap()).unwrap();
         let stream = &probe["streams"][0];
         assert_eq!(stream["codec_name"], codec);
         assert_eq!(stream["width"], width, "420 formats pad odd sizes; ProRes does not");
@@ -628,7 +628,7 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     let (_, run) = desktop_case("inactive", script, 0.2, &["--tree", tree.to_str().unwrap()], || {
         vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]
     });
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
     assert_eq!(focus_of(run, 0.0, "a"), (true, true));
@@ -883,7 +883,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
     }
     let mut rt = Runtime::new(true, view, (100.0, 100.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let pill = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "pill").unwrap();
     assert_eq!(pill["opacity"], 0.5);
     assert!((pill["scale"].as_f64().unwrap() - 0.8).abs() < 1e-6);
@@ -893,7 +893,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
         let mut trace = Trace::open(&path, rt.viewport, 60.0, 1.0);
         trace.frame(&mut rt, 0.0, 0.0);
         rt.state = false; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-        let tree = tree_json(&rt, 0.05);
+        let tree = tree_rune_json(&rt, 0.05);
         let pill = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "pill").unwrap();
         assert_eq!(pill["exiting"], true);
         assert!(tree["elements"].as_array().unwrap().iter().filter(|e| e["key"] != "pill").all(|e| e.get("exiting").is_none()));
@@ -903,7 +903,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
     }
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
     let blur = lines[1]["cm"].as_array().unwrap().iter()
         .find(|m| m["name"].as_str().unwrap().ends_with("pill.blur")).unwrap()["id"].as_u64().unwrap();
     let values = lines[2]["c"].as_array().unwrap();
@@ -932,7 +932,7 @@ fn trace_all_names_unkeyed_elements_and_reports_what_animated() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect::<Vec<Value>>()
+        text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect::<Vec<Value>>()
     };
     let keyed = lines(false);
     assert_eq!(keyed[1]["m"].as_array().unwrap().len(), 1, "only the keyed root without --trace-all");
@@ -954,11 +954,11 @@ fn the_window_title_starts_from_the_spec_and_follows_set_title() {
     let spec = AppSpec::new("Notes", (100.0, 100.0), || 0, view);
     let mut rt = runtime_for(&spec, 0, (100.0, 100.0), Env { scale: 1.0, system_dark: true }, std::sync::Arc::new(|| {}));
     rt.frame(0.0);
-    assert_eq!(tree_json(&rt, 0.0)["title"], "Notes");
+    assert_eq!(tree_rune_json(&rt, 0.0)["title"], "Notes");
     assert_eq!(rt.host.window_title.take_change(), None, "the window opens with the spec's title");
     let press = |rt: &mut Runtime<u32>, t| { rt.pointer_down(50.0, 50.0); rt.pointer_up(50.0, 50.0); rt.frame(t); };
     press(&mut rt, 0.1);
-    assert_eq!(tree_json(&rt, 0.1)["title"], "Notes 1");
+    assert_eq!(tree_rune_json(&rt, 0.1)["title"], "Notes 1");
     assert_eq!(rt.host.window_title.take_change(), Some("Notes 1"));
     assert_eq!(rt.host.window_title.take_change(), None);
     rt.update(|_, tx| tx.set_title("Notes 1"));
@@ -989,7 +989,7 @@ fn a_trace_says_how_far_scrolling_carries_an_element_when_that_changes() {
     }
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    let lines: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let lines: Vec<Value> = text.lines().map(|line| rune_json::parse_owned(line).unwrap()).collect();
     let row = lines[1]["m"].as_array().unwrap().iter().find(|m| m["nm"].as_str().unwrap().ends_with("row")).unwrap()["id"].clone();
     assert!(lines[1].get("sc").is_none(), "nothing scrolled yet");
     assert_eq!(lines[2]["sc"], json!([[row, 0.0, 30.0]]));

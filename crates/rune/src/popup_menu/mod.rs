@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 #[cfg(test)]
-use serde_json::json;
+use rune_json::json;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use winit::window::Window;
 
