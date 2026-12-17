@@ -499,8 +499,9 @@ impl GridEditState {
         }
 
         // Clipboard shortcuts: Copy (Cmd/Ctrl+C / Ctrl+Insert), Cut (Cmd/Ctrl+X), Paste (Cmd/Ctrl+V / Shift+Insert).
+        let ext_mod = { let ms = tx.key_modifier_state(); ms.hyper() || ms.xkb_meta() };
         if (ev.is_command('c') && !ev.mods.shift && !ev.mods.alt)
-            || ev.edit_command_on(tx.key_platform()) == Some('c')
+            || (!ext_mod && ev.edit_command_on(tx.key_platform()) == Some('c'))
         {
             return match target_range {
                 Some((lo, hi)) => GridEditKeyAction::CopyRange(lo, hi),
