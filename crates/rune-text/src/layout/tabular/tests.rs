@@ -483,8 +483,14 @@ fn patch_sfnt_table(base: &[u8], tag: [u8; 4], payload: &[u8]) -> &'static [u8] 
 }
 
 fn gid_of(font_bytes: &[u8], ch: char) -> u16 {
-    use skrifa::MetadataProvider;
-    skrifa::FontRef::new(font_bytes).unwrap().charmap().map(ch).unwrap().to_u32() as u16
+    rune_font::FontRef::from_data(font_bytes)
+        .unwrap()
+        .cmap()
+        .unwrap()
+        .map(ch)
+        .filter(|&g| g != rune_font::GlyphId::NOTDEF)
+        .unwrap()
+        .to_u16()
 }
 
 /// Builds a minimal GSUB v1.0 table with one `liga` feature (Type 4 LigatureSubst) turning

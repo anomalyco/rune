@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::{Alignment, PositionedItem};
 use rune_core::tok::{Family, TextStyle};
-use skrifa::{FontRef, MetadataProvider, string::StringId};
+use rune_font::{FontRef, name_id};
 
 use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
 use crate::*;
@@ -16,10 +16,11 @@ const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf
 fn font_name_of(font: &crate::engine::ShapedFace) -> String {
     FontRef::from_index(font.blob.as_ref(), font.index)
         .ok()
-        .and_then(|f| {
-            f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME)
+        .and_then(|f| f.name().ok())
+        .and_then(|name| {
+            name.localized_strings(name_id::TYPO_FAMILY)
                 .english_or_first()
-                .or_else(|| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
+                .or_else(|| name.localized_strings(name_id::FAMILY).english_or_first())
                 .map(|v| v.to_string())
         })
         .unwrap_or_default()

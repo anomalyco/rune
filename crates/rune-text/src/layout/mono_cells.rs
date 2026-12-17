@@ -6,8 +6,7 @@ use std::ops::Range;
 
 use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
-use skrifa::instance::{LocationRef, Size};
-use skrifa::{FontRef, MetadataProvider, Tag};
+use rune_font::{FontRef, GlyphId, Tag};
 
 use crate::raster::synthetic_bold;
 use crate::{BrokenParagraph, Span, SpanFamily, SpanStyle, TextSystem};
@@ -193,16 +192,16 @@ impl TextSystem {
     ) -> Option<f32> {
         let font = self.primary_font(family, weight, italic)?;
         let face = FontRef::from_index(font.face.blob().as_ref(), font.face.index()).ok()?;
-        let charmap = face.charmap();
-        let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| charmap.map(c))?;
+        let cmap = face.cmap().ok()?;
+        let gid = ['0', ' ', 'M', 'A'].into_iter().find_map(|c| cmap.map(c).filter(|&g| g != GlyphId::NOTDEF))?;
         let vars = font.synthesis.variation_settings();
         let adv = if vars.is_empty() {
-            face.glyph_metrics(Size::new(font_px), LocationRef::default()).advance_width(gid)?
+            face.advance_width(gid, Some(font_px), &[])?
         } else {
-            let loc = face
-                .axes()
-                .location(vars.iter().map(|&(tag, val)| (Tag::from_be_bytes(tag), val)));
-            face.glyph_metrics(Size::new(font_px), LocationRef::new(loc.coords())).advance_width(gid)?
+            let settings: Vec<(Tag, f32)> = vars.iter().map(|&(tag, val)| (Tag::new(tag), val)).collect();
+            let mut coords = Vec::new();
+            face.normalize_coords(&settings, &mut coords).ok()?;
+            face.advance_width(gid, Some(font_px), &coords)?
         };
         (adv.is_finite() && adv > 0.0).then_some(adv)
     }

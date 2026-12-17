@@ -6,10 +6,11 @@ use std::ops::Range;
 
 use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
-use skrifa::FontRef;
+use rune_font::FontRef;
 
+use crate::fonts::blob::FontBlob;
 use crate::fonts::system_fonts::tests::{make_test_font, register_test_font};
-use crate::fonts::trak::Trak;
+use crate::fonts::trak::{Traks, font_trak};
 use crate::layout::shape_styles::SpanLetterSpacings;
 use crate::{RichLayoutOptions, Span, SpanStyle, TextSystem, text_width};
 
@@ -107,7 +108,11 @@ fn make_trak_test_font(family: &str, codepoints: &[char]) -> Vec<u8> {
     let base = make_test_font(family, codepoints, false);
     let bytes = inject_sfnt_tables(&base, &[(*b"STAT", minimal_stat_table()), (*b"trak", system_like_trak_table())]);
     let face = FontRef::from_index(&bytes, 0).expect("valid synthetic trak font");
-    assert!(Trak::of(&face).is_some(), "synthetic font must expose STAT + trak");
+    assert!(face.table_data(rune_font::tags::STAT).is_some());
+    assert!(
+        Traks::new().has_trak(&FontBlob::from_vec(bytes.clone()), 0),
+        "synthetic font must expose STAT + trak"
+    );
     bytes
 }
 
@@ -391,7 +396,7 @@ fn mixed_ltr_rtl_trak_retry_analyzes_once_and_matches_direct_shape_paragraph() {
 
     let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let trak_bytes = make_trak_test_font("TrakPrimary7847", &ascii_with_nonzero_space());
-    let base_trak = Trak::of(&FontRef::from_index(&trak_bytes, 0).unwrap())
+    let base_trak = font_trak(&mut Traks::new(), &FontBlob::from_vec(trak_bytes.clone()), 0)
         .unwrap()
         .spacing(28.0, 14.0, true)
         / 2.0;
@@ -436,11 +441,12 @@ fn mixed_ltr_rtl_trak_retry_analyzes_once_and_matches_direct_shape_paragraph() {
     default_span.letter_spacing = base_trak * 2.0;
     default_span.features = &default_feats;
 
+    let mut traks = Traks::new();
     let mut non_trak_ranges: Vec<Range<usize>> = Vec::new();
     for line in layout.lines() {
         for run in line.runs() {
-            let face = FontRef::from_index(run.font().blob.as_ref(), run.font().index).unwrap();
-            if Trak::of(&face).is_none() {
+            assert!(FontRef::from_index(run.font().blob.as_ref(), run.font().index).is_ok());
+            if !traks.has_trak(&run.font().blob, run.font().index) {
                 non_trak_ranges.push(run.text_range());
             }
         }
