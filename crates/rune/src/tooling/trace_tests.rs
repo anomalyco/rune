@@ -144,7 +144,7 @@ fn tree_json_emits_radius_matching_element_info() {
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let els = rt.elements();
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     for (key, expected) in [("sharp", 0.0), ("pill", 12.5)] {
         let info = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
@@ -193,7 +193,7 @@ fn element_info_and_tree_report_resolved_text_style_and_fallbacks() {
     rt.frame(0.0);
 
     let els = rt.elements();
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let el = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
     let json_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("missing json {key}"));
@@ -341,7 +341,7 @@ fn tree_json_emits_material_fallback_only_when_exceeding_cap() {
     };
     let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
     for k in 0..crate::MAX_NATIVE_MATERIALS {
@@ -354,7 +354,7 @@ fn tree_json_emits_material_fallback_only_when_exceeding_cap() {
     // Raising the cap clears materialFallback from --tree on the next frame.
     rt.set_max_native_materials(6);
     rt.frame(0.0);
-    let raised = tree_rune_json(&rt, 0.0);
+    let raised = tree_json(&rt, 0.0);
     let raised_els = raised["elements"].as_array().unwrap();
     let fifth = raised_els.iter().find(|e| e["key"].as_str() == Some("mat-4")).unwrap();
     assert!(fifth.get("materialFallback").is_none(), "mat-4 within raised cap must omit materialFallback: {fifth}");
@@ -372,7 +372,7 @@ fn tree_json_emits_description_and_border_color_when_present() {
     };
     let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
@@ -399,7 +399,7 @@ fn tree_json_emits_layer_opacity_matching_element_info() {
     };
     let mut rt = Runtime::new((), view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
@@ -455,7 +455,7 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     };
 
     // At rest: plain has backdropBlur 0 and omits stuck/shadows; bar has backdropBlur 24 and omits stuck/shadows.
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let plain = find_in(&tree, "plain");
     assert_eq!(plain["blur"], rune_json::json!(0.0));
     assert_eq!(plain["backdropBlur"], rune_json::json!(0.0));
@@ -478,7 +478,7 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     // Halfway through the 8pt sticky shadow ramp: stuck is 4 and shadow alpha is halved.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 4.0));
     rt.frame(1.0 / 120.0);
-    let tree_half = tree_rune_json(&rt, 0.01);
+    let tree_half = tree_json(&rt, 0.01);
     let bar_half = find_in(&tree_half, "bar");
     assert_eq!(bar_half["stuck"], rune_json::json!(4.0));
     assert_eq!(bar_half["stuckXy"], rune_json::json!([0.0, 4.0]));
@@ -491,7 +491,7 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     // Fully stuck at 60pt: stuck is 60 and shadow is at full alpha.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 60.0));
     for _ in 0..4 { rt.frame(1.0 / 120.0); }
-    let tree_full = tree_rune_json(&rt, 0.05);
+    let tree_full = tree_json(&rt, 0.05);
     let bar_full = find_in(&tree_full, "bar");
     assert_eq!(bar_full["stuck"], rune_json::json!(60.0));
     assert_eq!(bar_full["stuckXy"], rune_json::json!([0.0, 60.0]));
@@ -504,7 +504,7 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     // Under Reduce Transparency, backdropBlur reports 0.0 while stuck and shadows stay intact.
     rt.set_system_reduced_transparency(true);
     rt.frame(0.0);
-    let tree_rt = tree_rune_json(&rt, 0.06);
+    let tree_rt = tree_json(&rt, 0.06);
     let bar_rt = find_in(&tree_rt, "bar");
     assert_eq!(bar_rt["backdropBlur"], rune_json::json!(0.0));
     assert_eq!(bar_rt["stuck"], rune_json::json!(60.0));
@@ -531,21 +531,21 @@ fn tree_json_emits_stuck_xy_for_two_axis_and_sticky_right() {
     // Horizontal-only stuck at scroll (150, 0): corner shifts -150 horizontally, 0 vertically.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
     rt.frame(0.0);
-    let h_only = find_in(&tree_rune_json(&rt, 0.01), "corner");
+    let h_only = find_in(&tree_json(&rt, 0.01), "corner");
     assert_eq!(h_only["stuck"], rune_json::json!(-150.0));
     assert_eq!(h_only["stuckXy"], rune_json::json!([-150.0, 0.0]));
 
     // Both axes stuck at scroll (150, 40): stuck reports dy (40), stuckXy reports [-150, 40].
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 40.0));
     rt.frame(0.0);
-    let both = find_in(&tree_rune_json(&rt, 0.02), "corner");
+    let both = find_in(&tree_json(&rt, 0.02), "corner");
     assert_eq!(both["stuck"], rune_json::json!(40.0));
     assert_eq!(both["stuckXy"], rune_json::json!([-150.0, 40.0]));
 
     // At rest (scroll 300, 0): both stuck and stuckXy are omitted.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 300.0, 0.0));
     rt.frame(0.0);
-    let rest = find_in(&tree_rune_json(&rt, 0.03), "corner");
+    let rest = find_in(&tree_json(&rt, 0.03), "corner");
     assert!(rest.get("stuck").is_none());
     assert!(rest.get("stuckXy").is_none());
 }
@@ -565,11 +565,11 @@ fn tree_json_reports_the_pointer_and_the_cursor_on_the_element_it_is_read_from()
         tree["elements"].as_array().unwrap().iter().find(|e| e["key"].as_str() == Some(key)).unwrap()["cursor"].clone()
     };
     // Before the pointer has been anywhere there is nothing to say.
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     assert!(tree.get("pointer").is_none(), "{}", tree["pointer"]);
 
     rt.pointer_move(100.0, 20.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     assert_eq!(tree["pointer"]["cursor"], "col-resize");
     assert_eq!(tree["pointer"]["at"], rune_json::json!([100.0, 20.0]));
     assert_eq!(cursor_of(&tree, "handle"), "col-resize");
@@ -577,7 +577,7 @@ fn tree_json_reports_the_pointer_and_the_cursor_on_the_element_it_is_read_from()
 
     // An element with no cursor of its own, under no ancestor that sets one, reports the arrow.
     rt.pointer_move(100.0, 60.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     assert_eq!(tree["pointer"]["cursor"], "default");
     assert_eq!(cursor_of(&tree, "button"), "default");
     assert!(cursor_of(&tree, "handle").is_null());
@@ -725,7 +725,7 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
         rt.frame(1.0 / 60.0);
 
         let els = rt.elements();
-        let tree = tree_rune_json(&rt, 1.0 / 60.0);
+        let tree = tree_json(&rt, 1.0 / 60.0);
         let tree_els = tree["elements"].as_array().unwrap();
         let info = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing info {key}"));
         let json_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("missing json {key}"));
@@ -814,7 +814,7 @@ fn tree_json_emits_busy_only_when_true() {
 
     let mut rt = Runtime::new(true, view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
@@ -828,7 +828,7 @@ fn tree_json_emits_busy_only_when_true() {
 
     rt.update(|busy, _| *busy = false);
     rt.frame(1.0 / 60.0);
-    let tree = tree_rune_json(&rt, 1.0 / 60.0);
+    let tree = tree_json(&rt, 1.0 / 60.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let cleared = tree_els.iter().find(|e| e["key"].as_str() == Some("busy-list")).unwrap();
     assert!(cleared.get("busy").is_none(), "cleared busy must omit busy in --tree elements: {cleared}");

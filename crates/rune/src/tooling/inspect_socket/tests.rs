@@ -525,8 +525,7 @@ fn dispatch_raw<S: 'static>(
 }
 
 fn tree_json(rt: &crate::runtime::RuntimeCore) -> Value {
-    rune_json::parse_owned(&crate::tooling::tree_json_core(rt, rt.clock).to_string())
-        .unwrap_or(Value::Null)
+    crate::tooling::tree_json_core(rt, rt.clock)
 }
 
 #[test]

@@ -6,7 +6,7 @@ use rune_json::json;
 
 use crate::frame::host_step::{draw_ui, prepare_gpu_resources};
 use crate::frame::stage::{FrameStage, StageGuard};
-use crate::tooling::{FrameTiming, crop, tree_rune_json_core};
+use crate::tooling::{FrameTiming, crop, tree_json_core};
 
 use crate::tooling::headless::app::HeadlessRenderArgs;
 use crate::tooling::headless::frame::{FrameShot, SETTLE_PASSES, settle, step_window_frame, take_window_frame};
@@ -515,12 +515,12 @@ pub(super) fn run_shuttered_frame(
         let at_snap = ctx.k == state.snap_frame;
         let has_extra = state.tree_frames.iter().any(|&(f, _)| f == ctx.k);
         if at_snap || has_extra {
-            let mut tree = tree_rune_json_core(win.app.rt(), ctx.real_t);
+            let mut tree = tree_json_core(win.app.rt(), ctx.real_t);
             if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
             if let Some(outcome) = state.settle_outcome {
                 tree["settle"] = outcome.to_json();
             }
-            crate::tooling::apply_rune_tree_hook(&mut tree);
+            crate::tooling::apply_tree_hook(&mut tree);
             crate::tooling::sanitize_non_finite(&mut tree);
             if has_extra {
                 // Several files share one rendered text.

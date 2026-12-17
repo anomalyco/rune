@@ -463,7 +463,7 @@ impl MobileInspectBridge {
                 let result = host.with_rt(&key, |rt| {
                     let revision = rt.commit_generation();
                     state.semantic.observe(rt, &PrivacyPolicy::Strict);
-                    let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(Value::Null);
+                    let tree = tree_json_core(rt, rt.clock);
                     json!({
                         "frame": frame, "revision": revision, "window": &key, "idle": idle, "tree": tree,
                     })

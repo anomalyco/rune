@@ -582,15 +582,10 @@ impl ReplayPlan {
                 .map(|s| json!({ "tag": &s.tag, "params": &s.params }))
                 .collect(),
         );
-        // Transitional round-trip while `rewind/capture/format.rs` migrates to `rune_json::Value`;
-        // compiles in either merge order because both value types implement `Display`.
         let expected_revisions = Value::Array(
             self.expected_revisions
                 .iter()
-                .map(|s| {
-                    rune_json::parse_owned(&super::capture::semantic_snapshot_json(s).to_string())
-                        .unwrap_or_default()
-                })
+                .map(super::capture::semantic_snapshot_json)
                 .collect(),
         );
         json!({

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rune_json::Value;
 
-use crate::tooling::{Args, tree_rune_json_core};
+use crate::tooling::{Args, tree_json_core};
 use crate::{App, AppSpec, Color, Cx, El, Env, Playground, SharedWindowSpec, Tx, WindowOptions, el};
 
 const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
@@ -335,7 +335,7 @@ fn scene_window_pool_hosts_before_first_frame_selects_window_and_dedups() {
     assert!(main_dup_dropped.load(Ordering::Acquire), "primary duplicate key spec dropped");
 
     pool.windows[1].app.frame(0.0);
-    let tree = tree_rune_json_core(pool.windows[1].app.rt(), 0.0);
+    let tree = tree_json_core(pool.windows[1].app.rt(), 0.0);
     assert_eq!(tree["title"], "First Popout");
     assert!(tree_keys(&tree).contains(&"popout-popout-0-7"), "popout-0 sees scene state and window_key: {tree}");
 

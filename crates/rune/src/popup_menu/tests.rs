@@ -147,12 +147,12 @@ fn clones_of_a_tx_share_one_request() {
 #[test]
 fn the_tree_shows_the_open_menu() {
     let mut rt = runtime();
-    assert!(crate::tooling::tree_rune_json(&rt, 0.0).get("popupMenu").is_none());
+    assert!(crate::tooling::tree_json(&rt, 0.0).get("popupMenu").is_none());
     rt.update(|_, tx| tx.popup_menu(PopupMenu::new().item(PopupItem::new("copy", "Copy").checked(true).symbol("doc.on.doc")
         .key_equivalent("super+c".parse().unwrap())).separator(), (3.0, 4.0), record));
     rt.update(|_, tx| tx.popup_menu(theme_menu("system"), "theme", record));
     rt.open_popup_headless();
-    let tree = crate::tooling::tree_rune_json(&rt, 0.0);
+    let tree = crate::tooling::tree_json(&rt, 0.0);
     let menu = &tree["popupMenu"];
     assert_eq!(menu["open"], true);
     assert_eq!(menu["queued"], 1);

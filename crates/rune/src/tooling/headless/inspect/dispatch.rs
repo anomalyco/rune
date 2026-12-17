@@ -311,7 +311,7 @@ impl HeadlessInspectBridge {
                 let idle = win.is_inspect_idle();
                 let revision = win.app.rt().commit_generation();
                 win.inspect.host.semantic.observe(win.app.rt(), &PrivacyPolicy::Strict);
-                let tree = rune_json::parse_owned(&tree_json_core(win.app.rt(), win.app.rt().clock).to_string()).unwrap_or(Value::Null);
+                let tree = tree_json_core(win.app.rt(), win.app.rt().clock);
                 reply.send_ok(json!({
                     "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree,
                 }));

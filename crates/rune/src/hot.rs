@@ -34,7 +34,7 @@ pub(crate) use crate::runtime::hot::{
 };
 pub(crate) use crate::runtime::hot::{Session, original_only, originals_only};
 use crate::runtime::{AppDriver, Env, RuntimeCore};
-use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_rune_json_core};
+use crate::tooling::{AppSpec, Args, path_error, runtime_for_configured, tree_json_core};
 
 #[cfg(all(
     unix,
@@ -408,11 +408,11 @@ fn headless_core(
             renderer.submit(&gpu.queue, enc);
             let pixels = target.read(&gpu.device);
             let pixels_ns = u64::try_from(crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()).unwrap_or(u64::MAX);
-            let mut tree = tree_rune_json_core(core, core.clock);
+            let mut tree = tree_json_core(core, core.clock);
             let scrolls: Vec<Value> = core.hot_scrolls().into_iter().map(|(k, v)| json!([k, v])).collect();
             let motion: Vec<Value> = core.hot_motion().into_iter().map(|(k, a, b)| json!([k, a, b])).collect();
             tree["hot"] = json!({"generation": generation, "pid": std::process::id(), "state": &state_addr, "request": &command["id"], "pixels_ns": pixels_ns, "scrolls": scrolls, "motion": motion});
-            crate::tooling::apply_rune_tree_hook(&mut tree);
+            crate::tooling::apply_tree_hook(&mut tree);
             crate::tooling::sanitize_non_finite(&mut tree);
             match publish_snapshot(png, &pixels, &tree, (w, h)) {
                 Ok(()) => {

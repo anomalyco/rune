@@ -231,7 +231,7 @@ pub(super) fn dispatch_overlay_inspect_batch(
 /// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
 pub(crate) fn overlay_inspect_tree_payload(ov: &crate::overlay::OverlayHost) -> Value {
     let rt = ov.inspect_rt();
-    let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(Value::Null);
+    let tree = tree_json_core(rt, rt.clock);
     json!({
         "frame": ov.inspect_presented_frame(),
         "revision": rt.commit_generation(),

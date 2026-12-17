@@ -6,7 +6,7 @@ use rune_json::{Value, json};
 use super::args::{Args, TreeTime, parse_tree_at};
 use super::headless::Timeline;
 use super::{
-    AppSpec, Ev, Kind, Pos, ScriptEvent, ScriptPoint, apply_rune_tree_hook, clear_tree_hook, headless,
+    AppSpec, Ev, Kind, Pos, ScriptEvent, ScriptPoint, apply_tree_hook, clear_tree_hook, headless,
     headless_run, load_script, parse_script, script_input, script_point, set_tree_hook,
     tree_at_path,
 };
@@ -195,21 +195,21 @@ fn set_tree_hook_injects_and_replaces_fields() {
     let _guard = TreeHookGuard;
 
     let mut tree = json!({ "t": 0.25, "elements": [] });
-    apply_rune_tree_hook(&mut tree);
+    apply_tree_hook(&mut tree);
     assert!(tree.get("host").is_none());
 
     set_tree_hook(|t| {
         let host = json!({ "focus": "pane-a", "seen_t": &t["t"] });
         t["host"] = host;
     });
-    apply_rune_tree_hook(&mut tree);
+    apply_tree_hook(&mut tree);
     assert_eq!(tree["host"]["focus"], "pane-a");
     assert_eq!(tree["host"]["seen_t"], 0.25);
 
     set_tree_hook(|t| {
         t["host"] = json!({ "focus": "pane-b" });
     });
-    apply_rune_tree_hook(&mut tree);
+    apply_tree_hook(&mut tree);
     assert_eq!(tree["host"]["focus"], "pane-b");
 }
 

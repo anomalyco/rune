@@ -883,7 +883,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
     }
     let mut rt = Runtime::new(true, view, (100.0, 100.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    let tree = tree_rune_json(&rt, 0.0);
+    let tree = tree_json(&rt, 0.0);
     let pill = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "pill").unwrap();
     assert_eq!(pill["opacity"], 0.5);
     assert!((pill["scale"].as_f64().unwrap() - 0.8).abs() < 1e-6);
@@ -893,7 +893,7 @@ fn tree_and_trace_serialize_effects_and_remove_channels() {
         let mut trace = Trace::open(&path, rt.viewport, 60.0, 1.0);
         trace.frame(&mut rt, 0.0, 0.0);
         rt.state = false; rt.invalidate(); rt.frame(0.0); rt.frame(0.05);
-        let tree = tree_rune_json(&rt, 0.05);
+        let tree = tree_json(&rt, 0.05);
         let pill = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "pill").unwrap();
         assert_eq!(pill["exiting"], true);
         assert!(tree["elements"].as_array().unwrap().iter().filter(|e| e["key"] != "pill").all(|e| e.get("exiting").is_none()));
@@ -954,11 +954,11 @@ fn the_window_title_starts_from_the_spec_and_follows_set_title() {
     let spec = AppSpec::new("Notes", (100.0, 100.0), || 0, view);
     let mut rt = runtime_for(&spec, 0, (100.0, 100.0), Env { scale: 1.0, system_dark: true }, std::sync::Arc::new(|| {}));
     rt.frame(0.0);
-    assert_eq!(tree_rune_json(&rt, 0.0)["title"], "Notes");
+    assert_eq!(tree_json(&rt, 0.0)["title"], "Notes");
     assert_eq!(rt.host.window_title.take_change(), None, "the window opens with the spec's title");
     let press = |rt: &mut Runtime<u32>, t| { rt.pointer_down(50.0, 50.0); rt.pointer_up(50.0, 50.0); rt.frame(t); };
     press(&mut rt, 0.1);
-    assert_eq!(tree_rune_json(&rt, 0.1)["title"], "Notes 1");
+    assert_eq!(tree_json(&rt, 0.1)["title"], "Notes 1");
     assert_eq!(rt.host.window_title.take_change(), Some("Notes 1"));
     assert_eq!(rt.host.window_title.take_change(), None);
     rt.update(|_, tx| tx.set_title("Notes 1"));
