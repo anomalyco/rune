@@ -140,21 +140,31 @@ fn merge_key_outcome(a: input::KeyOutcome, b: input::KeyOutcome) -> input::KeyOu
     }
 }
 
-/// Folds a sub-handler's transaction (including `live_only` / `local_only`) into `one`.
+/// Folds a sub-handler's transaction (including `live_only` / `local_only` / `retained_only`) into
+/// `one`.
 #[inline]
 fn fold_handler_tx(one: &mut Tx, sub: Tx, first: bool) {
     let sub_live = sub.live_only;
     let sub_local = sub.stays_local();
-    if first {
+    let sub_retained = !sub_live && sub.cold().is_some_and(|c| c.retained_only);
+    let retained = if first {
         one.live_only = sub_live;
         one.local_only = !sub_live && sub_local;
+        sub_retained
     } else {
         let prev_live = one.live_only;
         let prev_local = one.stays_local();
+        let prev_retained = one.cold().is_some_and(|c| c.retained_only);
         one.live_only = prev_live && sub_live;
         one.local_only = !one.live_only && prev_local && sub_local;
-    }
+        !one.live_only && prev_retained && sub_retained
+    };
     merge(one, sub);
+    if retained {
+        one.cold_mut().retained_only = true;
+    } else if let Some(cold) = one.cold.as_deref_mut() {
+        cold.retained_only = false;
+    }
 }
 
 impl RuntimeCore {

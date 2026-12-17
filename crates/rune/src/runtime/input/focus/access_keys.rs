@@ -7,6 +7,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::runtime::motion::live_check::fold_retained;
 use crate::{Key, KeyEvent, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
 
 thread_local! {
@@ -348,6 +349,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         live: &mut Option<bool>,
         local: &mut Option<bool>,
+        retained: &mut Option<bool>,
     ) -> (bool, bool) {
         let has_bar = self.has_menu_bar_key();
         let before = self.kbd.access_keys.show_cues();
@@ -405,6 +407,7 @@ impl RuntimeCore {
                             let took = self.dispatch_menu_bar_key(app, &ev, &mut one);
                             fold_live(live, took, &one);
                             fold_local(local, took, &one);
+                            fold_retained(retained, took, &one);
                             if took && one.live_only { one.strip_live_only_motion(); }
                             ran = took;
                             merge(tx, one);
@@ -422,6 +425,7 @@ impl RuntimeCore {
         if cues_changed {
             self.commit.dirty = true;
             *live = Some(false);
+            *retained = Some(false);
         }
         (ran, cues_changed)
     }
@@ -477,6 +481,7 @@ impl RuntimeCore {
         let cues_changed = self.kbd.access_keys.show_cues() != before;
         if cues_changed {
             self.commit.dirty = true;
+            if let Some(cold) = one.cold.as_deref_mut() { cold.retained_only = false; }
             return true;
         }
         ran

@@ -600,6 +600,7 @@ impl RuntimeCore {
         &mut self,
         committed: bool,
         retained_spliced: bool,
+        view_committed: bool,
         paint_hits: u32,
         paint_misses: u32,
     ) {
@@ -620,7 +621,7 @@ impl RuntimeCore {
         if passes > 0 {
             k.stats.frames_built = k.stats.frames_built.saturating_add(1);
             if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
-                k.frame_exec_path = if retained_spliced {
+                k.frame_exec_path = if retained_spliced && !view_committed {
                     crate::frame::stage::FrameExecPath::RetainedSplice
                 } else if committed {
                     crate::frame::stage::FrameExecPath::Commit

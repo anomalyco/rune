@@ -1,9 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::frame::stage::FrameExecPath;
 use crate::{
-    Clause, Color, Cx, El, Env, Ime, Key, KeyEvent, RetainedFallbackReason, RetainedRegion,
-    Runtime, TextEdit, TextStyle, col, el, row, text, text_input,
+    Clause, Color, Cx, El, Env, Ime, Key, KeyEvent, Keymap, Mods, PhysicalInput, PhysicalKeyCode,
+    RetainedFallbackReason, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, row, text,
+    text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -490,4 +492,285 @@ fn retained_region_on_change_without_retained_only_updates_exterior_sibling_and_
             initial_buf = cur_buf;
         }
     }
+}
+
+fn phys_press(key: PhysicalKeyCode, mods: Mods) -> PhysicalInput {
+    PhysicalInput::Key {
+        key,
+        mods,
+        pressed: true,
+        repeat: false,
+        text: None,
+        consumed_mods: Default::default(),
+    }
+}
+
+#[test]
+fn retained_region_physical_keystrokes_splice_and_mixed_handlers_rebuild() {
+    struct State {
+        edit: TextEdit,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+        mod_count: usize,
+        use_retained: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        let composer = s
+            .region
+            .view("composer-region", |a: &State, _| {
+                col().key("composer-box").w_full().h_full().children([
+                    text_input(&a.edit, editor_font())
+                        .key("composer")
+                        .size(280.0, 32.0)
+                        .on_edit(|a: &mut State| &mut a.edit)
+                        .on_input_change(|a: &mut State, tx| {
+                            if a.use_retained {
+                                tx.retained_only(a.region.token());
+                            }
+                        })
+                        .on_input_selection(|a: &mut State, tx| {
+                            if a.use_retained {
+                                tx.retained_only(a.region.token());
+                            }
+                        }),
+                    text(format!("len:{}", a.edit.text.len())).key("counter"),
+                ])
+            })
+            .size(300.0, 60.0);
+        let mut root = col()
+            .key("root")
+            .size(360.0, 240.0)
+            .child(composer)
+            .child(text(format!("mods:{}", s.mod_count)).key("mods"));
+        for i in 0..40 {
+            root = root.child(
+                el().key(format!("chrome-{i}"))
+                    .size(300.0, 4.0)
+                    .fill(Color::WHITE),
+            );
+        }
+        root
+    }
+
+    let make = || {
+        let views = Arc::new(AtomicUsize::new(0));
+        let mut edit = TextEdit::new("hi");
+        edit.focused = true;
+        edit.set_caret(2);
+        let mut rt = Runtime::new(
+            State {
+                edit,
+                region: RetainedRegion::new(),
+                root_views: Arc::clone(&views),
+                mod_count: 0,
+                use_retained: true,
+            },
+            view,
+            (360.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        (rt, views)
+    };
+
+    let (mut rt_iso, views_iso) = make();
+    let (mut rt_full, _) = make();
+    let base_views = views_iso.load(Ordering::Relaxed);
+
+    // 1. Hardware keystrokes via `physical_then` (`Action::Physical`) must preserve `retained_only`
+    // and splice with 0 root `view()` calls and full parity against a full rebuild.
+    for (code, ev, base, label) in [
+        (PhysicalKeyCode::KeyA, KeyEvent::from(Key::Text("a".into())), Some('a'), "physical insert"),
+        (PhysicalKeyCode::Backspace, KeyEvent::from(Key::Backspace), None, "physical backspace"),
+        (PhysicalKeyCode::ArrowLeft, KeyEvent::from(Key::Left), None, "physical left"),
+    ] {
+        rt_iso.physical_then(phys_press(code, Mods::default()), Some(ev.clone()), base, None);
+        rt_iso.frame(DT);
+        rt_full.physical_then(phys_press(code, Mods::default()), Some(ev), base, None);
+        rt_full.core_mut().commit.dirty = true;
+        rt_full.frame(DT);
+        assert_eq!(
+            views_iso.load(Ordering::Relaxed),
+            base_views,
+            "{label}: retained_only physical keystroke must skip root view()",
+        );
+        assert_eq!(
+            rt_iso.core().last_frame_exec_path(),
+            FrameExecPath::RetainedSplice,
+            "{label}: pure retained-splice frame must report FrameExecPath::RetainedSplice",
+        );
+        assert_retained_input_parity(&rt_iso, &rt_full, label);
+    }
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+
+    // 2. Mixed dispatch: `on_input_change` calls `retained_only`, while `on_mods` runs in the same
+    // `dispatch_physical` without `retained_only` -> must rebuild root `view()`.
+    rt_iso.hooks.on_mods = Some(|s, _, _| {
+        s.mod_count += 1;
+    });
+    let shift = Mods { shift: true, ..Mods::default() };
+    rt_iso.physical_then(
+        phys_press(PhysicalKeyCode::KeyB, shift),
+        Some(KeyEvent { key: Key::Text("B".into()), mods: shift }),
+        Some('b'),
+        None,
+    );
+    rt_iso.frame(DT);
+    assert_eq!(rt_iso.state.mod_count, 1);
+    assert_eq!(rt_iso.state.edit.text.as_str(), "hBi");
+    assert_eq!(
+        views_iso.load(Ordering::Relaxed),
+        base_views + 1,
+        "mixed retained_only + non-retained physical dispatch must rebuild root view()",
+    );
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(node_text(&rt_iso, "mods"), "mods:1");
+    assert_eq!(rt_iso.core().last_frame_exec_path(), FrameExecPath::Commit);
+
+    // 3. Non-retained physical keystroke (modifiers unchanged so `on_mods` does not fire) rebuilds.
+    rt_iso.state.use_retained = false;
+    rt_iso.physical_then(
+        phys_press(PhysicalKeyCode::KeyC, shift),
+        Some(KeyEvent { key: Key::Text("C".into()), mods: shift }),
+        Some('c'),
+        None,
+    );
+    rt_iso.frame(DT);
+    assert_eq!(rt_iso.state.mod_count, 1);
+    assert_eq!(rt_iso.state.edit.text.as_str(), "hBCi");
+    assert_eq!(views_iso.load(Ordering::Relaxed), base_views + 2);
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(rt_iso.core().last_frame_exec_path(), FrameExecPath::Commit);
+}
+
+#[test]
+fn retained_region_keymap_action_preserves_retained_only_via_physical_then() {
+    struct State {
+        count: usize,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col()
+            .key("root")
+            .size(200.0, 100.0)
+            .key_context("Panel")
+            .on_action_id("panel.inc", |a: &mut State, tx| {
+                a.count += 1;
+                tx.retained_only(a.region.token());
+                true
+            })
+            .child(
+                s.region
+                    .view("panel", |a: &State, _| text(format!("n:{}", a.count)).key("count"))
+                    .size(120.0, 32.0),
+            )
+            .child(el().key("leaf").size(40.0, 20.0).focusable(true).autofocus())
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let km = Keymap::new().bind_when("ctrl+k", "Panel", "panel.inc");
+    let mut rt = Runtime::new(
+        State {
+            count: 0,
+            region: RetainedRegion::new(),
+            root_views: Arc::clone(&views),
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    )
+    .with_keymap(km);
+    rt.frame(0.0);
+    if rt.stale() {
+        rt.frame(DT);
+    }
+    let base_views = views.load(Ordering::Relaxed);
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    rt.physical_then(
+        phys_press(PhysicalKeyCode::KeyK, ctrl),
+        Some(KeyEvent { key: Key::Command('k'), mods: ctrl }),
+        Some('k'),
+        None,
+    );
+    rt.frame(DT);
+    assert_eq!(
+        views.load(Ordering::Relaxed),
+        base_views,
+        "retained_only keymap action dispatched via physical_then must skip root view()",
+    );
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(node_text(&rt, "count"), "n:1");
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::RetainedSplice);
+}
+
+#[test]
+fn retained_region_split_commit_reports_commit_exec_path() {
+    struct State {
+        count: usize,
+        exterior: usize,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col()
+            .key("root")
+            .size(200.0, 100.0)
+            .child(
+                s.region
+                    .view("panel", |a: &State, _| text(format!("in:{}", a.count)).key("inside"))
+                    .size(120.0, 32.0),
+            )
+            .child(text(format!("out:{}", s.exterior)).key("outside"))
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        State {
+            count: 0,
+            exterior: 0,
+            region: RetainedRegion::new(),
+            root_views: Arc::clone(&views),
+        },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(|s, ev, _| {
+        if ev.key == Key::Text("r".into()) {
+            s.exterior += 1;
+            true
+        } else {
+            false
+        }
+    });
+    rt.frame(0.0);
+    let base_views = views.load(Ordering::Relaxed);
+    let base_splices = rt.retained_stats().splices;
+
+    // A pending retained invalidation splices at the routed-key boundary, then the non-retained
+    // key handler triggers a full root `view()` rebuild in the same frame.
+    assert!(rt.update_retained(|s, _| {
+        s.count += 1;
+        s.region.invalidate();
+    }));
+    rt.key(KeyEvent::from(Key::Text("r".into())));
+    rt.frame(DT);
+
+    assert_eq!(rt.retained_stats().splices, base_splices + 1);
+    assert_eq!(views.load(Ordering::Relaxed), base_views + 1);
+    assert_eq!(node_text(&rt, "inside"), "in:1");
+    assert_eq!(node_text(&rt, "outside"), "out:1");
+    assert_eq!(
+        rt.core().last_frame_exec_path(),
+        FrameExecPath::Commit,
+        "split-commit frame with both retained splice and root view() rebuild must report Commit",
+    );
 }

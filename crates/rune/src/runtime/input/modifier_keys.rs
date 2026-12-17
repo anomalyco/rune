@@ -9,6 +9,7 @@
 //! sent), and every held key is released on `FocusLost`.
 
 use super::*;
+use crate::runtime::motion::live_check::fold_retained;
 use crate::{Key, Modifier, Mods, PhysicalInput, PhysicalKeyCode as Code};
 
 const ALL: [Modifier; 14] = [
@@ -480,6 +481,7 @@ impl RuntimeCore {
         tx: &mut Tx,
         live: &mut Option<bool>,
         local: &mut Option<bool>,
+        retained: &mut Option<bool>,
     ) -> bool {
         let mut ran = false;
         let code = match *event {
@@ -500,6 +502,7 @@ impl RuntimeCore {
             let took = self.route_modifier(app, &ev, &mut one);
             fold_live(live, took, &one);
             fold_local(local, took, &one);
+            fold_retained(retained, took, &one);
             if took && one.live_only { one.strip_live_only_motion(); }
             ran |= took;
             merge(tx, one);
