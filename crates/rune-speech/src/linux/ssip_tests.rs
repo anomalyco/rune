@@ -634,21 +634,10 @@ mod linux_hardening {
         let (s1, _p1) = UnixStream::pair().expect("pair 1");
         let (conn1, rx1, disc1) = new_test_conn(s1);
         let slot = Mutex::new(ConnSlot { active: Some(conn1), retired: Vec::new() });
-        assert!(
-            try_send_on_slot(
-                &slot,
-                Cmd::Speak { id: id1, text: "first".into(), options: SpeechOptions::new() },
-            )
-            .is_ok()
-        );
+        assert!(try_send_on_slot(&slot, Cmd::Speak { id: id1, text: "first".into(), options: SpeechOptions::new() }).is_ok());
         let removed = detach_conn(&slot, &disc1);
-        assert!(removed.is_some());
-        assert!(disc1.load(Ordering::Acquire));
-        assert!(slot.lock().expect("slot lock").active.is_none());
-        let late_speak = try_send_on_slot(
-            &slot,
-            Cmd::Speak { id: id2, text: "late".into(), options: SpeechOptions::new() },
-        );
+        assert!(removed.is_some() && disc1.load(Ordering::Acquire) && slot.lock().expect("slot lock").active.is_none());
+        let late_speak = try_send_on_slot(&slot, Cmd::Speak { id: id2, text: "late".into(), options: SpeechOptions::new() });
         assert!(late_speak.is_err());
         let (done_tx, _done_rx) = mpsc::sync_channel(1);
         assert!(try_send_on_slot(&slot, Cmd::Shutdown(done_tx)).is_err());
@@ -683,14 +672,7 @@ mod linux_hardening {
         assert!(detach_conn(&slot_rep, &disc_a).is_none());
         assert!(disc_a.load(Ordering::Acquire));
         assert!(!disc_b.load(Ordering::Acquire));
-        assert!(
-            slot_rep
-                .lock()
-                .expect("slot lock")
-                .active
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(&c.disconnected, &disc_b))
-        );
+        assert!(slot_rep.lock().expect("slot lock").active.as_ref().is_some_and(|c| Arc::ptr_eq(&c.disconnected, &disc_b)));
         assert!(try_send_on_slot(&slot_rep, Cmd::Resume).is_ok());
         assert!(matches!(rx_b.try_recv(), Ok(Cmd::Resume)));
         assert!(detach_conn(&slot_rep, &disc_b).is_some());
@@ -975,5 +957,34 @@ mod linux_hardening {
         let _ok = rel_w_tx.send(()).is_ok(); let _ok = rel_r_tx.send(()).is_ok();
         shut.join().expect("join shutdown");
         assert!(w_done.load(Ordering::Acquire) && r_done.load(Ordering::Acquire) && backend.conn_slot().lock().expect("slot lock").retired.is_empty());
+    }
+
+    #[test]
+    fn linux_worker_reaps_finished_retired_peer_only() {
+        let fin = thread::spawn(|| {});
+        let dl = rune_core::time::now() + Duration::from_secs(3);
+        while !fin.is_finished() && rune_core::time::now() < dl { thread::sleep(Duration::from_millis(5)); }
+        assert!(fin.is_finished());
+        let ((rel_tx, rel_rx), (arm_tx, arm_rx), (done_tx, done_rx)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+        let live = thread::spawn(move || { let _ok = rel_rx.recv().is_ok(); });
+        let (fin_id, live_id) = (fin.thread().id(), live.thread().id());
+        let slot = Arc::new(Mutex::new(ConnSlot { active: None, retired: vec![fin, live] }));
+        let sw = slot.clone();
+        let worker = thread::spawn(move || {
+            assert!(arm_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+            let ready = take_joinable(&mut sw.lock().expect("slot lock"));
+            assert!(ready.len() == 1 && ready[0].thread().id() == fin_id);
+            for h in ready { assert!(h.join().is_ok()); }
+            assert!(take_joinable(&mut sw.lock().expect("slot lock")).is_empty());
+            let _ok = done_tx.send(()).is_ok();
+        });
+        let w_id = worker.thread().id();
+        slot.lock().expect("slot lock").retired.push(worker);
+        let _ok = arm_tx.send(()).is_ok();
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        assert_eq!(slot.lock().expect("slot lock").retired.iter().map(|h| h.thread().id()).collect::<Vec<_>>(), vec![live_id, w_id]);
+        let _ok = rel_tx.send(()).is_ok();
+        let rem = take_joinable(&mut slot.lock().expect("slot lock"));
+        for h in rem { assert!(h.join().is_ok()); }
     }
 }
