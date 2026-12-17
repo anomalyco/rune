@@ -336,6 +336,15 @@ impl Mp3Decoder {
         bytes: &[u8],
         out: &mut Vec<f32>,
     ) -> Result<Mp3Info, Mp3Error> {
+        self.decode_all_into_with_options(bytes, false, out)
+    }
+
+    pub(crate) fn decode_all_into_with_options(
+        &mut self,
+        bytes: &[u8],
+        skip_corrupt_frames: bool,
+        out: &mut Vec<f32>,
+    ) -> Result<Mp3Info, Mp3Error> {
         let mut staging = Self::with_limits(self.limits);
         let mut pcm = Vec::new();
         let data = strip_id3_tags(bytes)?;
@@ -362,7 +371,15 @@ impl Mp3Decoder {
                         saw_audio = true;
                     }
                     let slice = &data[frame_pos..frame_pos + hdr.frame_len];
-                    staging.decode_audio_frame(slice, &hdr, &mut pcm)?;
+                    match staging.decode_audio_frame(slice, &hdr, &mut pcm) {
+                        Ok(_) => {}
+                        Err(Mp3Error::InvalidData | Mp3Error::UnexpectedEof)
+                            if skip_corrupt_frames =>
+                        {
+                            staging.reservoir.clear();
+                        }
+                        Err(e) => return Err(e),
+                    }
                     pos = frame_pos + hdr.frame_len;
                 }
                 NextFrame::Truncated => return Err(Mp3Error::UnexpectedEof),

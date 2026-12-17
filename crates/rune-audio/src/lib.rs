@@ -251,6 +251,19 @@ pub struct TrimmedAudio {
     pub trailing_trimmed: u64,
 }
 
+/// Options controlling [`decode_with_options`] and [`decode_with_options_into`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeOptions {
+    /// Resource limits enforced before allocating decoded sample or packet buffers.
+    pub limits: DecodeLimits,
+    /// Whether to strip container-level leading priming delay and trailing encoder padding.
+    pub apply_trim: bool,
+    /// Whether to skip individual corrupt framed audio packets or frames while still failing on
+    /// container/header errors, EOF, resource limits, out-of-memory, and
+    /// [`AudioError::UnsupportedFormat`].
+    pub skip_corrupt_packets: bool,
+}
+
 /// Probes container metadata for WAV/RF64, AIFF/AIFF-C, FLAC, Ogg, EBML, MP3, ADTS AAC-LC, and
 /// MP4/M4A streams without decoding sample frames.
 pub fn probe_info(bytes: &[u8]) -> Result<AudioInfo, AudioError> {
@@ -315,7 +328,7 @@ pub fn decode_into(
     limits: &DecodeLimits,
     out: &mut Vec<f32>,
 ) -> Result<AudioInfo, AudioError> {
-    let (info, _, _) = container::decode_container(probe(bytes), bytes, limits, false, out)?;
+    let (info, _, _) = container::decode_container(probe(bytes), bytes, limits, false, false, out)?;
     Ok(info)
 }
 
@@ -350,5 +363,37 @@ pub fn decode_trimmed_into(
     limits: &DecodeLimits,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
-    container::decode_container(probe(bytes), bytes, limits, true, out)
+    container::decode_container(probe(bytes), bytes, limits, true, false, out)
+}
+
+/// Detects the format and decodes any supported audio stream according to `options`.
+pub fn decode_with_options(
+    bytes: &[u8],
+    options: &DecodeOptions,
+) -> Result<TrimmedAudio, AudioError> {
+    let mut samples = Vec::new();
+    let (info, leading_trimmed, trailing_trimmed) =
+        decode_with_options_into(bytes, options, &mut samples)?;
+    Ok(TrimmedAudio {
+        audio: DecodedAudio { info, samples },
+        leading_trimmed,
+        trailing_trimmed,
+    })
+}
+
+/// Detects the format and decodes any supported audio stream into `out` according to `options`,
+/// returning `(info, leading_trimmed, trailing_trimmed)`.
+pub fn decode_with_options_into(
+    bytes: &[u8],
+    options: &DecodeOptions,
+    out: &mut Vec<f32>,
+) -> Result<(AudioInfo, u64, u64), AudioError> {
+    container::decode_container(
+        probe(bytes),
+        bytes,
+        &options.limits,
+        options.apply_trim,
+        options.skip_corrupt_packets,
+        out,
+    )
 }

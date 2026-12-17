@@ -2,6 +2,7 @@
 //! via `rune-audio` to 16-bit PCM, streamed to a temporary WAV file that AVPlayer then plays.
 //! Only the compressed clip is held in memory while it decodes.
 
+use crate::audio::clip::decode::{CodecChannelOrder, reorder_to_smpte};
 use rune_audio::{
     AudioError, DecodeLimits, EBML_MAGIC, EbmlCodec, EbmlReader, OggCodec, OggPacketReader,
     OpusDecoder, VorbisDecoder, VorbisError, identify_packet, parse_vorbis_head,
@@ -222,12 +223,13 @@ fn decode_ogg_vorbis(
             match decoder.decode_packet(&pkt.data, pcm_f32) {
                 Ok(_) => {
                     if !pcm_f32.is_empty() {
+                        reorder_to_smpte(pcm_f32, usize::from(channels), CodecChannelOrder::Vorbis);
                         f32_to_i16(pcm_f32, pcm_i16);
                         push(pcm_i16)?;
                     }
                 }
                 // A damaged packet is skipped, as a player would.
-                Err(VorbisError::InvalidPacket) => {}
+                Err(VorbisError::InvalidPacket | VorbisError::UnexpectedEof) => {}
                 Err(e) => return Err(fail(AudioError::from(e))),
             }
             if pkt.granule_position.is_some() {
@@ -256,7 +258,7 @@ fn decode_ebml(
         .or_else(|| reader.tracks().iter().find(|t| is_supported(t.codec)))
         .copied()
         .ok_or_else(|| "no Vorbis or Opus audio track".to_string())?;
-    let (mut decoder, rate, channels, mut leading_skip) = match track.codec {
+    let (mut decoder, rate, channels, leading_skip) = match track.codec {
         EbmlCodec::Opus => {
             let dec = new_opus(track.codec_private, limits)?;
             let rate = dec.sample_rate();
@@ -286,13 +288,15 @@ fn decode_ebml(
         | EbmlCodec::PcmFloatIeee
         | EbmlCodec::Unknown => return Err("no Vorbis or Opus audio track".into()),
     };
-    let ch = usize::from(channels);
+    let is_vorbis = matches!(decoder, Decoder::Vorbis(_));
     let mut pcm_f32 = Vec::new();
-    let mut pcm_i16 = Vec::new();
+    let mut block = EbmlBlockBuffer::new(usize::from(channels), is_vorbis, leading_skip);
     while let Some(pkt) = reader.next_packet().map_err(fail)? {
         if pkt.track_number != track.track_number {
             continue;
         }
+        let block_id = reader.current_block_id();
+        block.begin_block(block_id, push)?;
         pcm_f32.clear();
         let frames = match &mut decoder {
             Decoder::Opus(d) => match d.decode_packet(pkt.data, &mut pcm_f32) {
@@ -304,34 +308,103 @@ fn decode_ebml(
             Decoder::Vorbis(d) => match d.decode_packet(pkt.data, &mut pcm_f32) {
                 Ok(n) => n,
                 // A damaged packet is skipped, as a player would.
-                Err(VorbisError::InvalidPacket) => continue,
+                Err(VorbisError::InvalidPacket | VorbisError::UnexpectedEof) => continue,
                 Err(e) => return Err(fail(AudioError::from(e))),
             },
         };
-        let (mut start, mut end) = (0usize, frames);
-        let skip_codec = usize::try_from(leading_skip).unwrap_or(usize::MAX).min(end - start);
-        start += skip_codec;
-        leading_skip -= skip_codec as u64;
-        if let Some(dp) = pkt.discard_padding {
-            if dp < 0 {
-                let skip_neg = usize::try_from(ns_to_frames(dp.unsigned_abs(), rate))
-                    .unwrap_or(usize::MAX)
-                    .min(end - start);
-                start += skip_neg;
-            } else if dp > 0 {
-                let drop_pos = usize::try_from(ns_to_frames(dp as u64, rate))
-                    .unwrap_or(usize::MAX)
-                    .min(end - start);
-                end -= drop_pos;
-            }
-        }
-        let slice = &pcm_f32[start * ch..end * ch];
-        if !slice.is_empty() {
-            f32_to_i16(slice, &mut pcm_i16);
-            push(&pcm_i16)?;
+        block.push_packet(&pcm_f32, frames, pkt.discard_padding, rate);
+    }
+    block.flush(push)?;
+    Ok(Format { rate, channels, keep: None })
+}
+
+/// Buffers one EBML block's decoded PCM so leading (`< 0`) and trailing (`> 0`) `DiscardPadding`
+/// can span laced frames of the same block without leaking across block boundaries.
+struct EbmlBlockBuffer {
+    channels: usize,
+    vorbis: bool,
+    block_id: Option<u64>,
+    leading_skip: u64,
+    block_leading: u64,
+    block_f32: Vec<f32>,
+    pcm_i16: Vec<i16>,
+}
+
+impl EbmlBlockBuffer {
+    fn new(channels: usize, vorbis: bool, leading_skip: u64) -> Self {
+        Self {
+            channels,
+            vorbis,
+            block_id: None,
+            leading_skip,
+            block_leading: 0,
+            block_f32: Vec::new(),
+            pcm_i16: Vec::new(),
         }
     }
-    Ok(Format { rate, channels, keep: None })
+
+    fn begin_block(
+        &mut self,
+        block_id: u64,
+        push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.block_id != Some(block_id) {
+            self.flush(push)?;
+            self.block_id = Some(block_id);
+            self.block_leading = 0;
+        }
+        Ok(())
+    }
+
+    fn push_packet(
+        &mut self,
+        pcm: &[f32],
+        frames: usize,
+        discard_padding: Option<i64>,
+        rate: u32,
+    ) {
+        if let Some(dp) = discard_padding
+            && dp < 0
+        {
+            self.block_leading = ns_to_frames(dp.unsigned_abs(), rate);
+        }
+        let (mut start, mut end) = (0usize, frames);
+        let skip_codec = usize::try_from(self.leading_skip).unwrap_or(usize::MAX).min(end - start);
+        start += skip_codec;
+        self.leading_skip -= skip_codec as u64;
+        let skip_block = usize::try_from(self.block_leading).unwrap_or(usize::MAX).min(end - start);
+        start += skip_block;
+        self.block_leading -= skip_block as u64;
+        if let Some(dp) = discard_padding
+            && dp > 0
+        {
+            let mut drop_trail =
+                usize::try_from(ns_to_frames(dp as u64, rate)).unwrap_or(usize::MAX);
+            let from_pkt = drop_trail.min(end - start);
+            end -= from_pkt;
+            drop_trail -= from_pkt;
+            if drop_trail > 0 {
+                let prev_frames = self.block_f32.len() / self.channels;
+                let from_prev = drop_trail.min(prev_frames);
+                self.block_f32.truncate((prev_frames - from_prev) * self.channels);
+            }
+        }
+        if start < end {
+            self.block_f32.extend_from_slice(&pcm[start * self.channels..end * self.channels]);
+        }
+    }
+
+    fn flush(&mut self, push: &mut dyn FnMut(&[i16]) -> Result<(), String>) -> Result<(), String> {
+        if self.block_f32.is_empty() {
+            return Ok(());
+        }
+        if self.vorbis {
+            reorder_to_smpte(&mut self.block_f32, self.channels, CodecChannelOrder::Vorbis);
+        }
+        f32_to_i16(&self.block_f32, &mut self.pcm_i16);
+        self.block_f32.clear();
+        push(&self.pcm_i16)
+    }
 }
 
 /// Initializes a 48 kHz mono or stereo Opus decoder from an `OpusHead` header (RFC 7845 §5.1).
@@ -508,5 +581,87 @@ mod tests {
     fn rejects_what_isnt_ogg_or_webm() {
         assert!(!sniff(b"RIFF\0\0\0\0WAVE"));
         assert!(Wav::decode(b"OggS but not really".to_vec()).is_err());
+    }
+
+    fn ebml_elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+        assert!(body.len() < 0x3FFF);
+        let mut out = Vec::with_capacity(id.len() + 2 + body.len());
+        out.extend_from_slice(id);
+        if body.len() < 0x7F {
+            out.push(0x80 | body.len() as u8);
+        } else {
+            out.extend_from_slice(&(0x4000 | body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_opus_ebml(head: &[u8], blocks: &[u8]) -> Vec<u8> {
+        let mut hdr = Vec::new();
+        for (id, body) in [
+            (&[0x42, 0x86][..], &[1u8][..]),
+            (&[0x42, 0xF7], &[1]),
+            (&[0x42, 0xF2], &[4]),
+            (&[0x42, 0xF3], &[8]),
+            (&[0x42, 0x82], b"matroska"),
+        ] {
+            hdr.extend_from_slice(&ebml_elem(id, body));
+        }
+        let info = ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes());
+        let mut audio = ebml_elem(&[0xB5], &48_000.0f64.to_be_bytes());
+        audio.extend_from_slice(&ebml_elem(&[0x9F], &[1]));
+        audio.extend_from_slice(&ebml_elem(&[0x62, 0x64], &[16]));
+        let mut track = ebml_elem(&[0xD7], &[1]);
+        track.extend_from_slice(&ebml_elem(&[0x83], &[2]));
+        track.extend_from_slice(&ebml_elem(&[0x86], b"A_OPUS"));
+        track.extend_from_slice(&ebml_elem(&[0x63, 0xA2], head));
+        track.extend_from_slice(&ebml_elem(&[0xE1], &audio));
+        let mut cluster = ebml_elem(&[0xE7], &[0]);
+        cluster.extend_from_slice(blocks);
+        let mut seg = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info);
+        seg.extend_from_slice(&ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem(&[0xAE], &track)));
+        seg.extend_from_slice(&ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster));
+        let mut file = ebml_elem(&EBML_MAGIC, &hdr);
+        file.extend_from_slice(&ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg));
+        file
+    }
+
+    #[test]
+    fn ebml_multilace_discard_padding_spans_laces_without_leaking() {
+        let ogg = fixture("sine-opus.ogg");
+        let mut reader = OggPacketReader::new(&ogg);
+        let mut pkts = Vec::new();
+        while let Some(pkt) = reader.next_packet().unwrap() {
+            pkts.push(pkt.data);
+        }
+        // Fixed-laced 2 x 960-frame Opus block (pre_skip = 312 -> 1,608 frames); DiscardPadding =
+        // +25 ms (1,200 frames) trims all of lace 1 and 240 frames of lace 0, leaving 408 frames.
+        let mut laced = vec![1u8];
+        laced.extend_from_slice(&pkts[2]);
+        laced.extend_from_slice(&pkts[2]);
+        let mut blk = vec![0x81, 0x00, 0x00, 0x04];
+        blk.extend_from_slice(&laced);
+        let mut bg = ebml_elem(&[0xA1], &blk);
+        bg.extend_from_slice(&ebml_elem(&[0x75, 0xA2], &25_000_000i32.to_be_bytes()));
+        let wav = Wav::decode(build_opus_ebml(&pkts[0], &ebml_elem(&[0xA0], &bg))).unwrap();
+        let (rate, channels, samples) = read(wav.path());
+        assert_eq!((rate, channels, samples.len()), (48_000, 1, 408));
+
+        // Negative DiscardPadding exceeding a 2-lace block must not leak into the following block.
+        let mut buf = EbmlBlockBuffer::new(1, false, 0);
+        let mut emitted = Vec::new();
+        let mut sink = |chunk: &[i16]| {
+            emitted.extend_from_slice(chunk);
+            Ok(())
+        };
+        let lace = vec![0.5f32; 960];
+        buf.begin_block(1, &mut sink).unwrap();
+        buf.push_packet(&lace, 960, Some(-50_000_000), 48_000);
+        buf.begin_block(1, &mut sink).unwrap();
+        buf.push_packet(&lace, 960, None, 48_000);
+        buf.begin_block(2, &mut sink).unwrap();
+        buf.push_packet(&lace, 960, None, 48_000);
+        buf.flush(&mut sink).unwrap();
+        assert_eq!(emitted.len(), 960);
     }
 }

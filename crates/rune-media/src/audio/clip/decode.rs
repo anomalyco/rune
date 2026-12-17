@@ -299,16 +299,13 @@ fn decode_compressed(
         max_bytes: MAX_CLIP_SAMPLES.saturating_mul(std::mem::size_of::<f32>()),
     };
 
-    let result = match trim {
-        AudioTrim::Auto => rune_audio::decode_trimmed_with_limits(bytes, &limits)
-            .map(|trimmed| (trimmed.audio, trimmed.leading_trimmed, trimmed.trailing_trimmed)),
-        AudioTrim::None => {
-            rune_audio::decode_with_limits(bytes, &limits).map(|audio| (audio, 0, 0))
-        }
+    let options = rune_audio::DecodeOptions {
+        limits,
+        apply_trim: trim == AudioTrim::Auto,
+        skip_corrupt_packets: true,
     };
-
-    let (decoded, trimmed_leading_frames, trimmed_trailing_frames) = match result {
-        Ok(parts) => parts,
+    let trimmed = match rune_audio::decode_with_options(bytes, &options) {
+        Ok(trimmed) => trimmed,
         Err(err) => {
             #[cfg(feature = "audio-decode")]
             if err == rune_audio::AudioError::UnsupportedFormat
@@ -331,25 +328,101 @@ fn decode_compressed(
         }
     };
 
-    let sample_rate = decoded.sample_rate();
-    let channels = decoded.channels();
-    let mut samples = decoded.samples;
+    let format = trimmed.audio.info.format;
+    let sample_rate = trimmed.audio.sample_rate();
+    let channels = trimmed.audio.channels();
+    let mut samples = trimmed.audio.samples;
     if samples.is_empty() || channels == 0 || sample_rate == 0 {
         return Err(AudioClipError::Decode("no audio frames decoded".into()));
     }
-    for sample in &mut samples {
-        if !sample.is_finite() {
-            *sample = 0.0;
-        }
+    if channels >= 3
+        && let Some(order) = codec_channel_order(format, bytes, &limits)
+    {
+        reorder_to_smpte(&mut samples, usize::from(channels), order);
     }
+    sanitize_and_clamp_pcm(&mut samples);
 
     Ok(DecodedPcm {
         sample_rate,
         channels,
         samples,
-        trimmed_leading_frames,
-        trimmed_trailing_frames,
+        trimmed_leading_frames: trimmed.leading_trimmed,
+        trimmed_trailing_frames: trimmed.trailing_trimmed,
     })
+}
+
+/// Native codec channel ordering that differs from canonical SMPTE/WAVE order above stereo.
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodecChannelOrder {
+    /// Vorbis I §4.3.9 channel ordering (e.g. 5.1 is `FL, FC, FR, BL, BR, LFE`).
+    Vorbis,
+    /// ISO/IEC 14496-3 Table 1.19 AAC element ordering (e.g. 5.1 is `FC, FL, FR, BL, BR, LFE`).
+    Aac,
+}
+
+/// Reorders interleaved PCM frames in place from `layout` into SMPTE/WAVE order.
+///
+/// Mono, stereo, 4-channel Vorbis quad, and other channel counts are left untouched.
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio", test))]
+pub(crate) fn reorder_to_smpte(samples: &mut [f32], channels: usize, layout: CodecChannelOrder) {
+    let map: &[usize] = match (layout, channels) {
+        (CodecChannelOrder::Vorbis, 3) => &[0, 2, 1],
+        (CodecChannelOrder::Vorbis, 5) => &[0, 2, 1, 3, 4],
+        (CodecChannelOrder::Vorbis, 6) => &[0, 2, 1, 5, 3, 4],
+        (CodecChannelOrder::Vorbis, 7) => &[0, 2, 1, 6, 5, 3, 4],
+        (CodecChannelOrder::Vorbis, 8) => &[0, 2, 1, 7, 5, 6, 3, 4],
+        (CodecChannelOrder::Aac, 3) => &[1, 2, 0],
+        (CodecChannelOrder::Aac, 4) => &[1, 2, 0, 3],
+        (CodecChannelOrder::Aac, 5) => &[1, 2, 0, 3, 4],
+        (CodecChannelOrder::Aac, 6) => &[1, 2, 0, 5, 3, 4],
+        (CodecChannelOrder::Aac, 8) => &[1, 2, 0, 7, 5, 6, 3, 4],
+        _ => return,
+    };
+    let mut tmp = [0.0f32; 8];
+    for frame in samples.chunks_exact_mut(channels) {
+        tmp[..channels].copy_from_slice(frame);
+        for (dst, &src) in map.iter().enumerate() {
+            frame[dst] = tmp[src];
+        }
+    }
+}
+
+/// Replaces non-finite samples with `0.0` and clamps finite samples into `[-1.0, 1.0]`.
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio", test))]
+pub(crate) fn sanitize_and_clamp_pcm(samples: &mut [f32]) {
+    for sample in samples {
+        *sample = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+    }
+}
+
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
+fn codec_channel_order(
+    format: rune_audio::AudioFormat,
+    bytes: &[u8],
+    limits: &rune_audio::DecodeLimits,
+) -> Option<CodecChannelOrder> {
+    use rune_audio::{AudioFormat, EbmlCodec, Mp4Codec, OggCodec};
+    match format {
+        AudioFormat::Ogg => {
+            let info = rune_audio::probe_ogg_with_limits(bytes, limits).ok()?;
+            (info.codec == OggCodec::Vorbis).then_some(CodecChannelOrder::Vorbis)
+        }
+        AudioFormat::Ebml => {
+            let info = rune_audio::probe_ebml_with_limits(bytes, limits).ok()?;
+            (info.default_track()?.codec == EbmlCodec::Vorbis).then_some(CodecChannelOrder::Vorbis)
+        }
+        AudioFormat::Aac => Some(CodecChannelOrder::Aac),
+        AudioFormat::Mp4 => {
+            let info = rune_audio::probe_mp4(bytes).ok()?;
+            matches!(info.codec, Mp4Codec::Aac { .. }).then_some(CodecChannelOrder::Aac)
+        }
+        AudioFormat::Wav
+        | AudioFormat::Aiff
+        | AudioFormat::Flac
+        | AudioFormat::Mp3
+        | AudioFormat::Unknown => None,
+    }
 }
 
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]

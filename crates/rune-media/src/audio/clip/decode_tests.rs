@@ -1,5 +1,6 @@
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
 use super::AudioTrim;
+use super::decode::{CodecChannelOrder, reorder_to_smpte, sanitize_and_clamp_pcm};
 use super::trim::{ContainerTrim, apply_container_trim, parse_itunsmpb, parse_mp4_raw_trim};
 use super::{AudioClip, AudioClipError};
 use std::path::Path;
@@ -315,4 +316,46 @@ fn ogg_audio_only_rejects_non_ogg_and_non_ebml() {
         AudioClip::decode_with_hint(fixture("silence.m4a"), Some("m4a"), AudioTrim::Auto),
         Err(AudioClipError::Unsupported(_))
     ));
+}
+
+#[test]
+fn reorders_multichannel_vorbis_and_aac_to_smpte() {
+    // Vorbis 5.1: [FL, FC, FR, BL, BR, LFE] -> [FL, FR, FC, LFE, BL, BR]
+    let mut v51 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+    reorder_to_smpte(&mut v51, 6, CodecChannelOrder::Vorbis);
+    assert_eq!(v51, vec![0.0, 2.0, 1.0, 5.0, 3.0, 4.0, 10.0, 12.0, 11.0, 15.0, 13.0, 14.0]);
+
+    // AAC 5.1: [FC, FL, FR, BL, BR, LFE] -> [FL, FR, FC, LFE, BL, BR]
+    let mut a51 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+    reorder_to_smpte(&mut a51, 6, CodecChannelOrder::Aac);
+    assert_eq!(a51, vec![1.0, 2.0, 0.0, 5.0, 3.0, 4.0, 11.0, 12.0, 10.0, 15.0, 13.0, 14.0]);
+
+    let mut v40 = vec![0.0, 1.0, 2.0, 3.0];
+    reorder_to_smpte(&mut v40, 4, CodecChannelOrder::Vorbis);
+    assert_eq!(v40, vec![0.0, 1.0, 2.0, 3.0]);
+
+    let mut v71 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    reorder_to_smpte(&mut v71, 8, CodecChannelOrder::Vorbis);
+    assert_eq!(v71, vec![0.0, 2.0, 1.0, 7.0, 5.0, 6.0, 3.0, 4.0]);
+
+    let mut a30 = vec![0.0, 1.0, 2.0];
+    reorder_to_smpte(&mut a30, 3, CodecChannelOrder::Aac);
+    assert_eq!(a30, vec![1.0, 2.0, 0.0]);
+
+    let mut a71 = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    reorder_to_smpte(&mut a71, 8, CodecChannelOrder::Aac);
+    assert_eq!(a71, vec![1.0, 2.0, 0.0, 7.0, 5.0, 6.0, 3.0, 4.0]);
+
+    let mut stereo = vec![0.25, -0.25];
+    reorder_to_smpte(&mut stereo, 2, CodecChannelOrder::Vorbis);
+    reorder_to_smpte(&mut stereo, 2, CodecChannelOrder::Aac);
+    assert_eq!(stereo, vec![0.25, -0.25]);
+}
+
+#[test]
+fn sanitizes_and_clamps_decoded_pcm_to_unit_range() {
+    let mut pcm =
+        vec![-2.5, -1.0, -0.25, 0.0, 0.5, 1.0, 1.75, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    sanitize_and_clamp_pcm(&mut pcm);
+    assert_eq!(pcm, vec![-1.0, -1.0, -0.25, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, 0.0]);
 }

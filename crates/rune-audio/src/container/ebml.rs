@@ -14,7 +14,8 @@ use crate::probe::AudioFormat;
 use crate::vorbis::VorbisDecoder;
 
 use super::{
-    NS_PER_SEC, checked_add_frames, max_samples_for, opus_packet_frames, overflow_err,
+    NS_PER_SEC, checked_add_frames, is_skippable_flac_packet_err, is_skippable_opus_err,
+    is_skippable_vorbis_err, max_samples_for, opus_packet_frames, overflow_err,
     reserve_audio_samples, reserve_temp_samples, scale_ticks,
 };
 
@@ -122,6 +123,7 @@ pub(super) fn decode_ebml(
     bytes: &[u8],
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let mut reader = EbmlReader::with_limits(bytes, *limits)?;
@@ -130,11 +132,17 @@ pub(super) fn decode_ebml(
         .default_track()
         .ok_or(AudioError::MissingData)?;
     match track.codec {
-        EbmlCodec::Opus => decode_ebml_opus(&mut reader, track, limits, apply_trim, out),
-        EbmlCodec::Vorbis => decode_ebml_vorbis(&mut reader, track, limits, apply_trim, out),
-        EbmlCodec::Flac => decode_ebml_flac(&mut reader, track, limits, apply_trim, out),
+        EbmlCodec::Opus => {
+            decode_ebml_opus(&mut reader, track, limits, apply_trim, skip_corrupt, out)
+        }
+        EbmlCodec::Vorbis => {
+            decode_ebml_vorbis(&mut reader, track, limits, apply_trim, skip_corrupt, out)
+        }
+        EbmlCodec::Flac => {
+            decode_ebml_flac(&mut reader, track, limits, apply_trim, skip_corrupt, out)
+        }
         EbmlCodec::PcmIntLit | EbmlCodec::PcmFloatIeee => {
-            decode_ebml_pcm(&mut reader, track, limits, apply_trim, out)
+            decode_ebml_pcm(&mut reader, track, limits, apply_trim, skip_corrupt, out)
         }
         EbmlCodec::Unknown => Err(AudioError::UnsupportedFormat),
     }
@@ -145,6 +153,7 @@ fn decode_ebml_opus(
     track: EbmlTrack<'_>,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let head = parse_opus_head(track.codec_private)?;
@@ -176,13 +185,28 @@ fn decode_ebml_opus(
             continue;
         }
         let block_id = reader.current_block_id();
-        let pkt_frames = opus_packet_frames(pkt.data, dec.last_frame_size())?;
-        raw_frames = checked_add_frames(raw_frames, pkt_frames as u64, limits)?;
+        let pkt_frames = match opus_packet_frames(pkt.data, dec.last_frame_size()) {
+            Ok(n) => n,
+            Err(e) if skip_corrupt && is_skippable_opus_err(e) => {
+                trim.begin_packet(block_id, out.len(), None, opus::SAMPLE_RATE_HZ);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let next_raw = checked_add_frames(raw_frames, pkt_frames as u64, limits)?;
         let pkt_samples = pkt_frames
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
         reserve_temp_samples(&mut pkt_buf, pkt_samples, out.len(), scratch_bytes, limits)?;
-        let n = dec.decode_packet(pkt.data, &mut pkt_buf)?;
+        let n = match dec.decode_packet(pkt.data, &mut pkt_buf) {
+            Ok(n) => n,
+            Err(e) if skip_corrupt && is_skippable_opus_err(e) => {
+                trim.begin_packet(block_id, out.len(), None, opus::SAMPLE_RATE_HZ);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        raw_frames = next_raw;
         trim.begin_packet(
             block_id,
             out.len(),
@@ -217,6 +241,7 @@ fn decode_ebml_vorbis(
     track: EbmlTrack<'_>,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let headers = parse_xiph_laced_headers(track.codec_private)?;
@@ -263,9 +288,15 @@ fn decode_ebml_vorbis(
         } else {
             pkt_buf.clear();
         }
-        let n = dec
-            .decode_packet(pkt.data, &mut pkt_buf)
-            .map_err(|e| map_vorbis_err(e, limits))?;
+        let n = match dec.decode_packet(pkt.data, &mut pkt_buf) {
+            Ok(n) => n,
+            Err(e) if skip_corrupt && is_skippable_vorbis_err(e) => {
+                pkt_buf.clear();
+                trim.begin_packet(block_id, out.len(), None, head.sample_rate);
+                continue;
+            }
+            Err(e) => return Err(map_vorbis_err(e, limits)),
+        };
         primed = true;
         raw_frames = checked_add_frames(raw_frames, n as u64, limits)?;
         trim.begin_packet(block_id, out.len(), pkt.discard_padding, head.sample_rate);
@@ -297,6 +328,7 @@ fn decode_ebml_flac(
     track: EbmlTrack<'_>,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let flac_info = flac::probe_flac(track.codec_private)?;
@@ -313,14 +345,21 @@ fn decode_ebml_flac(
         }
         let block_id = reader.current_block_id();
         let before = out.len();
-        let n = flac::decode_flac_frame_with_offset(
+        let n = match flac::decode_flac_frame_with_offset(
             pkt.data,
             &flac_info,
             limits,
             raw_frames,
             &mut scratch,
             out,
-        )?;
+        ) {
+            Ok(n) => n,
+            Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {
+                trim.begin_packet(block_id, before, None, flac_info.sample_rate);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         raw_frames = checked_add_frames(raw_frames, n as u64, limits)?;
         trim.begin_packet(block_id, before, pkt.discard_padding, flac_info.sample_rate);
         trim.apply_inline(
@@ -348,6 +387,7 @@ fn decode_ebml_pcm(
     track: EbmlTrack<'_>,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     limits.validate_stream(track.sample_rate, track.channels)?;
@@ -363,6 +403,10 @@ fn decode_ebml_pcm(
             continue;
         }
         if !pkt.data.len().is_multiple_of(bytes_per_frame) {
+            if skip_corrupt {
+                trim.begin_packet(reader.current_block_id(), out.len(), None, track.sample_rate);
+                continue;
+            }
             return Err(AudioError::InvalidData);
         }
         let pkt_frames = pkt.data.len() / bytes_per_frame;
