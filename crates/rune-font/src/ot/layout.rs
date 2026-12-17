@@ -6,7 +6,7 @@ use crate::be::{
     u16_at, u32_at,
 };
 use crate::error::FontError;
-use crate::ot::context::NO_DIGEST;
+use crate::ot::digest::NO_DIGEST;
 use crate::ot::features::{RangedPlan, TAG_LTRA, TAG_LTRM};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::normalize::legacy_script_tag;

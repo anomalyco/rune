@@ -5,136 +5,6 @@ use crate::ot::layout::{GlyphInfo, LookupHeader, class_def, coverage_index, next
 /// Maximum number of matched input glyphs tracked for a single contextual rule (matches HarfBuzz).
 pub(crate) const MAX_CONTEXT_LENGTH: usize = 64;
 
-const DIGEST_WORDS: usize = 8;
-const DIGEST_BITS: usize = DIGEST_WORDS * 64;
-const DIGEST_MIN_SUBTABLES: usize = 4;
-const DIGEST_MAX_SUBTABLES: usize = 256;
-const DIGEST_MAX_COVERAGE_ENTRIES: usize = 512;
-
-/// Sentinel stored in [`crate::ot::layout::LookupEntry::digest`] when a lookup has no digest.
-pub(crate) const NO_DIGEST: u16 = u16::MAX;
-
-/// Conservative 512-bit modular filter (`gid & 511`) over the union of first-input coverages of a
-/// uniform format-3 contextual or chaining-contextual lookup.
-///
-/// False positives fall through to the normal matcher; false negatives cannot occur when
-/// constructed via [`Self::try_build`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FirstGlyphDigest([u64; DIGEST_WORDS]);
-
-impl FirstGlyphDigest {
-    #[inline]
-    pub(crate) const fn may_contain(&self, gid: GlyphId) -> bool {
-        let bit = (gid.0 as usize) & (DIGEST_BITS - 1);
-        (self.0[bit >> 6] & (1u64 << (bit & 63))) != 0
-    }
-
-    #[inline]
-    fn insert(&mut self, gid: u16) {
-        let bit = (gid as usize) & (DIGEST_BITS - 1);
-        self.0[bit >> 6] |= 1u64 << (bit & 63);
-    }
-
-    fn insert_range(&mut self, start: u16, span: usize) {
-        let mut pos = (start as usize) & (DIGEST_BITS - 1);
-        let mut rem = span;
-        while rem > 0 {
-            let word = pos >> 6;
-            let off = pos & 63;
-            let take = rem.min(64 - off);
-            let mask = if take == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << take) - 1) << off
-            };
-            self.0[word] |= mask;
-            pos = (pos + take) & (DIGEST_BITS - 1);
-            rem -= take;
-        }
-    }
-
-    /// Builds a digest for `header` when every subtable resolves to `expected_kind` (format-3
-    /// `SequenceContext` or `ChainedSequenceContext`) within strict entry and span bounds.
-    ///
-    /// Returns `None` if the lookup falls outside bounds, contains any malformed/mismatched
-    /// subtable or coverage range, or saturates all 512 modular buckets.
-    pub(crate) fn try_build(
-        header: &LookupHeader<'_>,
-        ext_type: u16,
-        expected_kind: u16,
-        is_chained: bool,
-    ) -> Option<Self> {
-        let sub_count = header.subtable_count as usize;
-        if sub_count < DIGEST_MIN_SUBTABLES || sub_count > DIGEST_MAX_SUBTABLES {
-            return None;
-        }
-        let mut digest = Self([0u64; DIGEST_WORDS]);
-        let mut total_entries = 0usize;
-        for s in 0..sub_count {
-            let (kind, sub) = header.subtable(s, ext_type)?;
-            if kind != expected_kind || u16_at(sub, 0)? != 3 {
-                return None;
-            }
-            let (in_count, in_offs_pos) = if is_chained {
-                let back_count = u16_at(sub, 2)? as usize;
-                if back_count > MAX_CONTEXT_LENGTH {
-                    return None;
-                }
-                let in_pos = 4 + back_count * 2;
-                (u16_at(sub, in_pos)? as usize, in_pos + 2)
-            } else {
-                (u16_at(sub, 2)? as usize, 6)
-            };
-            if in_count == 0 || in_count > MAX_CONTEXT_LENGTH {
-                return None;
-            }
-            let in_offs = slice_at(sub, in_offs_pos, in_count.checked_mul(2)?)?;
-            let cov = cov_at(sub, in_offs, 0)?;
-            digest.add_coverage(cov, &mut total_entries)?;
-        }
-        if digest.0.iter().all(|&w| w == u64::MAX) {
-            return None;
-        }
-        Some(digest)
-    }
-
-    fn add_coverage(&mut self, cov: &[u8], total_entries: &mut usize) -> Option<()> {
-        let fmt = u16_at(cov, 0)?;
-        let count = u16_at(cov, 2)? as usize;
-        *total_entries = total_entries.checked_add(count)?;
-        if *total_entries > DIGEST_MAX_COVERAGE_ENTRIES {
-            return None;
-        }
-        match fmt {
-            1 => {
-                let glyphs = slice_at(cov, 4, count.checked_mul(2)?)?;
-                for i in 0..count {
-                    self.insert(u16_at(glyphs, i * 2)?);
-                }
-                Some(())
-            }
-            2 => {
-                let ranges = slice_at(cov, 4, count.checked_mul(6)?)?;
-                for i in 0..count {
-                    let base = i * 6;
-                    let start = u16_at(ranges, base)?;
-                    let end = u16_at(ranges, base + 2)?;
-                    if start > end {
-                        return None;
-                    }
-                    let span = usize::from(end - start) + 1;
-                    if span >= DIGEST_BITS {
-                        return None;
-                    }
-                    self.insert_range(start, span);
-                }
-                Some(())
-            }
-            _ => None,
-        }
-    }
-}
-
 /// Read-only glyphs immediately before and after the active shaping buffer (in logical order).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OuterContext<'a> {
@@ -852,7 +722,7 @@ fn next_lookahead_gid(
 }
 
 #[inline]
-fn cov_at<'a>(parent: &'a [u8], offs: &[u8], i: usize) -> Option<&'a [u8]> {
+pub(super) fn cov_at<'a>(parent: &'a [u8], offs: &[u8], i: usize) -> Option<&'a [u8]> {
     let off = u16_at(offs, i * 2)? as usize;
     if off == 0 { None } else { tail_at(parent, off) }
 }

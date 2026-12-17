@@ -12,14 +12,14 @@ use crate::ot::buffer::{
     is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
 };
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
-use crate::ot::context::{BufEdit, FirstGlyphDigest, NO_DIGEST, OuterContext};
+use crate::ot::context::{BufEdit, OuterContext};
 use crate::ot::fallback::position_marks_fallback;
 use crate::ot::features::{
     Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
     is_kern_enabled_at, is_trak_enabled_at,
 };
 use crate::ot::gdef::{Gdef, GlyphClass};
-use crate::ot::gsub::{Gsub, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
+use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
 use crate::ot::lang::{LangTags, Language};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
 use crate::ot::normalize::{
@@ -242,7 +242,7 @@ impl ShapeBuffer {
     }
 }
 
-/// Pre-compiled OpenType `GSUB`/`GPOS` and AAT `morx`/`kerx`/`trak` shaping plan.
+/// Pre-compiled `GSUB`/`GPOS` and AAT shaping plan; digests fail closed on mismatched fonts.
 #[derive(Clone, Debug)]
 pub struct ShapePlan {
     script: Tag,
@@ -250,8 +250,8 @@ pub struct ShapePlan {
     complex: ComplexShaper,
     has_rphf: bool,
     has_thai_ot: bool,
-    gsub_lookups: Vec<LookupEntry>,
-    gsub_digests: Vec<FirstGlyphDigest>,
+    pub(super) gsub_digests: super::digest::GsubDigests,
+    pub(super) gsub_lookups: Vec<LookupEntry>,
     gpos_lookups: Vec<LookupEntry>,
     global_features: Vec<FeatureSetting>,
     ranged: RangedPlan,
@@ -359,7 +359,6 @@ impl ShapePlan {
             .any(|f| matches!(f.tag, TAG_FRAC | TAG_NUMR | TAG_DNOM));
         let ranged = RangedPlan::build(raw_features, is_rtl, enable_auto_frac)?;
         let mut gsub_lookups = Vec::new();
-        let mut gsub_digests = Vec::new();
         if let Some(gsub) = gsub {
             if complex == ComplexShaper::Default {
                 gsub.layout.collect_lookups(
@@ -372,7 +371,6 @@ impl ShapePlan {
                     gsub_var, coords, &mut gsub_lookups,
                 )?;
             }
-            populate_gsub_digests(&gsub, &mut gsub_lookups, &mut gsub_digests)?;
         }
         let mut gpos_lookups = Vec::new();
         let has_gpos_kern = if let Some(gpos) = gpos {
@@ -439,8 +437,8 @@ impl ShapePlan {
             complex,
             has_rphf,
             has_thai_ot,
+            gsub_digests: super::digest::GsubDigests::build(gsub, font, &mut gsub_lookups)?,
             gsub_lookups,
-            gsub_digests,
             gpos_lookups,
             global_features,
             ranged,
@@ -505,19 +503,6 @@ impl ShapePlan {
     #[inline]
     pub fn gpos_lookup_count(&self) -> usize {
         self.gpos_lookups.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn gsub_digest_count(&self) -> usize {
-        self.gsub_digests.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear_gsub_digests(&mut self) {
-        self.gsub_digests.clear();
-        for entry in &mut self.gsub_lookups {
-            entry.digest = NO_DIGEST;
-        }
     }
 
     /// Shapes `text` in unscaled font units into `buf` (zero allocations once `buf` is warmed up).
@@ -665,9 +650,10 @@ impl ShapePlan {
             )?;
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
             complex::run_gsub(
-                self.complex, self.script, cmap, gsub, &self.gsub_lookups, &self.gsub_digests,
-                gdef.as_ref(), outer, has_fraction, &mut buf.glyphs, &mut buf.complex_scratch,
-                &mut buf.next_lig_id, &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
+                self.complex, self.script, cmap, gsub, &self.gsub_lookups,
+                self.gsub_digests.for_font(&tv.font), gdef.as_ref(), outer, has_fraction,
+                &mut buf.glyphs, &mut buf.complex_scratch, &mut buf.next_lig_id,
+                &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
             )?;
         }
 
@@ -811,41 +797,4 @@ impl ShapePlan {
         }
         Ok(())
     }
-}
-
-const MAX_PLAN_DIGESTS: usize = 1024;
-
-fn populate_gsub_digests(
-    gsub: &Gsub<'_>,
-    lookups: &mut [LookupEntry],
-    digests: &mut Vec<FirstGlyphDigest>,
-) -> Result<(), FontError> {
-    let mut last_idx: Option<u16> = None;
-    let mut last_digest = NO_DIGEST;
-    let mut built: Vec<(u16, u16)> = Vec::new();
-    for entry in lookups {
-        let idx = entry.index;
-        if last_idx == Some(idx) {
-            entry.digest = last_digest;
-            continue;
-        }
-        let slot = if let Some(&(_, id)) = built.iter().find(|&&(i, _)| i == idx) {
-            id
-        } else if digests.len() < MAX_PLAN_DIGESTS
-            && let Some(digest) = gsub.build_context_digest(idx)
-        {
-            let id = digests.len() as u16;
-            try_reserve(digests, 1)?;
-            digests.push(digest);
-            try_reserve(&mut built, 1)?;
-            built.push((idx, id));
-            id
-        } else {
-            NO_DIGEST
-        };
-        entry.digest = slot;
-        last_idx = Some(idx);
-        last_digest = slot;
-    }
-    Ok(())
 }

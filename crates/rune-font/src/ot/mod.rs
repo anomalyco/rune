@@ -2,6 +2,7 @@ pub mod aat;
 pub(crate) mod buffer;
 pub(crate) mod complex;
 mod context;
+mod digest;
 pub(crate) mod fallback;
 #[allow(dead_code)] // `RangedPlan::has_ranged` has no callers yet.
 pub(crate) mod features;

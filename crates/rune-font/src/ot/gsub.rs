@@ -4,10 +4,10 @@ use crate::be::{GlyphId, i16_at, slice_at, tags, tail_at, try_reserve, u16_at};
 use crate::error::FontError;
 use crate::ot::complex::merge_cluster_range;
 use crate::ot::context::{
-    BufEdit, ContextFilter, ContextMatch, FirstGlyphDigest, MAX_CONTEXT_LENGTH, OuterContext,
-    adjust_span_end,
+    BufEdit, ContextFilter, ContextMatch, MAX_CONTEXT_LENGTH, OuterContext, adjust_span_end,
     match_chain_context_budgeted, match_context_budgeted, match_cov_backward, match_cov_lookahead,
 };
+use crate::ot::digest::FirstGlyphDigest;
 use crate::ot::gdef::Gdef;
 use crate::ot::layout::{GlyphInfo, LayoutTable, LookupHeader, coverage_index, next_glyph};
 

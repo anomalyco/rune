@@ -2,7 +2,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::context::{FirstGlyphDigest, NO_DIGEST, OuterContext};
+use super::context::OuterContext;
+use super::digest::{FirstGlyphDigest, NO_DIGEST};
 use super::features::Feature;
 use super::gsub::Gsub;
 use super::layout::{GlyphInfo, LookupEntry};
@@ -320,7 +321,7 @@ fn shape_plan_deduplicates_digests_by_lookup_index() {
     let plan = ShapePlan::for_shaper(&shaper, Direction::Ltr, Some(tags::DFLT), None, &feats)
         .unwrap();
     assert_eq!(plan.gsub_lookup_count(), 2);
-    assert_eq!(plan.gsub_digest_count(), 1);
+    assert_eq!(plan.gsub_digests.len(), 1);
 }
 
 #[test]
@@ -343,10 +344,10 @@ fn inter_regular_parity_and_buffer_bytes() {
 
     for dir in [Direction::Ltr, Direction::Rtl] {
         let plan_fast = ShapePlan::new(&font, tags::LATN, None, dir, &[], &[]).unwrap();
-        assert!(plan_fast.gsub_digest_count() >= 1);
+        assert!(plan_fast.gsub_digests.len() >= 1);
         let mut plan_plain = plan_fast.clone();
-        plan_plain.clear_gsub_digests();
-        assert_eq!(plan_plain.gsub_digest_count(), 0);
+        clear_gsub_digests(&mut plan_plain);
+        assert_eq!(plan_plain.gsub_digests.len(), 0);
 
         let mut buf_fast = ShapeBuffer::new();
         let mut buf_plain = ShapeBuffer::new();
@@ -361,6 +362,61 @@ fn inter_regular_parity_and_buffer_bytes() {
                 "dir={dir:?} text={text:?}"
             );
         }
+    }
+}
+
+#[test]
+fn mismatched_font_skips_cached_gsub_digests() {
+    let make_font = |target_gid: u16, replacement_gid: u16| -> Vec<u8> {
+        let single = build_lookup(
+            1,
+            &[&gsub_single2(&[1, 2], &[replacement_gid, replacement_gid])],
+        );
+        let c_empty = cov1(&[]);
+        let c_target = cov1(&[target_gid]);
+        let s_empty = chain_fmt3(&[], &[&c_empty], &[], &[]);
+        let s_hit = chain_fmt3(&[], &[&c_target], &[], &[(0, 0)]);
+        let chain = build_lookup(GSUB_CHAIN_CONTEXT, &[&s_empty, &s_empty, &s_empty, &s_hit]);
+        let gsub = build_layout_langs(
+            tags::DFLT,
+            &[0],
+            &[],
+            &[(tags::CALT, &[1])],
+            &[single, chain],
+        );
+        let mut tables = base_tables(6, &[('a', 1), ('b', 2)], &[0, 500, 500, 500, 500, 500]);
+        tables.push((tags::GSUB, gsub));
+        build_sfnt(tables)
+    };
+
+    // Identical GSUB offset, length, and zeroed checksum; only the trailing coverage GID differs.
+    let bytes_a = make_font(1, 4);
+    let bytes_b = make_font(2, 5);
+    let font_a = FontRef::from_data(&bytes_a).unwrap();
+    let font_b = FontRef::from_data(&bytes_b).unwrap();
+    let rec_a = font_a.table_record(tags::GSUB).unwrap();
+    let rec_b = font_b.table_record(tags::GSUB).unwrap();
+    assert_eq!((rec_a.checksum, rec_a.offset, rec_a.length), (0, rec_b.offset, rec_b.length));
+
+    let plan_a = ShapePlan::new(&font_a, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    assert_eq!(plan_a.gsub_digests.len(), 1);
+    let digest_a = font_a.gsub().unwrap().unwrap().build_context_digest(1).unwrap();
+    assert!(!digest_a.may_contain(GlyphId(2)));
+
+    let plan_b = ShapePlan::new(&font_b, tags::DFLT, None, Direction::Ltr, &[], &[]).unwrap();
+    let (mut buf_mismatch, mut buf_expected) = (ShapeBuffer::new(), ShapeBuffer::new());
+    plan_a.shape(&font_b, "ab", &[], &mut buf_mismatch).unwrap();
+    plan_b.shape(&font_b, "ab", &[], &mut buf_expected).unwrap();
+
+    assert_eq!(buf_mismatch.glyphs(), buf_expected.glyphs());
+    assert_eq!(buf_mismatch.glyphs()[0].gid, GlyphId(1));
+    assert_eq!(buf_mismatch.glyphs()[1].gid, GlyphId(5));
+}
+
+fn clear_gsub_digests(plan: &mut ShapePlan) {
+    plan.gsub_digests.clear();
+    for entry in &mut plan.gsub_lookups {
+        entry.digest = NO_DIGEST;
     }
 }
 
