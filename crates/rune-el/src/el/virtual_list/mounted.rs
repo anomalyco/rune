@@ -84,7 +84,7 @@ impl<'a> SelectBudget<'a> {
             }
         }
         if fill_mode == VirtualFill::Lazy && !pinned && committing && (spreads || budgets_fresh_retry) {
-            return if deferred_overscan_fill || !lands {
+            return if deferred_overscan_fill {
                 Self::Scroll(shown)
             } else {
                 Self::LazyStationary(shown)
@@ -358,6 +358,7 @@ impl VirtualList {
         self.anchor = if disable { None } else { self.anchor_at(offset) };
         end = end.max(start);
         if committing {
+            self.pending_select_offset = Some(norm_f64_bits(offset));
             let scroll_filling = matches!(budget, SelectBudget::Scroll(_) | SelectBudget::InstantPose(_))
                 && (continuing_fill || scroll_fill);
             let unpinned_first_deferred =
@@ -615,6 +616,9 @@ impl VirtualList {
             self.last_committed_geom = Some(geom);
         }
         self.mounted = next_mounted;
+        if let Some(off) = self.pending_select_offset {
+            self.last_committed_offset = Some(off);
+        }
         if self.viewport.is_finite() && self.viewport > 0.0 {
             self.last_measured_viewport = self.viewport;
         }
@@ -683,6 +687,8 @@ impl VirtualList {
         self.keys_gen = self.keys_gen.wrapping_add(1);
         self.layout_gen = self.layout_gen.wrapping_add(1);
         self.last_committed_geom = None;
+        self.pending_select_offset = None;
+        self.last_committed_offset = None;
         self.row_reads = Default::default();
         self.rest();
         self.heights_cache.drop_reconcile_callbacks();

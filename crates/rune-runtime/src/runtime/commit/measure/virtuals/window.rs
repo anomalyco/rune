@@ -240,7 +240,11 @@ impl Measurement<'_> {
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
                 && (!v.no_anchor || v.fill_mode() == crate::el::VirtualFill::Lazy)
-                && el.cold.virtual_row_heights.is_none()
+                // VirtualFill::Budgeted keeps full Frame-0 virtual_row_heights sync to preserve
+                // exact Frame-0 extent and lazy-resize contracts; VirtualFill::Lazy defers tail
+                // key/height hydration until Frame 1.
+                && (el.cold.virtual_row_heights.is_none()
+                    || (v.fill_mode() == crate::el::VirtualFill::Lazy && target_grid_cols == 0))
                 && el.cold.virtual_row_estimates.is_none()
                 && v.sticky_headers.is_none()
                 && target_full_rows.is_none()
@@ -250,14 +254,26 @@ impl Measurement<'_> {
             if !eligible {
                 return None;
             }
-            let cap = crate::el::virtual_rows::frame0_prefix_cap(
-                rows.count,
-                v.viewport,
-                v.overscan_vp(),
-                estimate,
-                v.gap_val(),
-                target_grid_cols,
-            )?;
+            let cap = if let Some(heights) = el.cold.virtual_row_heights.as_ref() {
+                frame0_known_height_prefix_cap(
+                    rows.count,
+                    v.viewport,
+                    v.overscan_vp(),
+                    estimate,
+                    v.gap_val(),
+                    whole_rows,
+                    |i| heights.get(state, i),
+                )?
+            } else {
+                crate::el::virtual_rows::frame0_prefix_cap(
+                    rows.count,
+                    v.viewport,
+                    v.overscan_vp(),
+                    estimate,
+                    v.gap_val(),
+                    target_grid_cols,
+                )?
+            };
             if !self.pass.spreads_rows() {
                 return (cap <= v.keys.len()).then_some(v.keys.len());
             }
@@ -629,7 +645,24 @@ impl Measurement<'_> {
         {
             crate::el::virtual_list::SelectBudget::None
         } else {
-            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
+            let b = crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown);
+            match b {
+                crate::el::virtual_list::SelectBudget::LazyStationary(shown)
+                    if !tx.commit.lands()
+                        && (owned
+                            || v.last_committed_offset.is_some_and(|prev| {
+                                (f64::from_bits(prev) - post_offset).abs() > 1e-3
+                            })
+                            || self
+                                .path_ids
+                                .get(scroll_path)
+                                .and_then(|id| self.scrolls.get(id))
+                                .is_some_and(|s| s.moving())) =>
+                {
+                    crate::el::virtual_list::SelectBudget::Scroll(shown)
+                }
+                _ => b,
+            }
         };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
@@ -706,4 +739,41 @@ impl Measurement<'_> {
             grid_columns: grid_spec.map(|gs| (v.grid_cols.max(1), gs.cell_w)),
         }
     }
+}
+
+fn frame0_known_height_prefix_cap(
+    total_count: usize,
+    viewport_main: f32,
+    overscan_vp: f32,
+    estimate: f32,
+    gap: f32,
+    whole_rows: bool,
+    mut height_at: impl FnMut(usize) -> Option<f32>,
+) -> Option<usize> {
+    if total_count <= crate::el::virtual_rows::FRAME0_PREFIX_THRESHOLD
+        || !viewport_main.is_finite()
+        || viewport_main <= 0.0
+        || !estimate.is_finite()
+        || estimate <= 0.0
+    {
+        return None;
+    }
+    let guard_vp = 0.05_f32.min(overscan_vp.max(0.0));
+    let target = f64::from(viewport_main) * (1.0 + f64::from(guard_vp));
+    let gap = f64::from(gap.max(0.0));
+    let mut covered = 0.0_f64;
+    let mut visible_rows = 0usize;
+    while visible_rows < total_count && (visible_rows == 0 || covered < target) {
+        let raw = height_at(visible_rows)
+            .filter(|h| h.is_finite() && *h >= 0.0)
+            .unwrap_or(estimate);
+        let h = if whole_rows { (raw + 0.5).floor() } else { raw };
+        if visible_rows > 0 {
+            covered += gap;
+        }
+        covered += f64::from(h);
+        visible_rows += 1;
+    }
+    let cap = visible_rows.saturating_add(2);
+    (cap > 0 && cap < total_count).then_some(cap)
 }

@@ -137,6 +137,105 @@ impl RuntimeCore {
             out_of_flow_single == Some(id) || out_of_flow_extra.contains(&id)
         };
         let rows = &scratch.rows;
+        if tx.relayout && !first && !concealing && !tx.commit.lands() && !rows.is_empty()
+            && out_of_flow_single.is_none() && !revealing && !revealed_now && tx.growth_asked().is_empty()
+            && self.motion.stacks.len() == 1
+            && !list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view)
+            && rows.last().is_some_and(|&last| self.scene.contains(nodes[last].id))
+            && let Some(stack) = self.motion.stacks.get_mut(&cid)
+            && stack.pinned_scale == scale && !stack.moving && !stack.growing
+            && stack.closing.is_empty() && stack.pending_heights.is_empty()
+            && stack.nested_deficits.is_empty() && stack.margins.is_empty() && stack.runs.is_empty()
+            && stack.handoff.row().is_none() && stack.shut_exits.is_empty()
+            && stack.slides.shifts().next().is_none()
+            && stack.order.len() == rows.len() && stack.tops.len() == rows.len()
+            && stack.layout_slots.len() == rows.len()
+        {
+            let width = nodes[c].local.w;
+            let clear_width_hold = self.reduced_motion || reading;
+            let width_changed = (width - stack.width).abs() > 0.25;
+            let will_defer = if clear_width_hold {
+                false
+            } else if width_changed {
+                WidthHold::rewrap(now).defers(now)
+            } else {
+                stack.width_hold.defers(now)
+            };
+            let gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
+            if !will_defer && gap == stack.gap {
+                let ctop = nodes[c].target[1];
+                let c_inset = self.tree.tables.node_inset(&nodes[c]);
+                let margin_basis = (width - c_inset[0] - c_inset[2]).max(0.0);
+                let mut prev_target_bottom = 0.0f32;
+                let mut unchanged = true;
+                for (k, &j) in rows.iter().enumerate() {
+                    let n = &nodes[j];
+                    let id = n.id;
+                    if stack.order[k] != id || n.streaming() || n.whole() || n.glide.is_some() {
+                        unchanged = false;
+                        break;
+                    }
+                    let m = rune_layout::prelude::CoreStyle::margin(taffy.style(n.taffy));
+                    let (mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
+                    let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
+                    if mt != 0.0
+                        || mb != 0.0
+                        || mt_auto
+                        || mb_auto
+                        || (k > 0 && ((n.target[1] - prev_target_bottom) - gap).abs() > 1e-4)
+                    {
+                        unchanged = false;
+                        break;
+                    }
+                    prev_target_bottom = n.target[3];
+                    let top = n.target[1] - ctop;
+                    let h = n.target[3] - n.target[1];
+                    if stack.tops.get(&id).copied().is_none_or(|t| t.to_bits() != top.to_bits())
+                        || stack
+                            .layout_slots
+                            .get(&id)
+                            .copied()
+                            .is_none_or(|s| s.to_bits() != f64::from(h).to_bits())
+                        || self.motion.grows.get(&id).is_none_or(|g| {
+                            g.moving()
+                                || g.paced()
+                                || g.streaming
+                                || g.whole
+                                || g.glide().is_some()
+                                || g.shutting_fold()
+                                || g.rested_at.is_some()
+                                || g.v != 0.0
+                                || g.target.to_bits() != h.to_bits()
+                                || g.h.to_bits() != h.to_bits()
+                                || g.exact_h().to_bits() != f64::from(h).to_bits()
+                        })
+                    {
+                        unchanged = false;
+                        break;
+                    }
+                }
+                if unchanged {
+                    let resized = stack.window != self.viewport
+                        || held.get(c).copied().unwrap_or(false);
+                    stack.window = self.viewport;
+                    stack.width = width;
+                    stack.viewport_height = list.map_or(0.0, |v| v.viewport);
+                    stack.pad_top = nodes[rows[0]].target[1] - ctop;
+                    stack.pad_bottom = nodes[c].target[3] - prev_target_bottom;
+                    stack.prev_gap = gap;
+                    if clear_width_hold {
+                        stack.width_hold = WidthHold::Off;
+                    } else if width_changed {
+                        stack.width_hold = WidthHold::rewrap(now);
+                    }
+                    if self.reduced_motion || resized || reader || nodes[c].instant_changes() {
+                        stack.seams.clear();
+                    }
+                    stack.reorder.jumps.clear();
+                    return;
+                }
+            }
+        }
         let existed = self.motion.stacks.contains_key(&cid) && !tx.commit.lands();
         let mut stack = self.motion.stacks.remove(&cid).unwrap_or_default();
         let scale_changed = stack.pinned_scale != scale;

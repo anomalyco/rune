@@ -808,6 +808,14 @@ fn lazy_overscan_promotion_on_stationary_commit_keeps_mounted_bounded_without_id
         ),
         SelectBudget::LazyStationary(_)
     ));
+    // Non-landing stationary commits (e.g. Commit::Unprompted overscan promotion) stay LazyStationary.
+    assert!(matches!(
+        SelectBudget::for_window(
+            true, true, false, false, false, false, false, false, true, false, false, false,
+            VirtualFill::Lazy, &empty
+        ),
+        SelectBudget::LazyStationary(_)
+    ));
     // Fresh/replacement commits (fresh_window = true) still return UnpinnedFirst (preserving guard).
     assert!(matches!(
         SelectBudget::for_window(
