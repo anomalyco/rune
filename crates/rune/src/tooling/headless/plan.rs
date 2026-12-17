@@ -80,12 +80,45 @@ pub(super) fn run<S: 'static>(
     args: Args,
     scale: f32,
 ) -> Result<(), StartError> {
+    let has_playground = app.playground.as_ref().is_some_and(crate::Playground::is_enabled)
+        && app.attach_playground.is_some();
+    let spec_size = app.spec.size;
+    run_with_window(has_playground, spec_size, args, scale, |init_args, default_scale, default_dark, wake| {
+        HostedWindow::from_app(key, app, options, handle, secondary, init_args, true, true, default_scale, default_dark, wake)
+    })
+}
+
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
+))]
+#[cfg_attr(
+    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
+    allow(dead_code)
+)]
+pub(super) fn run_erased(
+    source: Box<dyn crate::window::tooling_hooks::HostedWindowSource>,
+    args: Args,
+    scale: f32,
+) -> Result<(), StartError> {
+    let has_playground = source.has_playground();
+    let spec_size = source.spec_size();
+    run_with_window(has_playground, spec_size, args, scale, |init_args, default_scale, default_dark, wake| {
+        HostedWindow::from_erased_source(source, init_args, true, true, default_scale, default_dark, wake)
+    })
+}
+
+fn run_with_window(
+    has_playground: bool,
+    spec_size: (f32, f32),
+    args: Args,
+    scale: f32,
+    build: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<HostedWindow, StartError>,
+) -> Result<(), StartError> {
     let plan_path = args.plan.clone().ok_or_else(|| StartError::Headless("missing --plan path".into()))?;
     let raw_text = read_plan_source(&plan_path).map_err(StartError::Headless)?;
     let raw_shots = parse_plan_json(&raw_text).map_err(StartError::Headless)?;
 
-    let has_playground = app.playground.as_ref().is_some_and(crate::Playground::is_enabled)
-        && app.attach_playground.is_some();
     if !has_playground {
         return Err(StartError::Headless("--plan requires an enabled App::playground".into()));
     }
@@ -93,7 +126,7 @@ pub(super) fn run<S: 'static>(
     let wall = crate::time::now();
     crate::tooling::interaction::gate::headless();
 
-    let default_size = args.size.unwrap_or(app.spec.size);
+    let default_size = args.size.unwrap_or(spec_size);
     let default_scale = args.scale.unwrap_or(scale);
     let default_dark = args.theme.as_deref() != Some("light");
 
@@ -105,9 +138,7 @@ pub(super) fn run<S: 'static>(
     init_args.stage = None;
 
     let wake = HeadlessWake::default();
-    let mut win = HostedWindow::from_app(
-        key, app, options, handle, secondary, &init_args, true, true, default_scale, default_dark, wake.clone(),
-    )?;
+    let mut win = build(&init_args, default_scale, default_dark, wake.clone())?;
 
     let base = BaselineDefaults {
         size: default_size,

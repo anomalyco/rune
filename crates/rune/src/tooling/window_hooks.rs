@@ -1,6 +1,6 @@
 //! Registers desktop window tooling callbacks (`DesktopInspectBridge`, `TraceRecorder`,
 //! `WindowScriptSession`, launch/stall perf timers, interaction flush, and standalone headless
-//! window/overlay entry points) into [`crate::window::tooling_hooks`].
+//! window entry points) into [`crate::window::tooling_hooks`].
 
 #[cfg(any(
     feature = "tooling",
@@ -362,6 +362,32 @@ pub(crate) fn open_window_script_core(
     super::events::read_window_script(args).map(|events| WindowScriptCore::new(events, created))
 }
 
+#[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
+fn headless_window_spec(
+    spec: crate::AnyWindowSpec,
+    args: crate::app::Args,
+    scale: f32,
+) -> Result<(), crate::app::StartError> {
+    #[cfg(any(feature = "tooling", feature = "devtools", test))]
+    {
+        spec.headless(args, scale)
+    }
+    #[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+    {
+        let _ = (args, scale);
+        if spec.is_shared() {
+            Err(crate::app::StartError::Headless(format!(
+                "shared window {:?} must run alongside its primary window",
+                spec.key()
+            )))
+        } else {
+            Err(crate::app::StartError::Window(
+                crate::app::WITHOUT_TOOLING.into(),
+            ))
+        }
+    }
+}
+
 /// Lazily populates [`crate::window::tooling_hooks`] on first use by desktop `crate::window`.
 pub(crate) fn ensure_window_hooks() {
     crate::window::tooling_hooks::register(crate::window::tooling_hooks::WindowToolingHooks {
@@ -410,14 +436,7 @@ pub(crate) fn ensure_window_hooks() {
             test,
         ))]
         open_window_script,
-        #[cfg(any(
-            feature = "tooling",
-            feature = "hot",
-            all(debug_assertions, feature = "json"),
-            test,
-        ))]
-        headless_overlay_standalone: super::headless::headless_overlay_standalone,
         #[cfg(any(feature = "tooling", all(debug_assertions, feature = "json"), test))]
-        headless_window_spec: crate::AnyWindowSpec::headless,
+        headless_window_spec,
     });
 }

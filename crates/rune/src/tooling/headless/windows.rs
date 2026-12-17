@@ -10,12 +10,13 @@ use crate::el::Shell;
 use crate::runtime::Env;
 use crate::tooling::{Args, runtime_for_configured};
 use crate::window::{Life, Sight, WakeEvent};
-use crate::{WindowHandle, WindowSpec};
+use crate::WindowHandle;
 
 // This module is itself loaded by `#[path]`, so a child's implicit directory is `headless/`
 // rather than `headless/windows/`; name the file so it is found beside this one.
 #[path = "windows/pool.rs"] mod pool;
 #[path = "windows/quit.rs"] mod quit;
+#[path = "windows/spec.rs"] mod spec;
 #[path = "windows/target.rs"] mod target;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/focus_tests.rs"] mod focus_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))] #[path = "windows/quit_tests.rs"] mod quit_tests;
@@ -101,34 +102,6 @@ fn inherited_headless_args(args: &Args, selected: bool, apply_scene: bool) -> Ar
 }
 
 impl HostedWindow {
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
-    pub(crate) fn from_spec<S: 'static>(
-        spec: WindowSpec<S>,
-        handle: Option<WindowHandle>,
-        secondary: bool,
-        args: &Args,
-        selected: bool,
-        apply_scene: bool,
-        scale: f32,
-        dark: bool,
-        wake: HeadlessWake,
-    ) -> Result<Self, crate::tooling::StartError> {
-        Self::from_app(
-            spec.key,
-            spec.app,
-            spec.options,
-            handle,
-            secondary,
-            args,
-            selected,
-            apply_scene,
-            scale,
-            dark,
-            wake,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_app<S: 'static>(
         key: String,
