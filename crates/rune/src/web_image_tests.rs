@@ -245,7 +245,7 @@ fn html_export_and_bridge_json_emit_expected_attributes() {
 
     // Bridge JSON omits defaults and encodes non-defaults cleanly.
     let raw = super::to_json(rt.web_images());
-    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let parsed = rune_json::parse_owned(&raw).unwrap();
     let item = &parsed.as_array().unwrap()[0];
     assert_eq!(item["u"], "https://cdn.example.com/photo.jpg");
     assert_eq!(item["f"], "contain");

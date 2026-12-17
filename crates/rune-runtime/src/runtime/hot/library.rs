@@ -420,8 +420,8 @@ pub fn send_restart_required(generation: u64) -> bool {
 
 /// Reads `current.json` written by `rune dev --cdylib` inside `dir`.
 #[doc(hidden)] pub fn read_staged_manifest(dir: &Path) -> Option<StagedCdylib> {
-    let bytes = fs::read(dir.join("current.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let text = fs::read_to_string(dir.join("current.json")).ok()?;
+    let value = rune_json::parse_owned(&text).ok()?;
     let generation = value.get("generation")?.as_u64()?;
     let path = value.get("path")?.as_str()?;
     if path.is_empty() {

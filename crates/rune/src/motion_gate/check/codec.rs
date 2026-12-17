@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::color::Color;
 
@@ -305,7 +305,7 @@ fn dec_pose(v: &Value) -> Result<PoseSample, String> {
 
 fn enc_scroll(s: &ScrollSample) -> Value {
     json!({
-        "path": s.path, "offset_y": enc_f32(s.offset_y), "max_y": enc_f32(s.max_y),
+        "path": &s.path, "offset_y": enc_f32(s.offset_y), "max_y": enc_f32(s.max_y),
         "pinned": s.pinned, "raw_offset_y": enc_f32(s.raw_offset_y), "slack_y": enc_f32(s.slack_y),
         "viewport_h": enc_f32(s.viewport_h), "viewport_rect": enc_arr4(s.viewport_rect),
         "input_delta_y": enc_f32(s.input_delta_y), "committed_keep_y": enc_f32(s.committed_keep_y),
@@ -349,9 +349,9 @@ fn enc_meta(m: &FrameMeta) -> Value {
     json!({
         "timestamp_s": enc_f64(m.timestamp_s),
         "scale": enc_f32(m.scale),
-        "script_step": m.script_step,
+        "script_step": m.script_step.as_deref(),
         "wake_sources": m.wake_sources,
-        "wake_reason": m.wake_reason,
+        "wake_reason": m.wake_reason.as_deref(),
         "wake_deadline_s": m.wake_deadline_s.map(enc_f64),
         "has_pending_wakes": m.has_pending_wakes,
         "animating": m.animating,
@@ -395,13 +395,29 @@ pub(super) fn dec_range(v: &Value) -> Result<Option<(usize, usize)>, String> {
 impl Recording {
     /// Serializes this recording into a versioned, lossless JSON document.
     pub fn to_json(&self) -> String {
-        let mut buf = Vec::new();
-        self.write_json(&mut buf).expect("in-memory Recording::write_json");
-        String::from_utf8(buf).expect("valid UTF-8 JSON")
+        rune_json::to_string(&self.encode_json()).expect("in-memory Recording::to_json")
     }
 
     /// Streams a versioned, lossless JSON document of this recording into `out`.
     pub fn write_json(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        struct IoSink<'a> { out: &'a mut dyn Write, err: Option<std::io::Error> }
+        impl rune_json::JsonSink for IoSink<'_> {
+            fn push_str(&mut self, s: &str) {
+                if self.err.is_none() { self.err = self.out.write_all(s.as_bytes()).err(); }
+            }
+            fn push_char(&mut self, ch: char) { self.push_str(ch.encode_utf8(&mut [0u8; 4])); }
+        }
+        let mut sink = IoSink { out, err: None };
+        let res = {
+            let mut w = rune_json::JsonWriter::compact(&mut sink);
+            match w.value(&self.encode_json()) { Ok(()) => w.finish(), Err(e) => Err(e) }
+        };
+        if let Some(err) = sink.err { return Err(err); }
+        res.map_err(std::io::Error::other)?;
+        sink.out.flush()
+    }
+
+    fn encode_json(&self) -> Value {
         fn enc_arc_pool<T>(items: &[Option<Arc<T>>], mut enc: impl FnMut(&T) -> Value) -> (Vec<Value>, Vec<Value>) {
             let (mut pool, mut ids, mut refs) = (Vec::new(), HashMap::new(), Vec::with_capacity(items.len()));
             for opt in items {
@@ -427,18 +443,19 @@ impl Recording {
             json!({ "w": lf.w, "h": lf.h, "luma": enc_hex(&lf.luma) })
         });
 
+        let enc_pairs = |ps: &[(usize, String)]| ps.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>();
         let tracks: Vec<Value> = self
             .tracks
             .iter()
             .map(|t| {
                 json!({
-                    "path": t.path,
-                    "semantic_id": t.semantic_id,
+                    "path": &t.path,
+                    "semantic_id": &t.semantic_id,
                     "parent": t.parent,
                     "role": t.role,
-                    "text": t.text,
-                    "words": t.words,
-                    "edits": t.edits,
+                    "text": t.text.as_deref(),
+                    "words": enc_pairs(&t.words),
+                    "edits": enc_pairs(&t.edits),
                     "frames": t.frames.iter().map(|(k, s)| json!([k, enc_snap(s)])).collect::<Vec<_>>(),
                     "paint": t.paint.iter().map(|p| p.as_ref().map_or(Value::Null, enc_paint)).collect::<Vec<_>>(),
                     "poses": t.poses.iter().map(|p| p.as_ref().map_or(Value::Null, enc_pose)).collect::<Vec<_>>(),
@@ -454,19 +471,19 @@ impl Recording {
             "hz": enc_f64(self.hz),
             "frames": self.frames,
             "start": self.start,
-            "loads": self.loads,
-            "inputs": self.inputs,
-            "awake": self.awake,
+            "loads": &self.loads,
+            "inputs": enc_pairs(&self.inputs),
+            "awake": &self.awake,
             "quiet_from": self.quiet_from,
             "semantic_end": self.semantic_end,
             "drain_ticks": self.drain_ticks,
             "frame_budget_ms": self.frame_budget_ms.map(enc_f32),
             "counts_roll": self.counts_roll,
-            "scrolled": self.scrolled,
-            "instant": self.instant,
+            "scrolled": self.scrolled.iter().map(|&(a, b)| json!([a, b])).collect::<Vec<_>>(),
+            "instant": &self.instant,
             "tips": self.tips.iter().copied().map(enc_opt_arr4).collect::<Vec<_>>(),
             "handovers": self.handovers.iter().map(|h| json!({
-                "frame": h.frame, "from": h.from, "to": h.to,
+                "frame": h.frame, "from": &h.from, "to": &h.to,
                 "from_rect": enc_arr4(h.from_rect), "to_rect": enc_arr4(h.to_rect),
             })).collect::<Vec<_>>(),
             "scroll_tracks": self.scroll_tracks.iter().map(|row| row.iter().map(enc_scroll).collect::<Vec<_>>()).collect::<Vec<_>>(),
@@ -478,21 +495,22 @@ impl Recording {
             "luma_frames": luma_refs,
             "tracks": tracks,
             "witnesses": enc_witnesses(&self.witnesses),
-            "invariants": self.invariants,
+            "invariants": self.invariants.iter().map(|(a, b, c, d)| json!([a, b, c, d])).collect::<Vec<_>>(),
         });
-        serde_json::to_writer(&mut *out, &doc).map_err(std::io::Error::other)?;
-        out.flush()
+        doc
     }
 
     /// Deserializes a versioned JSON recording for offline [`check`] replay.
     pub fn from_json(json_str: &str) -> Result<Self, String> {
-        let v: Value = serde_json::from_str(json_str).map_err(|e| format!("invalid JSON: {e}"))?;
+        let v = rune_json::parse_owned(json_str).map_err(|e| format!("invalid JSON: {e}"))?;
         Self::from_json_value(&v)
     }
 
     /// Reads and deserializes a versioned JSON recording from `input`.
     pub fn read_json(input: &mut dyn Read) -> Result<Self, String> {
-        let v: Value = serde_json::from_reader(input).map_err(|e| format!("invalid JSON: {e}"))?;
+        let mut buf = String::new();
+        input.read_to_string(&mut buf).map_err(|e| format!("invalid JSON: {e}"))?;
+        let v = rune_json::parse_owned(&buf).map_err(|e| format!("invalid JSON: {e}"))?;
         Self::from_json_value(&v)
     }
 

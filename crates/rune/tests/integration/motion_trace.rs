@@ -1,5 +1,5 @@
 use rune_motion::{MotionTrace, Mount, NodeId, NodeSpec, Rect, Scene, TraceHeader};
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 #[test]
 fn trace_names_channels_and_events_match_motion_lint() {
@@ -27,7 +27,7 @@ fn trace_names_channels_and_events_match_motion_lint() {
     scene.trace_mut().unwrap().channel("shell.width", "position", f32::NAN);
     scene.frame_at(0.04);
     scene.take_trace().unwrap().flush().unwrap();
-    let lines: Vec<Value> = buffer.contents().lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    let lines: Vec<Value> = buffer.contents().lines().map(|s| rune_json::parse_owned(s).unwrap()).collect();
     let named = lines[1]["m"].as_array().unwrap().iter().find(|m| m["nm"] == "chip:\"Area\"").unwrap();
     let id = named["id"].clone();
     assert_eq!(named["host"], "pill");

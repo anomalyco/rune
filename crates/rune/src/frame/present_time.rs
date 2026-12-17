@@ -271,7 +271,7 @@ impl Summary {
     /// Summarizes a trace's text. `None` for traces without present times, including every
     /// trace written before they existed.
     pub(crate) fn of_trace(text: &str) -> Option<Summary> {
-        let mut lines = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+        let mut lines = text.lines().filter_map(|l| rune_json::parse_owned(l).ok());
         let header = lines.next()?;
         let mut hz = header["hz"].as_f64().filter(|hz| hz.is_finite() && *hz > 0.0).unwrap_or(60.0);
         let (mut frames, mut presented, mut skipped, mut timed) = (0, 0, 0, false);
