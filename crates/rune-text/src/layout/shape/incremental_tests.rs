@@ -817,3 +817,69 @@ fn contextual_calt_long_lookahead_never_leaves_stale_glyph_at_index_512() {
     );
     assert_layout_0ulp("calt_long_lookahead", &l1, &fresh, &new_text, style.size);
 }
+
+#[test]
+fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() {
+    let style = TextStyle::new(13.0, 400.0);
+    let base = CLEAN_GAP.repeat(140); // ~20 KB single wrapping paragraph
+    assert!(base.len() > 16 * 1024);
+
+    // 1. Cold two-pass MinContent -> Definite(w) where MinContent is dropped before Definite(w)
+    //    (evicted via Source::Moved): rebinding unlocks both Stage-1 and Stage-2 hits on edit 1.
+    let mut ts = isolated_inter();
+    let min0 = ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
+    drop(min0);
+    let def0 = ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
+    drop(def0);
+    ts.end_commit();
+
+    let mut edited = base.clone();
+    edited.push('a');
+    let _ = take_incremental_hits();
+    let min1 = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
+    drop(min1);
+    let def1 = ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
+    let (inc_hits, same_commit_hits) = take_incremental_hits();
+    assert!(inc_hits >= 1, "expected Stage-1 incremental hit after cold two-pass rebreak, got {inc_hits}");
+    assert!(same_commit_hits >= 1, "expected Stage-2 same-commit rebreak hit, got {same_commit_hits}");
+
+    let mut cold = isolated_inter();
+    let cold1 = cold.layout_rich(&edited, &[], style, 1.0, Some(300.0));
+    assert_layout_0ulp("rebind_moved_rebreak", &def1, &cold1, &edited, style.size);
+
+    // 2. When a caller keeps an Rc clone of MinContent alive across Definite(w), can_rebreak_in_place
+    //    declines moving it so MinContent stays live in self.layouts and still gets an incremental hit.
+    let mut held_ts = isolated_inter();
+    let held_min0 = held_ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
+    let held_def0 = held_ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
+    let _ = held_def0;
+    drop(held_min0);
+    held_ts.end_commit();
+    let _ = take_incremental_hits();
+    let held_min1 = held_ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
+    drop(held_min1);
+    let held_def1 = held_ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
+    assert!(take_incremental_hits().0 >= 1, "retained MinContent entry must still yield an incremental hit");
+    assert_layout_0ulp("rebind_held_mincontent", &held_def1, &cold1, &edited, style.size);
+
+    // 3. Ineligible rebreak (pretty = true) must NOT bind the slot to the pretty layout.
+    let mut p_ts = isolated_inter();
+    let p_min = p_ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
+    drop(p_min);
+    let pretty_in = TextInput { pretty: true, ..TextInput::plain(&base, &[], style) };
+    let _ = p_ts.layout_input(&pretty_in, 1.0, Some(300.0), Alignment::Start, Keep::Cached);
+    p_ts.end_commit();
+    let _ = take_incremental_hits();
+    let _ = p_ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
+    assert_eq!(take_incremental_hits().0, 0, "ineligible pretty rebreak must not rebind incremental slot");
+
+    // 4. Evicting a same_commit_diff's prev_definite entry clears same_commit_diff instead of pointing at a new width.
+    drop(def1);
+    ts.end_commit();
+    let mut edited2 = edited.clone();
+    edited2.push('b');
+    let _min2 = ts.layout_rich(&edited2, &[], style, 1.0, Some(0.0));
+    let prev_def = ts.incremental_edit.slots.iter().flatten().find_map(|s| s.same_commit_diff).expect("same_commit_diff recorded");
+    ts.rebind_moved_rebreak(prev_def.prev_definite_key, prev_def.prev_definite_layout_id, 999_999, 999_999, true);
+    assert!(ts.incremental_edit.slots.iter().flatten().all(|s| s.same_commit_diff.is_none()), "same_commit_diff referencing evicted definite entry must be cleared");
+}
