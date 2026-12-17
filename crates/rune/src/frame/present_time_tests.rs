@@ -382,6 +382,53 @@ fn metal_log_after_presented_active_records_and_clears_without_present_hook() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn metal_log_set_after_presented_inactive_preserves_unread_entries_until_drained_or_cleared() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::untraced();
+    let now = crate::time::now();
+
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(1, 200.010, || (now, 200.0)));
+    assert!(log.record_presented_with(2, 200.020, || (now, 200.0)));
+
+    // Partial drain leaves seq 2 buffered for a not-yet-registered frame.
+    let mut out = Vec::new();
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+    out.clear();
+
+    // Deactivating turns watch and future buffering off immediately (so unrelated completions
+    // cannot keep waking the main loop) while preserving the already-buffered unread seq 2.
+    log.set_after_presented_active(false);
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(3, 200.030, || (now, 200.0)));
+
+    // The preserved unread seq 2 is still readable on the next poll, while seq 3 was ignored.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 200.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(20)))]);
+    out.clear();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(4, 200.040, || (now, 200.0)));
+
+    // Explicit teardown clear discards unread entries and disables temporary buffering.
+    log.set_after_presented_active(true);
+    assert!(log.record_presented_with(5, 200.050, || (now, 200.0)));
+    log.clear_callbacks();
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(6, 200.060, || (now, 200.0)));
+    log.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert!(out.is_empty());
+
+    // Permanent callback logs (`App::on_frame_presented`) ignore `clear_callbacks`.
+    let permanent = metal_log::Log::new(false, true);
+    assert!(!permanent.record_presented_with(1, 200.010, || (now, 200.0)));
+    permanent.clear_callbacks();
+    permanent.poll_and_watch_with(&mut out, false, || (now, 200.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn metal_log_zero_present_time_advances_landed_and_wakes_shadow_without_polluting_timing() {
     let _marks = crate::marks::test_scope();
     let log = metal_log::Log::new(false, true);

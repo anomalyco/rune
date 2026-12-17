@@ -72,7 +72,7 @@ impl Host {
         if !self.app.rt().has_pending_present_confirmations()
             && let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref())
         {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         if !discarded_after_presented.is_empty() {
             self.deliver_window_after_presented(discarded_after_presented);

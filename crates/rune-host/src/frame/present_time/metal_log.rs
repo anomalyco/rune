@@ -338,11 +338,13 @@ impl Log {
         let mut wake = false;
         if self.callbacks.load(Ordering::Acquire) {
             let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
-            if buf.entries.len() >= crate::frame::presented::MAX_PENDING {
-                buf.entries.pop_front();
+            if self.callbacks_permanent || self.callbacks.load(Ordering::Acquire) {
+                if buf.entries.len() >= crate::frame::presented::MAX_PENDING {
+                    buf.entries.pop_front();
+                }
+                buf.entries.push_back((seq, at));
+                wake |= buf.watch;
             }
-            buf.entries.push_back((seq, at));
-            wake |= buf.watch;
         }
         self.landed.fetch_max(seq, Ordering::AcqRel);
         wake |= self.watch.load(Ordering::Acquire);
@@ -549,6 +551,12 @@ impl Log {
 
     /// Enables or disables temporary callback buffering for one-shot `Tx::after_presented`
     /// waits when no permanent `App::on_frame_presented` hook is registered.
+    ///
+    /// Disabling always turns `callbacks` and `watch` off so unrelated future drawables cannot
+    /// keep waking the main loop while no consumer is waiting, while leaving any already-buffered
+    /// unread `seq > max_seq` entries (retained by [`Self::poll_and_watch_up_to_with`]) intact for
+    /// a subsequent drain. Call [`Self::clear_callbacks`] to discard buffered entries explicitly
+    /// on teardown or surface replacement.
     #[doc(hidden)] pub fn set_after_presented_active(&self, active: bool) {
         if self.callbacks_permanent {
             return;
@@ -560,8 +568,20 @@ impl Log {
         } else {
             self.callbacks.store(false, Ordering::Release);
             buf.watch = false;
-            buf.entries.clear();
         }
+    }
+
+    /// Disables temporary callback buffering and discards any unread buffered completions (for
+    /// example on window hide, close, or surface replacement). No-op when a permanent
+    /// `App::on_frame_presented` hook owns the log.
+    #[doc(hidden)] pub fn clear_callbacks(&self) {
+        if self.callbacks_permanent {
+            return;
+        }
+        let mut buf = crate::sync::lock_unpoisoned(&self.callback_presented);
+        self.callbacks.store(false, Ordering::Release);
+        buf.watch = false;
+        buf.entries.clear();
     }
 
     /// The drawable the last `nextDrawable` returned, once.

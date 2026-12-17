@@ -274,7 +274,7 @@ impl Host {
         if !self.app.rt().has_pending_present_confirmations()
             && let Some(log) = w.native.present_log.as_ref()
         {
-            log.set_after_presented_active(false);
+            log.clear_callbacks();
         }
         #[cfg(target_os = "windows")]
         let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {
