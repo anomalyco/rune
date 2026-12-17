@@ -3018,6 +3018,112 @@ test('disposeAllViewports detaches active viewport listeners idempotently', () =
     assert.equal(events.length, 0);
 });
 
+test('viewport focus retries dropped reentrant callbacks once in a microtask with live document.hasFocus()', async () => {
+    const { doc, win } = installDom({ width: 800, height: 600 });
+    let focused = false;
+    doc.hasFocus = () => focused;
+    let busy = false;
+    let returnVal = undefined;
+    const seen = [];
+    const delivered = [];
+    const dispose = platform.viewport(
+        doc.createElement('canvas'),
+        (raw) => {
+            const ev = JSON.parse(raw);
+            if (ev.kind !== 'focus') return true;
+            seen.push(ev.focused);
+            if (busy) return false;
+            delivered.push(ev.focused);
+            return returnVal;
+        },
+        false,
+    );
+    await Promise.resolve();
+    try {
+        // (e) Returning undefined or true stays synchronous with no extra microtask.
+        focused = true;
+        returnVal = undefined;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, [true]);
+        returnVal = true;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [true, false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true, false]);
+        assert.deepEqual(seen, [true, false]);
+
+        // (a) Reentrant focus (callback returns false) replays once in a microtask with live hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        assert.deepEqual(delivered, []);
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [true]);
+
+        // Bounded to a single retry even if callback stays busy in the microtask.
+        seen.length = 0;
+        busy = true;
+        win.dispatchEvent({ type: 'focus' });
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.deepEqual(seen, [true, true]);
+
+        // (b) Multiple reentrant focus/blur events in the same turn coalesce to final hasFocus().
+        seen.length = 0;
+        delivered.length = 0;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        focused = false;
+        busy = false;
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (c) A synchronous delivery before the microtask cancels the redundant replay.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+        busy = false;
+        focused = false;
+        win.dispatchEvent({ type: 'blur' });
+        assert.deepEqual(delivered, [false]);
+        await Promise.resolve();
+        assert.deepEqual(delivered, [false]);
+
+        // (d) dispose() before the microtask drops the queued retry, and later events are ignored.
+        seen.length = 0;
+        delivered.length = 0;
+        busy = true;
+        focused = true;
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(seen, [true]);
+        busy = false;
+        dispose();
+        await Promise.resolve();
+        assert.deepEqual(delivered, []);
+        win.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(delivered, []);
+    } finally {
+        dispose();
+    }
+});
+
 test('disposeAllClipboardWrites cancels deferred writeClipboardImage timers before extract runs', async () => {
     const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const origClipItem = Object.getOwnPropertyDescriptor(globalThis, 'ClipboardItem');
