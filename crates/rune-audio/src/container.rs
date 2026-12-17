@@ -6,7 +6,7 @@ mod ogg;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::aac::{self, AacDecoder, AacError, AdtsFrameIter, AdtsHeader, AudioSpecificConfig};
+use crate::aac::{self, AacDecoder, AacError, AdtsHeader, AudioSpecificConfig};
 use crate::error::{AudioError, DecodeLimits, map_mp3_err, map_mp4_err, try_reserve_bounded};
 use crate::flac;
 use crate::mp3::{self, Mp3Limits};
@@ -171,19 +171,52 @@ fn decode_aac_adts(
 
     let mut dec = AacDecoder::new_adts();
     let mut decoded_frames = 0u64;
-    for frame in AdtsFrameIter::new(bytes) {
-        let end = frame.offset + usize::from(frame.header.frame_len);
-        let expected = u64::from(frame.header.raw_data_blocks) * (aac::SAMPLES_PER_FRAME as u64);
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let tail = &bytes[offset..];
+        if (tail.len() == 128 && tail.starts_with(b"TAG")) || tail.iter().all(|&b| b == 0) {
+            break;
+        }
+        let header = match AdtsHeader::parse(tail) {
+            Ok(hdr) => hdr,
+            Err(AacError::UnexpectedEof) => {
+                if tail[0] != 0xFF || (tail.len() >= 2 && (tail[1] & 0xF0) != 0xF0) {
+                    return Err(AudioError::InvalidData);
+                }
+                return Err(AudioError::UnexpectedEof);
+            }
+            Err(AacError::InvalidSync) => return Err(AudioError::InvalidData),
+            Err(e) => return Err(e.into()),
+        };
+        if header.object_type != AOT_AAC_LC {
+            return Err(AudioError::UnsupportedFormat);
+        }
+        let frame_ch = header.channels().ok_or(AudioError::UnsupportedFormat)?;
+        if frame_ch > aac::MAX_CHANNELS
+            || header.sample_rate != first.sample_rate
+            || u16::from(frame_ch) != first.channels
+        {
+            return Err(AudioError::UnsupportedFormat);
+        }
+        let frame_len = usize::from(header.frame_len);
+        let end = offset
+            .checked_add(frame_len)
+            .ok_or(AudioError::UnexpectedEof)?;
+        if end > bytes.len() {
+            return Err(AudioError::UnexpectedEof);
+        }
+        let expected = u64::from(header.raw_data_blocks) * (aac::SAMPLES_PER_FRAME as u64);
         let next_frames = checked_add_frames(decoded_frames, expected, limits)?;
         let add_samples = (expected as usize)
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
         reserve_audio_samples(out, add_samples, 0, limits, max_samples)?;
-        match dec.decode_frame(&bytes[frame.offset..end], out) {
+        match dec.decode_frame(&bytes[offset..end], out) {
             Ok(_n) => decoded_frames = next_frames,
             Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
             Err(e) => return Err(e.into()),
         }
+        offset = end;
     }
     if decoded_frames == 0 {
         return Err(AudioError::UnexpectedEof);
