@@ -8,6 +8,7 @@
 use crate::animated;
 use crate::avif;
 use crate::decode;
+use crate::header::{bmff, jxl_probe};
 use crate::heif;
 #[cfg(feature = "png")]
 use crate::icc;
@@ -67,13 +68,13 @@ pub fn raster_rgba_cover(
     }
 
     let limits = limits.with_first_frame_only(true).with_mips(false);
-    let (w, h, rgba, gamut) = if avif::is_avif(bytes) {
+    let (w, h, rgba, gamut) = if bmff::is_avif(bytes) {
         let (w, h, rgba) = avif::rgba_with_limits(bytes, limits.for_source_decode())?;
         (w, h, rgba, ColorGamut::Srgb)
-    } else if jxl::is_jxl(bytes) {
+    } else if jxl_probe::is_jxl(bytes) {
         let (w, h, rgba) = jxl::rgba_with_limits(bytes, limits.for_source_decode())?;
         (w, h, rgba, ColorGamut::Srgb)
-    } else if heif::is_heif(bytes) {
+    } else if bmff::is_heif(bytes) {
         heif::rgba_with_limits(bytes, limits.for_source_decode()).map_err(ImageError::from)?
     } else {
         decode_other_raster(bytes, px, limits)?

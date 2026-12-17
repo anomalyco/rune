@@ -3,19 +3,8 @@
 
 #[cfg(test)]
 pub(super) use crate::header::bmff::ALPHA_AUX_URN;
-#[cfg(any(
-    test,
-    all(
-        feature = "avif",
-        not(any(
-            target_arch = "arm",
-            all(target_arch = "wasm32", target_os = "unknown")
-        ))
-    )
-))]
-pub(super) use crate::header::bmff::avif_inspect_with as inspect_with;
 pub(super) use crate::header::bmff::{
-    avif_dimensions_with_limits as dimensions_with, avif_too_large as too_large,
+    avif_inspect_with as inspect_with, avif_too_large as too_large,
 };
 #[cfg(test)]
 use crate::{ImageError, ImageLimits};

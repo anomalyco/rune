@@ -22,7 +22,6 @@ use super::abi::{
     HEIF_COLORSPACE_RGB, HEIF_ERROR_OK, HeifColorProfileNclx, HeifImage, HeifImageHandle, LibHeif,
 };
 use super::guard::ScopedHandle;
-use super::header;
 use super::{
     HeifError, checked_handle_dims, checked_plane_len, copy_strided_rgb_to_rgba, copy_strided_rgba,
 };
@@ -42,7 +41,7 @@ pub(super) fn decode_heif(
 
     // Pure-Rust bounded header preflight BEFORE `dlopen`/`LoadLibraryW` so malformed containers
     // and over-budget `ispe` headers fail without loading `libheif`.
-    header::parse_with_limits(bytes, limits)?;
+    crate::header::bmff::heif_parse_with_limits(bytes, limits)?;
 
     let lib = abi::load()?;
 

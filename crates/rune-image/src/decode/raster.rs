@@ -196,7 +196,7 @@ pub(crate) fn disabled_codec_error(bytes: &[u8]) -> Option<ImageError> {
         return Some(ImageError("ICO images need rune's `ico` feature".into()));
     }
     #[cfg(not(feature = "exr"))]
-    if crate::exr::is_exr(bytes) {
+    if crate::header::exr_probe::is_exr(bytes) {
         return Some(ImageError("OpenEXR images need rune's `exr` feature".into()));
     }
     None
@@ -418,7 +418,7 @@ pub(crate) fn decode_still_raster_alive(
         return finish_srgb_rgba_alive(w, h, rgba, gamut, budget, resize, alive);
     }
 
-    if crate::exr::is_exr(bytes) {
+    if crate::header::exr_probe::is_exr(bytes) {
         #[cfg(not(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown")))))]
         return Some(Err(ImageError("OpenEXR images need rune's `exr` feature".into())));
         #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]

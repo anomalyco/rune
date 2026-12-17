@@ -5,54 +5,14 @@ use crate::{ImageError, ImageLimits};
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
 mod codec;
-#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
 mod limits;
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) mod orientation;
 
-/// An AVIF brand an ISO-BMFF `ftyp` box declares.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum FtypBrand {
-    /// `avif`: a still image.
-    Still,
-    /// `avis`: an image sequence.
-    Sequence,
-}
-
-/// The `ftyp` box's major brand and its compatible brands (the 4-byte brands after the major
-/// brand and minor version, bounded by the box's declared size).
-fn ftyp_brands(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
-        return None;
-    }
-    let size = u32::from_be_bytes(bytes[0..4].try_into().ok()?);
-    let (header, end) = match size {
-        0 => (8, bytes.len()),
-        1 => (16, usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?.min(bytes.len())),
-        size if size < 8 => return None,
-        size => (8, (size as usize).min(bytes.len())),
-    };
-    let body = bytes.get(header..end)?;
-    Some((body.get(..4)?, body.get(8..)?))
-}
-
-/// The AVIF brand an ISO-BMFF `ftyp` box declares, checking the major brand and the first 32
-/// compatible brands like Chromium's AVIF sniffer. `avis` wins over `avif`.
-pub(super) fn ftyp_brand(bytes: &[u8]) -> Option<FtypBrand> {
-    let (major, compatible) = ftyp_brands(bytes)?;
-    let has = |brand: &[u8]| major == brand || compatible.as_chunks::<4>().0.iter().take(32).any(|b| b == brand);
-    if has(b"avis") {
-        Some(FtypBrand::Sequence)
-    } else if has(b"avif") {
-        Some(FtypBrand::Still)
-    } else {
-        None
-    }
-}
-
-/// Whether `bytes` are an ISO-BMFF file of an AVIF brand, by its major or a compatible brand.
-pub(super) fn is_avif(bytes: &[u8]) -> bool {
-    ftyp_brand(bytes).is_some()
-}
+#[cfg(test)]
+pub(super) use crate::header::bmff::{
+    avif_dimensions_with_limits as dimensions_with_limits, is_avif, upright_size,
+};
 
 /// Decodes an AVIF still to straight-alpha sRGB RGBA8 under `limits`, enforcing the budget in
 /// preflight, inside the native decoder (`Dav1dSettings::frame_size_limit` / header bounds), and
@@ -141,22 +101,6 @@ pub(super) fn unpremultiply_row(row: &mut [u8]) {
             }
         }
     }
-}
-
-/// Validates an AVIF container and returns its declared primary `(width, height)`.
-#[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), feature = "avif")), allow(dead_code))]
-pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
-    limits::dimensions_with(bytes, limits)
-}
-
-/// Returns display `[width, height]` for an AVIF still from its primary item's `irot` and `imir`
-/// properties, or `None` for AVIF sequences (`avis`) or malformed/unbounded containers.
-pub(super) fn upright_size(bytes: &[u8], w: u32, h: u32) -> Option<[u32; 2]> {
-    if ftyp_brand(bytes) != Some(FtypBrand::Still) {
-        return None;
-    }
-    let orientation = orientation::parse_orientation(bytes)?;
-    Some(orientation.upright_dimensions(w, h))
 }
 
 #[cfg(test)]

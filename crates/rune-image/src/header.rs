@@ -11,6 +11,7 @@
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
 use super::{ImageError, ImageLimits, RasterFormat};
 
+mod av1;
 pub(crate) mod bmff;
 pub(crate) mod exr_probe;
 pub(crate) mod jxl_probe;
@@ -422,7 +423,7 @@ fn avif_kind(bytes: &[u8]) -> Option<AvifKind> {
     let payload = bytes.get(hdr..end)?;
     let major = payload.get(0..4)?;
     // Check up to 32 compatible brands, matching Chromium's AVIF sniffer; `avis` wins over `avif`
-    // (consistent with `avif::ftyp_brand`) so mixed-brand sequences route through `check_avis`.
+    // (consistent with `bmff::avif_ftyp_brand`) so mixed-brand sequences route through `check_avis`.
     let has_compat_avis = payload
         .get(8..)
         .is_some_and(|c| c.as_chunks::<4>().0.iter().take(32).any(|brand| brand == b"avis"));

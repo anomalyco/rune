@@ -1,6 +1,7 @@
 //! AV1 sequence and frame header checks for AVIF image items.
+#![forbid(unsafe_code)]
 
-use super::{check_dimensions, invalid, read_u8};
+use super::bmff::{check_dimensions, invalid, read_u8};
 use crate::{ImageError, ImageLimits};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

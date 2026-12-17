@@ -21,22 +21,13 @@ use crate::{ColorGamut, ImageError, ImageLimits};
 pub(crate) mod abi;
 #[cfg(all(feature = "heif", any(unix, windows)))]
 mod codec;
-#[cfg_attr(not(any(test, all(feature = "heif", any(unix, windows)))), allow(dead_code))]
 pub(crate) mod guard;
-#[cfg(any(test, all(feature = "heif", any(unix, windows))))]
-#[allow(dead_code)] // `header::upright_size` stays until Wave 2 (PR 5b) prunes `heif/header.rs`.
-mod header;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 
 #[cfg(test)]
-pub(crate) use crate::header::bmff::MAX_COMPATIBLE_BRANDS;
-#[cfg(all(feature = "heif", any(unix, windows)))]
-pub(crate) use crate::header::bmff::{
-    heif_dimensions_with_limits as dimensions_with_limits, heif_upright_size as upright_size,
-};
-pub(crate) use crate::header::bmff::is_heif;
+pub(crate) use crate::header::bmff::{MAX_COMPATIBLE_BRANDS, is_heif};
 
 /// Structured error returned by the HEIF/HEIC still decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]

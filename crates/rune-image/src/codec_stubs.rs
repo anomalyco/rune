@@ -1,7 +1,39 @@
 #![forbid(unsafe_code)]
-//! Lightweight API-identical fallback stubs for feature-disabled `icc` and `pdf` modules so lean
-//! builds skip lexing, parsing, and lowering disabled codec implementations while preserving exact
-//! public API and runtime contracts.
+//! Lightweight API-identical fallback stubs for feature-disabled `avif`, `icc`, `jxl`, and `pdf`
+//! modules so lean builds skip lexing, parsing, and lowering disabled codec implementations while
+//! preserving exact public API and runtime contracts.
+
+#[cfg(all(
+    feature = "runtime",
+    not(any(
+        test,
+        all(
+            feature = "avif",
+            not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))
+        )
+    ))
+))]
+pub(crate) mod avif {
+    use crate::{ImageError, ImageLimits};
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rgba_with_limits(
+        _: &[u8],
+        _: ImageLimits,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        #[cfg(all(feature = "avif", target_arch = "arm"))]
+        {
+            Err(ImageError(
+                "AVIF decoding is not supported on 32-bit ARM targets".into(),
+            ))
+        }
+        #[cfg(not(all(feature = "avif", target_arch = "arm")))]
+        {
+            Err(ImageError("AVIF images need rune's `avif` feature".into()))
+        }
+    }
+}
 
 #[cfg(all(feature = "runtime", not(feature = "icc")))]
 pub(crate) mod icc {
@@ -132,6 +164,26 @@ pub(crate) mod icc {
 
     #[allow(dead_code)]
     pub(crate) fn convert_rgba_to_srgb(_icc: Option<&[u8]>, _rgba: &mut [u8]) {}
+}
+
+#[cfg(all(
+    feature = "runtime",
+    not(any(
+        test,
+        all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown")))
+    ))
+))]
+pub(crate) mod jxl {
+    use crate::{ImageError, ImageLimits};
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rgba_with_limits(
+        _: &[u8],
+        _: ImageLimits,
+    ) -> Result<(u32, u32, Vec<u8>), ImageError> {
+        Err(ImageError("JPEG XL images need rune's `jxl` feature".into()))
+    }
 }
 
 #[cfg(not(all(feature = "runtime", any(test, all(target_os = "macos", feature = "pdf-preview")))))]

@@ -9,6 +9,7 @@
 use crate::animated;
 use crate::avif;
 use crate::decode;
+use crate::header::{bmff, jxl_probe};
 use crate::heif;
 #[cfg(feature = "png")]
 use crate::icc;
@@ -120,11 +121,11 @@ pub fn raster_rgba_contain(
     }
 
     let limits = limits.with_first_frame_only(true).with_mips(false);
-    let (w, h, rgba, gamut) = if avif::is_avif(bytes) {
+    let (w, h, rgba, gamut) = if bmff::is_avif(bytes) {
         #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
         {
-            let (cw, ch) = avif::dimensions_with_limits(bytes, limits.for_source_decode())?;
-            let [up_w, up_h] = avif::upright_size(bytes, cw, ch).unwrap_or([cw, ch]);
+            let (cw, ch) = bmff::avif_dimensions_with_limits(bytes, limits.for_source_decode())?;
+            let [up_w, up_h] = bmff::upright_size(bytes, cw, ch).unwrap_or([cw, ch]);
             let (out_w, out_h) = contain_dimensions(up_w, up_h, max_width, max_height);
             if !limits.fits(out_w, out_h, 4) {
                 return Err(over_budget());
@@ -132,14 +133,14 @@ pub fn raster_rgba_contain(
         }
         let (w, h, rgba) = avif::rgba_with_limits(bytes, limits.for_source_decode())?;
         (w, h, rgba, ColorGamut::Srgb)
-    } else if jxl::is_jxl(bytes) {
+    } else if jxl_probe::is_jxl(bytes) {
         let (w, h, rgba) = jxl::rgba_with_limits(bytes, limits.for_source_decode())?;
         (w, h, rgba, ColorGamut::Srgb)
-    } else if heif::is_heif(bytes) {
+    } else if bmff::is_heif(bytes) {
         #[cfg(all(feature = "heif", any(unix, windows)))]
         {
-            let (cw, ch) = heif::dimensions_with_limits(bytes, limits.for_source_decode())?;
-            if let Some([up_w, up_h]) = heif::upright_size(bytes, cw, ch) {
+            let (cw, ch) = bmff::heif_dimensions_with_limits(bytes, limits.for_source_decode())?;
+            if let Some([up_w, up_h]) = bmff::heif_upright_size(bytes, cw, ch) {
                 let (out_w, out_h) = contain_dimensions(up_w, up_h, max_width, max_height);
                 if !limits.fits(out_w, out_h, 4) {
                     return Err(over_budget());

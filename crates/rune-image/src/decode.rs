@@ -7,6 +7,7 @@ use std::sync::{Mutex, Weak};
 
 use crate::animated;
 use crate::avif;
+use crate::header::{bmff, jxl_probe};
 use crate::heif;
 use crate::jxl;
 #[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
@@ -618,21 +619,21 @@ fn decode_alive(
         return crate::svg::svg_mip_chain_alive(&bytes, 0, limits, alive);
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
-    if avif::is_avif(&bytes) {
+    if bmff::is_avif(&bytes) {
         let (w, h, rgba) = match avif::rgba_with_limits(&bytes, src_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, resize, limits, alive);
     }
-    if jxl::is_jxl(&bytes) {
+    if jxl_probe::is_jxl(&bytes) {
         let (w, h, rgba) = match jxl::rgba_with_limits(&bytes, src_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         return finish_rgba_decoded_alive(w, h, rgba, ColorGamut::Srgb, resize, limits, alive);
     }
-    if heif::is_heif(&bytes) {
+    if bmff::is_heif(&bytes) {
         let (w, h, rgba, gamut) = match heif::rgba_with_limits(&bytes, src_limits) {
             Ok(v) => v,
             Err(e) => return Some(Err(e.into())),

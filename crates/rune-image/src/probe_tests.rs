@@ -834,7 +834,7 @@ fn minimal_exr_header(w: u32, h: u32) -> Vec<u8> {
     let mut box2i = [0u8; 16];
     box2i[8..12].copy_from_slice(&((w as i32) - 1).to_le_bytes());
     box2i[12..16].copy_from_slice(&((h as i32) - 1).to_le_bytes());
-    let mut out = crate::exr::EXR_MAGIC.to_vec();
+    let mut out = crate::header::exr_probe::EXR_MAGIC.to_vec();
     out.extend_from_slice(&2u32.to_le_bytes());
     push_attr(&mut out, "channels", "chlist", &chlist);
     push_attr(&mut out, "compression", "compression", &[0u8]);
@@ -850,7 +850,7 @@ fn minimal_exr_header(w: u32, h: u32) -> Vec<u8> {
 
 fn minimal_ktx2_header(w: u32, h: u32) -> Vec<u8> {
     let mut hdr = vec![0u8; 80];
-    hdr[0..12].copy_from_slice(&crate::ktx2::KTX2_IDENTIFIER);
+    hdr[0..12].copy_from_slice(&crate::header::ktx2_probe::KTX2_IDENTIFIER);
     hdr[12..16].copy_from_slice(&146u32.to_le_bytes()); // BC7 sRGB
     hdr[16..20].copy_from_slice(&1u32.to_le_bytes()); // typeSize
     hdr[20..24].copy_from_slice(&w.to_le_bytes());
@@ -888,7 +888,7 @@ fn probe_raster_with_format_reports_every_supported_container_family_and_upright
         (b"VP8L", &webp_vp8l_payload(300, 200)),
         (b"EXIF", &exif_rot90),
     ]);
-    let mut jxl_box = crate::jxl::JXL_CONTAINER_SIG.to_vec();
+    let mut jxl_box = crate::header::jxl_probe::JXL_CONTAINER_SIG.to_vec();
     jxl_box.extend_from_slice(&bmff_box(b"ftyp", b"jxl \0\0\0\0jxl "));
     jxl_box.extend_from_slice(&bmff_box(b"jxlc", &jxl_codestream(320, 180)));
 
@@ -965,8 +965,8 @@ fn probe_raster_with_format_matches_probe_raster_errors_exactly() {
         ("truncated gif", b"GIF89a\x01\x00".to_vec(), lim),
         ("truncated bmp", b"BM\x00\x00\x00\x00".to_vec(), lim),
         ("empty ico", vec![0, 0, 1, 0, 0, 0], lim),
-        ("truncated exr", crate::exr::EXR_MAGIC.to_vec(), lim),
-        ("truncated ktx2", crate::ktx2::KTX2_IDENTIFIER.to_vec(), lim),
+        ("truncated exr", crate::header::exr_probe::EXR_MAGIC.to_vec(), lim),
+        ("truncated ktx2", crate::header::ktx2_probe::KTX2_IDENTIFIER.to_vec(), lim),
         ("zero png", png_header(0, 10), lim),
         ("zero jpeg", jpeg_sof(0xc0, 10, 0), lim),
         ("oversized side png", png_header(64, 32), tight_side),
