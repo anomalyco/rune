@@ -40,29 +40,53 @@ export const ALIAS_TABLE_OFFSET = 6976;
 export const ALIAS_TABLE_LEN = 2698;
 const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);
 
-// Zeros the lang-ID byte (-> 0, PLAIN) for disabled languages inside `@pierre/highlights` 0.7.0's
-// embedded fence-alias table (20 u16 LE offsets for lengths 0..19, stride = len + 1).
+const EXPECTED_DISABLED_ALIASES = Object.freeze([
+    Object.freeze([9, 'adoc']),
+    Object.freeze([9, 'asciidoc']),
+    Object.freeze([143, 'rst']),
+    Object.freeze([143, 'restructuredtext']),
+]);
+
+// Two-phase validate-then-write: checks `@pierre/highlights` 0.7.0's embedded fence-alias table
+// (20 u16 LE bucket offsets for lengths 0..19, stride = len + 1) and zeros the 4 expected disabled
+// lang-ID bytes (-> 0, PLAIN) only when all 4 exact `(id, tag)` entries match with no duplicates
+// or extras. Returns `false` without mutating `bytes` on any mismatch.
 export function disableEmbeddedAliases(bytes) {
     const base = ALIAS_TABLE_OFFSET;
     const hdr = 40;
-    if (!bytes || bytes.byteLength < base + ALIAS_TABLE_LEN) return 0;
+    if (!bytes || bytes.byteLength < base + ALIAS_TABLE_LEN) return false;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let patched = 0;
+    if (dv.getUint16(base, true) !== hdr || dv.getUint16(base + hdr - 2, true) !== ALIAS_TABLE_LEN) {
+        return false;
+    }
+    const targets = [];
+    const seen = [false, false, false, false];
     for (let len = 0; len < 19; len++) {
         const start = dv.getUint16(base + len * 2, true);
         const end = dv.getUint16(base + (len + 1) * 2, true);
         const stride = len + 1;
-        if (start < hdr || end < start || end > ALIAS_TABLE_LEN || (end - start) % stride !== 0) {
-            return patched;
-        }
+        if (end < start || end > ALIAS_TABLE_LEN || (end - start) % stride !== 0) return false;
         for (let off = start; off < end; off += stride) {
-            if (DISABLED_LANG_ID_SET.has(bytes[base + off])) {
-                bytes[base + off] = 0;
-                patched++;
+            const id = bytes[base + off];
+            if (!DISABLED_LANG_ID_SET.has(id)) continue;
+            let slot = -1;
+            for (let j = 0; j < EXPECTED_DISABLED_ALIASES.length; j++) {
+                const [expId, expTag] = EXPECTED_DISABLED_ALIASES[j];
+                if (expId !== id || expTag.length !== len) continue;
+                let eq = true;
+                for (let k = 0; k < len; k++) {
+                    if (bytes[base + off + 1 + k] !== expTag.charCodeAt(k)) { eq = false; break; }
+                }
+                if (eq) { slot = j; break; }
             }
+            if (slot < 0 || seen[slot]) return false;
+            seen[slot] = true;
+            targets.push(base + off);
         }
     }
-    return patched;
+    if (targets.length !== EXPECTED_DISABLED_ALIASES.length) return false;
+    for (const addr of targets) bytes[addr] = 0;
+    return true;
 }
 
 // Exact 23 `ID_Start` supplemental codepoints from `crates/rune-highlights/src/env.rs`.
@@ -212,22 +236,42 @@ function validateExports(e) {
   );
 }
 
+const EXPECTED_DISABLED_ALIASES = [[9,'adoc'],[9,'asciidoc'],[143,'rst'],[143,'restructuredtext']];
 function disableEmbeddedAliases(mem) {
   const base = ${ALIAS_TABLE_OFFSET};
   const hdr = 40;
-  if (!mem || mem.byteLength < base + ${ALIAS_TABLE_LEN}) return 0;
+  const total = ${ALIAS_TABLE_LEN};
+  if (!mem || mem.byteLength < base + total) return false;
   const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
-  let patched = 0;
+  if (dv.getUint16(base, true) !== hdr || dv.getUint16(base + hdr - 2, true) !== total) return false;
+  const targets = [];
+  const seen = [false, false, false, false];
   for (let len = 0; len < 19; len++) {
     const start = dv.getUint16(base + len * 2, true);
     const end = dv.getUint16(base + (len + 1) * 2, true);
     const stride = len + 1;
-    if (start < hdr || end < start || end > ${ALIAS_TABLE_LEN} || (end - start) % stride !== 0) return patched;
+    if (end < start || end > total || (end - start) % stride !== 0) return false;
     for (let off = start; off < end; off += stride) {
-      if (DISABLED_LANG_IDS.has(mem[base + off])) { mem[base + off] = 0; patched++; }
+      const id = mem[base + off];
+      if (!DISABLED_LANG_IDS.has(id)) continue;
+      let slot = -1;
+      for (let j = 0; j < EXPECTED_DISABLED_ALIASES.length; j++) {
+        const exp = EXPECTED_DISABLED_ALIASES[j];
+        if (exp[0] !== id || exp[1].length !== len) continue;
+        let eq = true;
+        for (let k = 0; k < len; k++) {
+          if (mem[base + off + 1 + k] !== exp[1].charCodeAt(k)) { eq = false; break; }
+        }
+        if (eq) { slot = j; break; }
+      }
+      if (slot < 0 || seen[slot]) return false;
+      seen[slot] = true;
+      targets.push(base + off);
     }
   }
-  return patched;
+  if (targets.length !== EXPECTED_DISABLED_ALIASES.length) return false;
+  for (let i = 0; i < targets.length; i++) mem[targets[i]] = 0;
+  return true;
 }
 
 async function instantiateIsolated() {
@@ -256,8 +300,8 @@ async function instantiateIsolated() {
   const instance = instantiated && instantiated.exports ? instantiated : instantiated.instance;
   const e = instance && instance.exports;
   if (!validateExports(e)) return null;
+  if (!disableEmbeddedAliases(new Uint8Array(e.memory.buffer))) return null;
   memRef = e.memory;
-  disableEmbeddedAliases(new Uint8Array(e.memory.buffer));
   return e;
 }
 

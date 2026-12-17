@@ -466,15 +466,28 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
 test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents worker stalls', async () => {
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const mod = await WebAssembly.compile(wasmBytes);
-    assert.equal(disableEmbeddedAliases(new Uint8Array(0)), 0);
-    assert.equal(disableEmbeddedAliases(new Uint8Array(128)), 0);
+    assert.equal(disableEmbeddedAliases(new Uint8Array(0)), false);
+    assert.equal(disableEmbeddedAliases(new Uint8Array(128)), false);
 
     const inst = await WebAssembly.instantiate(mod, {
         env: { is_id_start: () => 0, is_id_continue: () => 0, fence_language: () => 0, fence_lex: () => 0, lex_line: () => 0 },
     });
     const mem = new Uint8Array(inst.exports.memory.buffer);
-    assert.equal(disableEmbeddedAliases(mem), 4);
-    assert.equal(disableEmbeddedAliases(mem), 0);
+    // Tampered tables must return false without mutating a single byte.
+    for (const tamper of [
+        (b) => { b[7307] = 'x'.charCodeAt(0); }, // "rst" -> "rsx"
+        (b) => { b[7016] = 9; },                 // extra disabled ID
+        (b) => { b[6976 + 38] ^= 0xff; },        // corrupt header end offset
+        (b) => { b[6976 + 4] = 57; },            // unaligned bucket
+    ]) {
+        const copy = new Uint8Array(mem);
+        tamper(copy);
+        const snap = new Uint8Array(copy);
+        assert.equal(disableEmbeddedAliases(copy), false);
+        assert.deepEqual(copy, snap, 'failed patch must leave memory untouched');
+    }
+    assert.equal(disableEmbeddedAliases(mem), true);
+    assert.equal(disableEmbeddedAliases(mem), false);
     for (const addr of [7304, 7890, 8788, 9620]) {
         assert.equal(mem[addr], 0, `expected alias slot ${addr} zeroed`);
     }
@@ -556,4 +569,28 @@ test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents work
     assert.equal(rOrg.kind, WIRE_KIND_REPLY_OK);
     const rRust = await call(503, OP_HIGHLIGHT, md, `${bt}rust\nfn x(){}\n${bt}\n`);
     assert.equal(rRust.kind, WIRE_KIND_REPLY_OK);
+
+    // Worker must fail closed (init_err, never ready) when alias-table validation fails.
+    const origInst = WebAssembly.instantiate;
+    try {
+        WebAssembly.instantiate = async (m, imp) => {
+            const res = await origInst.call(WebAssembly, m, imp);
+            const e = res && res.exports ? res.exports : res.instance.exports;
+            new Uint8Array(e.memory.buffer)[7307] = 'x'.charCodeAt(0);
+            return res;
+        };
+        let initKind = null;
+        const done = new Promise((r) => {
+            const ws = {
+                onmessage: null,
+                postMessage(msg) { initKind = msg.kind; r(); },
+            };
+            new Function('self', script)(ws);
+            ws.onmessage({ data: { kind: 'init', module: mod } });
+        });
+        await done;
+        assert.equal(initKind, 'init_err');
+    } finally {
+        WebAssembly.instantiate = origInst;
+    }
 });

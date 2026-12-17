@@ -3,7 +3,7 @@ use super::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
-    let w = Wasm::new();
+    let w = Wasm::new_patched();
     assert_eq!(w.input_ptr() as u32 as usize, INPUT);
     assert!(w.mem[INPUT..].iter().all(|&b| b == 0));
 }
@@ -845,10 +845,28 @@ fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         assert_eq!(h.heap_bytes(), 0);
-        assert_eq!(rt::disable_embedded_aliases(&mut []), 0);
+        assert!(!rt::disable_embedded_aliases(&mut []));
+        // Intentionally construct a raw unpatched Wasm instance to test alias-table patching.
         let mut raw = Wasm::new();
-        assert_eq!(rt::disable_embedded_aliases(&mut raw.mem), rt::EXPECTED_DISABLED_ALIASES);
-        assert_eq!(rt::disable_embedded_aliases(&mut raw.mem), 0);
+        let baseline = raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN].to_vec();
+        // Tampering with a tag, adding an extra disabled entry, or corrupting a bucket header must
+        // fail closed without mutating any byte.
+        let tampers: [fn(&mut [u8]); 4] = [
+            |m| m[7307] = b'x',       // "rst" -> "rsx"
+            |m| m[7016] = 9,          // extra disabled ID in len-1 bucket
+            |m| m[6976 + 38] ^= 0xff, // corrupt trailing header offset
+            |m| m[6976 + 4] = 57,     // unaligned len-1 bucket end
+        ];
+        for tamper in tampers {
+            let mut bad = raw.mem.clone();
+            tamper(&mut bad);
+            let before = bad.clone();
+            assert!(!rt::disable_embedded_aliases(&mut bad));
+            assert_eq!(bad, before, "failed alias-table patch must not mutate memory");
+        }
+        assert_eq!(&raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN], baseline.as_slice());
+        assert!(rt::disable_embedded_aliases(&mut raw.mem));
+        assert!(!rt::disable_embedded_aliases(&mut raw.mem));
         let patched = Wasm::new_patched();
         for addr in [7304, 7890, 8788, 9620] {
             assert_eq!(patched.mem[addr], 0, "alias slot {addr} must be zeroed");

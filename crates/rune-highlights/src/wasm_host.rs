@@ -360,25 +360,21 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
         .map(|n| n as u32 as usize)?;
-    *mem_slot.borrow_mut() = Some(memory.clone());
-    {
-        let raw = memory.buffer();
-        let view = Uint8Array::new(&raw);
-        if let Some((start, end)) = validate_guest_range(
-            view.length() as usize,
-            crate::rt::ALIAS_TABLE_OFFSET,
-            crate::rt::ALIAS_TABLE_LEN,
-        ) {
-            let mut table = [0u8; crate::rt::ALIAS_TABLE_LEN];
-            let sub = view.subarray(start, end);
-            sub.copy_to(&mut table);
-            let patched = crate::rt::disable_embedded_aliases_in_table(&mut table);
-            debug_assert_eq!(patched, crate::rt::EXPECTED_DISABLED_ALIASES);
-            if patched > 0 {
-                sub.copy_from(&table);
-            }
-        }
+    let raw = memory.buffer();
+    let view = Uint8Array::new(&raw);
+    let (start, end) = validate_guest_range(
+        view.length() as usize,
+        crate::rt::ALIAS_TABLE_OFFSET,
+        crate::rt::ALIAS_TABLE_LEN,
+    )?;
+    let mut table = [0u8; crate::rt::ALIAS_TABLE_LEN];
+    let sub = view.subarray(start, end);
+    sub.copy_to(&mut table);
+    if !crate::rt::disable_embedded_aliases_in_table(&mut table) {
+        return None;
     }
+    sub.copy_from(&table);
+    *mem_slot.borrow_mut() = Some(memory.clone());
 
     let js_inst = JsInstance {
         memory,

@@ -21,45 +21,78 @@ const ALIAS_TABLE_BUCKETS: usize = 19;
 const ALIAS_TABLE_HEADER_LEN: usize = (ALIAS_TABLE_BUCKETS + 1) * 2;
 /// Total byte length of the embedded fence-alias table (`header[19]`).
 pub(crate) const ALIAS_TABLE_LEN: usize = 2698;
-/// Expected count of disabled embedded alias entries (`rst`, `adoc`, `asciidoc`, `restructuredtext`).
-pub(crate) const EXPECTED_DISABLED_ALIASES: usize = 4;
+/// Expected `(lang_id, tag)` entries disabled in `@pierre/highlights` 0.7.0's embedded alias table.
+const EXPECTED_DISABLED_ENTRIES: [(u8, &[u8]); 4] = [
+    (9, b"adoc"),
+    (9, b"asciidoc"),
+    (143, b"rst"),
+    (143, b"restructuredtext"),
+];
 
-/// Zeros the language-ID byte (`-> 0`, `PLAIN`) for every disabled language entry inside a slice
-/// starting at [`ALIAS_TABLE_OFFSET`]. Never panics on truncated or malformed slices.
-pub(crate) fn disable_embedded_aliases_in_table(table: &mut [u8]) -> usize {
-    if table.len() < ALIAS_TABLE_HEADER_LEN {
-        return 0;
+/// Validates `@pierre/highlights` 0.7.0's embedded fence-alias table (slice starting at
+/// [`ALIAS_TABLE_OFFSET`]) and, only if the entire table is structurally valid and contains the
+/// exact 4 expected disabled `(id, tag)` entries with no duplicates or extras, zeros those 4
+/// language-ID bytes (`-> 0`, `PLAIN`). Returns `false` without mutating `table` on any mismatch.
+#[must_use]
+pub(crate) fn disable_embedded_aliases_in_table(table: &mut [u8]) -> bool {
+    if table.len() < ALIAS_TABLE_LEN {
+        return false;
     }
-    let mut patched = 0usize;
+    let first = u16::from_le_bytes([table[0], table[1]]) as usize;
+    let last =
+        u16::from_le_bytes([table[ALIAS_TABLE_HEADER_LEN - 2], table[ALIAS_TABLE_HEADER_LEN - 1]])
+            as usize;
+    if first != ALIAS_TABLE_HEADER_LEN || last != ALIAS_TABLE_LEN {
+        return false;
+    }
+    let mut targets = [0usize; EXPECTED_DISABLED_ENTRIES.len()];
+    let mut seen = [false; EXPECTED_DISABLED_ENTRIES.len()];
+    let mut count = 0usize;
     for len in 0..ALIAS_TABLE_BUCKETS {
         let s_off = len * 2;
         let start = u16::from_le_bytes([table[s_off], table[s_off + 1]]) as usize;
         let end = u16::from_le_bytes([table[s_off + 2], table[s_off + 3]]) as usize;
         let stride = len + 1;
-        if start < ALIAS_TABLE_HEADER_LEN
-            || end < start
-            || end > table.len()
-            || (end - start) % stride != 0
-        {
-            return patched;
+        if end < start || end > ALIAS_TABLE_LEN || (end - start) % stride != 0 {
+            return false;
         }
         let mut off = start;
         while off < end {
-            if crate::is_disabled_lang_id(table[off]) {
-                table[off] = 0;
-                patched += 1;
+            let id = table[off];
+            if crate::is_disabled_lang_id(id) {
+                let tag = &table[off + 1..off + stride];
+                let Some(slot) = EXPECTED_DISABLED_ENTRIES
+                    .iter()
+                    .position(|&(exp_id, exp_tag)| exp_id == id && exp_tag == tag)
+                else {
+                    return false;
+                };
+                if seen[slot] {
+                    return false;
+                }
+                seen[slot] = true;
+                targets[count] = off;
+                count += 1;
             }
             off += stride;
         }
     }
-    patched
+    if count != EXPECTED_DISABLED_ENTRIES.len() {
+        return false;
+    }
+    for off in targets {
+        table[off] = 0;
+    }
+    true
 }
 
-/// Zeros disabled embedded alias IDs inside a full Wasm linear-memory buffer starting at byte `0`.
+/// Validates and zeros disabled embedded alias IDs inside a full Wasm linear-memory buffer starting
+/// at byte `0`. Returns `false` without mutating `mem` on any mismatch.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> usize {
+#[must_use]
+pub(crate) fn disable_embedded_aliases(mem: &mut [u8]) -> bool {
     let Some(table) = mem.get_mut(ALIAS_TABLE_OFFSET..ALIAS_TABLE_OFFSET + ALIAS_TABLE_LEN) else {
-        return 0;
+        return false;
     };
     disable_embedded_aliases_in_table(table)
 }
@@ -122,8 +155,10 @@ mod native_rt {
     impl crate::Wasm {
         pub(crate) fn new_patched() -> Self {
             let mut wasm = Self::new();
-            let patched = super::disable_embedded_aliases(&mut wasm.mem);
-            debug_assert_eq!(patched, super::EXPECTED_DISABLED_ALIASES);
+            assert!(
+                super::disable_embedded_aliases(&mut wasm.mem),
+                "highlights: embedded alias table layout mismatch"
+            );
             wasm
         }
 
