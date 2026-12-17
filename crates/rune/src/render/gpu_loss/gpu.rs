@@ -207,17 +207,17 @@ impl Gpu {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
+    pub(crate) fn set_web_restore(&self, restore: crate::platform::target_hooks::WebRestoreHook) {
         self.callbacks.set_web_restore(restore);
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
+    pub(crate) fn web_canvas_profile(&self) -> crate::platform::target_hooks::WebGpuCanvasProfile {
         self.callbacks.web_canvas_profile()
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
+    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::target_hooks::WebGpuCanvasProfile) {
         self.callbacks.set_web_canvas_profile(profile);
     }
 }

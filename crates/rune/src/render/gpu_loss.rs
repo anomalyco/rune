@@ -145,9 +145,9 @@ pub(crate) struct GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     recover: RecoverHooks,
     #[cfg(target_arch = "wasm32")]
-    web: Arc<Mutex<Option<crate::platform::web::health::WebRestore>>>,
+    web: Arc<Mutex<Option<crate::platform::target_hooks::WebRestoreHook>>>,
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    web_canvas_profile: Arc<Mutex<crate::platform::web_math::WebGpuCanvasProfile>>,
+    web_canvas_profile: Arc<Mutex<crate::platform::target_hooks::WebGpuCanvasProfile>>,
 }
 
 /// Host GPU handles and callback state attached to a [`super::Renderer`] for [`crate::compose::Frame`].
@@ -346,17 +346,17 @@ impl GpuCallbacks {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn set_web_restore(&self, restore: crate::platform::web::health::WebRestore) {
+    pub(crate) fn set_web_restore(&self, restore: crate::platform::target_hooks::WebRestoreHook) {
         *self.web.lock().unwrap_or_else(|e| e.into_inner()) = Some(restore);
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn web_canvas_profile(&self) -> crate::platform::web_math::WebGpuCanvasProfile {
+    pub(crate) fn web_canvas_profile(&self) -> crate::platform::target_hooks::WebGpuCanvasProfile {
         *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::web_math::WebGpuCanvasProfile) {
+    pub(crate) fn set_web_canvas_profile(&self, profile: crate::platform::target_hooks::WebGpuCanvasProfile) {
         *self.web_canvas_profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
     }
 
@@ -384,9 +384,9 @@ impl GpuCallbacks {
         {
             let web = self.web.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(web) = web {
-                web.restore(device);
+                web(device);
             } else if device.as_webgpu().is_some() {
-                crate::platform::web::health::restore_webgpu(device);
+                crate::platform::target_hooks::web_restore_webgpu(device);
             } else {
                 install_lost_callback_web(device, &self.lost, self.pipeline_id);
             }

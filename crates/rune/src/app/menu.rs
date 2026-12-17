@@ -1,7 +1,7 @@
 //! Native menu builders on [`App`](super::App) and runtime menu controls on
 //! [`AppHandle`](super::AppHandle).
 
-use crate::{ErasedMenuItem, MenuItem};
+use self::{erased::ErasedMenuItem, items::MenuItem};
 
 use super::{App, AppHandle, shell_hooks::MenuError};
 
@@ -15,7 +15,7 @@ impl<S: 'static> App<S> {
     /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
-        crate::native_menu::app_menu_item(&self.shared, item);
+        items::app_menu_item(&self.shared, item);
         self
     }
 
@@ -54,7 +54,7 @@ impl<S: 'static> AppHandle<S> {
     /// (except inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
-        crate::native_menu::handle_set_menu(&self.shared, items)?;
+        items::handle_set_menu(&self.shared, items)?;
         self.shared.core.wake();
         Ok(())
     }
@@ -90,3 +90,15 @@ impl<S: 'static> AppHandle<S> {
         super::shell_hooks::menu_errors(&self.shared.menus)
     }
 }
+
+mod edit_actions;
+mod erased;
+mod items;
+
+pub(crate) use edit_actions::StandardEditAction;
+pub(crate) use erased::{ErasedMenu, ErasedMenuItem, ErasedMenuItemAction, MenuActionHandler};
+pub(crate) use items::{
+    Description, EntryKind, ItemMeta, MenuAction, MenuActions, MenuDispatch, MenuDispatchHooks,
+    MenuItem, MenuItemAction, MenuLocation, normalize_access_key, register_dispatch_bootstrap,
+    register_dispatch_hooks,
+};

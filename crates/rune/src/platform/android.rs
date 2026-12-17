@@ -114,6 +114,7 @@ pub use widget::{notify_widget_view_data_changed, request_widget_update};
 #[doc(hidden)]
 pub use host::jni_on_load;
 #[cfg(target_os = "android")]
+#[allow(unused_imports)]
 pub(crate) use host::{notify_opened, run, run_windows};
 
 /// Publishes the Android callbacks in `platform::target_hooks`.

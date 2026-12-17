@@ -314,12 +314,12 @@ impl<S: 'static> App<S> {
         if let Some(argv) = self.argv.take() {
             set_extra_args(argv);
         }
-        crate::platform::web::run(self)
+        web_try_run(self)
     }
 
     #[cfg(target_os = "android")]
     pub fn try_run(self) -> Result<(), String> {
-        crate::platform::android::run(self)
+        android_try_run(self)
     }
 
     #[cfg(target_os = "ios")]
@@ -456,4 +456,19 @@ impl<S: 'static> App<S> {
         }
         Ok((self.spec, state, self.shared, self.runtime))
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_try_run<S: 'static>(app: App<S>) -> Result<(), String> {
+    crate::platform::target_hooks::web_run_app(crate::platform::target_hooks::ErasedWebApp::from_app(app))
+}
+
+#[cfg(target_os = "android")]
+fn android_try_run<S: 'static>(mut app: App<S>) -> Result<(), String> {
+    let inspect = app.inspect_socket.take();
+    let key = app.primary_window_key().to_owned();
+    crate::platform::target_hooks::android_run_windows(
+        Box::new(move |_| vec![crate::WindowSpec::from_app(key, app).into()]),
+        inspect,
+    )
 }

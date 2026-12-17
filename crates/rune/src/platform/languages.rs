@@ -40,7 +40,7 @@ pub(crate) static ANDROID_LANGUAGES_TEST_LOCK: std::sync::Mutex<()> = std::sync:
 /// }
 /// ```
 pub fn system_languages() -> Vec<String> {
-    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
     platform()
 }
 

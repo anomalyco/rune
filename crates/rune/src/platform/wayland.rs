@@ -17,9 +17,8 @@ pub(crate) mod pointer;
 /// `OnceLock` event hooks decoupling Wayland host event dispatch from `crate::popup::wayland`
 /// (and the future `rune-shell` crate).
 ///
-/// `popup::wayland::wire` populates [`EventHooks`] via [`register_bootstrap`] (or the temporary
-/// `desktop-shell` fallback below while `runtime/host_hooks_bootstrap.rs` and `lib.rs` remain
-/// outside this prep slice). When `desktop-shell` is disabled or unhooked, both entrypoints are
+/// `popup::wayland::wire` populates [`EventHooks`] via [`register_bootstrap`] (installed by
+/// `runtime/host_hooks_bootstrap.rs`). When `desktop-shell` is disabled or unhooked, both entrypoints are
 /// zero-cost no-ops so out-of-fence callers in `window/` and `overlay/` remain unchanged.
 #[cfg(all(
     unix,
@@ -71,13 +70,11 @@ pub(crate) mod popup {
     #[cold]
     #[inline(never)]
     fn register_default() -> Option<&'static EventHooks> {
+        if BOOTSTRAP.get().is_none() {
+            rune_runtime::runtime::host_hooks::ensure_el_hooks();
+        }
         if let Some(boot) = BOOTSTRAP.get() {
             boot();
-        } else {
-            // Temporary fallback while `runtime/host_hooks_bootstrap.rs` and `lib.rs` stay outside
-            // this prep slice; remove once the facade registers
-            // `popup::wayland::wire::ensure_event_hooks`.
-            crate::popup::wayland::wire::ensure_event_hooks();
         }
         HOOKS.get()
     }

@@ -57,7 +57,7 @@ impl<S: 'static> AppSpec<S> {
         init: fn() -> S,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {
-        crate::ensure_el_hooks();
+        super::ensure_host_hooks();
         AppSpec {
             title,
             size,

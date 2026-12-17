@@ -613,6 +613,7 @@ fn cached_cpu_first_env() -> Option<&'static str> {
 ///
 /// Starts `embed::prewarm()` before running `init` and waiting on `surfaceCreated` unless opted
 /// out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
+#[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
     if super::prewarm::should_auto_prewarm(

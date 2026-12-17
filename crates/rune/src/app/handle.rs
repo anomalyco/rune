@@ -579,7 +579,7 @@ fn sample_primary_memory_core(core: &super::SharedCore) -> Option<super::IslandM
         if core.is_closed() {
             return None;
         }
-        crate::platform::web::sample_primary_memory(core.id())
+        crate::platform::target_hooks::web_sample_primary_memory(core.id())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

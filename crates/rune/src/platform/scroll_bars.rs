@@ -182,7 +182,7 @@ thread_local! {
 pub(crate) struct Scope(Option<(SystemScrollBars, u64)>);
 
 pub(crate) fn scope(bars: SystemScrollBars, runtime_id: u64) -> Scope {
-    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
     Scope(VIEW_SCOPE.with(|c| c.replace(Some((bars, runtime_id)))))
 }
 
@@ -207,7 +207,7 @@ pub fn current_runtime_id() -> u64 {
 /// `org.gnome.desktop.interface` `overlay-scrolling` on Linux, [`ScrollBars::WhenScrolling`]
 /// elsewhere and headless).
 pub fn system_scroll_bars() -> ScrollBars {
-    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
     scoped().unwrap_or_else(current).bars
 }
 
@@ -381,7 +381,7 @@ pub(crate) mod test_overrides {
     }
 
     pub(crate) fn set(state: SystemScrollBars) -> Guard {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
         let prev = STATE.with(|c| c.replace(Some(state)));
         #[cfg(not(target_arch = "wasm32"))]
         bump();

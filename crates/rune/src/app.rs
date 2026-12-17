@@ -212,7 +212,7 @@ pub struct App<S: 'static> {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     pub(crate) overlays: Vec<Box<dyn crate::overlay::PendingOverlay>>,
     #[cfg(target_arch = "wasm32")]
-    pub(crate) web_overlays: Vec<crate::platform::web_math::in_canvas::PendingWebOverlay>,
+    pub(crate) web_overlays: Vec<PendingWebOverlay>,
     pub(crate) windows: Vec<crate::AnyWindowSpec>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) web_islands: Vec<(WebIsland<S>, IslandHandle)>,
@@ -330,7 +330,7 @@ pub struct App<S: 'static> {
 
 impl<S: 'static> App<S> {
     pub fn new(spec: AppSpec<S>) -> Self {
-        crate::ensure_el_hooks();
+        ensure_host_hooks();
         if spec.on_key.is_some() {
             rune_core::render_used::mark_layer_isolation();
         }
@@ -523,7 +523,7 @@ impl<S: 'static> App<S> {
         #[cfg(target_arch = "wasm32")]
         {
             let defaults = self.web_overlay_defaults();
-            let (pending, handle) = crate::platform::web_math::in_canvas::PendingWebOverlay::new(spec, state, &defaults);
+            let (pending, handle) = PendingWebOverlay::new(spec, state, &defaults);
             self.web_overlays.push(pending);
             handle
         }
@@ -535,8 +535,8 @@ impl<S: 'static> App<S> {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn web_overlay_defaults(&self) -> crate::platform::web_math::in_canvas::WebOverlayDefaults {
-        crate::platform::web_math::in_canvas::WebOverlayDefaults {
+    pub(crate) fn web_overlay_defaults(&self) -> WebOverlayDefaults {
+        WebOverlayDefaults {
             fonts: self.spec.fonts,
             families: self.spec.families,
             emoji_family: self.runtime.emoji_family.clone(),
@@ -722,7 +722,17 @@ pub use shell_hooks::PowerEvent;
 pub(crate) use shell_hooks::{
     OnClipboardChange, OnOpenArgs, OnOpenFiles, OnOpenUrl, OnPower, OnShare, OnSpotlightOpen,
 };
-mod menu;
+pub(crate) mod menu;
+#[cfg(target_arch = "wasm32")]
+use crate::platform::target_hooks::{PendingWebOverlay, WebOverlayDefaults};
+
+#[inline]
+pub(crate) fn ensure_host_hooks() {
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::target_hooks::ensure_wasm_el_hooks();
+    #[cfg(not(target_arch = "wasm32"))]
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
+}
 mod shortcuts;
 
 #[cfg(test)]

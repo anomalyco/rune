@@ -238,7 +238,7 @@ pub(crate) struct Presented {
     digest_computations: std::cell::Cell<u64>,
     #[cfg(feature = "media")]
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
-    materials: Vec<crate::MaterialDraw>,
+    materials: Vec<rune_el::system_material::MaterialDraw>,
     native_views: Vec<NativeViewStamp>,
     host_dot_cycles: Vec<crate::runtime::HostDotCycleDraw>,
     element_shaders: Vec<crate::render::ElementShaderDraw>,

@@ -754,7 +754,7 @@ fn get() -> Option<&'static WindowShellHooks> {
 #[inline(never)]
 fn register_default() -> Option<&'static WindowShellHooks> {
     if BOOTSTRAP.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(boot) = BOOTSTRAP.get() {
         boot();
@@ -1056,7 +1056,7 @@ pub(crate) fn system_material_windows_overlay_no_layered() -> bool {
 #[inline(never)]
 fn system_material_windows_overlay_no_layered_cold() -> bool {
     if WINDOWS_MATERIAL_BOOTSTRAP.get().is_none() {
-        crate::ensure_el_hooks();
+        rune_runtime::runtime::host_hooks::ensure_el_hooks();
     }
     if let Some(boot) = WINDOWS_MATERIAL_BOOTSTRAP.get() {
         boot();

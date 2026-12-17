@@ -4,9 +4,9 @@ use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
 use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     platform::web::{EventLoopExtWebSys, WindowExtWebSys}, window::{Window, WindowId}};
-use crate::{App, app::SharedCore, time::Instant};
+use crate::{app::SharedCore, time::Instant};
 use super::web_math;
-use app::{PendingApp, TypedWebApp, WebApp};
+use app::{PendingApp, WebApp};
 use gpu::Draw;
 
 mod app;
@@ -57,6 +57,7 @@ pub use islands::mount_island;
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
 pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
+#[allow(unused_imports)]
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 use setup::{error, error_with_options, text_probe, warn_native_window};
 
@@ -244,22 +245,30 @@ fn cpu_first_asked() -> Option<String> {
     js_sys::Reflect::get(&js_sys::global(), &"RUNE_CPU_FIRST".into()).ok().and_then(|v| v.as_string())
 }
 
-pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), String> {
     panic_hook::install();
     ensure_target_host_hooks();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
-    if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
+    if app.web_inline && !app.document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
-        let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
+        let window_key = app.explicit_window_key.clone().unwrap_or_else(|| canvas_id.clone());
         let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_app(canvas_id, window_key, app, control, true)?;
+        let pending = islands::pending_from_erased(canvas_id, window_key, app, control, true)?;
         if let Ok(res) = page::try_attach_island(pending) {
             return res;
         }
         return Err("failed to attach inline island to active web event loop".into());
     }
-    run_pending(TypedWebApp::pending(app)?)
+    run_pending(PendingApp::from_erased(app)?)
+}
+
+fn report_island_error(canvas_id: &str, msg: &str) {
+    let target_canvas = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id(canvas_id))
+        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+    error(msg, target_canvas.as_ref(), true, false);
 }
 
 /// Starts a shared browser event loop in island-only mode (no primary full-page app) when
@@ -751,5 +760,9 @@ pub(crate) fn ensure_target_host_hooks() {
         web_safe_area: safe_area,
         web_hover_none: hover_none,
         web_touch_controls: touch_controls,
+        web_run_app: run_erased,
+        web_report_island_error: report_island_error,
+        #[cfg(debug_assertions)]
+        web_take_dev_state: dev_state::take_stored,
     });
 }

@@ -272,38 +272,7 @@ type WebGlLostSlot = Arc<PageOnly<RefCell<Option<Box<dyn FnOnce(String, bool)>>>
 
 /// Restores Rune's web device-lost and uncaptured-error callbacks after an embedded renderer
 /// overwrites single-slot handlers on the shared `wgpu::Device`.
-#[derive(Clone)]
-pub(crate) struct WebRestore(WebRestoreKind);
-
-#[derive(Clone)]
-enum WebRestoreKind {
-    WebGpu,
-    WebGl2 {
-        log: Arc<Mutex<ErrorLog>>,
-        gpu_lost: Arc<AtomicBool>,
-        error_gen: Arc<AtomicU64>,
-        on_lost: WebGlLostSlot,
-        terminal: bool,
-    },
-}
-
-impl WebRestore {
-    pub(crate) fn restore(&self, device: &rune_gpu::Device) {
-        match &self.0 {
-            WebRestoreKind::WebGpu => restore_webgpu(device),
-            WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal } => {
-                install_webgl2_callbacks(
-                    device,
-                    Arc::clone(log),
-                    Arc::clone(gpu_lost),
-                    Arc::clone(error_gen),
-                    Arc::clone(on_lost),
-                    *terminal,
-                );
-            }
-        }
-    }
-}
+pub(crate) type WebRestore = crate::platform::target_hooks::WebRestoreHook;
 
 /// Clears any foreign JS `device.onuncapturederror` handler on a WebGPU device without touching
 /// Rune's `addEventListener('uncapturederror', ...)` or `device.lost.then(...)` watches.
@@ -426,12 +395,24 @@ pub(super) fn watch(
             _on_error: on_error,
             _on_lost: on_lost,
         }));
-        return (WebRestore(WebRestoreKind::WebGpu), watch);
+        return (Arc::new(restore_webgpu), watch);
     }
     let log = Arc::new(Mutex::new(ErrorLog::default()));
     let on_lost: WebGlLostSlot = Arc::new(PageOnly(RefCell::new(Some(Box::new(lost)))));
     install_webgl2_callbacks(device, Arc::clone(&log), Arc::clone(&gpu_lost), Arc::clone(&error_gen), Arc::clone(&on_lost), terminal);
-    (WebRestore(WebRestoreKind::WebGl2 { log, gpu_lost, error_gen, on_lost, terminal }), GpuWatch(None))
+    (
+        Arc::new(move |device: &rune_gpu::Device| {
+            install_webgl2_callbacks(
+                device,
+                Arc::clone(&log),
+                Arc::clone(&gpu_lost),
+                Arc::clone(&error_gen),
+                Arc::clone(&on_lost),
+                terminal,
+            );
+        }),
+        GpuWatch(None),
+    )
 }
 
 /// Active `webglcontextlost` / `webglcontextrestored` DOM listeners on a canvas; removed on drop.

@@ -179,7 +179,7 @@ impl<S: 'static> HeadlessStepper<S> {
         let (stage_acc, observability, reports) =
             core::setup_observability_core(user_obs, on_frame_encoded, &window_key, config.fps);
 
-        crate::credentials::note_headless_runtime();
+        crate::app::headless_run::note_headless_runtime();
         let wake = HeadlessWake::default();
         let (spec, state, shared, mut runtime_cfg) = app.try_into_parts(config.scene.as_deref())?;
         runtime_cfg.respect_user_font_smoothing = false;

@@ -151,7 +151,7 @@ pub(crate) fn show_definition(
 /// first. Re-checks that the view still belongs to a visible `NSWindow` before presenting.
 pub(crate) fn show_definition_deferred(
     window: &winit::window::Window,
-    request: crate::LookUpRequest,
+    request: rune_el::look_up::LookUpRequest,
 ) {
     let Some(term) = rune_el::look_up::sanitize_term(request.term()) else {
         return;

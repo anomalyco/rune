@@ -311,6 +311,27 @@ pub(crate) fn register_bootstraps() {
     crate::app::shell_hooks::register_native_menu_bootstrap(
         crate::native_menu::register_native_menu,
     );
+    crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android")),
+        feature = "desktop-shell",
+    ))]
+    crate::platform::wayland::popup::register_bootstrap(
+        crate::popup::wayland::wire::ensure_event_hooks,
+    );
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::web::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "android")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::android::ensure_target_host_hooks,
+    );
+    #[cfg(target_os = "ios")]
+    crate::platform::target_hooks::register_bootstrap(
+        crate::platform::ios::ensure_target_host_hooks,
+    );
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
         crate::window::shell_hooks::register_bootstrap(
