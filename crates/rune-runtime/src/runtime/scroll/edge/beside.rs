@@ -232,7 +232,7 @@ impl RuntimeCore {
                             let mut rigid = inh.rigid;
                             rigid[0] += dx;
                             let exact = [grid(raw_left, s) * s, 0.0, grid(raw_right, s) * s, 0.0];
-                            paint::pixel_snap::snap(
+                            paint::state::pixel_snap::snap(
                                 exact,
                                 [0.0; 4],
                                 rigid.map(|v| v * s),

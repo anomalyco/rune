@@ -1,11 +1,16 @@
 //! Plain-old-data and marker types stored directly on [`PaintState`](super::PaintState) so core
 //! `rune-runtime` never depends on the paint modules moving into `crates/rune-runtime-paint`.
 
-use rune_motion::NodeId;
+use rune_motion::{NodeId, Scene};
 
 use crate::DotCycle;
+use crate::app_drag::{AppDragId, PreviewBuildFn};
 use crate::color::Color;
+use crate::el::TextSpec;
 use crate::pixels::Held;
+use crate::runtime::{Node, NodeIndex, types};
+
+use super::super::inh::ScaleMotion;
 
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
@@ -149,3 +154,244 @@ pub struct CaDotCandidate {
     #[doc(hidden)]
     pub after_instance: usize,
 }
+
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct LeafBox {
+    pub r: [f32; 4],
+    pub r_exact: [f32; 4],
+    /// Where its exact box rests against where its snapped box rests (device px), its paint
+    /// containment's rounding in: Blink's text lays out from the exact place.
+    pub exact_off: [f32; 2],
+    pub raw_size: [f32; 2],
+    /// Exact window-point top-left of this element (with scroll/transforms applied), for snapping
+    /// `Shape::rect` / `Shape::rounded_rect` edges identically to child boxes.
+    pub origin_pt: [f32; 2],
+    /// Laid-out `[width, height]` in points (with growth-row height), passed to `El::shape_with`.
+    pub shape_size: [f32; 2],
+    /// Direct clockwise rotation `(angle, pivot)` in device px for a pure shape leaf that bypassed
+    /// `open_turned_layer`.
+    pub direct_turn: Option<(f32, [f32; 2])>,
+    /// True when this leaf sits inside a non-axis-aligned turned/affine/perspective layer
+    /// (`El::rotate`, `El::rotate_y`, `El::skew_xy`, `El::transform_matrix`, excluding upright GPU
+    /// presence-scale layers whose `axis_aligned_scale` is `true`).
+    pub rotated: bool,
+    /// Inherited rigid translation in device px (scrolls, sticky shifts, growth rows, containment).
+    pub rigid: [f32; 2],
+    /// Effective rigid shift (device px): `rigid + rigid_corr` while gliding, `round(rigid)` at rest.
+    pub rigid_shift: [f32; 2],
+    /// Per-axis flag: true while an enclosing scroll viewport or growth stack is actively
+    /// rigid-gliding along that axis.
+    pub rigid_gliding: [bool; 2],
+    /// Whether pixel snapping is active for this node.
+    pub snaps: bool,
+    pub radii: [f32; 4],
+    pub sc: f32,
+    /// Scale factor for vector shape stroke widths (`sc` normally, or the target DPI ratio
+    /// `scale_ratio` under `El::non_scaling_strokes` so strokes stay in screen units).
+    pub stroke_sc: f32,
+    pub o: f32,
+    pub draw: f32,
+    pub clip: [f32; 4],
+    pub fade: [f32; 4],
+    pub group: f32,
+    /// The nearest `El::press_color` (here or above) and how far a press on it is held.
+    pub pressed: f32,
+    pub press_to: Option<Color>,
+    pub loop_value: Option<f32>,
+    pub cover: Option<(f32, [f32; 2])>,
+    pub scale_motion: ScaleMotion,
+    /// The scale of the nearest still ancestor, which moving text rasterizes at.
+    pub rest: f32,
+    /// Resting exact box in device px where a `moving_to_one` leaf lands at scale `1.0`,
+    /// shared by text, icons and shapes so resting grid alignment scales continuously to `Still`.
+    pub still_exact: Option<[f32; 4]>,
+    /// Resting text box in device px where a `moving_to_one` text lands at scale `1.0`, so
+    /// moving glyphs rasterize at their resting baseline and subpixel phase and meet the
+    /// `ScaleMotion::Still` frame without a jump.
+    pub still_r: Option<[f32; 4]>,
+    /// True while a `ScaleMotion::Moving` animation settles back to scale `1.0`.
+    pub moving_to_one: bool,
+    pub gliding: bool,
+    /// True while position/size tracks are gliding (excluding pure `!unscaled` scale motion).
+    pub pos_gliding: bool,
+    /// Refused for rotation slot recording because the icon isolates itself or sits in a cached/turned layer.
+    pub rot_in_layer: bool,
+    /// Eligible to record a `LoopKind::Rotation` leaf slot for `Runtime::loop_step`.
+    pub rot_eligible: bool,
+    /// True during live window painting when the node is visible (`false` in `paint_at_scale` and
+    /// `drag_preview` so off-window passes never mutate live `CyclePaint` slots).
+    pub loop_vis: bool,
+    pub caret: Option<[f32; 4]>,
+    /// The rows of the screen, in pixels, where what it draws can show: its clip's, cut to the
+    /// window's unless it draws into a layer turned or cached first. A long text draws its
+    /// lines there and no others.
+    pub shown: [f32; 2],
+    /// The horizontal columns of the screen, in pixels, matching `shown`.
+    pub shown_x: [f32; 2],
+}
+
+/// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
+/// glyph emission.
+#[doc(hidden)] pub struct TextLeaf {
+    #[doc(hidden)] pub i: usize,
+    #[doc(hidden)] pub text_start: usize,
+    #[doc(hidden)] pub s: f32,
+    #[doc(hidden)] pub srgb: bool,
+    #[doc(hidden)] pub now: f64,
+    #[doc(hidden)] pub r: [f32; 4],
+    #[doc(hidden)] pub o: f32,
+    #[doc(hidden)] pub color: Color,
+    #[doc(hidden)] pub tk: f32,
+    #[doc(hidden)] pub raster: f32,
+    #[doc(hidden)] pub scale_motion: ScaleMotion,
+    #[doc(hidden)] pub gliding: bool,
+    #[doc(hidden)] pub resting_image: bool,
+    #[doc(hidden)] pub place_masks: bool,
+    #[doc(hidden)] pub direct: bool,
+    #[doc(hidden)] pub ins: [f32; 4],
+    #[doc(hidden)] pub x0: f32,
+    #[doc(hidden)] pub x1: f32,
+    #[doc(hidden)] pub y0: f32,
+    #[doc(hidden)] pub y1: f32,
+    #[doc(hidden)] pub origin: [f32; 2],
+    #[doc(hidden)] pub rest_origin: [f32; 2],
+    #[doc(hidden)] pub still_origin: Option<[f32; 2]>,
+    #[doc(hidden)] pub glide: [f32; 2],
+    #[doc(hidden)] pub off: [f32; 2],
+    #[doc(hidden)] pub clip: [f32; 4],
+    #[doc(hidden)] pub fade: [f32; 4],
+    #[doc(hidden)] pub shown: [f32; 2],
+    #[doc(hidden)] pub shown_x: [f32; 2],
+    #[doc(hidden)] pub text_fades: bool,
+    #[doc(hidden)] pub loop_vis: bool,
+    #[doc(hidden)] pub input_caret: Option<[f32; 4]>,
+    #[doc(hidden)] pub caret: Option<[f32; 4]>,
+    #[doc(hidden)] pub selected_ink: Option<(usize, usize, [f32; 4])>,
+    #[doc(hidden)] pub rows: std::ops::Range<f32>,
+    #[doc(hidden)] pub inline_image_wake: Option<f64>,
+}
+
+/// The box casting the shadows and how they paint, in device pixels.
+#[doc(hidden)] pub struct Caster {
+    pub rect: [f32; 4],
+    /// Circular corner radii; shadows keep circular corners.
+    pub radii: [f32; 4],
+    /// The radii the box itself draws with (negative for continuous corners), for `bands`.
+    pub shape: [f32; 4],
+    /// Device pixels per local point (element scale times window scale).
+    pub k_px: f32,
+    pub opacity: f32,
+    pub srgb: bool,
+    pub clip: [f32; 4],
+    pub fade: [f32; 4],
+    /// The radius of a hole the shadows leave over the box (negative for continuous corners).
+    pub hole: Option<f32>,
+    /// The box paints itself solid, hiding the middle of its shadows (bands.rs).
+    pub opaque: bool,
+}
+
+/// Per-window in-app drag preview state owned by `AppDragState`.
+#[derive(Default)]
+#[doc(hidden)] pub struct AppDragPreviewState {
+    armed_source_rect: Option<[f32; 4]>,
+    builder: Option<PreviewBuildFn>,
+    dirty: bool,
+    pointer_left: bool,
+    drawn_id: Option<AppDragId>,
+    drawn_rect: Option<[f32; 4]>,
+    drawn_occluders: Vec<crate::runtime::Occluder>,
+    view_read: u8,
+    last_committed: Option<(AppDragId, Option<[f32; 2]>)>,
+}
+
+impl AppDragPreviewState {
+    #[inline] #[doc(hidden)] pub fn note_armed_rect(&mut self, rect: Option<[f32; 4]>) { self.armed_source_rect = rect; }
+    #[inline] #[doc(hidden)] pub fn take_armed_rect(&mut self) -> Option<[f32; 4]> { self.armed_source_rect.take() }
+    #[inline] #[doc(hidden)] pub fn set_builder(&mut self, builder: Option<PreviewBuildFn>) { self.dirty = builder.is_some(); self.builder = builder; }
+    #[inline] #[doc(hidden)] pub fn take_builder_if_due(&mut self, committed: bool) -> Option<PreviewBuildFn> {
+        if self.dirty || committed { self.dirty = false; self.builder.clone() } else { None }
+    }
+    #[inline] #[doc(hidden)] pub fn set_pointer_left(&mut self, left: bool) { self.pointer_left = left; }
+    #[inline] #[doc(hidden)] pub fn pointer_left(&self) -> bool { self.pointer_left }
+    #[inline] #[doc(hidden)] pub fn clear_session(&mut self) { self.armed_source_rect = None; self.builder = None; self.dirty = false; self.pointer_left = false; }
+    #[inline] #[doc(hidden)] pub fn clear_all(&mut self) { self.clear_session(); self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
+    #[inline] #[doc(hidden)] pub fn set_drawn(&mut self, id: AppDragId, rect: [f32; 4]) { self.drawn_id = Some(id); self.drawn_rect = Some(rect); }
+    #[inline] #[doc(hidden)] pub fn set_drawn_occluders(&mut self, occs: Vec<crate::runtime::Occluder>) { self.drawn_occluders = occs; }
+    #[inline] #[doc(hidden)] pub fn clear_drawn(&mut self) { self.drawn_id = None; self.drawn_rect = None; self.drawn_occluders.clear(); }
+    #[inline] #[doc(hidden)] pub fn drawn_rect(&self) -> Option<[f32; 4]> { self.drawn_rect }
+    #[inline] #[doc(hidden)] pub fn drawn_occluders(&self) -> &[crate::runtime::Occluder] { &self.drawn_occluders }
+    #[inline] #[doc(hidden)] pub fn has_stale_drawn(&self) -> bool { self.drawn_id.is_some_and(|id| !crate::app_drag::is_global_id(id)) }
+    #[inline] #[doc(hidden)] pub fn note_view_commit(&mut self, read: u8, drag: Option<(AppDragId, Option<[f32; 2]>)>) { self.view_read = read; self.last_committed = drag; }
+    #[inline] #[doc(hidden)] pub fn view_read(&self) -> u8 { self.view_read }
+    #[inline] #[doc(hidden)] pub fn last_committed(&self) -> Option<(AppDragId, Option<[f32; 2]>)> { self.last_committed }
+}
+
+/// Pre-laid-out, window-agnostic drag preview subtree ready to paint at any pointer position.
+#[doc(hidden)] pub struct PreparedDragPreview {
+    #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub tables: types::NodeTables,
+    #[doc(hidden)] pub node_index: NodeIndex,
+    #[doc(hidden)] pub scene: Scene,
+    #[doc(hidden)] pub baked_stroke_scales: Vec<f32>,
+    #[doc(hidden)] pub size: [f32; 2],
+    #[doc(hidden)] pub scale: f32,
+    #[doc(hidden)] pub use_grab_offset: bool,
+    #[doc(hidden)] pub opacity: f32,
+}
+
+impl std::fmt::Debug for PreparedDragPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedDragPreview")
+            .field("nodes", &self.nodes.len())
+            .field("size", &self.size)
+            .field("scale", &self.scale)
+            .field("use_grab_offset", &self.use_grab_offset)
+            .field("opacity", &self.opacity)
+            .finish()
+    }
+}
+
+/// How many separate things node `n` paints itself (fill, border, gradient, shape, image,
+/// shadows, words), which can lie one over another.
+#[doc(hidden)] pub fn own_paints(n: &Node) -> usize {
+    let v = &n.vis;
+    [
+        v.fill.a > 0.0 || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0),
+        v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
+        v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
+        v.has_shape(),
+        v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
+        v.pixels.is_some(),
+        !v.shadows.is_empty(),
+        n.text().is_some(),
+        n.text_spec().is_some_and(TextSpec::has_glyph_effects),
+    ].into_iter().filter(|&b| b).count()
+}
+
+/// Which waiting text nodes [`RuntimeCore::fill_text_within`] may shape.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub enum TextFillScope {
+    /// Every waiting node in `paint.text_rows` plus waiting `input` nodes.
+    All,
+    /// Waiting nodes inside up to two target subtrees (for example a pointer action's target path,
+    /// a text drag's source/target paths, or the focused node for caret/edit actions).
+    Subtrees([Option<usize>; 2]),
+}
+
+impl TextFillScope {
+    #[inline]
+    #[doc(hidden)] pub fn contains(self, tree: &types::TreeState, i: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Subtrees(roots) => roots
+                .into_iter()
+                .flatten()
+                .any(|root| tree.is_descendant(i, root)),
+        }
+    }
+}
+
+/// Extra viewport heights retained around the painted clip during periodic active soft trim.
+#[doc(hidden)] pub const TRIM_EVICT_VIEWPORTS: f32 = 2.0;
+/// Extra viewport heights retained around the painted clip during idle rest.
+#[doc(hidden)] pub const REST_EVICT_VIEWPORTS: f32 = 1.0;

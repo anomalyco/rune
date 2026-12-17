@@ -381,7 +381,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         #[cfg(feature = "media")]
         if let Some((surface, fit)) = &n.vis.surface {
             let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
-            crate::runtime::hooks::paint_surface_leaf(
+            crate::runtime::paint::hooks::paint_surface_leaf(
                 crate::runtime::paint::content::video::SurfacePaintCtx {
                     surfaces: &mut self.surfaces,
                     paint: &mut self.paint,

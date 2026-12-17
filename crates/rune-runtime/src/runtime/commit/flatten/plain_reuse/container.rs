@@ -304,7 +304,7 @@ impl<'e> PlainContainerFrame<'e> {
             debug_assert!(!t.memo_ctx.old_nodes[oi].is_moved_stub());
             t.nodes[self.me].path = t.memo_ctx.old_nodes[oi].path.clone();
             t.nodes[self.me].vis = self.vis;
-            t.nodes[self.me].epoch = crate::runtime::paint_keep::next_epoch();
+            t.nodes[self.me].epoch = crate::runtime::paint::state::next_epoch();
             let (slot, dirty) = t.taffy.sync_node_hinted(
                 self.old_id.0,
                 Some(self.old_taffy),

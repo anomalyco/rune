@@ -305,7 +305,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         let turns = self.rotation_turns(wall, t).ok()?;
         let caret_plan = self.plan_caret_pulse(wall, has_caret_pulse).ok()?;
         let shape_plan = if has_dirty_shapes {
-            Some(self.plan_loop_shape_splices().ok()?)
+            Some(crate::runtime::paint::hooks::plan_loop_shape_splices(self).ok()?)
         } else {
             None
         };
@@ -335,7 +335,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         let spliced_shape = shape_plan.is_some();
         if let Some(sp) = shape_plan {
-            self.apply_loop_shape_splices(sp);
+            crate::runtime::paint::hooks::apply_loop_shape_splices(self, sp);
         }
         for range in &self.paint.keep.or_init().cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);

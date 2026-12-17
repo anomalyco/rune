@@ -314,7 +314,7 @@ impl RuntimeCore {
         let y = t[1] + self.stack_row_dy(nodes, i);
         let style = spec.cold.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let rect = [t[0], y, t[2], y + (t[3] - t[1])];

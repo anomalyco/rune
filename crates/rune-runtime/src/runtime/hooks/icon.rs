@@ -18,21 +18,10 @@ use crate::runtime::{RuntimeCore, paint, types};
     #[doc(hidden)] pub paint_leaf_icon: fn(
         &mut RuntimeCore,
         usize,
-        &paint::content::LeafBox,
+        &paint::state::LeafBox,
         &crate::text::IconSource,
         f32,
         Color,
-    ),
-    #[doc(hidden)] pub paint_inline_icon: fn(
-        paint::content::icon::IconPaint<'_>,
-        &'static crate::text::Icon,
-        u32,
-        f32,
-        [f32; 2],
-        Color,
-        crate::AnimRate,
-        crate::AnimPlayback,
-        u64,
     ),
     #[doc(hidden)] pub draw_tip_icon:
         fn(&mut RuntimeCore, &'static crate::Icon, f32, [f32; 2], f32, Color, f32),
@@ -54,18 +43,52 @@ use crate::runtime::{RuntimeCore, paint, types};
 
 static ICON_HOOK: HookSlot<IconHooks> = HookSlot::new();
 
+fn paint_leaf_icon_dispatch(
+    rt: &mut RuntimeCore,
+    i: usize,
+    b: &paint::state::LeafBox,
+    ic: &crate::text::IconSource,
+    group: f32,
+    text_color: Color,
+) {
+    (super::paint::icon_paint().paint_leaf_icon)(rt, i, b, ic, group, text_color);
+}
+
+fn icon_slots_ready_dispatch(rt: &RuntimeCore) -> bool {
+    (super::paint::icon_paint().icon_slots_ready)(rt)
+}
+
+fn predict_icon_slots_dispatch(rt: &mut RuntimeCore, t: f64, predicted: &mut [Instance]) {
+    (super::paint::icon_paint().predict_icon_slots)(rt, t, predicted);
+}
+
+fn sample_icon_slots_dispatch(rt: &mut RuntimeCore, patched: &mut Vec<u32>) -> Option<f64> {
+    (super::paint::icon_paint().sample_icon_slots)(rt, patched)
+}
+
+fn node_has_live_animated_icon_dispatch(
+    text: &mut crate::text::TextSystem,
+    scene: &rune_motion::Scene,
+    paint: &paint::state::PaintState,
+    t: f64,
+    n: &types::Node,
+) -> bool {
+    (super::paint::icon_paint().node_has_live_animated_icon)(text, scene, paint, t, n)
+}
+
 #[cold]
 #[inline(never)]
 fn register_icon_cold() {
-    let ip = super::paint::icon_paint();
+    // Warm the companion table before publishing `ICON_HOOK` when its bootstrap is already
+    // installed; dispatch through wrappers so late registration replaces fallback pointers.
+    let _ = super::paint::icon_paint();
     ICON_HOOK.register(IconHooks {
-        paint_leaf_icon: ip.paint_leaf_icon,
-        paint_inline_icon: ip.paint_inline_icon,
+        paint_leaf_icon: paint_leaf_icon_dispatch,
         draw_tip_icon: RuntimeCore::draw_tip_icon_impl,
-        icon_slots_ready: ip.icon_slots_ready,
-        predict_icon_slots: ip.predict_icon_slots,
-        sample_icon_slots: ip.sample_icon_slots,
-        node_has_live_animated_icon: ip.node_has_live_animated_icon,
+        icon_slots_ready: icon_slots_ready_dispatch,
+        predict_icon_slots: predict_icon_slots_dispatch,
+        sample_icon_slots: sample_icon_slots_dispatch,
+        node_has_live_animated_icon: node_has_live_animated_icon_dispatch,
         icon_kind_source: crate::text::TextSystem::icon_kind_source,
         icon_kind: crate::text::TextSystem::icon_kind,
     });
@@ -89,7 +112,7 @@ fn register_icon_cold() {
 #[doc(hidden)] pub fn paint_leaf_icon(
     rt: &mut RuntimeCore,
     i: usize,
-    b: &paint::content::LeafBox,
+    b: &paint::state::LeafBox,
     ic: &crate::text::IconSource,
     group: f32,
     text_color: Color,
@@ -101,25 +124,6 @@ fn register_icon_cold() {
     (h.paint_leaf_icon)(rt, i, b, ic, group, text_color);
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[doc(hidden)] pub fn paint_inline_icon(
-    paint: paint::content::icon::IconPaint<'_>,
-    ic: &'static crate::text::Icon,
-    px: u32,
-    drawn: f32,
-    at: [f32; 2],
-    fg: Color,
-    rate: crate::AnimRate,
-    playback: crate::AnimPlayback,
-    scope_id: u64,
-) {
-    let Some(h) = icon() else {
-        debug_assert!(false, "paint_inline_icon dispatched without icon hook registered");
-        return;
-    };
-    (h.paint_inline_icon)(paint, ic, px, drawn, at, fg, rate, playback, scope_id);
-}
 
 #[inline]
 #[doc(hidden)] pub fn draw_tip_icon(

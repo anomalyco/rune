@@ -14,28 +14,7 @@ use types::tree_state::{
     keep_rows_for, node_evict_due,
 };
 
-/// Which waiting text nodes [`RuntimeCore::fill_text_within`] may shape.
-#[derive(Clone, Copy)]
-#[doc(hidden)] pub enum TextFillScope {
-    /// Every waiting node in `paint.text_rows` plus waiting `input` nodes.
-    All,
-    /// Waiting nodes inside up to two target subtrees (for example a pointer action's target path,
-    /// a text drag's source/target paths, or the focused node for caret/edit actions).
-    Subtrees([Option<usize>; 2]),
-}
-
-impl TextFillScope {
-    #[inline]
-    #[doc(hidden)] pub fn contains(self, tree: &types::TreeState, i: usize) -> bool {
-        match self {
-            Self::All => true,
-            Self::Subtrees(roots) => roots
-                .into_iter()
-                .flatten()
-                .any(|root| tree.is_descendant(i, root)),
-        }
-    }
-}
+#[doc(hidden)] pub use crate::runtime::paint::state::{REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope};
 
 
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
@@ -494,7 +473,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
             let n = &mut self.tree.nodes[i];
             n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
             n.set_text_epoch(self.text.text_epoch());
-            n.epoch = paint_keep::next_epoch();
+            n.epoch = paint_state::next_epoch();
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // A waiting height is exact; should one not be, the field lays out again.
             if moved {
@@ -634,10 +613,6 @@ pub(crate) trait PaintTextFillCoreExt {
     fn prune_text_rows(&mut self);
 }
 
-/// Extra viewport heights retained around the painted clip during periodic active soft trim.
-#[doc(hidden)] pub const TRIM_EVICT_VIEWPORTS: f32 = 2.0;
-/// Extra viewport heights retained around the painted clip during idle rest.
-#[doc(hidden)] pub const REST_EVICT_VIEWPORTS: f32 = 1.0;
 
 
 /// Whether `paint.text_rows` should keep tracking `n` even when `!p.waiting()` so off-screen

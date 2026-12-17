@@ -341,7 +341,7 @@ fn layout_spliced_node_text(
     if is_live {
         if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
             relayout::lay_out_live_text_in_place(text, &mut nodes[i], tables, scale);
-            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            nodes[i].epoch = crate::runtime::paint::state::next_epoch();
             if has_inline {
                 inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);
                 if reflow_relaid {
@@ -351,7 +351,7 @@ fn layout_spliced_node_text(
             return;
         }
         if is_reused {
-            nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            nodes[i].epoch = crate::runtime::paint::state::next_epoch();
             epoch_bumped = true;
         }
     } else {
@@ -360,7 +360,7 @@ fn layout_spliced_node_text(
     }
     relayout::lay_out_text(text, &mut nodes[i], tables, w, scale);
     if !epoch_bumped && (reflow_relaid || nodes[i].text_epoch() != prev_text_epoch) {
-        nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+        nodes[i].epoch = crate::runtime::paint::state::next_epoch();
     }
     if has_inline {
         inline::place_inline_children_with_glides(taffy, text, nodes, tables, i, scale, departing_glides);

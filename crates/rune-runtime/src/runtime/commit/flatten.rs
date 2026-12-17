@@ -627,7 +627,7 @@ fn enter_node<E: FlattenEl>(
         target: [0.0; 4],
         local: MRect::ZERO,
         taffy: SlotId(0),
-        epoch: crate::runtime::paint_keep::next_epoch(),
+        epoch: crate::runtime::paint::state::next_epoch(),
         flags: node_flags,
         parent_idx: types::ParentIdx::from_option(parent),
         role_tag,

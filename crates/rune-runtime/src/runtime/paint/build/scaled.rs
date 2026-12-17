@@ -28,12 +28,7 @@ const MIN_SCALE_DIM: f32 = 1.0;
 /// Maximum backdrop-blur standard deviation supported by `rune_render::backdrop_blur::SIGMAS`.
 const MAX_BACKDROP_SIGMA: f32 = 156.2;
 
-/// Isolated scale-override paint payload bound to Rune's concrete surface handle.
-#[cfg(feature = "media")]
-pub type ScaledPaint = rune_render::ScaledPaint<crate::NativeSurface>;
-/// Isolated scale-override paint payload when the `media` feature is disabled.
-#[cfg(not(feature = "media"))]
-pub type ScaledPaint = rune_render::ScaledPaint;
+pub use crate::runtime::paint::ScaledPaint;
 
 #[cfg(feature = "media")]
 type ScaledPaintParts = rune_render::ScaledPaintParts<crate::NativeSurface>;

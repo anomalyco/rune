@@ -7,7 +7,6 @@
 //! a change mounted with its entrance but that landed out of view lands its entrance at once,
 //! and one nobody saw that a filter brings into view enters like the rows new to it.
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 use crate::el::Flow;
 
 /// What `unseen_before_and_after` works in, kept between commits (`ApplyScratch`): a tree of a
@@ -347,7 +346,7 @@ impl RuntimeCore {
             self.commit.sync_virtuals_gauge();
         }
         if !land.is_empty() {
-            self.paint.fast.or_insert().last_build_landed_entrance = true;
+            crate::runtime::hooks::paint::set_last_build_landed_entrance(&mut self.paint);
             let tracing = self.tracing();
             for id in land {
                 if tracing {
@@ -381,7 +380,7 @@ impl RuntimeCore {
         if old_nodes.get(o + 1).is_none_or(|c| c.parent() != Some(o)) {
             return false;
         }
-        let end = match self.paint.keep.get().and_then(|keep| keep.subtree_end_for_gen(o, old_nodes.len(), self.tree.nodes_gen())) {
+        let end = match crate::runtime::hooks::paint::keep_subtree_end_for_gen(&self.paint, o, old_nodes.len(), self.tree.nodes_gen()) {
             Some(e) => e,
             None => {
                 let mut e = o + 1;

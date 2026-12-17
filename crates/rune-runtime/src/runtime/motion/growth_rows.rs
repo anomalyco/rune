@@ -582,7 +582,7 @@ impl RuntimeCore {
             .filter(|v| v.uses_growth_rows())
             .map_or((0.0, 0.0), |v| (v.before_f64, v.scene_before()));
         if scene_before != 0.0
-            && (crate::runtime::paint::helpers::own_paints(cn) > 0
+            && (crate::runtime::paint::state::own_paints(cn) > 0
                 || cn.vis.clip.is_some()
                 || cn.vis.clip_radius.is_some()
                 || cn.vis.clip_corners.is_some()

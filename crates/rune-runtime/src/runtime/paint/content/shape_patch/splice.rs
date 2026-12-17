@@ -6,7 +6,7 @@ use crate::runtime::paint::paint_ext::*;
 use std::iter::repeat_n;
 
 use crate::render::{KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
+use crate::runtime::paint::keep::cycle::dot_cycle::KeptDotKind;
 
 use super::*;
 

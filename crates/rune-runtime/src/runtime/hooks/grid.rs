@@ -24,6 +24,7 @@ use crate::runtime::semantic::SemanticView;
 pub struct GridHooks;
 
 /// Paint sub-table for terminal [`Grid`](crate::el::grid::Grid) rendering.
+#[derive(Clone, Copy)]
 #[allow(clippy::type_complexity)]
 #[doc(hidden)]
 pub struct GridPaintHooks {
@@ -45,6 +46,11 @@ pub struct GridPaintHooks {
         &mut Vec<Instance>,
     ),
 }
+
+#[doc(hidden)]
+pub const DEFAULT_GRID_PAINT_HOOKS: GridPaintHooks = GridPaintHooks {
+    paint_grid: |_, _, _, _, _, _, _, _, _, _, _, _, _, _| {},
+};
 
 /// Accessibility sub-table for terminal [`Grid`](crate::el::grid::Grid) tree walks.
 #[allow(clippy::type_complexity)]
@@ -101,16 +107,33 @@ fn ensure_grid_paint() {
     if GRID_PAINT_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = GRID_PAINT_BOOTSTRAP.get() {
-        boot();
+    if GRID_PAINT_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if GRID_PAINT_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-paint` is extracted into its own crate.
-    register_grid_paint(GridPaintHooks {
-        paint_grid: paint::state::PaintState::paint_grid,
-    });
+    if let Some(boot) = GRID_PAINT_BOOTSTRAP.get() {
+        boot();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grid_paint_cold() -> Option<&'static GridPaintHooks> {
+    ensure_grid_paint();
+    GRID_PAINT_HOOK
+        .get()
+        .or_else(|| Some(super::paint::in_crate_grid_paint()))
+}
+
+#[inline(always)]
+fn grid_paint() -> Option<&'static GridPaintHooks> {
+    grid()?;
+    if let Some(h) = GRID_PAINT_HOOK.get() {
+        return Some(h);
+    }
+    grid_paint_cold()
 }
 
 #[cold]
@@ -193,7 +216,7 @@ pub fn paint_grid(
     images: &mut crate::pixels::ImageAtlas,
     instances: &mut Vec<Instance>,
 ) {
-    let Some(h) = grid().and_then(|_| GRID_PAINT_HOOK.get()) else {
+    let Some(h) = grid_paint() else {
         debug_assert!(false, "paint_grid dispatched without grid hook registered");
         return;
     };

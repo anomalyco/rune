@@ -1,7 +1,6 @@
 //! One runtime frame, from queued input and polling to the final paint.
 
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 use crate::frame::stage::{FrameStage, StageGuard};
 
 #[doc(hidden)] pub mod cold;
@@ -49,11 +48,7 @@ impl RuntimeCore {
         self.frame.cache_counts = crate::FrameCacheCounts::default();
         let (memo_hits0, memo_misses0) = self.commit.memo_counts();
         self.paint.reset_keep_frame_counts();
-        if crate::frame::stage::obs_active() {
-            self.paint.keep.or_insert().begin_frame_telemetry(true);
-        } else if let Some(keep) = self.paint.keep.get_mut() {
-            keep.begin_frame_telemetry(false);
-        }
+        hooks::paint::begin_frame_telemetry(&mut self.paint, crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
             self.apply_hot_reload_in_frame_cold(app);
@@ -571,16 +566,12 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        if frame_quiet || frame_pixels_candidate || frame_active_shape_candidate {
-            let fast = self.paint.fast.or_insert();
-            fast.frame_quiet = frame_quiet;
-            fast.frame_pixels_candidate = frame_pixels_candidate;
-            fast.frame_active_shape_candidate = frame_active_shape_candidate;
-        } else if let Some(fast) = self.paint.fast.get_mut() {
-            fast.frame_quiet = false;
-            fast.frame_pixels_candidate = false;
-            fast.frame_active_shape_candidate = false;
-        }
+        hooks::paint::set_frame_candidates(
+            &mut self.paint,
+            frame_quiet,
+            frame_pixels_candidate,
+            frame_active_shape_candidate,
+        );
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
         let mut extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
@@ -590,11 +581,7 @@ impl RuntimeCore {
         }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
-        if let Some(fast) = self.paint.fast_mut() {
-            fast.frame_quiet = false;
-            fast.frame_pixels_candidate = false;
-            fast.frame_active_shape_candidate = false;
-        }
+        hooks::paint::set_frame_candidates(&mut self.paint, false, false, false);
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true, true);
         }

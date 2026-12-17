@@ -412,7 +412,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn paint_text_field(&mut self, leaf: &mut paint::content::TextLeaf) {
+    #[doc(hidden)] pub fn paint_text_field(&mut self, leaf: &mut paint::state::TextLeaf) {
         if let Some(h) = edit() {
             (h.paint_text_field)(self, leaf);
         }

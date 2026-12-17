@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables)]
 
-use super::keep_rest::headroom_for;
 #[doc(hidden)] pub use super::keep_rest::shrink_live_vec;
 #[doc(hidden)] pub use super::keep_rest::{
     rest_paint_state, shrink_tight_clear, shrink_tight_vec,
@@ -21,7 +20,8 @@ use super::*;
 #[path = "stub/runtime.rs"]
 #[doc(hidden)] pub mod runtime;
 
-#[doc(hidden)] pub use super::state::{current_epoch, next_epoch};
+#[doc(hidden)] pub use super::inh::{inh_key_from_base, mix_growth_bottom};
+#[doc(hidden)] pub use super::state::{current_epoch, next_epoch, reserve_twin_headroom};
 
 #[doc(hidden)] pub const RANGE_HITS: u8 = 1 << 0;
 #[doc(hidden)] pub const RANGE_WHEEL: u8 = 1 << 1;
@@ -29,46 +29,6 @@ use super::*;
 #[doc(hidden)] pub const RANGE_HELP: u8 = 1 << 3;
 #[doc(hidden)] pub const RANGE_DROP: u8 = 1 << 4;
 
-/// Ensures `now` has room for `was_len` plus refill slack (`1.125×` below `128 KiB`, `1.25×`
-/// quarter-octave above).
-#[inline]
-#[doc(hidden)] pub fn reserve_twin_headroom<T>(
-    now: &mut Vec<T>,
-    was_len: usize,
-    floor: usize,
-) {
-    if was_len == 0 {
-        return;
-    }
-    let low = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
-    if now.capacity() < low {
-        let target = headroom_for::<T>(was_len, floor);
-        if target > now.capacity() {
-            let _res = now.try_reserve_exact(target - now.len());
-        }
-    }
-}
-
-#[inline(always)]
-#[doc(hidden)] pub fn mix_growth_bottom(_gb: Option<f32>) -> u64 {
-    0
-}
-
-#[inline(always)]
-#[doc(hidden)] pub fn inh_key_from_base(
-    base: u64,
-    _origin: [f32; 4],
-    _scroll_err: [f64; 2],
-    _snap_shift_int: i64,
-    _contain_x: [f32; 4],
-    _group_rect: [f32; 4],
-    _clip: [f32; 4],
-    _paint_clip: [f32; 4],
-    _fade_origin: [f32; 4],
-    _paint_fade_origin: [f32; 4],
-) -> u64 {
-    base
-}
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 

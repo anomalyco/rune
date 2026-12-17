@@ -305,6 +305,28 @@ fn headroom_for<T>(len: usize, floor: usize) -> usize {
     }
 }
 
+/// Ensures `now` has room for `was_len` plus refill slack (`1.125×` below `128 KiB`, `1.25×` quarter-octave above).
+#[inline]
+#[doc(hidden)]
+pub fn reserve_twin_headroom<T>(now: &mut Vec<T>, was_len: usize, floor: usize) {
+    if was_len == 0 { return; }
+    let low = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
+    if now.capacity() < low {
+        let target = headroom_for::<T>(was_len, floor);
+        if target > now.capacity() { let _res = now.try_reserve_exact(target - now.len()); }
+    }
+}
+
+/// Clears `v` and shrinks its capacity to `floor` when oversized.
+#[inline]
+#[doc(hidden)]
+pub fn shrink_tight_clear<T>(v: &mut Vec<T>, floor: usize) {
+    v.clear();
+    if v.capacity() > floor {
+        v.shrink_to(floor);
+    }
+}
+
 /// Shrinks a live vector symmetrically: `headroom_for::<T>(v.len(), floor)` on periodic active
 /// `trim_unused` (`idle_rest = false`) and exact `1.0×` (with `floor`) on idle `rest`
 /// (`idle_rest = true`).
@@ -481,4 +503,31 @@ pub fn expand_text_line_layout_x(
         out[2] = out[2].max(x0_base + hi * sc);
     }
     out
+}
+
+impl crate::runtime::RuntimeCore {
+    /// Runs `f` on `host` with its runtime's [`crate::el::PassiveShapeMode`] set to `mode`,
+    /// restoring the previous mode even if `f` unwinds.
+    #[inline]
+    #[doc(hidden)]
+    pub fn with_passive_shape_mode_in<H: ?Sized, R>(
+        host: &mut H,
+        rt_mut: fn(&mut H) -> &mut Self,
+        mode: crate::el::PassiveShapeMode,
+        f: impl FnOnce(&mut H) -> R,
+    ) -> R {
+        struct Guard<'a, H: ?Sized> {
+            host: &'a mut H,
+            rt_mut: fn(&mut H) -> &mut RuntimeCore,
+            prev: crate::el::PassiveShapeMode,
+        }
+        impl<H: ?Sized> Drop for Guard<'_, H> {
+            fn drop(&mut self) {
+                (self.rt_mut)(self.host).paint.passive_shape_mode = self.prev;
+            }
+        }
+        let prev = std::mem::replace(&mut rt_mut(host).paint.passive_shape_mode, mode);
+        let guard = Guard { host, rt_mut, prev };
+        f(guard.host)
+    }
 }

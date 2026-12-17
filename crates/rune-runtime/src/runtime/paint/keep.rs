@@ -643,7 +643,6 @@ use copy::should_panic_on_mismatch;
 #[doc(hidden)] pub use reclip::{
     rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
-use reclip::headroom_for;
 #[cfg(any(test, feature = "test-helpers"))]
 use reclip::{LARGE_ALLOC_BYTES, headroom_1_125};
 #[doc(hidden)] pub use scan::NodeImage;

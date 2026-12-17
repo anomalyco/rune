@@ -409,7 +409,7 @@ impl RuntimeCore {
         let display_caret = caret_index(&inp.edit, spec.display_str(Some(inp)));
         let style = inp.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let s_f32 = self.env.scale;
         let s = f64::from(s_f32);
         let redacted = spec.redacted || self.tree.node_is_secure(i);

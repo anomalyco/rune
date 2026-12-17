@@ -481,7 +481,7 @@ fn reuse_flattened_slice(
         n.clear_tabular_layout();
     }
     if old.input.is_some() {
-        n.epoch = crate::runtime::paint_keep::next_epoch();
+        n.epoch = crate::runtime::paint::state::next_epoch();
     }
     n.clear_commit_marks();
     n.set_scale_track(false);

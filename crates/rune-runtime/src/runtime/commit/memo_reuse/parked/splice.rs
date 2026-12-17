@@ -122,7 +122,7 @@ fn splice_parked_nodes(
         let mut n = pnode.clone();
         n.id = id;
         n.path = path;
-        n.epoch = crate::runtime::paint_keep::next_epoch();
+        n.epoch = crate::runtime::paint::state::next_epoch();
         n.flags.set(types::NodeFlags::REBUILT, true);
         n.flags.set(types::NodeFlags::REPAINTED, true);
         match pnode.parent() {

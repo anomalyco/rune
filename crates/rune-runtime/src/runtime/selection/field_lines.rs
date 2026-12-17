@@ -66,7 +66,7 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let style = inp.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let s = self.env.scale;
         let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice())
             && self.tree.built

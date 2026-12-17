@@ -2,7 +2,6 @@
 //! the font smoothing mode, and the per-glyph instances they shape.
 
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 use crate::text::FontSmoothing;
 
 impl state::PaintState {
@@ -63,19 +62,9 @@ impl RuntimeCore {
         if !self.images.set_animated_images_paused(paused) {
             return;
         }
-        if let Some(fast) = self.paint.fast.get_mut() {
-            fast.invalidate_idle();
-        }
-        if let Some(keep) = self.paint.keep.get_mut() {
-            keep.off_once = true;
-        }
+        crate::runtime::hooks::paint::on_animated_images_paused_changed(&mut self.paint, paused);
         if paused {
-            if let Some(fast) = self.paint.fast.get_mut() {
-                fast.image_resume_pending = false;
-            }
             self.motion.clear_image_wake();
-        } else {
-            self.paint.fast.or_insert().image_resume_pending = true;
         }
     }
 
@@ -257,7 +246,7 @@ impl RuntimeCore {
     /// shading `instances[0]`.
     #[inline]
     fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
-        if self.paint.keep.get().and_then(|keep| keep.built_srgb_blend) != Some(self.paint.srgb_blend) {
+        if crate::runtime::hooks::paint::keep_built_srgb_blend(&self.paint) != Some(self.paint.srgb_blend) {
             return None;
         }
         let w = target[0].round();
@@ -512,4 +501,57 @@ fn map_instance_colors(instances: &mut [Instance], mut f: impl FnMut(&mut [f32; 
         }
     }
     rgba
+}
+
+/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED`,
+/// `IMAGE_FLAG_DISPLAY_P3`, `IMAGE_FLAG_LINEAR`, `IMAGE_FLAG_BT2020`, and `IMAGE_FLAG_OPAQUE`).
+#[inline]
+#[doc(hidden)] pub fn placed_image_flags(image: &crate::pixels::Placed) -> u32 {
+    let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
+    match image.gamut {
+        crate::ColorGamut::DisplayP3 => flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3,
+        crate::ColorGamut::Bt2020 => flags |= crate::render::shader_consts::IMAGE_FLAG_BT2020,
+        _ => {}
+    }
+    if image.linear {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_LINEAR;
+    }
+    if image.opaque {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_OPAQUE;
+    }
+    flags
+}
+
+/// A text glyph's instance: alpha-atlas coverage tinted by `fill`, or a colour glyph's image
+/// at `fill`'s alpha. None when the image atlas can't place it.
+#[doc(hidden)] pub fn glyph_or_image(q: &GlyphQuad, text: &TextSystem, images: &mut crate::pixels::ImageAtlas, fill: [f32; 4], clip: [f32; 4], fade: [f32; 4]) -> Option<Instance> {
+    if q.color == 0 {
+        let mut g = glyph(q, fill, clip, fade);
+        g.params[3] = text.coverage_exponent(fill);
+        return Some(g);
+    }
+    let image = images.place(text.color_glyph_opt(q.color)?, [q.rect[2], q.rect[3]])?;
+    Some(Instance {
+        rect: q.rect,
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, fill[3]],
+        border: [0.0; 4],
+        params: [image.page as f32, KIND_IMAGE, placed_image_flags(&image) as f32, 1.0],
+        uv: image.rect.map(|v| v as f32),
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    })
+}
+
+#[doc(hidden)] pub fn rect_inst(rect: [f32; 4], fill: [f32; 4], radius: f32, clip: [f32; 4], fade: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        radii: [radius; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip,
+        fade: crate::render::pack_fade(fade, clip, clip),
+    }
 }
