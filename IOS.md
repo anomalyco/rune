@@ -139,7 +139,7 @@ void *my_app_create_view(void);
 
 ### 3. Embed in SwiftUI (`RuneHostView`)
 
-`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`) and forwards UIKit keyboard frame notifications into `Cx::keyboard_inset()`:
+`RuneHostView` automatically observes `scenePhase` (pausing Metal rendering in `.background` and resuming on `.active`); the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`:
 
 ```swift
 import RuneView
@@ -166,7 +166,7 @@ import UIKit
 let controller = RuneViewController(factory: { my_app_create_view() })
 ```
 
-`RuneViewController` pauses rendering on `viewDidDisappear`, resumes on `viewWillAppear`, and forwards keyboard overlap in screen coordinates into `Cx::keyboard_inset()`.
+`RuneViewController` pauses rendering on `viewDidDisappear` and resumes on `viewWillAppear`; the hosted `RuneView` observes UIKit keyboard frame notifications directly to animate `Cx::keyboard_inset()`.
 
 ### Ownership notes
 

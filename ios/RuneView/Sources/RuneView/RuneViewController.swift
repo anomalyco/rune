@@ -15,7 +15,6 @@ public final class RuneViewController: UIViewController {
     public let handle: RuneViewHandle
 
     private let factory: ViewFactory
-    private var keyboardObservers: [NSObjectProtocol] = []
     private var systemChrome = RuneIosSystemChrome(
         orientation_mask: 0,
         has_orientations: false,
@@ -34,12 +33,6 @@ public final class RuneViewController: UIViewController {
     @available(*, unavailable)
     public required init?(coder: NSCoder) {
         fatalError("RuneViewController must be initialized in code with a Rune view factory")
-    }
-
-    deinit {
-        for observer in keyboardObservers {
-            NotificationCenter.default.removeObserver(observer)
-        }
     }
 
     public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -75,11 +68,6 @@ public final class RuneViewController: UIViewController {
         handle.attach(runeView)
         self.view = runeView
         syncSystemChrome(notifyUIKit: false)
-    }
-
-    public override func viewDidLoad() {
-        super.viewDidLoad()
-        installKeyboardObservers()
     }
 
     public override func viewWillAppear(_ animated: Bool) {
@@ -132,46 +120,6 @@ public final class RuneViewController: UIViewController {
                 UIViewController.attemptRotationToDeviceOrientation()
             }
         }
-    }
-
-    private func installKeyboardObservers() {
-        let center = NotificationCenter.default
-        let changeObserver = center.addObserver(
-            forName: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor [weak self] in
-                self?.updateKeyboardOverlap(from: notification)
-            }
-        }
-        let hideObserver = center.addObserver(
-            forName: UIResponder.keyboardWillHideNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handle.setKeyboardInset(0)
-            }
-        }
-        keyboardObservers = [changeObserver, hideObserver]
-    }
-
-    private func updateKeyboardOverlap(from notification: Notification) {
-        guard
-            let window = view.window,
-            let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-        else {
-            handle.setKeyboardInset(0)
-            return
-        }
-        let frameInWindow = view.convert(view.bounds, to: window)
-        let frameInScreen = window.convert(frameInWindow, to: nil)
-        let overlap = RuneKeyboardInset.overlapPoints(
-            viewFrameInScreen: frameInScreen,
-            keyboardEndFrame: endFrame
-        )
-        handle.setKeyboardInset(overlap)
     }
 }
 #endif
