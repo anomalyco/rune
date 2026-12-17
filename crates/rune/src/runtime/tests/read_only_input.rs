@@ -1,6 +1,8 @@
 //! Headless Runtime tests for read-only `text_input` (`El::read_only(true)`), matching
 //! HTML/Chrome `<input readonly>` and `<textarea readonly>` semantics.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, TextPosition, TextSelection};
 
 use crate::{

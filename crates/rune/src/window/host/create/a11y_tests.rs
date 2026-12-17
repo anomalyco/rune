@@ -76,7 +76,7 @@ fn overlay_windowless_adapter_is_skipped_when_env_disabled_and_runtime_tree_stay
         "expected authored button in direct accessibility_tree",
     );
     assert!(
-        rt.core().host.a11y().is_none(),
+        rt.core().host.a11y_slot().is_none(),
         "headless accessibility_tree query must not allocate retained A11yTree state",
     );
 }

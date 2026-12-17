@@ -2,6 +2,8 @@
 //! `accessibility_json()`, incremental updates, web DOM mirror/patches/focus proxy,
 //! and static HTML export (`--html`).
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::AriaCurrent as AkAriaCurrent;
 use rune_json::{Value, json};
 

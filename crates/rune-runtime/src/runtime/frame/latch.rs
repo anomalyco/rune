@@ -552,7 +552,7 @@ impl RuntimeCore {
         }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {
-            let a11y_active = self.host.a11y().is_some();
+            let a11y_active = self.host.a11y_slot().is_some();
             for (text, how) in announcements {
                 self.host.announcement.say(text, how, a11y_active);
             }

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
 use rune_json::json;

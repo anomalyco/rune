@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::{
     Color, Cx, Direction, El, Env, InlineAlign, InlineBox, Link, PointerButton, Runtime,

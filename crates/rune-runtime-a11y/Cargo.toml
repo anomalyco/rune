@@ -1,0 +1,68 @@
+[package]
+name = "rune-runtime-a11y"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Platform-free accessibility tree builder, audit rules, semantic actions, browser DOM accessibility mirror, and static HTML/CSS exporter for Rune."
+
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which
+# `rune-runtime-a11y` cannot depend on without a cycle. Disabled until a follow-up converts them
+# to facade-free examples; CI doc-test filters honor Cargo target `doctest` flags directly (#9167).
+doctest = false
+
+[features]
+default = [
+    "a11y-tree",
+    "accessibility",
+    "devtools",
+    "headless",
+    "json",
+    "text-edit",
+]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+accessibility = [
+    "a11y-tree",
+    "rune-a11y?/android",
+    "rune-el/accessibility",
+    "rune-runtime/accessibility",
+]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+headless = ["rune-el/headless", "rune-runtime/headless"]
+json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-runtime/json"]
+test-helpers = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "rune-el/test-helpers",
+    "rune-runtime/test-helpers",
+]
+text-edit = ["rune-el/text-edit", "rune-runtime/text-edit"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+
+[dependencies]
+procwatch = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-json = { workspace = true, optional = true }
+rune-layout = { workspace = true }
+rune-motion = { workspace = true }
+rune-runtime = { workspace = true }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-json = { workspace = true }
+
+[dev-dependencies]
+rune-a11y = { workspace = true }
+rune-json = { workspace = true }
+rune-runtime = { workspace = true, features = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "test-helpers",
+] }
+
+[lints]
+workspace = true

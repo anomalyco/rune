@@ -3,6 +3,24 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime::runtime::*;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web;
+#[cfg(any(target_arch = "wasm32", feature = "headless", test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_a11y;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_export;
+#[cfg(any(test, target_arch = "wasm32"))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::runtime::web_runtime;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_a11y::web_ext;
 
 pub(crate) mod host_hooks_bootstrap;
 
@@ -4198,7 +4216,7 @@ pub mod web {
     #[allow(unused_imports)]
     use super::*;
     #[allow(unused_imports)]
-    pub use rune_runtime::runtime::web::*;
+    pub use rune_runtime_a11y::runtime::web::*;
     #[path = "web/test_fixtures.rs"]
     mod test_fixtures;
     #[doc(hidden)]
@@ -4209,7 +4227,7 @@ pub mod web {
         #[allow(unused_imports)]
         use crate::a11y::roles;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::web::a11y::*;
+        pub use rune_runtime_a11y::runtime::web::a11y::*;
         #[allow(unused_imports)]
         use rune_json::Value;
         #[path = "web/a11y/automation_tests.rs"]
@@ -4246,7 +4264,7 @@ pub mod web {
             #[allow(unused_imports)]
             use crate::runtime::HashMap;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::web::a11y::patch::*;
+            pub use rune_runtime_a11y::runtime::web::a11y::patch::*;
             #[allow(unused_imports)]
             use rune_json::{Value, json};
             #[allow(unused_imports)]
@@ -4264,7 +4282,7 @@ pub mod web {
             #[allow(unused_imports)]
             use crate::time::Instant;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::web::a11y::schedule::*;
+            pub use rune_runtime_a11y::runtime::web::a11y::schedule::*;
             #[allow(unused_imports)]
             use std::time::Duration;
             #[path = "web/a11y/schedule_tests.rs"]
@@ -4291,7 +4309,7 @@ pub mod web {
             #[allow(unused_imports)]
             use crate::text::Language;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::web::a11y::tree::*;
+            pub use rune_runtime_a11y::runtime::web::a11y::tree::*;
             #[doc(hidden)]
             #[path = "."]
             pub mod cache {
@@ -4328,7 +4346,7 @@ pub mod web {
                 #[allow(unused_imports)]
                 use crate::runtime::{AnimSource, RuntimeCore};
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::web::a11y::tree::cache::*;
+                pub use rune_runtime_a11y::runtime::web::a11y::tree::cache::*;
                 #[path = "web/a11y/tree/cache_skip_tests.rs"]
                 mod skip_tests;
                 #[path = "web/a11y/tree/cache_tests.rs"]
@@ -4346,7 +4364,7 @@ pub mod web {
         #[allow(unused_imports)]
         use crate::runtime::web_a11y::anchor_id;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::web::export::*;
+        pub use rune_runtime_a11y::runtime::web::export::*;
         #[allow(unused_imports)]
         use std::borrow::Cow;
         #[allow(unused_imports)]
@@ -4363,7 +4381,7 @@ pub mod web {
             #[allow(unused_imports)]
             use rune_core::fx::{FxHashMap, FxHashSet};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::web::export::page::*;
+            pub use rune_runtime_a11y::runtime::web::export::page::*;
             #[allow(unused_imports)]
             use std::borrow::Cow;
             #[allow(unused_imports)]
@@ -4379,7 +4397,7 @@ pub mod web {
             #[allow(unused_imports)]
             use crate::runtime::RuntimeCore;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::web::export::snapshot::*;
+            pub use rune_runtime_a11y::runtime::web::export::snapshot::*;
             #[path = "web/export/snapshot_tests.rs"]
             mod tests;
         }
@@ -4390,7 +4408,7 @@ pub mod web {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::web::page::*;
+        pub use rune_runtime_a11y::runtime::web::page::*;
         #[path = "web/page_tests.rs"]
         mod tests;
     }
@@ -4400,7 +4418,7 @@ pub mod web {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::web::runtime::*;
+        pub use rune_runtime_a11y::runtime::web::runtime::*;
         #[path = "web/ime_tests.rs"]
         mod ime_tests;
         #[path = "web/mobile_input_tests.rs"]

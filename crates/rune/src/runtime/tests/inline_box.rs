@@ -4,6 +4,8 @@
 //! skipping the box, `Tx::link_rect` beside an inline box, truncation/line-clamp hiding, RTL,
 //! AccessKit bounds, web a11y mirror, PaintKeep & `text_quads` isolation, and zero idle wakes.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use super::*;
 use crate::color::Color;
 use crate::el::{col, el, rich, row, text, text_input};

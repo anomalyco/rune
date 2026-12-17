@@ -1,6 +1,8 @@
 //! Headless tests for web DOM accessibility mirror container roles, disabled/busy states,
 //! treeitems with nested actions, range controls (`slider`/`spinbutton`), and focus proxy parity.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;

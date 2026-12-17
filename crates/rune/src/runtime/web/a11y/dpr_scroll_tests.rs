@@ -3,6 +3,8 @@
 //! rows, anchored overlays, `live_offset`, `offset` springs, scaling, and `PoseOnly` retained
 //! scroll layers.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,6 +1,8 @@
 //! Headless tests for `El::aria_disabled_pressable(bool)` and raw-`El` keyboard suppression
 //! parity across pointer, touch, keyboard, AccessKit, and the web accessibility mirror.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use crate::a11y::Action as Ak;
 use rune_json::{Value, json};
 

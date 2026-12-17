@@ -1,6 +1,8 @@
 //! Tests for web focus proxy semantic container projection (`co`, `cl`, `cms`, `cor`, `crc`,
 //! `ccc`, `rri`) and non-virtual / levelled ordered-set `[pos, size]` fallback.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;

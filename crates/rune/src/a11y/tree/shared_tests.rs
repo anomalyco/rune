@@ -1,6 +1,8 @@
 //! Behavior tests preserved from the retired `sent_tests.rs` suite plus P1 revision-ordering
 //! checks for [`super::A11yTree`]'s single canonical `SharedA11yTree`.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use rune_a11y::{
     A11yTree as CanonicalTree, Action, ActionRequest, BridgeChangeHandler, Role, SharedA11yTree,
     TreeId,

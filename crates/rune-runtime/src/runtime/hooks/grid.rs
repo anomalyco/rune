@@ -119,18 +119,15 @@ fn ensure_grid_a11y() {
     if GRID_A11Y_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = GRID_A11Y_BOOTSTRAP.get() {
-        boot();
+    if GRID_A11Y_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if GRID_A11Y_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
-    register_grid_a11y(GridA11yHooks {
-        a11y_grid_rows: crate::a11y::text::grid_rows,
-        a11y_hash_grid_node: crate::a11y::node::hash_grid_node,
-        a11y_grid_sub_print: crate::a11y::text::grid_sub_print,
-    });
+    if let Some(boot) = GRID_A11Y_BOOTSTRAP.get() {
+        boot();
+    }
 }
 
 #[cold]
@@ -141,6 +138,25 @@ fn register_grid_cold() {
     ensure_grid_paint();
     ensure_grid_a11y();
     GRID_HOOK.register(GridHooks);
+}
+
+#[cold]
+#[inline(never)]
+fn grid_a11y_cold() -> Option<&'static GridA11yHooks> {
+    ensure_grid_a11y();
+    GRID_A11Y_HOOK.get()
+}
+
+#[inline(always)]
+fn grid_a11y() -> Option<&'static GridA11yHooks> {
+    // Guard strictly behind `grid()?` first so Thin LTO strips the companion lookup when no
+    // grid widget is used; once active, retry a missing companion slot without poisoning it and
+    // preserve `None` if still unset.
+    grid()?;
+    if let Some(h) = GRID_A11Y_HOOK.get() {
+        return Some(h);
+    }
+    grid_a11y_cold()
 }
 
 /// Returns the registered terminal grid marker, or `None` if no grid element has been constructed
@@ -208,7 +224,7 @@ pub fn a11y_grid_rows(
     w: &Walk,
     out: &mut Vec<(AkId, AkNode)>,
 ) {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_grid_rows dispatched without grid hook registered"
@@ -221,7 +237,7 @@ pub fn a11y_grid_rows(
 #[inline]
 #[doc(hidden)]
 pub fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rune_core::fx::FxHasher) {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_hash_grid_node dispatched without grid hook registered"
@@ -239,7 +255,7 @@ pub fn a11y_grid_sub_print(
     g: &crate::el::grid::Grid,
     w: &Walk,
 ) -> u64 {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_grid_sub_print dispatched without grid hook registered"

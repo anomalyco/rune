@@ -5,6 +5,8 @@
 //! 2. Steady-frame `StampKey` hits iterate only over cached `clip_ranges` instead of scanning
 //!    all `0..nodes.len()` nodes, without double-visiting nested `El::a11y_clip` subtrees.
 
+#[allow(unused_imports)]
+use crate::a11y::a11y_ext::*;
 use std::ops::Range;
 
 use super::{

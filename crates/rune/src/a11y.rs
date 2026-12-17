@@ -1,8 +1,11 @@
-//! Compatibility shim re-exporting [`rune_runtime::a11y`] and mounting retained
+//! Compatibility shim re-exporting [`rune_runtime_a11y::a11y`] and mounting retained
 //! host-integrated unit tests.
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
-pub use rune_runtime::a11y::*;
+pub use rune_runtime_a11y::a11y::*;
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub use rune_runtime_a11y::a11y_ext;
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -85,7 +88,7 @@ pub mod actions {
     #[allow(unused_imports)]
     use rune_a11y::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::actions::*;
+    pub use rune_runtime_a11y::a11y::actions::*;
     #[path = "scroll_actions_snap_tests.rs"]
     mod scroll_snap_tests;
     #[path = "scroll_actions_tests.rs"]
@@ -96,7 +99,7 @@ pub mod actions {
 #[path = "a11y"]
 pub mod android {
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::android::*;
+    pub use rune_runtime_a11y::a11y::android::*;
     #[path = "android/focusable_tests.rs"]
     mod focusable_tests;
     #[path = "android/semantics_tests.rs"]
@@ -128,7 +131,7 @@ pub mod audit {
     #[allow(unused_imports)]
     use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Role};
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::audit::*;
+    pub use rune_runtime_a11y::a11y::audit::*;
     #[allow(unused_imports)]
     use std::fmt;
     #[path = "audit/tests.rs"]
@@ -157,7 +160,7 @@ pub mod ios {
         Action, ActionRequest, Affine, AriaCurrent, Node, NodeId, Rect, Role, Toggled,
     };
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::ios::*;
+    pub use rune_runtime_a11y::a11y::ios::*;
     #[allow(unused_imports)]
     use std::time::Duration;
     #[doc(hidden)]
@@ -181,7 +184,7 @@ pub mod ios {
         #[allow(unused_imports)]
         use rune_a11y::{NoopChangeHandler, TreeUpdate};
         #[allow(unused_imports)]
-        pub use rune_runtime::a11y::ios::tree::*;
+        pub use rune_runtime_a11y::a11y::ios::tree::*;
         #[path = "ios/tree_tests.rs"]
         mod tree_tests;
         #[doc(hidden)]
@@ -200,7 +203,7 @@ pub mod ios {
             #[allow(unused_imports)]
             use rune_core::fx::FxHashSet;
             #[allow(unused_imports)]
-            pub use rune_runtime::a11y::ios::tree::walk::*;
+            pub use rune_runtime_a11y::a11y::ios::tree::walk::*;
             #[path = "ios/tree/walk_tests.rs"]
             mod walk_tests;
         }
@@ -215,7 +218,7 @@ pub mod roles {
     #[allow(unused_imports)]
     use crate::*;
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::roles::*;
+    pub use rune_runtime_a11y::a11y::roles::*;
     #[path = "roles_tests.rs"]
     mod tests;
 }
@@ -245,7 +248,7 @@ pub mod text {
         TextPosition, TextSelection,
     };
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::text::*;
+    pub use rune_runtime_a11y::a11y::text::*;
     #[allow(unused_imports)]
     use std::borrow::Cow;
     #[path = "text/custom_tests.rs"]
@@ -270,7 +273,7 @@ pub mod text {
         #[allow(unused_imports)]
         use crate::runtime::selection::positioned::PositionedTransform;
         #[allow(unused_imports)]
-        pub use rune_runtime::a11y::text::positioned::*;
+        pub use rune_runtime_a11y::a11y::text::positioned::*;
         #[allow(unused_imports)]
         use rune_text::{PositionedA11yChunk, PositionedText};
         #[allow(unused_imports)]
@@ -294,7 +297,7 @@ pub mod throttle {
     #[allow(unused_imports)]
     use crate::time::Instant;
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::throttle::*;
+    pub use rune_runtime_a11y::a11y::throttle::*;
     #[allow(unused_imports)]
     use std::time::Duration;
     #[path = "throttle_pacing_tests.rs"]
@@ -328,7 +331,7 @@ pub mod tree {
     #[allow(unused_imports)]
     use rune_motion::NodeId;
     #[allow(unused_imports)]
-    pub use rune_runtime::a11y::tree::*;
+    pub use rune_runtime_a11y::a11y::tree::*;
     #[path = "tree/cache_tests.rs"]
     mod cache_tests;
     #[path = "tree/shared_tests.rs"]
@@ -345,7 +348,7 @@ pub mod tree {
         #[allow(unused_imports)]
         use crate::runtime::semantic::{SemanticHost, SemanticView};
         #[allow(unused_imports)]
-        pub use rune_runtime::a11y::tree::stamp::*;
+        pub use rune_runtime_a11y::a11y::tree::stamp::*;
         #[allow(unused_imports)]
         use std::ops::Range;
         #[path = "tree/stamp_tests.rs"]

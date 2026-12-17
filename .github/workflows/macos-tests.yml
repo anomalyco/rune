@@ -107,7 +107,8 @@ jobs:
           cargo nextest run --profile ci --no-fail-fast
           --config 'profile.test.package.rune.opt-level="s"'
           --config 'profile.test.package.rune-runtime.opt-level="s"'
-          -p rune-runtime -p rune
+          --config 'profile.test.package.rune-runtime-a11y.opt-level="s"'
+          -p rune-runtime -p rune-runtime-a11y -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   macos-kit-and-web-apps:

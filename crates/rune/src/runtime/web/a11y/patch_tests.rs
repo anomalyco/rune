@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::collections::BTreeMap;
 
 use rune_json::Value;

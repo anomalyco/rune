@@ -129,45 +129,37 @@ pub(super) fn ensure_edit_a11y() {
     if EDIT_A11Y_HOOK.get().is_some() {
         return;
     }
-    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
-        boot();
+    if EDIT_A11Y_BOOTSTRAP.get().is_none() {
+        crate::runtime::host_hooks::ensure_el_hooks();
         if EDIT_A11Y_HOOK.get().is_some() {
             return;
         }
     }
-    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
-    register_edit_a11y(EditA11yHooks {
-        a11y_edit_set_value: crate::a11y::actions::edit_set_value,
-        a11y_edit_replace: crate::a11y::actions::edit_replace,
-        a11y_edit_select: crate::a11y::actions::edit_select,
-        a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
-        a11y_field_display_misspelled_in_bands:
-            crate::a11y::text::field_display_misspelled_in_bands,
-        a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
-        a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
-        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
-        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
-        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
-        a11y_field_selection: crate::a11y::text::field_selection_impl,
-        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
-        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
-        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
-        a11y_input_props: crate::a11y::text::input_props_impl,
-        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
-        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
-        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
-        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
-        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
-        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
-    });
+    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
+        boot();
+    }
+}
+
+#[cfg(feature = "text-edit")]
+#[cold]
+#[inline(never)]
+fn edit_a11y_cold() -> Option<&'static EditA11yHooks> {
+    ensure_edit_a11y();
+    EDIT_A11Y_HOOK.get()
 }
 
 #[inline(always)]
 pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
     #[cfg(feature = "text-edit")]
     {
+        // Guard strictly behind `edit()?` first so Thin LTO strips the companion lookup when no
+        // editable widget is used; once active, retry a missing companion slot without poisoning
+        // it and preserve `None` if still unset.
         edit()?;
-        EDIT_A11Y_HOOK.get()
+        if let Some(h) = EDIT_A11Y_HOOK.get() {
+            return Some(h);
+        }
+        edit_a11y_cold()
     }
     #[cfg(not(feature = "text-edit"))]
     {

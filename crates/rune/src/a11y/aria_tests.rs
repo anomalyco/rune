@@ -1,6 +1,8 @@
 //! Headless tests for `El::aria_disabled`, `HasPopup`, `Orientation`, and the WAI-ARIA
 //! setters `multiselectable`, `required`, `has_popup`, `orientation`, `controls`, and `owns`.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, HasPopup as AkHasPopup, Orientation as AkOrientation};
 use rune_json::{Value, json};
 

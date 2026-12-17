@@ -5,10 +5,7 @@
 #![deny(unsafe_code)]
 #![allow(private_interfaces, private_bounds)]
 
-#[cfg(any(feature = "a11y-tree", test))]
-pub mod a11y;
-#[cfg(not(any(feature = "a11y-tree", test)))]
-#[path = "a11y_stub.rs"]
+#[doc(hidden)]
 pub mod a11y;
 pub mod runtime;
 
@@ -296,7 +293,7 @@ pub mod window {
 
 #[doc(hidden)]
 #[allow(unused_imports)]
-pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
+pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub use rune_core::growth::StreamEdge;

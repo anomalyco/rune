@@ -1,5 +1,7 @@
 //! Deterministic walk-cache and 3-tier patch-diff tests for the web DOM accessibility mirror.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 

@@ -142,7 +142,7 @@ impl RuntimeCore {
                 self.edit.caret.clone(),
                 crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten().map(|(x, y)| [x, y]),
                 self.commit.layout_seen.rects.clone(),
-                self.host.a11y().is_some(),
+                self.host.a11y_slot().is_some(),
                 std::mem::take(&mut self.commit.state_unchanged),
             ),
             MeasureMode::Light { app, content_sizing, content_limits } => (

@@ -3,6 +3,8 @@
 //! accessible descendants exposed, matching native AccessKit (`a11y/tree.rs`), whereas
 //! `a11y_hidden`, `inert`, `secure`, zero opacity, and `list-marker` continue to prune.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;

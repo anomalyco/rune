@@ -1,5 +1,7 @@
 //! Dispatch browser DOM events and commit activation-sensitive input inside its handler.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use std::sync::Arc;
 
 use rune_window::keyboard::ModifiersState;

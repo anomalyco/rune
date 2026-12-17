@@ -654,7 +654,7 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     assert!(!shared.state.borrow().adapter.is_active());
     assert_eq!(shared.state.borrow().idle_probe, IdleProbe::Inactive);
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 2. Non-minimized bare root-only probe (!has_tree_traversed) arms at +2 s and deactivates at +2 s
     //    even with clients_listening = true (refcount == 1), dropping A11yTree.
@@ -675,7 +675,7 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     ));
     assert!(!shared.state.borrow().adapter.is_active());
     assert!(link.service(&mut rt, "Form").is_none());
-    assert!(rt.core().host.a11y().is_none());
+    assert!(rt.core().host.a11y_slot().is_none());
 
     // 3. Traversed AT client (has_tree_traversed == true) keeps full 10 s grace + clients_listening
     //    protection across +15 s, then releases cleanly once no client listens.
@@ -708,11 +708,11 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
         })
     }, &sample, drop));
     assert!(disconnected_unlocked && !shared.state.borrow().adapter.is_active());
-    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y().is_none());
+    assert!(link.service(&mut rt, "Form").is_none() && rt.core().host.a11y_slot().is_none());
 
     // 4. Subsequent activation restores tree and host focus cleanly.
     let _ = activate_tree(&shared, hwnd, &mut link, &mut rt, &sample);
-    assert!(shared.state.borrow().adapter.is_active() && rt.core().host.a11y().is_some());
+    assert!(shared.state.borrow().adapter.is_active() && rt.core().host.a11y_slot().is_some());
     assert!(adapter_is_host_focused(&shared));
 }
 

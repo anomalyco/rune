@@ -525,6 +525,9 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     rune_runtime_src = repo_root / "crates" / "rune-runtime" / "src"
     if rune_runtime_src.is_dir():
         src_roots.append(rune_runtime_src)
+    rune_runtime_a11y_src = repo_root / "crates" / "rune-runtime-a11y" / "src"
+    if rune_runtime_a11y_src.is_dir():
+        src_roots.append(rune_runtime_a11y_src)
     entries, warnings = [], []
     for src_root in src_roots:
         mod_cfgs = collect_mod_cfgs(src_root, repo_root)

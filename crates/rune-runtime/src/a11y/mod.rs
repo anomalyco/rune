@@ -1,47 +1,75 @@
-//! Accessibility on the OS side: each window and overlay gets an AccessKit platform adapter
-//! (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, TalkBack on Android,
-//! UIAccessibility on iOS). The adapter's handlers run wherever the OS calls them; they only
-//! queue what they heard and wake the host, whose thread then activates the runtime's tree
-//! (`a11y/tree.rs`), runs the actions and sends tree updates. Until a client asks, the runtime
-//! builds nothing.
-#![cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android", target_os = "ios"))), allow(dead_code))]
+//! Core accessibility model types, window-scoped live-region announcement queue, covered-window
+//! refresh pacer, and tree-walk PODs kept inside `rune-runtime` so the full accessibility tree
+//! builder, audit rules, and semantic action handlers live in `rune-runtime-a11y`.
 
-use std::sync::{Arc, Mutex};
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(any(feature = "a11y-tree", test)),
+    allow(dead_code, unused_variables)
+)]
 
-
-
-use crate::runtime::Runtime;
-
-#[doc(hidden)] pub use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
-
-#[doc(hidden)] pub mod actions;
-#[cfg(any(target_os = "android", target_os = "ios", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod android;
-#[doc(hidden)] pub mod audit;
-pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
-#[doc(hidden)] pub mod config;
+#[cfg(any(feature = "a11y-tree", test))]
 #[doc(hidden)]
-pub use config::env_a11y_disabled;
-use config::log;
-#[doc(hidden)] pub mod covered;
-#[doc(hidden)] pub mod dump;
-#[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod ios;
-#[doc(hidden)] pub mod key_index;
-#[doc(hidden)] pub mod node;
-#[doc(hidden)] pub mod roles;
-#[doc(hidden)] pub mod semantic;
-#[doc(hidden)] pub mod text;
+pub mod announcement;
+#[cfg(not(any(feature = "a11y-tree", test)))]
 #[doc(hidden)]
-pub mod throttle;
+pub mod announcement {
+    /// No-op window-scoped announcement queue when `a11y-tree` is disabled.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    #[doc(hidden)]
+    pub struct Announcement;
+
+    impl Announcement {
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn say(&mut self, _text: String, _how: crate::LiveRegion, _consumer_active: bool) {}
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn seal_frame(&mut self) {}
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn begin_region_settle_pass(&mut self) {}
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn touch_settled_region(&mut self, _id: rune_motion::NodeId) {}
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn note_region_settle(
+            &mut self,
+            _id: rune_motion::NodeId,
+            _attempt: u64,
+            _text: &str,
+            _how: crate::LiveRegion,
+            _initial_commit: bool,
+            _consumer_active: bool,
+        ) {
+        }
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn prune_settled_regions(&mut self) {}
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn drain_pending_for_cursor(
+            &mut self,
+            _cursor: &mut u32,
+        ) -> Vec<(String, crate::LiveRegion)> {
+            Vec::new()
+        }
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn take_all(&mut self) -> Vec<(String, crate::LiveRegion)> {
+            Vec::new()
+        }
+    }
+}
+
 #[doc(hidden)]
-pub mod tree;
+pub use announcement::Announcement;
+#[doc(hidden)]
+pub mod covered;
 
-
-#[doc(hidden)] pub mod announcement;
-#[doc(hidden)] pub use announcement::Announcement;
-#[cfg(any(test, feature = "test-helpers"))]
-use announcement::MAX_QUEUED_PER_LANE;
+#[cfg(any(feature = "a11y-tree", test))]
+#[allow(unused_imports)]
 pub use rune_a11y::{
     A11yTree, Action, ActionData, ActionHandler, ActionMask, ActionRequest, ActivationHandler,
     Affine, AriaCurrent, AutoComplete, BridgeChangeHandler, ChangeFlags, CustomAction,
@@ -51,482 +79,313 @@ pub use rune_a11y::{
     Tree, TreeId, TreeInfo, TreeUpdate, UpdateKind, Vec2, common_filter,
     common_filter_with_root_exception,
 };
-pub use roles::intern_role;
 
-use crate::runtime::semantic::host_bridge::{Asked, InboxAction, PendingInbox};
-#[cfg(any(test, feature = "test-helpers"))]
-use crate::runtime::semantic::host_bridge::QueuedAction;
-#[cfg(any(
-    test,
-    feature = "test-helpers",
-    all(
-        feature = "accessibility",
-        any(
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "android",
-        ),
-    ),
-))]
-#[doc(hidden)]
-pub use crate::runtime::semantic::host_bridge::{Actions, Activation};
-#[doc(hidden)]
-pub use crate::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
+#[cfg(not(any(feature = "a11y-tree", test)))]
+mod stub_types {
+    /// An action that an assistive technology can perform on a node.
+    pub use rune_el::a11y::Action;
+    /// Semantic role of an accessibility node.
+    pub use rune_el::a11y::Role;
 
-/// The platform-free half of a surface's adapter: what its handlers heard, and whether the
-/// runtime's tree has been sent through it. A runtime outlives its surfaces (a window closed and
-/// opened again gets a new adapter), and its tree only diffs against what the adapter it last
-/// fed holds, so a new link drops that tree on first touch: nothing is sent through it until
-/// its own client asks, and the update then holds the whole tree. Tests drive one in place of
-/// an OS adapter.
-pub struct AccessibilityLink {
-    #[doc(hidden)]
-    pub shared: Arc<Shared>,
-    #[doc(hidden)] pub adopted: bool,
-}
+    /// Stable identifier of a node within an accessibility tree.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(transparent)]
+    pub struct NodeId(pub u64);
 
-impl Default for AccessibilityLink {
-    fn default() -> Self { Self::with_wake(Arc::new(|| {})) }
-}
+    /// Identifier of a tree within a host (`TreeId::ROOT == TreeId(0)`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(transparent)]
+    pub struct TreeId(pub u32);
 
-impl AccessibilityLink {
-    /// A link no OS adapter wakes: tests call [`AccessibilityLink::activate`] themselves.
-    pub fn new() -> Self { Self::default() }
-
-    #[doc(hidden)]
-    pub fn with_wake(wake: crate::Waker) -> Self {
-        AccessibilityLink { shared: Arc::new(Shared { inbox: Mutex::default(), wake }), adopted: false }
+    impl TreeId {
+        pub const ROOT: Self = Self(0);
     }
 
-    /// What an assistive client's first request does: the next update holds the whole tree.
-    pub fn activate(&self) { self.shared.push(Inbox::activate); }
-
-    /// Drops the active tree when the assistive client disconnects or turns off.
-    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn deactivate(&self) { self.shared.push(Inbox::deactivate); }
-
-    /// Queues one AccessKit action request tagged with the link's latest published
-    /// [`SemanticRevision`] generation (`Generation`) and wakes the host to run it on the next frame.
-    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn queue_action(&self, request: ActionRequest) {
-        self.shared.push(|i| i.push_action(request));
+    /// Tree-level metadata accompanying a full [`TreeUpdate`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct TreeInfo {
+        pub root: NodeId,
+        pub toolkit_name: Option<&'static str>,
+        pub toolkit_version: Option<&'static str>,
     }
 
-    /// Queues a batch of AccessKit action requests under one lock with a single host wake.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn queue_actions(&self, requests: impl IntoIterator<Item = ActionRequest>) {
-        self.shared.push(|i| { for req in requests { i.push_action(req); } });
-    }
-
-    /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched) tagged with
-    /// the link's latest published [`SemanticRevision`] generation.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn queue_partial_scroll_offset(&self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
-        self.shared.push(|i| i.push_partial_scroll_offset(target_tree, target_node, x, y));
-    }
-
-    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
-        self.shared.push(|i| {
-            i.actions.push(QueuedAction { action: InboxAction::Request(request), fence: SemanticActionFence::Generation(revision) });
-        });
-    }
-
-    /// Latest [`SemanticRevision`] published through this link (`NONE` before initial sync or
-    /// after deactivation).
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn published_revision(&self) -> SemanticRevision {
-        self.shared.inbox.lock().map_or(SemanticRevision::NONE, |i| i.published_revision)
-    }
-
-    /// Marks OS accessibility settings dirty so the runtime re-samples them on the next turn.
-    #[cfg_attr(not(any(all(feature = "accessibility", target_os = "ios"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn notify_settings_changed(&self) {
-        self.shared.push(|i| i.settings = true);
-    }
-
-    /// Runs what the link heard on `rt`, then returns the tree's changes for the adapter, as a
-    /// host's turn does. `name` names the root when the runtime has no window title.
-    #[inline(always)]
-    pub fn service<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> Option<TreeUpdate> {
-        self.service_core(rt.core_mut(), name)
-    }
-
-    fn service_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> Option<TreeUpdate> {
-        self.receive(rt, name);
-        self.update(rt)
-    }
-
-    /// The runtime's tree belonged to an earlier adapter: drop it before this link reads or
-    /// writes it.
-    fn adopt(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        if !std::mem::replace(&mut self.adopted, true) {
-            if let Ok(mut inbox) = self.shared.inbox.lock() {
-                inbox.published_revision = SemanticRevision::NONE;
+    impl TreeInfo {
+        #[inline]
+        pub const fn new(root: NodeId) -> Self {
+            Self {
+                root,
+                toolkit_name: None,
+                toolkit_version: None,
             }
-            rt.a11y_deactivate();
         }
     }
 
-    fn record_published_revision(&self, rev: SemanticRevision) {
-        if let Ok(mut inbox) = self.shared.inbox.lock()
-            && inbox.asked == Asked::Nothing
-        {
-            inbox.published_revision = rev;
-        }
+    /// Compatibility alias for [`TreeInfo`].
+    pub type Tree = TreeInfo;
+
+    /// Classification of a [`TreeUpdate`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[repr(u8)]
+    pub enum UpdateKind {
+        Full,
+        #[default]
+        Incremental,
+        FocusOnly,
+        ScrolledOnly,
     }
 
-    #[doc(hidden)] pub fn take(&self) -> PendingInbox {
-        self.shared.inbox.lock().map(|mut i| i.take_pending()).unwrap_or_default()
+    /// Stub accessibility node used when `a11y-tree` is disabled.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Node;
+
+    /// Full or incremental accessibility tree update (always empty when `a11y-tree` is disabled).
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct TreeUpdate {
+        pub nodes: Vec<(NodeId, Node)>,
+        pub tree: Option<TreeInfo>,
+        pub tree_id: TreeId,
+        pub focus: NodeId,
+        pub kind: UpdateKind,
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn receive_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
-        self.receive(rt, name)
+    /// Character-index position inside an accessibility text node.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TextPosition {
+        pub node: NodeId,
+        pub character_index: usize,
     }
 
+    /// Anchor-to-focus text selection span.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TextSelection {
+        pub anchor: TextPosition,
+        pub focus: TextPosition,
+    }
+
+    /// Payload accompanying an [`ActionRequest`].
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum ActionData {
+        CustomAction(i32),
+        Value(Box<str>),
+        NumericValue(f64),
+        SetTextSelection(TextSelection),
+    }
+
+    /// A semantic action request dispatched from a platform accessibility bridge.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct ActionRequest {
+        pub action: Action,
+        pub target_tree: TreeId,
+        pub target_node: NodeId,
+        pub data: Option<ActionData>,
+    }
+}
+
+#[cfg(not(any(feature = "a11y-tree", test)))]
+#[allow(unused_imports)]
+pub use stub_types::*;
+
+#[doc(hidden)]
+#[allow(unused_imports)]
+pub use crate::runtime::semantic::hooks::{
+    A11yAuditOptions, A11yAuditRule, A11yIssue, SemanticActionFence, SemanticActionRejection,
+    SemanticRevision,
+};
+
+#[doc(hidden)]
+pub mod tree {
     #[doc(hidden)]
-    #[allow(private_interfaces)]
-    pub fn receive(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
-        let inbox = self.take();
-        let view_was_current = (!self.adopted || inbox.asked != Asked::Nothing)
-            && !rt.a11y_view_changed();
-        self.adopt(rt);
-        let mut host = rt.semantic_host();
-        let mut queued = false;
-        if inbox.settings {
-            queued |= host.refresh_system_preferences();
-        }
-        match inbox.asked {
-            Asked::Activate | Asked::Reactivate => {
-                if inbox.asked == Asked::Reactivate {
-                    host.clear_a11y_proxy_actions();
-                    host.clear_revisioned_a11y_actions();
+    #[allow(unused_imports)]
+    pub use crate::runtime::semantic::hooks::{
+        ANNOUNCER, Changes, ROOT, TOOLTIP, element_id, link_id, split_id,
+    };
+
+    #[cfg(any(feature = "a11y-tree", test))]
+    mod walk {
+        use std::hash::{Hash, Hasher};
+
+        use rune_a11y::{Node as AkNode, Rect as AkRect};
+
+        /// Bit-packed inherited flags carried by [`Walk`] so [`Walk`] stays `<= 80 B` (keeping
+        /// `cache::hash::InhState <= 96 B`).
+        #[derive(Clone, Copy, Default, PartialEq, Eq)]
+        #[repr(transparent)]
+        #[doc(hidden)]
+        pub struct WalkFlags(#[doc(hidden)] pub u16);
+
+        impl WalkFlags {
+            /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
+            #[doc(hidden)]
+            pub const GONE: u16 = 1 << 0;
+            /// Left out solely because an open modal sits above it.
+            #[doc(hidden)]
+            pub const MODAL_GONE: u16 = 1 << 1;
+            /// Inside a scroll viewport, so it can be scrolled into view.
+            #[doc(hidden)]
+            pub const SCROLLED: u16 = 1 << 2;
+            /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
+            /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
+            /// content-space box may move relative to enclosing scroll viewports on scroll.
+            #[doc(hidden)]
+            pub const IN_STICKY: u16 = 1 << 3;
+            /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
+            /// children's text into the tree.
+            #[doc(hidden)]
+            pub const SECURE: u16 = 1 << 4;
+            /// Inside a live, enabled, allowed ancestor with `El::on_a11y_action`.
+            #[doc(hidden)]
+            pub const DELEGATED_A11Y: u16 = 1 << 5;
+            /// Inside an emitted transform-origin container whose `Affine::translate` places its
+            /// subtree in container-local coordinates.
+            #[doc(hidden)]
+            pub const IN_TRANSFORM: u16 = 1 << 6;
+            /// Inside a leaf control (`roles::leaf_control`), where `repeats_control` may elide children.
+            #[doc(hidden)]
+            pub const IN_LEAF_CONTROL: u16 = 1 << 7;
+            /// Nearest emitted accessibility ancestor carries a non-empty `language` tag, so a cleared
+            /// (`.lang("")`) or `.secure()` descendant must emit `""` to stop native inheritance.
+            #[doc(hidden)]
+            pub const IN_LANG: u16 = 1 << 8;
+
+            #[inline]
+            #[doc(hidden)]
+            pub const fn has(self, bit: u16) -> bool {
+                (self.0 & bit) != 0
+            }
+
+            #[inline]
+            #[doc(hidden)]
+            pub fn set(&mut self, bit: u16) {
+                self.0 |= bit;
+            }
+
+            #[inline]
+            #[doc(hidden)]
+            pub fn set_to(&mut self, bit: u16, on: bool) {
+                if on {
+                    self.0 |= bit;
+                } else {
+                    self.0 &= !bit;
                 }
-                tree::activate(&mut host, name);
-                queued |= tree::activation_build_pending(host.view());
             }
-            Asked::Deactivate => tree::deactivate(&mut host),
-            Asked::Nothing => {}
+
+            #[inline]
+            #[doc(hidden)]
+            pub const fn with(self, bit: u16, on: bool) -> Self {
+                Self(if on { self.0 | bit } else { self.0 & !bit })
+            }
         }
-        if log() && inbox.asked != Asked::Nothing {
-            let said = if inbox.asked == Asked::Deactivate { "deactivated" } else { "activated" };
-            eprintln!("rune: a11y {name:?}: {said}");
+
+        /// One element's place while a tree builds.
+        #[derive(Clone, Copy, Default)]
+        #[doc(hidden)]
+        pub struct Walk {
+            /// Index into the walk's slots of the nearest ancestor in the tree (0: the root).
+            #[doc(hidden)]
+            pub slot: usize,
+            /// How far the scroll viewports above carried it, x and y in points: added back so its
+            /// bounds stay in its viewport's content space.
+            #[doc(hidden)]
+            pub shift: [f64; 2],
+            /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
+            /// drawn-line geometry.
+            #[doc(hidden)]
+            pub clip_y: [f32; 2],
+            /// Unrounded `El::a11y_clip` viewport intersection in window points (with `x0 > x1` or
+            /// `y0 > y1` representing disjoint nested viewports).
+            #[doc(hidden)]
+            pub clip: Option<AkRect>,
+            /// Inherited walk state flags.
+            #[doc(hidden)]
+            pub flags: WalkFlags,
         }
-        // Hidden surfaces can keep an outdated view until shown. Wake only on the change.
-        queued |= view_was_current && tree::view_changed(host.view());
-        for item in &inbox.actions {
-            let result = if host.a11y().is_some() {
-                match &item.action {
-                    InboxAction::Request(req) => actions::action_fenced(&mut host, req, item.fence),
-                    InboxAction::SetScrollOffset { target_tree, target_node, x, y } => {
-                        actions::set_scroll_offset_fenced(&mut host, *target_tree, *target_node, *x, *y, item.fence)
+
+        #[doc(hidden)]
+        pub fn round(v: f64) -> f64 {
+            (v * 32.0).round() / 32.0
+        }
+
+        #[doc(hidden)]
+        pub fn rect(r: [f32; 4], shift: [f64; 2]) -> AkRect {
+            let (x, y) = (
+                round(f64::from(r[0]) + shift[0]),
+                round(f64::from(r[1]) + shift[1]),
+            );
+            AkRect {
+                x0: x,
+                y0: y,
+                x1: x + round(f64::from(r[2].max(0.0))),
+                y1: y + round(f64::from(r[3].max(0.0))),
+            }
+        }
+
+        impl Walk {
+            /// Active `El::a11y_clip` viewport in the node's content space.
+            /// `None` when unclipped, `Some(None)` when nested viewports are disjoint.
+            fn content_clip(&self, shift: [f64; 2]) -> Option<Option<AkRect>> {
+                let r = self.clip?;
+                if r.x0 > r.x1 || r.y0 > r.y1 {
+                    return Some(None);
+                }
+                Some(Some(rect(
+                    [r.x0 as f32, r.y0 as f32, r.width() as f32, r.height() as f32],
+                    shift,
+                )))
+            }
+
+            #[doc(hidden)]
+            pub fn clip_bounds(&self, bounds: AkRect, shift: [f64; 2]) -> Option<AkRect> {
+                let Some(clip) = self.content_clip(shift) else {
+                    return Some(bounds);
+                };
+                let clip = clip?;
+                let clipped = bounds.intersect(clip);
+                // The intersection of disjoint boxes can also collapse onto the node's origin.
+                (!clipped.is_empty() || (clipped == bounds && clip.contains(bounds.origin())))
+                    .then_some(clipped)
+            }
+
+            #[doc(hidden)]
+            pub fn hash_clip(&self, h: &mut impl Hasher) {
+                self.content_clip(self.shift)
+                    .map(|opt| opt.map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits)))
+                    .hash(h);
+            }
+
+            #[doc(hidden)]
+            pub fn set_run_bounds(
+                &self,
+                node: &mut AkNode,
+                bounds: AkRect,
+                positions: &mut [f32],
+                from_right: bool,
+            ) {
+                let Some(clipped) = self.clip_bounds(bounds, self.shift) else {
+                    return;
+                };
+                // Character positions are relative to the run's leading edge.
+                let inset = if from_right {
+                    bounds.x1 - clipped.x1
+                } else {
+                    clipped.x0 - bounds.x0
+                };
+                if inset != 0.0 {
+                    for pos in positions {
+                        *pos -= inset as f32;
                     }
                 }
-            } else {
-                Err(SemanticActionRejection::InactiveTree)
-            };
-            let ran = result.is_ok();
-            if log() {
-                let (ak, target_node) = match &item.action {
-                    InboxAction::Request(req) => (req.action, req.target_node),
-                    InboxAction::SetScrollOffset { target_node, .. } => (rune_a11y::Action::SetScrollOffset, *target_node),
-                };
-                match result {
-                    Ok(()) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} queued"),
-                    Err(reason) => eprintln!("rune: a11y {name:?}: {ak:?} on {target_node:?} refused ({reason:?})"),
-                }
+                node.set_bounds(clipped);
             }
-            queued |= ran;
         }
-        queued
     }
 
-    /// True while an unprocessed deactivation or reactivation waits in `inbox`, so `update` and
-    /// `update_paced` do not emit an incremental delta (`tree: None`) to a deactivated or freshly
-    /// re-created `Placeholder` adapter before `receive` runs.
-    fn has_pending_reset(&self) -> bool {
-        self.shared
-            .inbox
-            .lock()
-            .is_ok_and(|i| matches!(i.asked, Asked::Deactivate | Asked::Reactivate))
-    }
-
-    #[doc(hidden)] pub fn update(&mut self, rt: &mut crate::runtime::RuntimeCore) -> Option<TreeUpdate> {
-        self.update_with_bounds(rt, tree::BoundsMode::Emit)
-    }
-
-    fn update_with_bounds(&mut self, rt: &mut crate::runtime::RuntimeCore, bounds: tree::BoundsMode) -> Option<TreeUpdate> {
-        self.adopt(rt);
-        if self.has_pending_reset() { return None; }
-        let started = log().then(crate::time::now);
-        let (update, revision) = tree::update_with_revision(&mut rt.semantic_host(), bounds)?;
-        self.record_published_revision(revision);
-        if let Some(t) = started { eprintln!("rune: a11y update ({revision}): {} nodes in {:.0} us", update.nodes.len(), t.elapsed().as_secs_f64() * 1e6); }
-        Some(update)
-    }
-
-    /// Paced variant of [`Self::update`] for desktop window turns: during active scroll, drag,
-    /// streaming, or back-to-back background poll commits, non-urgent updates wait up to
-    /// [`throttle::SYNC_INTERVAL`] (80 ms), while urgent changes (activation, held announcements,
-    /// user input commits, live-text updates, focus/proxy-focus/caret moves, modal/`a11y_modal`
-    /// toggles, live-region updates, `Tx::announce`) and motion/streaming settling flush at once.
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline]
-    #[doc(hidden)] pub fn update_paced(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        throttle: &mut throttle::State,
-        now: crate::time::Instant,
-    ) -> Option<TreeUpdate> {
-        self.update_paced_with_interval(rt, throttle, now, throttle::SYNC_INTERVAL)
-    }
-
-    #[cfg_attr(
-        not(any(
-            any(test, feature = "test-helpers"),
-            all(
-                feature = "accessibility",
-                any(
-                    target_os = "windows",
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "ios"
-                )
-            )
-        )),
-        allow(dead_code)
-    )]
+    #[cfg(any(feature = "a11y-tree", test))]
     #[doc(hidden)]
-    #[allow(private_interfaces)]
-    pub fn sync_in_place(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        target: &mut dyn tree::TreeCommitTarget,
-    ) -> bool {
-        self.sync_in_place_with_bounds(rt, tree::BoundsMode::Emit, target)
-    }
+    #[allow(unused_imports)]
+    pub use walk::{Walk, WalkFlags, rect, round};
 
-    #[cfg_attr(
-        not(any(
-            any(test, feature = "test-helpers"),
-            all(
-                feature = "accessibility",
-                any(
-                    target_os = "windows",
-                    target_os = "macos",
-                    target_os = "linux",
-                    target_os = "android",
-                    target_os = "ios"
-                )
-            )
-        )),
-        allow(dead_code)
-    )]
-    fn sync_in_place_with_bounds(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        bounds: tree::BoundsMode,
-        target: &mut dyn tree::TreeCommitTarget,
-    ) -> bool {
-        self.adopt(rt);
-        if self.has_pending_reset() {
-            return false;
-        }
-        let started = log().then(crate::time::now);
-        let mut record = |rev| self.record_published_revision(rev);
-        let Some(revision) =
-            tree::sync_in_place(&mut rt.semantic_host(), bounds, target, &mut record)
-        else {
-            return false;
-        };
-        if let Some(t) = started {
-            eprintln!(
-                "rune: a11y sync ({revision}) in {:.0} us",
-                t.elapsed().as_secs_f64() * 1e6
-            );
-        }
-        true
-    }
-
-    /// Evaluates the desktop pacing state machine and returns `Some(bounds_mode)` when a sync
-    /// should execute now, or `None` when deferred/inactive.
-    #[cfg_attr(
-        not(any(
-            any(test, feature = "test-helpers"),
-            all(
-                feature = "accessibility",
-                any(target_os = "windows", target_os = "macos", target_os = "linux")
-            )
-        )),
-        allow(dead_code)
-    )]
-    fn should_sync_paced(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        throttle: &mut throttle::State,
-        now: crate::time::Instant,
-        interval: std::time::Duration,
-    ) -> Option<tree::BoundsMode> {
-        self.adopt(rt);
-        if !rt.a11y_active() || self.has_pending_reset() {
-            throttle.reset();
-            return None;
-        }
-        let live_visible = rt.live_visible();
-        if live_visible {
-            rt.reset_covered_a11y();
-        }
-        let dragging = rt.pointer_captured() || rt.is_app_dragging() || rt.has_active_drag_out();
-        let view = rt.semantic_view();
-        let mut streaming = live_visible && tree::streaming_active(view);
-        let mut motion = live_visible && view.non_streaming_motion_active();
-        let pending_commit = tree::has_pending_commit(view);
-        if streaming
-            && !dragging
-            && !rt.a11y_scroll_active()
-            && !rt.host.window_motion_moving()
-        {
-            motion = false;
-        }
-        let commit_free_streaming = streaming
-            && !pending_commit
-            && !matches!(*throttle, throttle::State::Holding { .. });
-        let dirty = tree::dirty_state_for_turn(view, dragging);
-        if commit_free_streaming {
-            if matches!(*throttle, throttle::State::Cooldown { last_sync } if now < last_sync + interval)
-                && !dirty.urgent_semantic_dirty
-            {
-                return None;
-            }
-            if !(dirty.urgent_semantic_dirty && matches!(*throttle, throttle::State::Cooldown { .. }))
-            {
-                motion = true;
-                streaming = false;
-            }
-        }
-        let settling_motion = !motion
-            && !streaming
-            && matches!(
-                *throttle,
-                throttle::State::Defer { .. }
-                    | throttle::State::Cooldown { .. }
-                    | throttle::State::Holding { .. }
-            );
-        let event = if !motion
-            && !streaming
-            && !settling_motion
-            && tree::is_background_poll_commit(view)
-        {
-            throttle::Event::PollCommit {
-                now,
-                urgent: dirty.urgent_semantic_dirty,
-            }
-        } else {
-            let urgent = if motion {
-                dirty.urgent_semantic_dirty
-            } else {
-                *throttle != throttle::State::Rest && tree::urgent_from_dirty(view, dirty)
-            };
-            throttle::Event::Turn {
-                now,
-                motion,
-                streaming,
-                urgent,
-            }
-        };
-        let deadline_flush = throttle::is_defer_deadline(*throttle, event);
-        let mut sync = false;
-        for throttle::Effect::SyncNow in throttle::step_with_interval(throttle, event, interval) {
-            sync = true;
-        }
-        sync.then_some(if deadline_flush {
-            tree::BoundsMode::ForceFlush
-        } else if matches!(*throttle, throttle::State::Defer { .. }) {
-            tree::BoundsMode::DeferInMotion
-        } else {
-            tree::BoundsMode::Emit
-        })
-    }
-
-    #[cfg_attr(
-        not(all(
-            feature = "accessibility",
-            any(target_os = "windows", target_os = "macos", target_os = "linux")
-        )),
-        allow(dead_code)
-    )]
+    #[cfg(not(any(feature = "a11y-tree", test)))]
+    #[derive(Clone, Copy, Default)]
     #[doc(hidden)]
-    #[allow(private_interfaces, private_bounds)]
-    pub fn sync_paced_in_place(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        throttle: &mut throttle::State,
-        last_sync_dur: &mut std::time::Duration,
-        mut now_fn: impl FnMut() -> crate::time::Instant,
-        target: &mut dyn tree::TreeCommitTarget,
-        after_sync: impl FnOnce(&crate::runtime::RuntimeCore),
-    ) -> bool {
-        let interval = throttle::adaptive_interval(*last_sync_dur);
-        let sync_start = now_fn();
-        let Some(bounds) = self.should_sync_paced(rt, throttle, sync_start, interval) else {
-            return false;
-        };
-        if self.sync_in_place_with_bounds(rt, bounds, target) {
-            after_sync(rt);
-            let finished_at = now_fn();
-            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
-            if bounds != tree::BoundsMode::DeferInMotion {
-                throttle.record_sync_finished(finished_at);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    #[doc(hidden)] pub fn update_paced_with_interval(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        throttle: &mut throttle::State,
-        now: crate::time::Instant,
-        interval: std::time::Duration,
-    ) -> Option<TreeUpdate> {
-        let bounds = self.should_sync_paced(rt, throttle, now, interval)?;
-        self.update_with_bounds(rt, bounds)
-    }
-
-    /// Runs paced tree building and `dispatch`, recording the full combined
-    /// `update_paced_with_interval + dispatch` duration into `last_sync_dur` so
-    /// [`throttle::adaptive_interval`] reflects total accessibility work.
-    #[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
-    #[doc(hidden)] pub fn sync_paced_with(
-        &mut self,
-        rt: &mut crate::runtime::RuntimeCore,
-        throttle: &mut throttle::State,
-        last_sync_dur: &mut std::time::Duration,
-        mut now_fn: impl FnMut() -> crate::time::Instant,
-        dispatch: impl FnOnce(&crate::runtime::RuntimeCore, TreeUpdate),
-    ) -> bool {
-        let interval = throttle::adaptive_interval(*last_sync_dur);
-        let sync_start = now_fn();
-        let Some(bounds) = self.should_sync_paced(rt, throttle, sync_start, interval) else {
-            return false;
-        };
-        if let Some(update) = self.update_with_bounds(rt, bounds) {
-            dispatch(rt, update);
-            let finished_at = now_fn();
-            *last_sync_dur = finished_at.saturating_duration_since(sync_start);
-            if bounds != tree::BoundsMode::DeferInMotion {
-                throttle.record_sync_finished(finished_at);
-            }
-            true
-        } else {
-            false
-        }
-    }
+    pub struct Walk;
 }

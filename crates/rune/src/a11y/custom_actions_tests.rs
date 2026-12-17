@@ -3,6 +3,8 @@
 //! modal/inert guards, web DOM mirror (`a11y_json()`, `PatchState`, `web_a11y_action`), and
 //! vendored macOS/AT-SPI adapter regression checks.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, Node, TreeUpdate};
 use rune_json::{Value, json};
 

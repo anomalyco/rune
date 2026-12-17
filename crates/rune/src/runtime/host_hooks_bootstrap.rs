@@ -2,9 +2,14 @@
 //!
 //! Registers lazy `fn()` bootstrap pointers (rather than eagerly populating every hook table) so
 //! apps without share sheets or CPU subtree captures keep dead-stripping intact under Thin LTO.
-//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` and all `App` / shell
-//! entry points) and from a pre-main native constructor so standalone `rune::Runtime::new` calls
-//! (including unit/integration tests and downstream callers) observe host hooks automatically.
+//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` via `App`,
+//! `platform::web::ensure_target_host_hooks`, and all shell entry points) and from a pre-main
+//! native constructor so standalone `rune::Runtime::new` calls (including unit/integration tests
+//! and downstream callers) observe host hooks automatically. On `wasm32` (where `wasm-ld` has no
+//! `.init_array` auto-constructor), standalone callers constructing `rune::Runtime::new` directly
+//! without `App` or `platform::web` must call `rune::ensure_el_hooks()` first (matching the
+//! `#9032` `HOST_HOOKS` contract so `rune::Runtime<S>` stays type-identical to
+//! `rune_runtime::Runtime<S>`).
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use std::any::Any;
@@ -349,6 +354,8 @@ pub(crate) fn register_bootstraps() {
         ),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
+    rune_runtime_a11y::register_a11y_hooks();
+    rune_runtime_a11y::register_web_hooks();
     host_hooks::register_platform_bootstrap(ensure_platform);
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

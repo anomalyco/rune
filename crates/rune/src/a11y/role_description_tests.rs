@@ -1,6 +1,8 @@
 //! Headless tests for `El::role_description` and `El::role_description_static` across AccessKit,
 //! `accessibility_json()`, incremental updates, the web DOM mirror + focus proxy, and static HTML export.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::Role;
 use rune_json::Value;
 

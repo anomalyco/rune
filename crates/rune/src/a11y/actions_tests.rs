@@ -1,5 +1,7 @@
 //! Accessibility value actions on ranged controls, including degenerate and non-finite inputs.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_a11y::{Action as Ak, ActionData, ActionRequest, TreeId};
 
 use crate::{Cx, El, Env, Runtime, TextEdit, col, el, row, text_input};

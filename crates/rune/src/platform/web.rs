@@ -731,6 +731,7 @@ async fn sleep_turn(delay: Duration) {
 /// The companion `WebHostServices` table is published strictly before `TargetHostHooks` so no
 /// reader observes `TargetHostHooks` while `rune_render` lacks its web scope/summary hooks.
 pub(crate) fn ensure_target_host_hooks() {
+    crate::ensure_el_hooks();
     health::ensure_web_host_services();
     crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
         web_sample_primary_memory: sample_primary_memory,

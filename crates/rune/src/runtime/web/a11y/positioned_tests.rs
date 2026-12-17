@@ -2,6 +2,8 @@
 //! positioned runs, exact reading-order text, UTF-16 caret-browsing selection offsets,
 //! `live_scale`/`view_box` incremental patches, non-merging with sibling text, and secure/empty safety.
 
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
 use rune_json::{Value, json};
 
 use crate::runtime::web_a11y::A11yMirror;

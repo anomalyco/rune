@@ -16,7 +16,7 @@ pub use hooks::A11yWalkStats;
 #[doc(hidden)]
 pub use hooks::{
     A11yAct, A11yAuditOptions, A11yAuditRule, A11yIssue, A11yModalMask, A11yTreeSlot,
-    ANNOUNCER, AccessibilityLink, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
+    ANNOUNCER, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
     SelectTextAct, SemanticActionFence, SemanticActionRejection, SemanticRevision, TOOLTIP,
     covered, element_id, link_id, split_id,
 };
