@@ -251,6 +251,7 @@ impl RuntimeCore {
         }
         drew_nothing.clear();
         scratch.drew_nothing = drew_nothing;
+        scratch.culled.clear();
         self.tree.spare_nodes = old_nodes;
 
         if time_scaled {

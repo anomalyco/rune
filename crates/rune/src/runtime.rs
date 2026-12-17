@@ -415,6 +415,8 @@ pub mod commit {
     mod live_unbind_tests;
     #[path = "commit/prune_tests.rs"]
     mod prune_tests;
+    #[path = "commit/virtual_rows_culled_cache_tests.rs"]
+    mod virtual_rows_culled_cache_tests;
     #[doc(hidden)]
     #[path = "."]
     pub mod apply {
