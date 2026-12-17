@@ -205,7 +205,8 @@ fn validate_brace_block(
         if bytes.get(pos) != Some(&b'{') {
             return Err(format!("expected '{{' after selector '{selector}' at byte {pos}"));
         }
-        let Some(close) = find_matching_brace(src, pos, child_in_plural) else {
+        let branch = BraceKind::BranchBody { in_plural: child_in_plural };
+        let Some(close) = find_matching_brace_from(src, pos, pos + 1, branch) else {
             return Err(format!("unclosed branch for selector '{selector}' at byte {pos}"));
         };
         validate_inner(&src[pos + 1..close], child_in_plural, depth + 1)?;
@@ -375,7 +376,8 @@ fn eval_brace_block(
         if bytes.get(pos) != Some(&b'{') {
             return None;
         }
-        let close = find_matching_brace(src, pos, child_in_plural)?;
+        let branch = BraceKind::BranchBody { in_plural: child_in_plural };
+        let close = find_matching_brace_from(src, pos, pos + 1, branch)?;
         branches.push((selector, &src[pos + 1..close]));
         pos = close + 1;
     };
@@ -488,7 +490,8 @@ fn resolve_plural_branch<'a>(
 fn find_exact_u64<'a>(branches: &[(&str, &'a str)], n: u64) -> Option<&'a str> {
     branches.iter().find_map(|(sel, body)| {
         let num = sel.strip_prefix('=')?;
-        (num.parse::<u64>().ok()? == n).then_some(*body)
+        let parsed = num.parse::<u64>().ok().or_else(|| (num.parse::<i64>() == Ok(0)).then_some(0))?;
+        (parsed == n).then_some(*body)
     })
 }
 
@@ -679,10 +682,16 @@ fn emit_apostrophe(src: &str, i: usize, in_plural: bool, out: &mut String) -> us
     }
 }
 
-fn starts_plural_block(src: &str, open_brace: usize) -> bool {
+#[derive(Clone, Copy)]
+enum BraceKind {
+    BranchBody { in_plural: bool },
+    Arg { child_in_plural: Option<bool> },
+}
+
+fn parse_block_header(src: &str, open_brace: usize) -> Option<(BlockKind, usize)> {
     let bytes = src.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') || bytes.get(open_brace + 1) == Some(&b'{') {
-        return false;
+        return None;
     }
     let mut pos = skip_ws(bytes, open_brace + 1);
     let arg_start = pos;
@@ -693,61 +702,77 @@ fn starts_plural_block(src: &str, open_brace: usize) -> bool {
         pos += 1;
     }
     if pos == arg_start {
-        return false;
+        return None;
     }
     pos = skip_ws(bytes, pos);
     if bytes.get(pos) != Some(&b',') {
-        return false;
+        return None;
     }
     pos = skip_ws(bytes, pos + 1);
     let kind_start = pos;
     while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
         pos += 1;
     }
-    matches!(&bytes[kind_start..pos], b"plural" | b"selectordinal")
-        && bytes.get(skip_ws(bytes, pos)) == Some(&b',')
+    let kind = BlockKind::parse(&src[kind_start..pos])?;
+    pos = skip_ws(bytes, pos);
+    (bytes.get(pos) == Some(&b',')).then_some((kind, pos + 1))
 }
 
 /// Finds the `}` matching the `{` at `open_brace`, respecting nested `{...}` blocks, Rune
 /// `{{name}}` placeholders, and ICU `DOUBLE_OPTIONAL` apostrophe quoting (including `#` inside
-/// `plural` and `selectordinal` blocks).
+/// `plural` and `selectordinal` branch bodies).
 pub(crate) fn find_matching_brace(src: &str, open_brace: usize, in_plural: bool) -> Option<usize> {
+    if let Some((kind, body_start)) = parse_block_header(src, open_brace) {
+        let initial = BraceKind::Arg { child_in_plural: Some(kind.is_plural_like() || in_plural) };
+        find_matching_brace_from(src, open_brace, body_start, initial)
+    } else {
+        let next = open_brace.checked_add(1)?;
+        find_matching_brace_from(src, open_brace, next, BraceKind::BranchBody { in_plural })
+    }
+}
+
+fn find_matching_brace_from(
+    src: &str,
+    open_brace: usize,
+    start: usize,
+    initial: BraceKind,
+) -> Option<usize> {
     let bytes = src.as_bytes();
     if bytes.get(open_brace) != Some(&b'{') {
         return None;
     }
-    let mut depth = 1usize;
-    let mut plural_depth = (in_plural || starts_plural_block(src, open_brace)).then_some(1usize);
-    let mut i = open_brace + 1;
+    let mut stack = vec![initial];
+    let mut i = start;
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i = skip_apostrophe(src, i, plural_depth.is_some());
-            }
-            b'{' => {
+        match (bytes[i], *stack.last()?) {
+            (b'\'', BraceKind::BranchBody { in_plural }) => i = skip_apostrophe(src, i, in_plural),
+            (b'{', BraceKind::BranchBody { in_plural }) => {
                 if let Some((_, next)) = parse_double_brace(src, i) {
                     i = next;
-                    continue;
+                } else if let Some((kind, body_start)) = parse_block_header(src, i) {
+                    let child = Some(kind.is_plural_like() || in_plural);
+                    stack.push(BraceKind::Arg { child_in_plural: child });
+                    i = body_start;
+                } else {
+                    stack.push(BraceKind::Arg { child_in_plural: None });
+                    i += 1;
                 }
-                depth += 1;
-                if plural_depth.is_none() && starts_plural_block(src, i) {
-                    plural_depth = Some(depth);
-                }
+            }
+            (b'{', BraceKind::Arg { child_in_plural }) => {
+                stack.push(match child_in_plural {
+                    Some(in_plural) => BraceKind::BranchBody { in_plural },
+                    None => BraceKind::Arg { child_in_plural: None },
+                });
                 i += 1;
             }
-            b'}' => {
-                if plural_depth == Some(depth) {
-                    plural_depth = None;
-                }
-                depth -= 1;
-                if depth == 0 {
+            (b'}', _) => {
+                stack.pop();
+                if stack.is_empty() {
                     return Some(i);
                 }
                 i += 1;
             }
-            _ => {
-                i += 1;
-            }
+            _ => i += 1,
         }
     }
     None

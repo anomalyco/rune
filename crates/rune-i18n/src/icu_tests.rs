@@ -304,15 +304,45 @@ fn nested_plural_and_selectordinal_quote_hash_with_braces() {
     assert_eq!(super::find_matching_brace(top_plural, 0, false), Some(top_plural.len() - 1));
     assert!(validate_icu("{g, select, other {{n, plural, one {'#}}}}").is_err());
 
-    assert!(super::starts_plural_block("{n, plural, other {#}}", 0));
-    assert!(super::starts_plural_block("{ n , selectordinal , other {#}}", 0));
-    assert!(super::starts_plural_block("{café, plural, other {#}}", 0));
-    assert!(!super::starts_plural_block("{{n, plural, other {#}}}", 0));
-    assert!(!super::starts_plural_block("{n, select, other {x}}", 0));
-    assert!(!super::starts_plural_block("{, plural, other {#}}", 0));
-    assert!(!super::starts_plural_block("{n, plural}", 0));
-    assert!(!super::starts_plural_block("plain", 0));
-    assert!(!super::starts_plural_block("{", 1));
+    // Literal branch-body text that resembles an ICU header must not enter plural quoting.
+    let fake_plural = "{g, select, other {n, plural, '#}}";
+    assert!(validate_icu(fake_plural).is_ok());
+    assert_eq!(en.format_icu(fake_plural, &[("g", Arg::Select("other"))]), "n, plural, '#");
+    assert_eq!(super::find_matching_brace(fake_plural, 0, false), Some(fake_plural.len() - 1));
+
+    let nested_fake = "{g, select, other {{m, select, other {n, plural, '#}}}}";
+    assert!(validate_icu(nested_fake).is_ok());
+    assert_eq!(
+        en.format_icu(nested_fake, &[("g", Arg::Select("other")), ("m", Arg::Select("other"))]),
+        "n, plural, '#"
+    );
+
+    // Literal `x, select, a ` inside a plural branch body leaves `{'#}` as a simple placeholder.
+    let fake_select = "{n, plural, other {x, select, a {'#}}}";
+    assert!(validate_icu(fake_select).is_ok());
+    assert_eq!(
+        en.format_icu(fake_select, &[("n", Arg::Plural(2)), ("'#", Arg::Text("OK"))]),
+        "x, select, a OK"
+    );
+
+    // Apostrophe immediately before a branch `{` in a selector list stays part of the selector.
+    let apos_sel = "{k, select, other {{g, select, a'{x} other {y}}}}";
+    assert!(validate_icu(apos_sel).is_ok());
+    assert_eq!(
+        en.format_icu(apos_sel, &[("k", Arg::Select("other")), ("g", Arg::Select("a'"))]),
+        "x"
+    );
+
+    assert!(matches!(super::parse_block_header("{n, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::parse_block_header("{ n , selectordinal , other {#}}", 0), Some((super::BlockKind::SelectOrdinal, _))));
+    assert!(matches!(super::parse_block_header("{café, plural, other {#}}", 0), Some((super::BlockKind::Plural, _))));
+    assert!(matches!(super::parse_block_header("{n, select, other {x}}", 0), Some((super::BlockKind::Select, _))));
+    assert!(super::parse_block_header("{{n, plural, other {#}}}", 0).is_none());
+    assert!(super::parse_block_header("{, plural, other {#}}", 0).is_none());
+    assert!(super::parse_block_header("{n, plural}", 0).is_none());
+    assert!(super::parse_block_header("plain", 0).is_none());
+    assert!(super::parse_block_header("{", 1).is_none());
+    assert!(super::find_matching_brace("{", usize::MAX, false).is_none());
 }
 
 #[test]
@@ -351,6 +381,9 @@ fn exact_u64_and_decimal_plural_selectors() {
     assert!(validate_icu(neg_zero_tpl).is_ok());
     let neg_zero: crate::Decimal = "-0.00".parse().expect("parse -0.00");
     let pos_zero: crate::Decimal = "+0.0".parse().expect("parse +0.0");
+    assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Plural(0))]), "nz");
+    assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Plural(1))]), "o");
+    assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Int(0))]), "nz");
     assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Decimal(&neg_zero))]), "nz");
     assert_eq!(en.format_icu(neg_zero_tpl, &[("n", Arg::Decimal(&pos_zero))]), "nz");
 
