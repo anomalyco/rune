@@ -28,6 +28,7 @@ mod inlines;
 mod options;
 mod util;
 
+pub use blocks::root_table_rows;
 pub use event::Alignment;
 pub use event::BlockQuoteKind;
 pub use event::CodeBlockKind;

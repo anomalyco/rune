@@ -26,6 +26,39 @@ use tree::{BlockParser, CodeLine, NodeId, NodeKind, OpenKind};
 
 pub(crate) use tree::SpanLine;
 
+/// Byte ranges of body rows in top-level GFM tables, in source order.
+///
+/// Ranges match top-level tables' `Start(TableRow)` events from
+/// [`Parser::new_ext_with_max_block_depth`](crate::Parser::new_ext_with_max_block_depth)
+/// with the same options and block depth. Use [`crate::MAX_NESTING_DEPTH`]
+/// for the default parser. Headers, delimiters, line endings and nested
+/// tables are excluded. Only the block pass runs, skipping inline parsing
+/// and cell padding.
+#[must_use]
+pub fn root_table_rows(text: &str, options: Options, max_block_depth: usize) -> Vec<Range<usize>> {
+    let mut result = Vec::new();
+    if options.contains(Options::ENABLE_TABLES) {
+        let bp = scan_blocks(text, options, max_block_depth);
+        let mut next = bp.arena[0].first_child;
+        while let Some(id) = next {
+            let block = &bp.arena[id];
+            if let NodeKind::Table { rows, .. } = &block.kind {
+                result.extend(rows.iter().map(|(range, _)| range.clone()));
+            }
+            next = block.next_sibling;
+        }
+    }
+    result
+}
+
+fn scan_blocks(src: &str, options: Options, max_block_depth: usize) -> BlockParser<'_> {
+    let mut bp = BlockParser::new(src, options, max_block_depth);
+    for raw in split_lines(src) {
+        process_line(&mut bp, raw);
+    }
+    bp
+}
+
 /// Parses `src` under `options`, returning the full event stream with UTF-8 byte ranges
 /// alongside all CommonMark §4.7 link reference definitions.
 pub(crate) fn parse(
@@ -33,10 +66,7 @@ pub(crate) fn parse(
     options: Options,
     max_block_depth: usize,
 ) -> (Vec<(Event<'_>, Range<usize>)>, ReferenceDefinitions<'_>) {
-    let mut bp = BlockParser::new(src, options, max_block_depth);
-    for raw in split_lines(src) {
-        process_line(&mut bp, raw);
-    }
+    let mut bp = scan_blocks(src, options, max_block_depth);
     bp.finish_all();
     let events = emit::emit(src, bp.arena, options, &bp.refdefs, &bp.footnotes);
     (events, bp.refdefs)
