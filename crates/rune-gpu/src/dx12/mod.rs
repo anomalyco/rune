@@ -351,6 +351,25 @@ pub fn map_address_mode(mode: types::AddressMode) -> D3D12_TEXTURE_ADDRESS_MODE 
     }
 }
 
+/// Returns the effective clamped D3D12 `MaxAnisotropy` (`1..=16`), enabling anisotropic filtering
+/// only when `anisotropy > 1` and minification, magnification, and mipmap filters are all linear.
+pub(crate) fn effective_anisotropy(
+    min: types::FilterMode,
+    mag: types::FilterMode,
+    mip: types::MipmapFilterMode,
+    anisotropy: u16,
+) -> u32 {
+    if anisotropy > 1
+        && min == types::FilterMode::Linear
+        && mag == types::FilterMode::Linear
+        && mip == types::MipmapFilterMode::Linear
+    {
+        u32::from(anisotropy).clamp(1, 16)
+    } else {
+        1
+    }
+}
+
 pub fn map_filter(
     min: types::FilterMode,
     mag: types::FilterMode,
@@ -363,7 +382,7 @@ pub fn map_filter(
     } else {
         D3D12_FILTER_REDUCTION_TYPE_STANDARD.0
     };
-    if anisotropy > 1 {
+    if effective_anisotropy(min, mag, mip, anisotropy) > 1 {
         let base = if compare {
             D3D12_FILTER_COMPARISON_ANISOTROPIC.0
         } else {
