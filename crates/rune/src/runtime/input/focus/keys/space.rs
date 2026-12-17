@@ -37,7 +37,7 @@ impl RuntimeCore {
             tx.local_only = true;
             return FocusKeyOutcome::Local;
         }
-        let mut prev_flags: Option<(bool, bool)> = None;
+        let mut prev_flags: Option<(bool, bool, bool)> = None;
         if self.kbd.armed_space.is_held() {
             let (ran, node_local) = self.disarm_space_in_tx(app, tx);
             if ran {
@@ -66,7 +66,7 @@ impl RuntimeCore {
         };
         if let Some(prev) = prev_flags {
             if next_ran { crate::el::merge_chain_flags(tx, prev); }
-            else { tx.live_only = prev.0; tx.local_only = !prev.0 && prev.1; }
+            else { crate::el::handlers::restore_chain_flags(tx, prev); }
             FocusKeyOutcome::Handled
         } else if next_ran {
             FocusKeyOutcome::Handled

@@ -326,22 +326,49 @@ impl WindowDrag {
 
 const _: () = assert!(std::mem::size_of::<WindowDrag>() == 1);
 
-/// Save and reset `live_only` / `local_only` between two chained void handlers so each runs
-/// with clean flags; finish with [`merge_chain_flags`].
+/// Save and reset `live_only` / `local_only` / `retained_only` between two chained void handlers
+/// so each runs with clean flags; finish with [`merge_chain_flags`] or [`restore_chain_flags`].
 #[inline]
-#[doc(hidden)] pub fn take_chain_flags(tx: &mut Tx) -> (bool, bool) {
+#[doc(hidden)] pub fn take_chain_flags(tx: &mut Tx) -> (bool, bool, bool) {
     let prev_live = std::mem::take(&mut tx.live_only);
     let prev_local = std::mem::take(&mut tx.local_only);
-    (prev_live, prev_live || prev_local)
+    let prev_retained = tx.take_cold(|cold| &mut cold.retained_only);
+    (prev_live, prev_live || prev_local, !prev_live && prev_retained)
 }
 
 /// Meet the previous handler's saved flags with the second handler's flags: `live_only` holds
-/// only when both stayed live-only, and `local_only` holds only when both stayed local.
+/// only when both stayed live-only, `local_only` holds only when both stayed local, and
+/// `retained_only` holds only when both stayed retained-only (and neither was live-only).
 #[inline]
-#[doc(hidden)] pub fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, bool)) {
+#[doc(hidden)] pub fn merge_chain_flags(
+    tx: &mut Tx,
+    (prev_live, prev_local, prev_retained): (bool, bool, bool),
+) {
+    let next_live = tx.live_only;
     let next_local = tx.stays_local();
-    tx.live_only &= prev_live;
+    let next_retained = !next_live && tx.cold().is_some_and(|c| c.retained_only);
+    tx.live_only = prev_live && next_live;
     tx.local_only = !tx.live_only && prev_local && next_local;
+    if !tx.live_only && prev_retained && next_retained {
+        tx.cold_mut().retained_only = true;
+    } else if let Some(cold) = tx.cold.as_deref_mut() {
+        cold.retained_only = false;
+    }
+}
+
+/// Restore flags previously saved by [`take_chain_flags`] when no second handler ran.
+#[inline]
+#[doc(hidden)] pub fn restore_chain_flags(
+    tx: &mut Tx,
+    (prev_live, prev_local, prev_retained): (bool, bool, bool),
+) {
+    tx.live_only = prev_live;
+    tx.local_only = !prev_live && prev_local;
+    if prev_retained && !prev_live {
+        tx.cold_mut().retained_only = true;
+    } else if let Some(cold) = tx.cold.as_deref_mut() {
+        cold.retained_only = false;
+    }
 }
 
 #[doc(hidden)] pub type A11yActionFn =

@@ -51,7 +51,6 @@ impl RuntimeCore {
         };
         let commits0 = self.commit.commits;
         let retained_splices0 = self.commit.retained.stats.splices;
-        #[cfg(debug_assertions)]
         let view_commits0 = self.commit.view_commits();
         let shaped0 = self.text.shaped;
         self.settled = false;
@@ -609,6 +608,7 @@ impl RuntimeCore {
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,
+            self.commit.view_commits() != view_commits0,
             paint_hits,
             paint_misses,
         );

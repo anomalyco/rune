@@ -618,8 +618,7 @@ impl RuntimeCore {
             }
             crate::el::merge_chain_flags(tx, prev);
         } else {
-            tx.live_only = prev.0;
-            tx.local_only = !prev.0 && prev.1;
+            crate::el::handlers::restore_chain_flags(tx, prev);
         }
     }
 
@@ -693,8 +692,7 @@ impl RuntimeCore {
             if press_ran {
                 crate::el::merge_chain_flags(tx, prev);
             } else {
-                tx.live_only = prev.0;
-                tx.local_only = !prev.0 && prev.1;
+                crate::el::handlers::restore_chain_flags(tx, prev);
             }
         }
         let ran = saved.is_some() || press_ran;

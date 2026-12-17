@@ -414,7 +414,7 @@ fn live_only_on_pressing_change_does_not_suppress_on_press_view_rebuild() {
     probe.live_only();
     probe.local_only();
     let saved = crate::el::take_chain_flags(&mut probe);
-    assert_eq!(saved, (true, true));
+    assert_eq!(saved, (true, true, false));
     assert!(!probe.live_only && !probe.local_only, "take_chain_flags must clear both flags");
     crate::el::merge_chain_flags(&mut probe, saved);
     assert!(!probe.live_only && !probe.local_only, "non-local follow-up must clear both flags");

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::motion::live_check::fold_retained;
 use crate::{PhysicalInput, PhysicalKeyCode};
 
 /// Gives a key press the host queued without `text` its logical `Key::Text` (a script's or a
@@ -295,7 +296,7 @@ impl RuntimeCore {
         // The release of a modifier key the app hears needs a frame, in order like a press.
         // So does one while state changed since the last frame (a covered window keeps it
         // changed until it uncovers): the focused handler is the new view's.
-        if self.kbd.modifier_pending(&event, logical_modifier) || busy || self.commit.dirty {
+        if self.kbd.modifier_pending(&event, logical_modifier) || busy || self.commit.dirty || self.commit.retained.has_pending_live() {
             self.frame.queue.push(Action::Physical(event, None, logical_modifier));
             return !busy;
         }
@@ -317,6 +318,12 @@ impl RuntimeCore {
         };
         let live_only = std::mem::take(&mut tx.live_only);
         let local_only = std::mem::take(&mut tx.local_only);
+        let retained_only = !live_only
+            && tx.take_cold(|cold| &mut cold.retained_only)
+            && tx.cold().is_some_and(|c| {
+                !c.retained_invalidations.is_empty()
+                    && c.retained_invalidations.iter().all(|t| self.commit.retained.owns_token(t))
+            });
         if consumed && live_only {
             tx.strip_live_only_motion();
         }
@@ -326,7 +333,9 @@ impl RuntimeCore {
             self.frame.live_only_skips += 1;
             if self.frame.has_live_subscriptions() { self.frame.live.set(); }
         } else if consumed {
-            self.commit.dirty = true;
+            if !retained_only {
+                self.commit.dirty = true;
+            }
             if !local_only {
                 app.notify_state_changed();
             }
@@ -370,22 +379,25 @@ impl RuntimeCore {
             _ => None,
         };
         // Live-only when every handler that took the event said so (`Tx::live_only`);
-        // local-only when every handler that took the event stayed local (`Tx::local_only` / `live_only`).
+        // local-only when every handler that took the event stayed local (`Tx::local_only` / `live_only`);
+        // retained-only when every handler that took the event asked for `Tx::retained_only` (and not `live_only`).
         let mut live = None;
         let mut local = None;
+        let mut retained = None;
         // Ctrl+Shift's direction chord sees every key, whoever takes it.
         let mut chord_tx = Tx { by_keys: true, ..self.transaction(app) };
         let chord = self.direction_chord(app, &event, logical_modifier, &mut chord_tx);
         // It changes the field, so the view builds again whatever else is live-only.
         if chord {
             live = Some(false);
+            retained = Some(false);
             fold_local(&mut local, true, &chord_tx);
         }
         merge(tx, chord_tx);
-        let consumed = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local);
-        let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live, &mut local);
-        let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local);
-        let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local);
+        let consumed = self.offer_physical(app, &event, pending_fallback, tx, &mut live, &mut local, &mut retained);
+        let observed = matches!(event, PhysicalInput::FocusLost) && self.observe_focus_lost(app, tx, &mut live, &mut local, &mut retained);
+        let modifier = self.modifier_dispatch(app, &event, logical_modifier, consumed, tx, &mut live, &mut local, &mut retained);
+        let (access_consumed, access_cues) = self.handle_physical_access_keys(app, &event, logical_modifier, consumed || modifier, tx, &mut live, &mut local, &mut retained);
         let earlier = consumed || observed || chord;
         let space_disarm = (matches!(event, PhysicalInput::FocusLost)
             || (matches!(event, PhysicalInput::Key { key: Code::Space, pressed: false, .. })
@@ -397,6 +409,7 @@ impl RuntimeCore {
             if !ran || node_local { one.local_only = true; }
             fold_live(&mut live, true, &one);
             fold_local(&mut local, true, &one);
+            fold_retained(&mut retained, true, &one);
             if ran && one.live_only { one.strip_live_only_motion(); }
             merge(tx, one);
             true
@@ -420,6 +433,7 @@ impl RuntimeCore {
                     let ran = self.route_key_up(app, &key, &mut one);
                     fold_live(&mut live, ran, &one);
                     fold_local(&mut local, ran, &one);
+                    fold_retained(&mut retained, ran, &one);
                     if ran && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (ran, ran)
@@ -445,6 +459,11 @@ impl RuntimeCore {
                     let commits = outcome.commits() || fell;
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    if fell {
+                        retained = Some(false);
+                    } else {
+                        fold_retained(&mut retained, commits, &one);
+                    }
                     if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (took || fell, commits)
@@ -462,6 +481,7 @@ impl RuntimeCore {
                     let commits = outcome.commits();
                     fold_live(&mut live, commits, &one);
                     fold_local(&mut local, commits, &one);
+                    fold_retained(&mut retained, commits, &one);
                     if commits && one.live_only { one.strip_live_only_motion(); }
                     merge(tx, one);
                     (outcome.consumed(), commits)
@@ -474,25 +494,30 @@ impl RuntimeCore {
         if matches!(event, PhysicalInput::Key { pressed: true, .. }) {
             self.kbd.note_key_consumed(key_consumed);
         }
-        let ran = self.dispatch_mods(app, tx, &mut live, &mut local) || key_commits;
+        let ran = self.dispatch_mods(app, tx, &mut live, &mut local, &mut retained) || key_commits;
         tx.live_only = ran && live == Some(true);
         tx.local_only = ran && !tx.live_only && local == Some(true);
+        if ran && !tx.live_only && retained == Some(true) {
+            tx.cold_mut().retained_only = true;
+        }
         ran
     }
     /// `App::on_modifiers`, when the held modifiers changed since it last heard them.
-    fn dispatch_mods(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
+    fn dispatch_mods(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         if !app.has_on_mods() { return false; }
         let Some(mods) = self.kbd.take_mods_changed() else { return false };
         let mut one = self.transaction(app);
         if !app.on_mods(mods, &mut one) { return false; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        fold_retained(retained, true, &one);
         if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
     }
     /// The focused element's `on_physical_input` handler; true if it consumed `event`.
-    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn offer_physical(&mut self, app: &mut dyn AppDriver, event: &PhysicalInput, key_fallback: Option<crate::KeyFallback>, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
         let Some(handler) = self.tree.nodes[i].focus.physical.clone() else { return false };
         let node_local = self.is_node_local_only(i);
@@ -505,12 +530,13 @@ impl RuntimeCore {
         if consumed && node_local { one.local_only = true; }
         fold_live(live, consumed, &one);
         fold_local(local, consumed, &one);
+        fold_retained(retained, consumed, &one);
         if consumed && one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         consumed
     }
     /// The focused element's `on_focus_lost`; true if it ran. It never takes the event.
-    fn observe_focus_lost(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>) -> bool {
+    fn observe_focus_lost(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, live: &mut Option<bool>, local: &mut Option<bool>, retained: &mut Option<bool>) -> bool {
         let Some(i) = self.kbd.focus.path().and_then(|p| self.node_index(p)) else { return false };
         let Some(f) = self.tree.nodes[i].focus.focus_lost.clone() else { return false };
         let node_local = self.is_node_local_only(i);
@@ -519,6 +545,7 @@ impl RuntimeCore {
         if node_local { one.local_only = true; }
         fold_live(live, true, &one);
         fold_local(local, true, &one);
+        fold_retained(retained, true, &one);
         if one.live_only { one.strip_live_only_motion(); }
         merge(tx, one);
         true
@@ -532,11 +559,12 @@ impl RuntimeCore {
         let mut tx = Tx::default();
         let mut live = None;
         let mut local = None;
+        let mut retained = None;
         let (consumed, observed) = if self.panic_recovery_enabled() {
             let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local);
-                let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local);
+                let consumed = self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained);
+                let observed = self.observe_focus_lost(app, &mut tx, &mut live, &mut local, &mut retained);
                 (consumed, observed)
             })) {
                 Ok(pair) => pair,
@@ -548,8 +576,8 @@ impl RuntimeCore {
             }
         } else {
             (
-                self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local),
-                self.observe_focus_lost(app, &mut tx, &mut live, &mut local),
+                self.offer_physical(app, &PhysicalInput::FocusLost, None, &mut tx, &mut live, &mut local, &mut retained),
+                self.observe_focus_lost(app, &mut tx, &mut live, &mut local, &mut retained),
             )
         };
         let changed = observed || consumed;

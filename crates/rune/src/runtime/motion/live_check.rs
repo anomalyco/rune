@@ -764,3 +764,12 @@ pub(crate) fn fold_live(live: &mut Option<bool>, took: bool, one: &Tx) {
 pub(crate) fn fold_local(local: &mut Option<bool>, took: bool, one: &Tx) {
     if took { *local = Some(local.unwrap_or(true) && one.stays_local()); }
 }
+
+/// Folds one handler's `Tx::retained_only` into its event's: retained-only when every handler
+/// that took the event asked for `retained_only` (and not `live_only`).
+pub(in crate::runtime) fn fold_retained(retained: &mut Option<bool>, took: bool, one: &Tx) {
+    if took {
+        let is_retained = !one.live_only && one.cold().is_some_and(|c| c.retained_only);
+        *retained = Some(retained.unwrap_or(true) && is_retained);
+    }
+}
