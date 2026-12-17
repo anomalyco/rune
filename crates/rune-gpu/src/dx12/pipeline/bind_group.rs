@@ -152,6 +152,11 @@ fn validate_uniform_binding(bb: &Dx12BufferBinding<'_>, raw_size: u64) -> Result
             "uniform buffer binding requires BufferUsages::UNIFORM".into(),
         ));
     }
+    if bb.buffer.heap_type == D3D12_HEAP_TYPE_READBACK {
+        return Err(Dx12Error::InvalidArgument(
+            "uniform buffer binding cannot use a readback-heap buffer".into(),
+        ));
+    }
     let align = u64::from(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
     if bb.offset % align != 0 {
         return Err(Dx12Error::InvalidArgument(
@@ -219,6 +224,10 @@ fn validate_storage_binding(
     if !read_only && bb.buffer.heap_type != D3D12_HEAP_TYPE_DEFAULT {
         return Err(Dx12Error::InvalidArgument(
             "read-write storage buffer binding requires a default-heap buffer".into(),
+        ));
+    } else if bb.buffer.heap_type == D3D12_HEAP_TYPE_READBACK {
+        return Err(Dx12Error::InvalidArgument(
+            "read-only storage buffer binding cannot use a readback-heap buffer".into(),
         ));
     }
     if bb.offset % 4 != 0 || raw_size % 4 != 0 {

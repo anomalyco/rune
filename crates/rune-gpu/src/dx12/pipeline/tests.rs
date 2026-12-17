@@ -245,6 +245,43 @@ fn checked_root_signature_dwords_counts_and_rejects_limits() {
         "dynamic storage count overflow",
     );
 
+    // Oversized sampler and static register-cursor counts reject overflow before emission.
+    let sampler_n = |binding, n| BindGroupLayoutEntry {
+        count: Some(NonZeroU32::new(n).expect("non-zero")),
+        ..sampler_entry(binding)
+    };
+    let ext_n = |binding, n| BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::ExternalTexture,
+        count: Some(NonZeroU32::new(n).expect("non-zero")),
+    };
+    let check_cursor_overflow = |entries: &[BindGroupLayoutEntry], immediate_size, label| {
+        let bgl = Dx12BindGroupLayout::new(None, entries);
+        assert_invalid(
+            checked_root_signature_dwords(&Dx12PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size,
+            }),
+            label,
+        );
+    };
+    let (u, sr, sw) = (
+        BufferBindingType::Uniform,
+        BufferBindingType::Storage { read_only: true },
+        BufferBindingType::Storage { read_only: false },
+    );
+    check_cursor_overflow(&[sampler_n(0, u32::MAX), sampler_entry(1)], 0, "sampler overflow");
+    check_cursor_overflow(&[ext_n(0, u32::MAX / 2 + 1)], 0, "ext SRV overflow");
+    check_cursor_overflow(&[buf_entry(0, u, false, Some(u32::MAX)), ext_n(1, 1)], 0, "ext CBV overflow");
+    check_cursor_overflow(&[buf_entry(0, u, false, Some(u32::MAX))], 4, "static CBV overflow");
+    check_cursor_overflow(&[buf_entry(0, sr, false, Some(u32::MAX)), buf_entry(1, sr, false, None)], 0, "static SRV overflow");
+    check_cursor_overflow(&[buf_entry(0, sw, false, Some(u32::MAX)), buf_entry(1, sw, false, None)], 0, "static UAV overflow");
+    check_cursor_overflow(&[buf_entry(0, sr, false, Some(u32::MAX)), sampler_entry(1)], 0, "sampler index SRV overflow");
+    check_cursor_overflow(&[buf_entry(0, u, false, Some(u32::MAX)), buf_entry(1, u, true, None)], 0, "dyn UBO CBV overflow");
+    check_cursor_overflow(&[buf_entry(0, u, false, Some(u32::MAX)), buf_entry(1, sr, true, None)], 0, "dyn storage CBV overflow");
+
     // Combined: 50 imm + 1 view table + 2*2 dyn UBO + 3 dyn storage + 1 sampler heap + 3 special = 62.
     let mixed = Dx12BindGroupLayout::new(
         None,
@@ -432,6 +469,8 @@ fn warp_bind_group_validation_rejects_invalid_entries_and_buffers() {
     };
     let ubo_512 = mk_buf(512, BufferUsages::UNIFORM);
     let ubo_big = mk_buf(65_540, BufferUsages::UNIFORM);
+    let upload_ubo = mk_buf(256, BufferUsages::UNIFORM | BufferUsages::MAP_WRITE);
+    let readback_ubo = mk_buf(256, BufferUsages::UNIFORM | BufferUsages::MAP_READ);
     let storage = mk_buf(256, BufferUsages::STORAGE);
     let upload_storage = mk_buf(64, BufferUsages::STORAGE | BufferUsages::MAP_WRITE);
     let readback_storage = mk_buf(64, BufferUsages::STORAGE | BufferUsages::MAP_READ);
@@ -511,6 +550,8 @@ fn warp_bind_group_validation_rejects_invalid_entries_and_buffers() {
         );
         assert!(bind_buf(&device, &bgl, &ubo_512, 256, Some(16)).is_ok());
         assert!(bind_buf(&device, &bgl, &ubo_big, 0, Some(65_536)).is_ok());
+        assert!(bind_buf(&device, &bgl, &upload_ubo, 0, Some(16)).is_ok());
+        assert_invalid(bind_buf(&device, &bgl, &readback_ubo, 0, Some(16)), "ubo on readback heap");
         assert_invalid(bind_buf(&device, &bgl, &ubo_512, 0, Some(0)), "ubo zero size");
         assert_invalid(bind_buf(&device, &bgl, &ubo_512, 512, None), "ubo zero remaining size");
         assert_invalid(bind_buf(&device, &bgl, &plain, 0, Some(16)), "ubo missing usage");
@@ -534,6 +575,7 @@ fn warp_bind_group_validation_rejects_invalid_entries_and_buffers() {
             assert_invalid(bind_buf(&device, &bgl, &storage, 0, Some(6)), "storage bad size");
             if read_only {
                 assert!(bind_buf(&device, &bgl, &upload_storage, 0, Some(16)).is_ok());
+                assert_invalid(bind_buf(&device, &bgl, &readback_storage, 0, Some(16)), "srv on readback heap");
             } else {
                 assert_invalid(
                     bind_buf(&device, &bgl, &upload_storage, 0, Some(16)),
@@ -612,6 +654,18 @@ fn warp_pipeline_layout_and_render_pipeline_validation() {
             immediate_size: 56 * 4,
         }),
         "create_pipeline_layout 65 DWORDs with dynamic UBOs",
+    );
+    let overflow_bgl = device.create_bind_group_layout(
+        None,
+        &[buf_entry(0, BufferBindingType::Storage { read_only: true }, false, Some(u32::MAX)), sampler_entry(1)],
+    );
+    assert_invalid(
+        device.create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&overflow_bgl)],
+            immediate_size: 0,
+        }),
+        "create_pipeline_layout SRV cursor overflow",
     );
 
     let hlsl = "
