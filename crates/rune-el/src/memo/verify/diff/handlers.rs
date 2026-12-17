@@ -525,6 +525,7 @@ fn diff_handlers_rare(
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
         selection_copy,
@@ -582,6 +583,11 @@ fn diff_handlers_rare(
         && a.virtual_document_copy.as_ref().map(|v| v.revision)
             == virtual_document_copy.as_ref().map(|v| v.revision)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
             (None, None) => true,
             (Some(la), Some(lb)) => Arc::ptr_eq(&la.source, &lb.source),
             _ => false,

@@ -684,6 +684,20 @@ impl El {
     /// ```
     pub fn drawn_rect_into(mut self, rect: &crate::Live<[f32; 4]>) -> Self {
         self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = None;
+        self
+    }
+    /// Like [`Self::drawn_rect_into`], also writing the element's pre-scale local layout width
+    /// (in layout points) into `layout_width` on every painted frame with no handler or view commit,
+    /// so callers can compute the element's own transform scale (`drawn_w / layout_w`).
+    #[doc(hidden)]
+    pub fn drawn_rect_and_layout_width_into(
+        mut self,
+        rect: &crate::Live<[f32; 4]>,
+        layout_width: &crate::Live<f32>,
+    ) -> Self {
+        self.handlers.drawn_rect = Some(rect.clone());
+        self.handlers.drawn_layout_width = Some(layout_width.clone());
         self
     }
     /// Writes the trailing visual caret rect `[x, y, w, h]` in window points of the last

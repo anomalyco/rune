@@ -297,6 +297,8 @@ impl DerefMut for HandlersMid {
     pub on_unmount: Option<PressFn>,
     /// `El::drawn_rect_into`: where each frame draws the element.
     pub drawn_rect: Option<crate::Live<[f32; 4]>>,
+    /// Companion pre-scale local layout width written alongside `drawn_rect`.
+    pub drawn_layout_width: Option<crate::Live<f32>>,
     /// `El::reveal_caret_into`: trailing caret rect of the last visible revealed grapheme.
     pub reveal_caret: Option<crate::Live<[f32; 4]>>,
     pub on_scroll_offset: Option<ScrollOffsetFn>,
@@ -717,6 +719,7 @@ impl Empty for HandlersRare {
         on_mount: None,
         on_unmount: None,
         drawn_rect: None,
+        drawn_layout_width: None,
         reveal_caret: None,
         on_scroll_offset: None,
         selection_copy: None,
