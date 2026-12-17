@@ -544,3 +544,99 @@ fn serde_enforces_max_dock_depth_and_supports_map_and_seq_variants() {
         r#"{"root":{"Split":{"axis":"Horizontal","ratio":0.5,"first":{"Leaf":1}}}}"#,
     ).is_err());
 }
+
+#[test]
+fn dock_layout_drops_panes_in_left_to_right_order() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Tracked(u32, Rc<RefCell<Vec<u32>>>);
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let t = |id| Tracked(id, Rc::clone(&log));
+    let layout = DockLayout::from_root(Some(DockNode::Split {
+        axis: DockAxis::Horizontal,
+        ratio: 0.5,
+        first: Box::new(DockNode::Split {
+            axis: DockAxis::Vertical,
+            ratio: 0.5,
+            first: Box::new(DockNode::Leaf(t(1))),
+            second: Box::new(DockNode::Leaf(t(2))),
+        }),
+        second: Box::new(DockNode::Split {
+            axis: DockAxis::Vertical,
+            ratio: 0.5,
+            first: Box::new(DockNode::Leaf(t(3))),
+            second: Box::new(DockNode::Leaf(t(4))),
+        }),
+    }));
+    drop(layout);
+    assert_eq!(*log.borrow(), vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn retain_and_leaf_drop_panics_unwind_deep_layout_iteratively() {
+    const DEPTH: usize = 20_000;
+
+    for left_skewed in [false, true] {
+        let node = if left_skewed {
+            let mut cur = DockNode::Leaf(0usize);
+            for i in 1..=DEPTH {
+                cur = DockNode::Split {
+                    axis: DockAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(cur),
+                    second: Box::new(DockNode::Leaf(i)),
+                };
+            }
+            cur
+        } else {
+            let mut cur = DockNode::Leaf(DEPTH);
+            for i in (0..DEPTH).rev() {
+                cur = DockNode::Split {
+                    axis: DockAxis::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(DockNode::Leaf(i)),
+                    second: Box::new(cur),
+                };
+            }
+            cur
+        };
+        let mut layout = DockLayout::from_root(Some(node));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            layout.retain(|id| {
+                assert_ne!(*id, DEPTH / 2, "simulated retain panic");
+                true
+            });
+        }));
+        assert!(res.is_err(), "left_skewed={left_skewed}");
+        assert!(layout.is_empty(), "left_skewed={left_skewed}");
+    }
+
+    struct PanicAt {
+        id: usize,
+        target: usize,
+    }
+    impl Drop for PanicAt {
+        fn drop(&mut self) {
+            assert_ne!(self.id, self.target, "simulated drop panic");
+        }
+    }
+    let mut drop_node = DockNode::Leaf(PanicAt { id: DEPTH, target: DEPTH / 2 });
+    for i in (0..DEPTH).rev() {
+        drop_node = DockNode::Split {
+            axis: DockAxis::Horizontal,
+            ratio: 0.5,
+            first: Box::new(DockNode::Leaf(PanicAt { id: i, target: DEPTH / 2 })),
+            second: Box::new(drop_node),
+        };
+    }
+    let drop_layout = DockLayout::from_root(Some(drop_node));
+    let drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(drop_layout)));
+    assert!(drop_res.is_err());
+}

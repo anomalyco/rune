@@ -2,15 +2,30 @@
 
 use super::{DockAxis, DockBranch, DockEdge, DockNode, clamp_dock_ratio, wrap_split};
 
-/// Drops `root` and all descendants iteratively without call-stack recursion.
-pub(super) fn drop_node_iter<Id>(root: DockNode<Id>) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if let DockNode::Split { first, second, .. } = node {
-            stack.push(*first);
-            stack.push(*second);
+struct IterDropNodes<Id>(Vec<DockNode<Id>>);
+
+impl<Id> IterDropNodes<Id> {
+    fn drain_all(&mut self) {
+        while let Some(node) = self.0.pop() {
+            if let DockNode::Split { first, second, .. } = node {
+                self.0.push(*second);
+                self.0.push(*first);
+            }
         }
     }
+}
+
+impl<Id> Drop for IterDropNodes<Id> {
+    fn drop(&mut self) {
+        self.drain_all();
+    }
+}
+
+/// Drops `root` and all descendants iteratively in left-to-right order without call-stack
+/// recursion, including while unwinding if a leaf destructor panics.
+pub(super) fn drop_node_iter<Id>(root: DockNode<Id>) {
+    let mut stack = IterDropNodes(vec![root]);
+    stack.drain_all();
 }
 
 enum CloneStep<'a, Id> {
@@ -317,27 +332,47 @@ impl<Id> DockNode<Id> {
             Visit(DockNode<Id>),
             Combine { axis: DockAxis, ratio: f32 },
         }
-        let mut work = vec![Step::Visit(self)];
-        let mut results: Vec<Option<Self>> = Vec::new();
+        struct WorkGuard<Id>(Vec<Step<Id>>);
+        impl<Id> Drop for WorkGuard<Id> {
+            fn drop(&mut self) {
+                while let Some(step) = self.0.pop() {
+                    if let Step::Visit(node) = step {
+                        drop_node_iter(node);
+                    }
+                }
+            }
+        }
+        struct ResultsGuard<Id>(Vec<Option<DockNode<Id>>>);
+        impl<Id> Drop for ResultsGuard<Id> {
+            fn drop(&mut self) {
+                while let Some(entry) = self.0.pop() {
+                    if let Some(node) = entry {
+                        drop_node_iter(node);
+                    }
+                }
+            }
+        }
+        let mut work = WorkGuard(vec![Step::Visit(self)]);
+        let mut results = ResultsGuard(Vec::new());
         let mut dropped = 0usize;
-        while let Some(step) = work.pop() {
+        while let Some(step) = work.0.pop() {
             match step {
                 Step::Visit(Self::Leaf(id)) => {
                     if keep(&id) {
-                        results.push(Some(Self::Leaf(id)));
+                        results.0.push(Some(Self::Leaf(id)));
                     } else {
                         dropped += 1;
-                        results.push(None);
+                        results.0.push(None);
                     }
                 }
                 Step::Visit(Self::Split { axis, ratio, first, second }) => {
-                    work.push(Step::Combine { axis, ratio });
-                    work.push(Step::Visit(*second));
-                    work.push(Step::Visit(*first));
+                    work.0.push(Step::Combine { axis, ratio });
+                    work.0.push(Step::Visit(*second));
+                    work.0.push(Step::Visit(*first));
                 }
                 Step::Combine { axis, ratio } => {
-                    let second = results.pop().expect("retain second child");
-                    let first = results.pop().expect("retain first child");
+                    let second = results.0.pop().expect("retain second child");
+                    let first = results.0.pop().expect("retain first child");
                     let combined = match (first, second) {
                         (Some(f), Some(s)) => Some(Self::Split {
                             axis,
@@ -348,10 +383,10 @@ impl<Id> DockNode<Id> {
                         (Some(only), None) | (None, Some(only)) => Some(only),
                         (None, None) => None,
                     };
-                    results.push(combined);
+                    results.0.push(combined);
                 }
             }
         }
-        (results.pop().unwrap_or(None), dropped)
+        (results.0.pop().unwrap_or(None), dropped)
     }
 }
