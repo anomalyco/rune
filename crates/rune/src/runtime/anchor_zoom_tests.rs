@@ -555,3 +555,123 @@ fn chained_anchored_target_sanitizes_gap_and_backdrop_viewport() {
         assert!(rect_all_finite(got), "bad_vp={bad_vp:?} got={got:?}");
     }
 }
+
+#[test]
+fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_placed() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let pop_bottom = el()
+            .key("pop-bottom")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, 20.0, 2e38], Side::Bottom, Align::Start, 2e38);
+        let pop_bottom_round = el()
+            .key("pop-bottom-round")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, 20.0, 2e38], Side::Bottom, Align::Start, 2e38)
+            .anchored_round();
+        let pop_top_neg_gap = el()
+            .key("pop-top-neg-gap")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 2e38, 20.0, 10.0], Side::Top, Align::Start, -2e38);
+        let pop_left_neg_gap = el()
+            .key("pop-left-neg-gap")
+            .size(10.0, 10.0)
+            .anchored_rect([2e38, 0.0, 10.0, 20.0], Side::Left, Align::Start, -2e38);
+        let pop_flip_neg_gap = el()
+            .key("pop-flip-neg-gap")
+            .size(10.0, 10.0)
+            .anchored_rect([2e38, 0.0, 1e38, 20.0], Side::Right, Align::Start, -2e38);
+        let pop_slight_over = el()
+            .key("pop-slight-over")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, f32::MAX, 20.0], Side::Right, Align::Start, 1e32);
+        let pop_left_clamp = el()
+            .key("pop-left-clamp")
+            .size(10.0, 10.0)
+            .anchored_rect([-2e38, 0.0, 10.0, 20.0], Side::Left, Align::Start, 2.5e38);
+        let pop_exact_max = el()
+            .key("pop-exact-max")
+            .size(10.0, 10.0)
+            .anchored_rect([0.0, 0.0, f32::MAX, 20.0], Side::Right, Align::Start, 0.0);
+        let zoom_host = col()
+            .size(100.0, 100.0)
+            .scale(0.5)
+            .origin(0.0, 0.0)
+            .child(el().key("zoom-target").absolute(0.0, 0.0).size(40.0, 20.0));
+        let pop_zoomed_over = el()
+            .key("pop-zoomed-over")
+            .size(10.0, 10.0)
+            .anchored("zoom-target", Side::Right, Align::Start, 4.0);
+        col().size(800.0, 600.0).children([
+            pop_bottom,
+            pop_bottom_round,
+            pop_top_neg_gap,
+            pop_left_neg_gap,
+            pop_flip_neg_gap,
+            pop_slight_over,
+            pop_left_clamp,
+            pop_exact_max,
+            zoom_host,
+            pop_zoomed_over,
+        ])
+    }
+
+    let mut rt = Runtime::new((), view, (800.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let win = [0.0, 0.0, 800.0, 600.0];
+    let c = rt.core();
+
+    for key in [
+        "pop-bottom",
+        "pop-bottom-round",
+        "pop-top-neg-gap",
+        "pop-left-neg-gap",
+        "pop-flip-neg-gap",
+        "pop-slight-over",
+    ] {
+        let idx = node_idx(&rt, key);
+        let n = &c.tree.nodes[idx];
+        assert_eq!((n.local.x, n.local.y, n.local.w, n.local.h), (0.0, 0.0, 10.0, 10.0), "{key}");
+        assert_eq!(n.target, [0.0; 4], "{key}");
+        assert_eq!(n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor), None, "{key}");
+        let a = n.above.as_ref().unwrap();
+        assert_eq!(
+            resolved_placement(
+                &c.tree.nodes,
+                &c.tree.tables,
+                &c.scroll.scrolls,
+                &c.commit.virtuals,
+                idx,
+                None,
+                None,
+                a,
+                (10.0, 10.0),
+                (800.0, 600.0),
+                win,
+            ),
+            None,
+            "{key}"
+        );
+    }
+
+    let left_i = node_idx(&rt, "pop-left-clamp");
+    let left_n = &c.tree.nodes[left_i];
+    assert_eq!(left_n.target, [8.0, 8.0, 18.0, 18.0]);
+    assert_eq!(
+        left_n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor),
+        Some((Side::Left, Align::Start)),
+    );
+
+    let max_i = node_idx(&rt, "pop-exact-max");
+    let max_n = &c.tree.nodes[max_i];
+    assert_eq!(max_n.target, [f32::MAX, 8.0, f32::MAX, 18.0]);
+    assert_eq!(
+        max_n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor),
+        Some((Side::Right, Align::Start)),
+    );
+
+    let (zt_i, zp_i) = (node_idx(&rt, "zoom-target"), node_idx(&rt, "pop-zoomed-over"));
+    let mut nodes = c.tree.nodes.clone();
+    nodes[zt_i].target = [0.0, 0.0, 2e38, 20.0];
+    let za = Anchor { gap: 2e38, ..nodes[zp_i].above.as_ref().unwrap().clone() };
+    assert_eq!(resolved_placement(&nodes, &c.tree.tables, &c.scroll.scrolls, &c.commit.virtuals, zp_i, Some(zt_i), None, &za, (10.0, 10.0), (800.0, 600.0), win), None);
+}

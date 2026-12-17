@@ -1,6 +1,7 @@
 //! Fits `El::anchored_fit` / `El::anchored_rect_fit` overlays inside their bounds and verifies
 //! exterior overlay invariance during `LayoutBoundary` remounts.
 
+use super::layout::anchor_position_finite;
 use super::{
     Anchor, CompactStyle, LayoutEngine, Measurement, Node, Side, anchor_bounds,
     anchor_bounds_zoomed, anchor_index, anchor_position, boundary_index, clean_viewport_bounds,
@@ -235,7 +236,11 @@ impl Measurement<'_> {
             clean_a = zoomed_gap(a, 1.0);
             &clean_a
         };
-        let (ax, ay, mut side, mut align) = anchor_position(a_base, target, (w, h), bounds);
+        let Some((ax, ay, mut side, mut align)) =
+            anchor_position_finite(a_base, target, (w, h), bounds)
+        else {
+            return is_suppressed(n);
+        };
         let k = if key_j.is_some() {
             sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
         } else {
