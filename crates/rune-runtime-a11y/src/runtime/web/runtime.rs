@@ -155,8 +155,9 @@ impl WebSyncStep {
     #[doc(hidden)] pub composing: bool,
     /// Set by `web_edit_context` when `cancelIme` must precede the fast-path `sync()` call.
     pending_cancel_ime: bool,
-    /// True when the pending `ime_reset` came solely from an empty no-op browser preedit.
+    /// True when `ime_reset` came solely from an empty preedit, or `text` reaches `edit.text.len()`.
     empty_preedit_reset: bool,
+    at_end: bool,
 }
 
 /// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
@@ -235,8 +236,8 @@ impl Mirror {
         let was_composing = self.composing;
         let same_target = (!key.is_empty() && self.key == key && !self.app_ime && !app_ime)
             || (key.is_empty() && self.key.is_empty() && self.app_ime && app_ime);
-        let (base, text, anchor, focus) = edit.filter(|_| !secure).map(|e| whole_lines(e, context_window(e))).unwrap_or((0, "", 0, 0));
-        let text_same = self.base == base && self.text == text && self.secure == secure
+        let (base, text, anchor, focus, at_end) = edit.filter(|_| !secure).map(|e| { let (b, t, a, f) = whole_lines(e, context_window(e)); (b, t, a, f, b + t.len() == e.text.len()) }).unwrap_or((0, "", 0, 0, false));
+        let text_same = self.base == base && self.text == text && self.at_end == at_end && self.secure == secure
             && self.single_line == single_line && self.input_mode == input_mode && self.autofill == autofill;
         let meta_same = self.enter_key_hint == enter_key_hint && self.autocapitalize == autocapitalize
             && self.autocorrect == autocorrect && self.peer == peer && self.test_id == test_id;
@@ -254,15 +255,12 @@ impl Mirror {
             return WebSyncStep::default();
         }
         self.stale = false; self.composing = false;
-        self.key.clear(); self.key.push_str(key);
-        self.app_ime = app_ime;
-        self.text.clear(); self.text.push_str(text);
+        self.key.clear(); self.key.push_str(key); self.app_ime = app_ime;
+        self.text.clear(); self.text.push_str(text); self.at_end = at_end;
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
-        self.single_line = single_line; self.input_mode = input_mode;
-        self.enter_key_hint = enter_key_hint; self.autofill = autofill;
-        self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
-        self.peer = peer;
-        self.test_id.clear(); self.test_id.push_str(test_id);
+        self.single_line = single_line; self.input_mode = input_mode; self.enter_key_hint = enter_key_hint;
+        self.autofill = autofill; self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
+        self.peer = peer; self.test_id.clear(); self.test_id.push_str(test_id);
         WebSyncStep { cancel_ime, sync_mirror: true }
     }
 }
@@ -709,10 +707,12 @@ impl WebRuntimeCoreExt for RuntimeCore {
                 invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
                 return EditOutcome::default();
             }
-            // Browser edits belong to the snapshot from which its context was mirrored.
-            if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) {
+            // Browser edits belong to the mirrored snapshot; reject strict prefixes at EOF.
+            let at_end = event["at_end"].as_bool().unwrap_or(mirror.key == key && !mirror.app_ime && mirror.at_end);
+            if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected) && (!at_end || s.len() == expected.len())) {
+                invalidate_mirror = true;
                 if kind == "preedit" || (kind == "edit" && composing_before) {
-                    edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
+                    edit.cancel_composition(); reset_ime = Some(true); empty_reset = Some(false);
                 }
                 return EditOutcome::default();
             }

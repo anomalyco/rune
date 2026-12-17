@@ -385,27 +385,38 @@ function clipboardFiles(data) {
 // HTML `<input type="url">` disables autocapitalization and autocorrection regardless of explicit
 // attributes, so non-secure URL inputs that explicitly enable either use `type="text"` with
 // `inputMode="url"` to preserve the URL keyboard.
+function setAttrIfChanged(el, name, value) {
+    if (el.getAttribute(name) !== value) el.setAttribute(name, value);
+}
+
+function removeAttrIfPresent(el, name) {
+    if (el.getAttribute(name) !== null) el.removeAttribute(name);
+}
+
 function applyEnterKeyHint(field, mode, secure, hint) {
     const effectiveHint = hint || (!secure && mode === 'search' ? 'search' : '');
-    if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
-    else field.removeAttribute('enterkeyhint');
+    if (effectiveHint) setAttrIfChanged(field, 'enterkeyhint', effectiveHint);
+    else removeAttrIfPresent(field, 'enterkeyhint');
 }
 
 function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '', autocapitalize = '', autocorrect = '') {
     const mode = inputMode || 'text';
     const af = autofill || '';
     const hint = enterKeyHint || '';
-    field.inputMode = mode;
     if (secure) {
-        field.autocomplete = af || 'current-password';
-        field.setAttribute('autocomplete', field.autocomplete);
-        field.name = af === 'new-password' ? 'new-password' : 'password';
-        field.setAttribute('autocorrect', 'off');
-        field.setAttribute('autocapitalize', 'off');
-        field.spellcheck = false;
+        if (field.inputMode !== mode) field.inputMode = mode;
+        const nextAf = af || 'current-password';
+        if (field.autocomplete !== nextAf) field.autocomplete = nextAf;
+        setAttrIfChanged(field, 'autocomplete', nextAf);
+        const nextName = af === 'new-password' ? 'new-password' : 'password';
+        if (field.name !== nextName) field.name = nextName;
+        setAttrIfChanged(field, 'autocorrect', 'off');
+        setAttrIfChanged(field, 'autocapitalize', 'off');
+        if (field.spellcheck !== false) field.spellcheck = false;
         applyEnterKeyHint(field, mode, true, hint);
         return;
     }
+    let nextMode = mode;
     if (field.tagName === 'INPUT') {
         const enableUrlAssist = (!!autocapitalize && autocapitalize !== 'none' && autocapitalize !== 'off')
             || autocorrect === 'on';
@@ -414,12 +425,14 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
             : isUrl ? (enableUrlAssist ? 'text' : 'url')
             : (mode === 'tel' || af === 'tel') ? 'tel'
             : 'text';
-        if (isUrl && enableUrlAssist) field.inputMode = 'url';
+        if (isUrl && enableUrlAssist) nextMode = 'url';
         if (field.type !== nextType) field.type = nextType;
         const name = af && af !== 'off' ? af : (mode !== 'text' && mode !== 'none' ? mode : '');
-        if (name) { field.name = name; field.setAttribute('name', name); }
-        else { field.name = ''; field.removeAttribute('name'); }
+        if (field.name !== name) field.name = name;
+        if (name) setAttrIfChanged(field, 'name', name);
+        else removeAttrIfPresent(field, 'name');
     }
+    if (field.inputMode !== nextMode) field.inputMode = nextMode;
     const heuristicNoCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
     const heuristicAutoCap = heuristicNoCorrect || mode === 'search'
         ? 'none'
@@ -428,16 +441,16 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         : 'sentences';
     const autoCap = autocapitalize || heuristicAutoCap;
     const noCorrect = autocorrect === 'off' ? true : autocorrect === 'on' ? false : heuristicNoCorrect;
-    field.setAttribute('autocapitalize', autoCap);
-    field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
-    field.spellcheck = !noCorrect;
+    setAttrIfChanged(field, 'autocapitalize', autoCap);
+    setAttrIfChanged(field, 'autocorrect', noCorrect ? 'off' : 'on');
+    if (field.spellcheck !== !noCorrect) field.spellcheck = !noCorrect;
     applyEnterKeyHint(field, mode, false, hint);
     if (af) {
-        field.autocomplete = af;
-        field.setAttribute('autocomplete', af);
+        if (field.autocomplete !== af) field.autocomplete = af;
+        setAttrIfChanged(field, 'autocomplete', af);
     } else {
-        field.autocomplete = '';
-        field.removeAttribute('autocomplete');
+        if (field.autocomplete !== '') field.autocomplete = '';
+        removeAttrIfPresent(field, 'autocomplete');
     }
 }
 
@@ -577,7 +590,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
-        selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
+        selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
@@ -1352,6 +1365,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (!h.key || h.field !== textField) { textField.value = ''; return; }
             h.compositionPending = false;
             const isPreedit = h.composing || event.isComposing;
+            if (event.isComposing && textField.value !== h.domValue) h.composing = true;
             if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             changed(textField, isPreedit);
         });
@@ -1384,6 +1398,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) return;
             h.composition = event.data ?? '';
+            // Re-arm if a soft empty-preedit cancelIme cleared h.composing mid-session.
+            if (h.composition) h.composing = true;
             h.compositionPending = true;
             const gen = ++h.compositionGen;
             queueMicrotask(() => {
@@ -1420,9 +1436,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             h.compositionPending = false;
             h.compositionGen += 1;
+            const syncBefore = h.syncGen;
             changed(textField);
             h.composing = false; h.composition = '';
-            send({ kind: 'sync' });
+            if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
                 const endGen = ++h.compositionGen;
                 h.compositionJustEnded = true;
@@ -2640,7 +2657,9 @@ function reselect(h) {
     if (!h.selection || h.field === h.password || h.composing) return;
     const field = h.field;
     const [start, end, direction] = h.selection;
-    if (field.selectionStart !== start || field.selectionEnd !== end || field.selectionDirection !== direction) {
+    // Collapsed carets report 'none' in Chromium; avoid spurious updateSelection calls.
+    const dirMismatch = start !== end && field.selectionDirection !== direction;
+    if (field.selectionStart !== start || field.selectionEnd !== end || dirMismatch) {
         const syncing = h.syncing;
         h.syncing = true;
         try { field.setSelectionRange(start, end, direction); }
@@ -2692,9 +2711,10 @@ function focusInput(h, force = false) {
     h.focusGen += 1;
     h.pendingFieldBlur = false;
     h.cancelReconcile?.();
-    field.inert = false;
-    field.removeAttribute('aria-hidden');
-    field.inputMode = h.inputMode || 'text';
+    if (field.inert) field.inert = false;
+    removeAttrIfPresent(field, 'aria-hidden');
+    const nextMode = h.inputMode || 'text';
+    if (field.inputMode !== nextMode) field.inputMode = nextMode;
     if (force || activeElementIn(h) !== field) field.focus({ preventScroll: true });
     if (activeElementIn(h) === field) {
         h.domFocused = true;
@@ -2711,6 +2731,7 @@ export function sync(
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
+    h.syncGen += 1;
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
@@ -2763,16 +2784,16 @@ export function sync(
         }
     } else if (wantAppIme) {
         h.selection = null;
-        h.textarea.inert = false;
-        h.textarea.removeAttribute('aria-hidden');
-        if (h.textarea.getAttribute(h.testIdAttr) !== null) h.textarea.removeAttribute(h.testIdAttr);
-        h.textarea.inputMode = 'text';
-        h.textarea.setAttribute('autocapitalize', 'off');
-        h.textarea.setAttribute('autocorrect', 'off');
-        h.textarea.autocomplete = 'off';
-        h.textarea.setAttribute('autocomplete', 'off');
-        h.textarea.spellcheck = false;
-        h.textarea.removeAttribute('enterkeyhint');
+        if (h.textarea.inert) h.textarea.inert = false;
+        removeAttrIfPresent(h.textarea, 'aria-hidden');
+        removeAttrIfPresent(h.textarea, h.testIdAttr);
+        if (h.textarea.inputMode !== 'text') h.textarea.inputMode = 'text';
+        setAttrIfChanged(h.textarea, 'autocapitalize', 'off');
+        setAttrIfChanged(h.textarea, 'autocorrect', 'off');
+        if (h.textarea.autocomplete !== 'off') h.textarea.autocomplete = 'off';
+        setAttrIfChanged(h.textarea, 'autocomplete', 'off');
+        if (h.textarea.spellcheck !== false) h.textarea.spellcheck = false;
+        removeAttrIfPresent(h.textarea, 'enterkeyhint');
         if (h.textarea.value !== '') h.textarea.value = '';
         h.input.value = '';
         for (const f of [h.input, h.password]) {
@@ -2802,8 +2823,8 @@ export function sync(
         if (document.activeElement === mirrorField) h.domFocused = true;
     } else {
         h.setAppImeEnabled?.(false);
-        h.field.inert = false;
-        h.field.removeAttribute('aria-hidden');
+        if (h.field.inert) h.field.inert = false;
+        removeAttrIfPresent(h.field, 'aria-hidden');
         if (testId) {
             if (h.field.getAttribute(h.testIdAttr) !== testId) h.field.setAttribute(h.testIdAttr, testId);
         } else if (h.field.getAttribute(h.testIdAttr) !== null) {
@@ -2832,7 +2853,7 @@ export function sync(
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
-            h.field.inputMode = h.inputMode;
+            if (h.field.inputMode !== h.inputMode) h.field.inputMode = h.inputMode;
             if (active === h.field) h.domFocused = true;
             reselect(h);
         }
