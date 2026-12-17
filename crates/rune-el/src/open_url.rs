@@ -346,14 +346,18 @@ fn valid_authority(authority: &str) -> bool {
         if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
             let scheme_lower = if scheme.len() == 4 { "http" } else { "https" };
             if let Some(after) = rest.strip_prefix("//") {
-                let tail_start = after.find(['/', '?', '#']).unwrap_or(after.len());
+                let tail_start = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
                 let (authority, tail) = after.split_at(tail_start);
                 let (has_userinfo, host_port) = match authority.rsplit_once('@') {
                     Some((_, hp)) => (true, hp),
                     None => (false, authority),
                 };
-                if !host_port.is_empty()
-                    && !host_port.chars().any(|c| c.is_whitespace() || c.is_control())
+                if valid_authority(host_port)
+                    && !host_port.chars().any(|c| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '\\' | '"' | '<' | '>' | '`' | '^' | '{' | '|' | '}')
+                    })
                 {
                     let has_sensitive_tail = !tail.is_empty() && tail != "/";
                     if has_userinfo || has_sensitive_tail {
@@ -383,5 +387,47 @@ fn valid_authority(authority: &str) -> bool {
         format!("rune: open_url(<redacted>): {error}")
     } else {
         format!("rune: open_url({}): {error}", redact_url_for_log(url))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_url_for_log;
+
+    #[test]
+    fn redact_url_for_log_splits_backslash_and_validates_authority() {
+        for (raw, want) in [
+            (r"https://example.com\secret\token", "https://example.com/<redacted>"),
+            (r"https://example.com\", "https://example.com/<redacted>"),
+            (r"https://user:pass@example.com\@evil", "https://example.com/<redacted>"),
+            (r"https://user:pass@\evil", "<redacted>"),
+            ("https://bad host.example/x", "<redacted>"),
+            ("https://bad\thost.example/x", "<redacted>"),
+            ("https://bad\x00host.example/x", "<redacted>"),
+            ("https://bad\"host.example/x", "<redacted>"),
+            ("https://bad<host.example/x", "<redacted>"),
+            ("https://bad>host.example/x", "<redacted>"),
+            ("https://bad`host.example/x", "<redacted>"),
+            ("https://bad^host.example/x", "<redacted>"),
+            ("https://bad{host.example/x", "<redacted>"),
+            ("https://bad|host.example/x", "<redacted>"),
+            ("https://bad}host.example/x", "<redacted>"),
+            ("https://example.com:99999/secret", "<redacted>"),
+            ("https://example.com:abc/secret", "<redacted>"),
+            ("https://example.com:/secret", "<redacted>"),
+            ("https://.example.com/secret", "<redacted>"),
+            ("https://a..b.example/secret", "<redacted>"),
+            ("https://example.com%2fsecret", "<redacted>"),
+            ("https://[::1/secret", "<redacted>"),
+            ("https://a:b:c/secret", "<redacted>"),
+            ("https://@example.com/secret", "https://example.com/<redacted>"),
+            ("http://münchen.de/straße?token=secret", "http://münchen.de/<redacted>"),
+            ("https://[::1]:8443/secret", "https://[::1]:8443/<redacted>"),
+            ("https://example.com/", "https://example.com/"),
+            ("https://example.com:443", "https://example.com:443"),
+            ("mailto:user@example.com?body=secret", "mailto:<redacted>"),
+        ] {
+            assert_eq!(redact_url_for_log(raw), want, "{raw:?}");
+        }
     }
 }

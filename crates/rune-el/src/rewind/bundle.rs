@@ -30,6 +30,7 @@ impl Bundle {
 }
 
 const TILE_W: u32 = 320;
+const MAX_TILE_H: u32 = 4096;
 const TILES: usize = 12;
 const COLS: usize = 4;
 
@@ -37,8 +38,12 @@ impl Clip {
     /// Writes frames `range` (clamped to the clip) into `dir`, created if missing, with `note`
     /// at the top of the summary.
     pub fn write_bundle(&self, dir: &Path, range: Range<usize>, note: &str) -> std::io::Result<Bundle> {
-        let end = range.end.min(self.len());
-        let range = range.start.min(end.saturating_sub(1))..end.max(1).min(self.len());
+        let range = if self.is_empty() {
+            0..0
+        } else {
+            let end = range.end.min(self.len());
+            range.start.min(end.saturating_sub(1))..end.max(1).min(self.len())
+        };
         std::fs::create_dir_all(dir)?;
         let changes: Vec<Vec<Change>> = range.clone().map(|k| self.changes(k)).collect();
         self.write_trace(&dir.join("trace.jsonl"), range.clone())?;
@@ -51,9 +56,9 @@ impl Clip {
 
     fn write_trace(&self, path: &Path, range: Range<usize>) -> std::io::Result<()> {
         let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        let hz = (1.0 / self.frame_interval()).round();
-        writeln!(out, r#"{{"type":"header","launch":"rune-rewind","width":{},"height":{},"hz":{hz},"scale":1,"platform":"rune","units":"pt","clock":"wall"}}"#,
-            self.viewport.0, self.viewport.1)?;
+        let (vw, vh) = (finite_or_zero(self.viewport.0), finite_or_zero(self.viewport.1));
+        let hz = sanitized_hz(self.frame_interval());
+        writeln!(out, r#"{{"type":"header","launch":"rune-rewind","width":{vw},"height":{vh},"hz":{hz},"scale":1,"platform":"rune","units":"pt","clock":"wall"}}"#)?;
         let mut described = vec![false; self.names.len()];
         let start_t = self.time(range.start);
         let first = range.start;
@@ -90,7 +95,9 @@ impl Clip {
                 }
                 last[i] = *now;
             }
-            write!(out, r#"{{"t":{:.3},"n":1"#, (self.time(k) - start_t) * 1000.0)?;
+            let raw_ms = (self.time(k) - start_t) * 1000.0;
+            let ms = if raw_ms.is_finite() { raw_ms } else { 0.0 };
+            write!(out, r#"{{"t":{ms:.3},"n":1"#)?;
             if !metas.is_empty() { write!(out, r#","m":[{metas}]"#)?; }
             if !elems.is_empty() { write!(out, r#","e":[{elems}]"#)?; }
             if !gone.is_empty() { write!(out, r#","g":[{gone}]"#)?; }
@@ -101,6 +108,9 @@ impl Clip {
 
     /// Up to `TILES` frames: every jump first, then the busiest of the rest, in order.
     fn pick_tiles(&self, range: Range<usize>) -> Vec<usize> {
+        if self.is_empty() || range.is_empty() {
+            return Vec::new();
+        }
         let mut picked: Vec<usize> = range.clone().filter(|&k| self.has_jump(k)).take(TILES).collect();
         let need = TILES.saturating_sub(picked.len());
         if need > 0 {
@@ -120,14 +130,23 @@ impl Clip {
     }
 
     fn write_contact(&self, path: &Path, tiles: &[usize]) -> std::io::Result<()> {
-        let (vw, vh) = (self.viewport.0.max(1.0), self.viewport.1.max(1.0));
+        let (vw, vh) = (finite_or_zero(self.viewport.0).max(1.0), finite_or_zero(self.viewport.1).max(1.0));
         let scale = TILE_W as f32 / vw;
-        let tile_h = ((vh * scale).round() as u32).max(1);
+        let raw_h = f64::from(vh) * f64::from(scale);
+        let tile_h = if raw_h.is_finite() {
+            raw_h.round().clamp(1.0, f64::from(MAX_TILE_H)) as u32
+        } else {
+            MAX_TILE_H
+        };
+        let overflow = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "contact sheet dimensions overflow");
         let cols = COLS.min(tiles.len()).max(1);
         let rows = tiles.len().div_ceil(cols);
-        let gap = 8;
-        let (w, h) = (cols as u32 * (TILE_W + gap) + gap, rows as u32 * (tile_h + gap) + gap);
-        let mut px = vec![0u8; (w * h * 4) as usize];
+        let gap = 8u32;
+        let cols_u32 = u32::try_from(cols).map_err(|_| overflow())?;
+        let rows_u32 = u32::try_from(rows).map_err(|_| overflow())?;
+        let w = cols_u32.checked_mul(TILE_W + gap).and_then(|v| v.checked_add(gap)).ok_or_else(overflow)?;
+        let h = rows_u32.checked_mul(tile_h + gap).and_then(|v| v.checked_add(gap)).ok_or_else(overflow)?;
+        let mut px = vec![0u8; contact_buffer_len(w, h)?];
         for p in px.as_chunks_mut::<4>().0 { p.copy_from_slice(&[10, 10, 12, 255]); }
         let mut canvas = Canvas { px: &mut px, w, h };
         for (n, &k) in tiles.iter().enumerate() {
@@ -153,10 +172,11 @@ impl Clip {
         let mut s = String::with_capacity(512);
         s.push_str("# Rewind clip\n\n");
         if !note.trim().is_empty() { writeln!(s, "> {}\n", note.trim().replace('\n', "\n> ")).ok(); }
-        let hz = (1.0 / self.frame_interval()).round();
-        writeln!(s, "Frames {}–{} of {} ({:.2} s to {:.2} s before the freeze, {} frames at {hz} Hz), window {}×{} pt.\n",
+        let (vw, vh) = (finite_or_zero(self.viewport.0), finite_or_zero(self.viewport.1));
+        let hz = sanitized_hz(self.frame_interval());
+        writeln!(s, "Frames {}–{} of {} ({:.2} s to {:.2} s before the freeze, {} frames at {hz} Hz), window {vw}×{vh} pt.\n",
             range.start, range.end.saturating_sub(1), self.len(), self.time(range.start), self.time(range.end.saturating_sub(1)),
-            range.len(), self.viewport.0, self.viewport.1).ok();
+            range.len()).ok();
         let mut has_jumps = false;
         for (k, cs) in range.clone().zip(changes) {
             for c in cs.iter().filter(|c| c.jump) {
@@ -212,13 +232,28 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn put(&mut self, x: i64, y: i64, c: [u8; 3]) {
-        if x < 0 || y < 0 || x >= self.w as i64 || y >= self.h as i64 { return; }
-        let i = ((y as u32 * self.w + x as u32) * 4) as usize;
-        self.px[i..i + 3].copy_from_slice(&c);
+        if x < 0 || y < 0 || x >= i64::from(self.w) || y >= i64::from(self.h) {
+            return;
+        }
+        let Some(i) = usize::try_from(y)
+            .ok()
+            .and_then(|yu| usize::try_from(self.w).ok()?.checked_mul(yu))
+            .and_then(|row| row.checked_add(usize::try_from(x).ok()?))
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if let Some(slot) = i.checked_add(3).and_then(|end| self.px.get_mut(i..end)) {
+            slot.copy_from_slice(&c);
+        }
     }
 
     fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, c: [u8; 3]) {
-        for yy in y..(y + h).min(self.h) { for xx in x..(x + w).min(self.w) { self.put(xx as i64, yy as i64, c); } }
+        for yy in y..y.saturating_add(h).min(self.h) {
+            for xx in x..x.saturating_add(w).min(self.w) {
+                self.put(i64::from(xx), i64::from(yy), c);
+            }
+        }
     }
 
     /// A one-pixel outline of `r`, cut to `clip`.
@@ -250,4 +285,185 @@ fn write_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
+}
+
+#[inline]
+fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitized_hz(interval: f64) -> f64 {
+    let hz = if interval.is_finite() && interval > 0.0 {
+        (1.0 / interval).round()
+    } else {
+        60.0
+    };
+    if hz.is_finite() && hz > 0.0 { hz } else { 60.0 }
+}
+
+fn contact_buffer_len(w: u32, h: u32) -> std::io::Result<usize> {
+    usize::try_from(w)
+        .ok()
+        .and_then(|wu| usize::try_from(h).ok()?.checked_mul(wu)?.checked_mul(4))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "contact sheet dimensions overflow"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rewind::tape::{Tape, quantize};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn temp_bundle_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rune-el-rewind-{tag}-{}-{n}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        dir
+    }
+
+    #[test]
+    fn next_active_guards_zero_step_and_overflow() {
+        let empty = Clip::from_tape(&Tape::new(60.0, 1024));
+        assert_eq!(empty.next_active(0, 0), None);
+        assert_eq!(empty.next_active(0, 1), None);
+        assert_eq!(empty.next_active(0, -1), None);
+        assert_eq!(empty.next_active(0, isize::MIN), None);
+
+        let mut tape = Tape::new(60.0, 1 << 16);
+        let still = quantize([0.0, 0.0, 10.0, 10.0], 1.0);
+        let moved = quantize([50.0, 0.0, 10.0, 10.0], 1.0);
+        for (t, q) in [(0.0, still), (0.1, still), (0.2, moved)] {
+            tape.begin(t, (400.0, 300.0));
+            tape.sample_tagged(1, q, false, Some("box"), String::new);
+            tape.end();
+        }
+        let clip = Clip::from_tape(&tape);
+        assert_eq!(clip.len(), 3);
+        assert_eq!(clip.next_active(0, 0), None);
+        assert_eq!(clip.next_active(2, 0), None);
+        assert_eq!(clip.next_active(0, 1), Some(2));
+        assert_eq!(clip.next_active(2, 1), None);
+        assert_eq!(clip.next_active(3, -1), Some(2));
+        assert_eq!(clip.next_active(2, -1), None);
+        assert_eq!(clip.next_active(0, -1), None);
+        assert_eq!(clip.next_active(0, isize::MIN), None);
+        assert_eq!(clip.next_active(0, isize::MAX), None);
+        assert_eq!(clip.next_active(usize::MAX, 1), None);
+        assert_eq!(clip.next_active(usize::MAX, -1), None);
+        assert_eq!(clip.next_active(isize::MAX as usize, 1), None);
+    }
+
+    #[test]
+    fn empty_clip_pick_tiles_is_empty() {
+        let clip = Clip::from_tape(&Tape::new(60.0, 1024));
+        assert!(clip.is_empty());
+        assert!(clip.pick_tiles(0..0).is_empty());
+        assert!(clip.pick_tiles(0..5).is_empty());
+    }
+
+    #[test]
+    fn hz_and_contact_buffer_len_guard_overflow_and_non_finite() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0, 1e-320, f64::MAX] {
+            assert_eq!(sanitized_hz(bad), 60.0, "interval={bad}");
+        }
+        assert_eq!(sanitized_hz(1.0 / 120.0), 120.0);
+        assert!(contact_buffer_len(u32::MAX, u32::MAX).is_err());
+        assert_eq!(contact_buffer_len(10, 20).unwrap(), 800);
+    }
+
+    #[test]
+    fn canvas_put_and_fill_guard_overflow_and_short_buffer() {
+        let mut short = [0u8; 2];
+        let mut c = Canvas { px: &mut short, w: 4, h: 4 };
+        c.put(0, 0, [1, 2, 3]);
+        c.fill(0, 0, 4, 4, [1, 2, 3]);
+        assert_eq!(short, [0, 0]);
+
+        let mut buf = [0u8; 16];
+        let mut huge = Canvas { px: &mut buf, w: u32::MAX, h: u32::MAX };
+        huge.put(i64::from(u32::MAX) - 1, i64::from(u32::MAX) - 1, [9, 9, 9]);
+        huge.put(-1, 0, [9, 9, 9]);
+        huge.fill(u32::MAX - 1, u32::MAX - 1, 10, 10, [9, 9, 9]);
+        assert_eq!(buf, [0; 16]);
+
+        let mut px = [0u8; 16];
+        let mut small = Canvas { px: &mut px, w: 2, h: 2 };
+        small.fill(1, 1, u32::MAX, u32::MAX, [7, 8, 9]);
+        assert_eq!(&px[12..15], &[7, 8, 9]);
+        assert_eq!(&px[0..12], &[0; 12]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn write_bundle_handles_empty_non_finite_and_extreme_aspect() {
+        let empty = Clip::from_tape(&Tape::new(60.0, 1024));
+        let dir_empty = temp_bundle_dir("empty");
+        let bundle = empty.write_bundle(&dir_empty, 0..5, "empty").unwrap();
+        assert_eq!(bundle.frames(), 0..0);
+        let trace = std::fs::read_to_string(dir_empty.join("trace.jsonl")).unwrap();
+        let lines: Vec<&str> = trace.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(header["width"].as_f64(), Some(0.0));
+        assert_eq!(header["height"].as_f64(), Some(0.0));
+        assert_eq!(header["hz"].as_f64(), Some(60.0));
+        assert!(!bundle.summary().contains("frames 0"));
+        assert!(!bundle.summary().contains("NaN") && !bundle.summary().contains("inf"));
+        let png = std::fs::read(dir_empty.join("contact.png")).unwrap();
+        assert_eq!(&png[0..4], b"\x89PNG");
+        std::fs::remove_dir_all(&dir_empty).ok();
+
+        let mut tape = Tape::new(60.0, 1 << 16);
+        let q = quantize([0.0, 0.0, 10.0, 10.0], 1.0);
+        tape.begin(0.0, (400.0, 300.0));
+        tape.sample_tagged(1, q, false, Some("box"), String::new);
+        tape.end();
+        tape.begin(0.1, (400.0, 300.0));
+        tape.sample_tagged(1, q, false, Some("box"), String::new);
+        tape.end();
+        let mut clip = Clip::from_tape(&tape);
+        clip.viewport = (f32::NAN, f32::INFINITY);
+
+        let dir_nan = temp_bundle_dir("nan");
+        let b_nan = clip.write_bundle(&dir_nan, 0..clip.len(), "nan").unwrap();
+        let trace_nan = std::fs::read_to_string(dir_nan.join("trace.jsonl")).unwrap();
+        let hdr_nan: serde_json::Value = serde_json::from_str(trace_nan.lines().next().unwrap()).unwrap();
+        assert_eq!(hdr_nan["width"].as_f64(), Some(0.0));
+        assert_eq!(hdr_nan["height"].as_f64(), Some(0.0));
+        assert!(!b_nan.summary().contains("NaN") && !b_nan.summary().contains("inf"));
+        std::fs::remove_dir_all(&dir_nan).ok();
+
+        clip.viewport = (1.0, 1e30);
+        let dir_tall = temp_bundle_dir("tall");
+        clip.write_bundle(&dir_tall, 0..clip.len(), "tall").unwrap();
+        let png_tall = std::fs::read(dir_tall.join("contact.png")).unwrap();
+        assert_eq!(&png_tall[0..4], b"\x89PNG");
+        let h_px = u32::from_be_bytes([png_tall[20], png_tall[21], png_tall[22], png_tall[23]]);
+        assert_eq!(h_px, MAX_TILE_H + 16);
+        std::fs::remove_dir_all(&dir_tall).ok();
+
+        let mut wide_tape = Tape::new(1e307, 1 << 16);
+        for t in [0.0, 1e306] {
+            wide_tape.begin(t, (400.0, 300.0));
+            wide_tape.sample_tagged(1, q, false, Some("box"), String::new);
+            wide_tape.end();
+        }
+        let wide_clip = Clip::from_tape(&wide_tape);
+        assert_eq!(wide_clip.len(), 2);
+        let dir_ts = temp_bundle_dir("ts-overflow");
+        wide_clip.write_bundle(&dir_ts, 0..wide_clip.len(), "wide-ts").unwrap();
+        let trace_ts = std::fs::read_to_string(dir_ts.join("trace.jsonl")).unwrap();
+        let ts_lines: Vec<&str> = trace_ts.lines().collect();
+        assert_eq!(ts_lines.len(), 3);
+        for line in &ts_lines {
+            assert!(!line.contains("inf") && !line.contains("NaN"), "{line}");
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
+        let frame1: serde_json::Value = serde_json::from_str(ts_lines[2]).unwrap();
+        assert_eq!(frame1["t"].as_f64(), Some(0.0));
+        std::fs::remove_dir_all(&dir_ts).ok();
+    }
 }

@@ -291,6 +291,7 @@ pub fn anchor_rect(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align
 /// assert_eq!(r, [120.0, 100.0, 376.0, 180.0]);
 /// ```
 pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Align, gap: f32, bounds: [f32; 4]) -> [f32; 4] {
+    let (w, h) = (fin_size(size.0), fin_size(size.1));
     let a = Anchor {
         key: String::new(),
         rect: None,
@@ -303,53 +304,60 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
         round: false,
         backdrop: false,
     };
-    let (x, y, _, _) = anchor_position(&a, trigger, size, bounds);
-    [x, y, x + size.0, y + size.1]
+    let (x, y, _, _) = anchor_position(&a, trigger, (w, h), bounds);
+    let x1 = clamp_f32(f64::from(x) + f64::from(w));
+    let y1 = clamp_f32(f64::from(y) + f64::from(h));
+    [x, y, x1, y1]
 }
 
 /// Where an anchored overlay of `size` goes next to `t` (x0, y0, x1, y1) inside `bounds`
 /// (x0, y0, x1, y1), flipped to the opposite side and alignment when it doesn't fit, then kept
 /// `a.margin` points (default 8) inside `bounds`. Returns `(x, y, resolved_side, resolved_align)`.
 #[doc(hidden)] pub fn anchor_position(a: &Anchor, t: [f32; 4], size: (f32, f32), bounds: [f32; 4]) -> (f32, f32, Side, Align) {
-    debug_assert!(t.iter().all(|v| v.is_finite()), "anchor_position called with non-finite target {t:?}");
-    debug_assert!(bounds.iter().all(|v| v.is_finite()), "anchor_position called with non-finite bounds {bounds:?}");
+    let b0_f32 = fin(bounds[0]);
+    let b1_f32 = fin(bounds[1]);
+    let b2_f32 = fin(bounds[2]).max(b0_f32);
+    let b3_f32 = fin(bounds[3]).max(b1_f32);
     if a.backdrop {
-        return (bounds[0], bounds[1], a.side, a.align);
+        return (b0_f32, b1_f32, a.side, a.align);
     }
-    let (w, h) = size;
-    let margin = a.effective_margin();
-    let mx = margin.min((bounds[2] - bounds[0]).max(0.0) * 0.5);
-    let my = margin.min((bounds[3] - bounds[1]).max(0.0) * 0.5);
-    let (left_min, top_min) = (bounds[0] + mx, bounds[1] + my);
-    let (right_max, bottom_max) = (bounds[2] - mx, bounds[3] - my);
-    let along = |lo: f32, hi: f32, len: f32| match a.align {
+    let [t0, t1, t2, t3] = t.map(|v| f64::from(fin(v)));
+    let (b0, b1, b2, b3) = (f64::from(b0_f32), f64::from(b1_f32), f64::from(b2_f32), f64::from(b3_f32));
+    let (w, h) = (f64::from(fin_size(size.0)), f64::from(fin_size(size.1)));
+    let gap = f64::from(fin(a.gap));
+    let margin = f64::from(a.effective_margin());
+    let mx = margin.min((b2 - b0) * 0.5);
+    let my = margin.min((b3 - b1) * 0.5);
+    let (left_min, top_min) = (b0 + mx, b1 + my);
+    let (right_max, bottom_max) = ((b2 - mx).max(left_min), (b3 - my).max(top_min));
+    let along = |lo: f64, hi: f64, len: f64| match a.align {
         Align::Start => lo,
-        Align::Center => (lo + hi - len) * 0.5,
+        Align::Center => lo + (hi - lo - len) * 0.5,
         Align::End => hi - len,
     };
     let (mut side, mut align) = (a.side, a.align);
     let (mut x, mut y) = match a.side {
-        Side::Top => (along(t[0], t[2], w), t[1] - h - a.gap),
-        Side::Bottom => (along(t[0], t[2], w), t[3] + a.gap),
-        Side::Left => (t[0] - w - a.gap, along(t[1], t[3], h)),
-        Side::Right => (t[2] + a.gap, along(t[1], t[3], h)),
+        Side::Top => (along(t0, t2, w), t1 - h - gap),
+        Side::Bottom => (along(t0, t2, w), t3 + gap),
+        Side::Left => (t0 - w - gap, along(t1, t3, h)),
+        Side::Right => (t2 + gap, along(t1, t3, h)),
     };
     // Flip the side when the other one fits (Floating UI's `flip`).
     match a.side {
-        Side::Bottom if y + h > bottom_max && t[1] - h - a.gap >= top_min => {
-            y = t[1] - h - a.gap;
+        Side::Bottom if y + h > bottom_max && t1 - h - gap >= top_min => {
+            y = t1 - h - gap;
             side = Side::Top;
         }
-        Side::Top if y < top_min && t[3] + a.gap + h <= bottom_max => {
-            y = t[3] + a.gap;
+        Side::Top if y < top_min && t3 + gap + h <= bottom_max => {
+            y = t3 + gap;
             side = Side::Bottom;
         }
-        Side::Right if x + w > right_max && t[0] - w - a.gap >= left_min => {
-            x = t[0] - w - a.gap;
+        Side::Right if x + w > right_max && t0 - w - gap >= left_min => {
+            x = t0 - w - gap;
             side = Side::Left;
         }
-        Side::Left if x < left_min && t[2] + a.gap + w <= right_max => {
-            x = t[2] + a.gap;
+        Side::Left if x < left_min && t2 + gap + w <= right_max => {
+            x = t2 + gap;
             side = Side::Right;
         }
         _ => {}
@@ -357,9 +365,9 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
     // Flip the alignment when it overflows and the other end fits, then shift along the side.
     let vertical = matches!(a.side, Side::Top | Side::Bottom);
     let (pos, lo, hi, len, b_lo, b_hi) = if vertical {
-        (&mut x, t[0], t[2], w, left_min, right_max)
+        (&mut x, t0, t2, w, left_min, right_max)
     } else {
-        (&mut y, t[1], t[3], h, top_min, bottom_max)
+        (&mut y, t1, t3, h, top_min, bottom_max)
     };
     match a.align {
         Align::End if *pos < b_lo && lo + len <= b_hi => {
@@ -372,13 +380,129 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
         }
         _ => {}
     }
-    *pos = pos.clamp(b_lo, (b_hi - len).max(b_lo));
+    let clamp_hi = (b_hi - len).max(b_lo);
+    *pos = if pos.is_finite() { pos.clamp(b_lo, clamp_hi) } else { b_lo };
     // Along the main axis only keep the start edge inside; a long list may run off the far end
     // (`El::anchored_fit` bounds it instead).
     if vertical { y = y.max(top_min) } else { x = x.max(left_min) }
     if a.round {
         // `Math.round`: halves go up.
-        return ((x + 0.5).floor(), (y + 0.5).floor(), side, align);
+        return (clamp_f32((x + 0.5).floor()), clamp_f32((y + 0.5).floor()), side, align);
     }
-    (x, y, side, align)
+    (clamp_f32(x), clamp_f32(y), side, align)
+}
+
+#[inline]
+fn fin(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+#[inline]
+fn fin_size(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[inline]
+fn clamp_f32(v: f64) -> f32 {
+    if v.is_finite() {
+        v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_anchor(side: Side, align: Align, gap: f32, margin: f32, round: bool, backdrop: bool) -> Anchor {
+        Anchor {
+            key: String::new(),
+            rect: None,
+            side,
+            align,
+            gap,
+            margin,
+            fit: false,
+            unscaled: false,
+            round,
+            backdrop,
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn anchor_size_stays_64_bytes() {
+        assert_eq!(std::mem::size_of::<Anchor>(), 64);
+    }
+
+    #[test]
+    fn anchor_sanitizes_non_finite_negative_and_inverted_inputs() {
+        let sides = [Side::Top, Side::Bottom, Side::Left, Side::Right];
+        let aligns = [Align::Start, Align::Center, Align::End];
+        let bad_vals = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0, 0.0];
+        for &side in &sides {
+            for &align in &aligns {
+                for &round in &[false, true] {
+                    for &bad in &bad_vals {
+                        let a = mk_anchor(side, align, bad, bad, round, false);
+                        let (x, y, _, _) = anchor_position(&a, [bad; 4], (bad, bad), [bad; 4]);
+                        assert!(x.is_finite() && y.is_finite(), "({x}, {y}) for {side:?} {align:?} {bad}");
+                        let r = anchor_rect_in([bad, 10.0, bad, 20.0], (bad, bad), side, align, bad, [bad, 0.0, bad, 100.0]);
+                        assert!(r.iter().all(|v| v.is_finite()), "{r:?}");
+                        assert!(r[2] >= r[0] && r[3] >= r[1], "{r:?}");
+                    }
+                }
+            }
+        }
+
+        // Inverted bounds collapse to [b0, b1, b0, b1] without panicking in clamp.
+        let a = mk_anchor(Side::Bottom, Align::Start, 4.0, 8.0, false, false);
+        let (x, y, _, _) = anchor_position(&a, [0.0, 0.0, 10.0, 10.0], (20.0, 20.0), [300.0, 200.0, 100.0, 50.0]);
+        assert_eq!((x, y), (300.0, 200.0));
+
+        // Backdrop sanitizes non-finite bounds origin.
+        let bd = mk_anchor(Side::Bottom, Align::Start, 0.0, 8.0, false, true);
+        let (bx, by, _, _) = anchor_position(&bd, [0.0; 4], (10.0, 10.0), [f32::NAN, f32::INFINITY, 100.0, 100.0]);
+        assert_eq!((bx, by), (0.0, 0.0));
+
+        // Negative overlay dimensions clamp to 0 in anchor_rect_in.
+        let r = anchor_rect_in([20.0, 20.0, 60.0, 40.0], (-50.0, -30.0), Side::Bottom, Align::Start, 4.0, [0.0, 0.0, 400.0, 300.0]);
+        assert_eq!(r, [20.0, 44.0, 20.0, 44.0]);
+    }
+
+    #[test]
+    fn anchor_avoids_f32_overflow_on_center_and_extreme_coords() {
+        let a = mk_anchor(Side::Bottom, Align::Center, 4.0, 8.0, false, false);
+        let (x, y, _, _) = anchor_position(&a, [-2e38, 0.0, 2e38, 10.0], (100.0, 40.0), [-3e38, -100.0, 3e38, 100.0]);
+        assert!(x.is_finite() && x.abs() <= 100.0, "x={x}");
+        assert_eq!(y, 14.0);
+
+        let (x2, _, _, _) = anchor_position(&a, [2e38, 0.0, 3e38, 10.0], (100.0, 40.0), [-3e38, -100.0, 3e38, 100.0]);
+        assert!(x2.is_finite() && (x2 - 2.5e38).abs() < 1e33, "x2={x2}");
+
+        let (x3, y3, _, _) = anchor_position(&a, [0.0; 4], (f32::MAX, f32::MAX), [-2e38, -2e38, 2e38, 2e38]);
+        assert!(x3.is_finite() && y3.is_finite(), "({x3}, {y3})");
+
+        let r = anchor_rect_in(
+            [f32::MAX, f32::MAX, f32::MAX, f32::MAX],
+            (f32::MAX, f32::MAX),
+            Side::Right,
+            Align::Start,
+            f32::MAX,
+            [0.0, 0.0, f32::MAX, f32::MAX],
+        );
+        assert!(r.iter().all(|v| v.is_finite()), "{r:?}");
+        assert!(r[2] >= r[0] && r[3] >= r[1], "{r:?}");
+
+        // Normal placement remains unchanged.
+        assert_eq!(
+            anchor_rect([20.0, 250.0, 60.0, 270.0], (100.0, 80.0), Side::Bottom, Align::Start, 4.0, (400.0, 300.0)),
+            [20.0, 166.0, 120.0, 246.0],
+        );
+        assert_eq!(
+            anchor_rect_in([380.0, 100.0, 480.0, 130.0], (256.0, 80.0), Side::Right, Align::Start, 4.0, [100.0, 0.0, 500.0, 600.0]),
+            [120.0, 100.0, 376.0, 180.0],
+        );
+    }
 }

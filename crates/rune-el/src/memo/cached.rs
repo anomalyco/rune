@@ -36,10 +36,13 @@ pub use vrow::{
     Named {
         id: Rc<str>,
         scope_hash: u64,
+        virtual_row: u64,
+        retained_region: u64,
     },
     Digest {
         key: DigestKey,
         scope_hash: u64,
+        retained_region: u64,
         /// Nearest enclosing named memo/region full path (for `evict_prefix`).
         owner_path: Option<Rc<str>>,
         /// Lazily formatted full `\0`-prefixed path ending with `/`, built only if a named
@@ -184,11 +187,14 @@ pub fn current_memo_site_id() -> Option<u64> {
 #[inline]
 fn current_scope_hash(path: &[ScopeFrame], retained_region: u64) -> u64 {
     if let Some(frame) = path.last() {
-        match frame {
-            ScopeFrame::Named { scope_hash, .. } | ScopeFrame::Digest { scope_hash, .. } => {
-                *scope_hash
-            }
+        let (base, frame_retained) = match frame {
+            ScopeFrame::Named { scope_hash, retained_region, .. }
+            | ScopeFrame::Digest { scope_hash, retained_region, .. } => (*scope_hash, *retained_region),
+        };
+        if retained_region != 0 && retained_region != frame_retained {
+            return hash_of(&(base, SCOPE_TAG_RETAINED, retained_region)).max(1);
         }
+        base
     } else if retained_region != 0 {
         hash_of(&(SCOPE_TAG_RETAINED, retained_region)).max(1)
     } else {
@@ -212,10 +218,13 @@ fn push_build_frame(s: &mut Scope, key: &EntryKey) {
         EntryKey::Named(id) => ScopeFrame::Named {
             scope_hash: hash_of(&(SCOPE_TAG_NAMED, id.as_ref())).max(1),
             id: id.clone(),
+            virtual_row: current_virtual_row(),
+            retained_region: s.retained_region,
         },
         EntryKey::Digest(dk) => ScopeFrame::Digest {
             key: *dk,
             scope_hash: hash_of(&(SCOPE_TAG_DIGEST, *dk)).max(1),
+            retained_region: s.retained_region,
             owner_path: current_owner_path(&s.path),
             prefix: None,
         },
@@ -225,49 +234,61 @@ fn push_build_frame(s: &mut Scope, key: &EntryKey) {
     s.reads.push(take_pooled_reads());
 }
 
+#[inline]
+fn frame_scope(f: &ScopeFrame) -> (u64, u64) {
+    match f {
+        ScopeFrame::Named { retained_region, virtual_row, .. } => (*retained_region, *virtual_row),
+        ScopeFrame::Digest { retained_region, key, .. } => (*retained_region, key.virtual_row),
+    }
+}
+
+#[inline]
+fn push_scope_delta(buf: &mut String, retained: u64, vrow: u64, base_retained: u64, base_vrow: u64) -> bool {
+    let mut wrote = false;
+    if retained != 0 && retained != base_retained {
+        write!(buf, "\0r{retained}/").ok();
+        wrote = true;
+    }
+    if vrow != 0 && vrow != base_vrow {
+        write!(buf, "\0v{vrow}/").ok();
+        wrote = true;
+    }
+    wrote
+}
+
 /// Lazily formats a `\0`-prefixed scope path ending with `/` for `path[path.len() - 1]` (which
 /// must be `ScopeFrame::Digest`), leaving that exact prefix in `buf`. Only called when a named
 /// `memo`/`region` builds inside a `cached()` closure.
 #[cold]
 #[inline(never)]
-fn ensure_digest_prefix(
-    path: &mut [ScopeFrame],
-    retained_region: u64,
-    buf: &mut String,
-) -> Rc<str> {
+fn ensure_digest_prefix(path: &mut [ScopeFrame], buf: &mut String) -> Rc<str> {
     let idx = path.len() - 1;
     if let ScopeFrame::Digest { prefix: Some(p), .. } = &path[idx] {
         return p.clone();
     }
-    let parent_prefix: Option<(Rc<str>, bool)> = if idx > 0 {
-        match &path[idx - 1] {
-            ScopeFrame::Named { id, .. } => Some((id.clone(), true)),
-            ScopeFrame::Digest { prefix: Some(p), .. } => Some((p.clone(), false)),
-            ScopeFrame::Digest { prefix: None, .. } => {
-                Some((ensure_digest_prefix(&mut path[..idx], retained_region, buf), false))
-            }
-        }
+    let parent = if idx > 0 {
+        let scope = frame_scope(&path[idx - 1]);
+        let (p, sep) = match &path[idx - 1] {
+            ScopeFrame::Named { id, .. } => (id.clone(), true),
+            ScopeFrame::Digest { prefix: Some(p), .. } => (p.clone(), false),
+            ScopeFrame::Digest { prefix: None, .. } => (ensure_digest_prefix(&mut path[..idx], buf), false),
+        };
+        Some((p, sep, scope))
     } else {
         None
     };
-    let ScopeFrame::Digest { key, prefix, .. } = &mut path[idx] else {
+    let ScopeFrame::Digest { key, retained_region, prefix, .. } = &mut path[idx] else {
         unreachable!("ensure_digest_prefix called on non-digest frame");
     };
     buf.clear();
-    if let Some((p, needs_sep)) = &parent_prefix {
+    if let Some((p, needs_sep, (pr, pv))) = &parent {
         buf.push_str(p);
-        if *needs_sep {
-            buf.push('/');
-        }
-    } else if retained_region != 0 {
+        if *needs_sep { buf.push('/'); }
+        push_scope_delta(buf, *retained_region, key.virtual_row, *pr, *pv);
+    } else if *retained_region != 0 {
         write!(buf, "\0r{retained_region}/").ok();
     }
-    write!(
-        buf,
-        "\0{}:{:016x}:{:016x}:{}/",
-        key.virtual_row, key.h1, key.h2, key.occ
-    )
-    .ok();
+    write!(buf, "\0{}:{:016x}:{:016x}:{}/", key.virtual_row, key.h1, key.h2, key.occ).ok();
     let built: Rc<str> = buf.as_str().into();
     *prefix = Some(built.clone());
     built
@@ -284,38 +305,28 @@ fn write_scope_prefix(
     extra: usize,
 ) -> bool {
     scratch.clear();
-    if path.is_empty() {
-        let mut prefixed = false;
-        if retained_region != 0 {
-            write!(scratch, "\0r{retained_region}/").ok();
-            prefixed = true;
-        }
-        if virtual_row != 0 {
-            write!(scratch, "\0v{virtual_row}/").ok();
-            prefixed = true;
-        }
-        if prefixed {
-            scratch.reserve(extra);
-        }
+    let Some(last) = path.last() else {
+        let prefixed = push_scope_delta(scratch, retained_region, virtual_row, 0, 0);
+        if prefixed { scratch.reserve(extra); }
         return prefixed;
-    }
-    let needs_digest_prefix = match path.last() {
-        Some(ScopeFrame::Named { id, .. }) => {
+    };
+    let (frame_r, frame_v) = frame_scope(last);
+    let needs_digest_prefix = match last {
+        ScopeFrame::Named { id, .. } => {
             scratch.reserve(id.len() + 1 + extra);
             scratch.push_str(id);
             scratch.push('/');
             false
         }
-        Some(ScopeFrame::Digest { prefix: Some(p), .. }) => {
+        ScopeFrame::Digest { prefix: Some(p), .. } => {
             scratch.reserve(p.len() + extra);
             scratch.push_str(p);
             false
         }
-        Some(ScopeFrame::Digest { prefix: None, .. }) => true,
-        None => unreachable!(),
+        ScopeFrame::Digest { prefix: None, .. } => true,
     };
-    if needs_digest_prefix {
-        ensure_digest_prefix(path, retained_region, scratch);
+    if needs_digest_prefix { ensure_digest_prefix(path, scratch); }
+    if push_scope_delta(scratch, retained_region, virtual_row, frame_r, frame_v) || needs_digest_prefix {
         scratch.reserve(extra);
     }
     true
