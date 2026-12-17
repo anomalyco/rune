@@ -65,6 +65,8 @@ pub use state::FontState;
 pub use system_fonts::needs_no_font;
 #[doc(hidden)]
 pub mod system_weight;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+mod width_cache;
 #[doc(hidden)]
 pub mod trak;
 #[doc(hidden)]

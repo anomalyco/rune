@@ -39,6 +39,10 @@ use wasm_bindgen::prelude::*;
 use super::web_fallback::{
     DEFAULT_WEB_SANS, PLATFORM_FAMILY_NAME, PlatformFamilyScope, format_canvas_font,
 };
+use super::width_cache::{
+    CachedWidths, FontKey, MAX_SINGLE_CACHED_PREFIXES, WidthCache, collect_cacheable_prefixes,
+    sanitize_prefix,
+};
 
 /// The family every stack ends in.
 pub const FAMILY: &[&str] = &[PLATFORM_FAMILY_NAME];
@@ -136,47 +140,6 @@ struct Unit {
     generation: u32,
 }
 
-/// Bounded per-font cache of measured whitespace advances so shaping avoids per-space JS calls.
-const MAX_SPACE_CACHE_ENTRIES: usize = 512;
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct SpaceFontKey {
-    font: String,
-    rtl: bool,
-    lang: String,
-}
-
-#[derive(Default)]
-struct SpaceCache {
-    generation: u32,
-    entries: usize,
-    by_font: HashMap<SpaceFontKey, HashMap<String, f32>>,
-}
-
-impl SpaceCache {
-    fn sync_generation(&mut self, gen_id: u32) {
-        if self.generation != gen_id {
-            self.by_font.clear();
-            self.entries = 0;
-            self.generation = gen_id;
-        }
-    }
-
-    fn insert(&mut self, font_key: &SpaceFontKey, space: &str, width: f32) {
-        if self.entries >= MAX_SPACE_CACHE_ENTRIES {
-            self.by_font.clear();
-            self.entries = 0;
-        }
-        let bucket = match self.by_font.get_mut(font_key) {
-            Some(b) => b,
-            None => self.by_font.entry(font_key.clone()).or_default(),
-        };
-        if bucket.insert(space.to_owned(), width).is_none() {
-            self.entries += 1;
-        }
-    }
-}
-
 #[derive(Default)]
 struct Units {
     ids: HashMap<Unit, u32>,
@@ -185,7 +148,7 @@ struct Units {
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
-    static SPACE_CACHE: RefCell<SpaceCache> = RefCell::default();
+    static WIDTH_CACHE: RefCell<WidthCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
 }
 
@@ -225,8 +188,8 @@ fn id_of(unit: Unit) -> u32 {
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
 /// blank glyphs of their own, so a space a line hangs past its end never moves the image.
-/// Batches every word prefix and uncached space advance in the run into a single JS call while
-/// serving repeated space advances directly from `SPACE_CACHE`.
+/// Batches every unique uncached word prefix and space advance in the run into a single JS call
+/// while serving previously measured units directly from `WIDTH_CACHE`.
 fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
     let lang = run.language.unwrap_or("");
@@ -238,8 +201,14 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     });
     let current_gen = generation();
     let font = format_canvas_font(run.size, weight, run.italic, &family);
-    let font_key = SpaceFontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
+    let font_key = FontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
+
+    #[derive(Clone, Copy)]
+    enum WidthSource {
+        Cached(usize),
+        Measured(usize),
+    }
 
     struct UnitPlan {
         start: usize,
@@ -248,17 +217,17 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         first: usize,
         last: usize,
         inked: usize,
-        prefix_base: usize,
+        word_widths: Option<WidthSource>,
     }
 
     let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
-    let mut spans: Vec<u32> = Vec::with_capacity(run.units.len() * 3);
-    let mut prefix_ends: Vec<u32> = Vec::with_capacity(run.graphemes.len());
-    // Run-local map of every whitespace width needed by this run so clearing the shared
-    // `SPACE_CACHE` at `MAX_SPACE_CACHE_ENTRIES` can never drop widths mid-run.
-    let mut run_spaces: HashMap<&str, f32> = HashMap::new();
-    let mut uncached_spaces: Vec<(usize, usize, usize)> = Vec::new();
-    let mut seen_uncached: Vec<&str> = Vec::new();
+    let mut spans: Vec<u32> = Vec::new();
+    let mut prefix_ends: Vec<u32> = Vec::new();
+    // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
+    // can never drop widths needed by this run, plus within-run deduplication of uncached units.
+    let mut cached_widths: Vec<CachedWidths> = Vec::new();
+    let mut run_units: HashMap<(&str, usize), WidthSource> = HashMap::new();
+    let mut uncached: Vec<(&str, usize, usize)> = Vec::new();
 
     // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
     let mut byte_cursor = 0usize;
@@ -271,9 +240,9 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         *utf16_cursor
     };
 
-    SPACE_CACHE.with_borrow_mut(|cache| {
+    WIDTH_CACHE.with_borrow_mut(|cache| {
         cache.sync_generation(current_gen);
-        let bucket = cache.by_font.get(&font_key);
+        let bucket = cache.get_bucket(&font_key);
         for (u, &start) in run.units.iter().enumerate() {
             let (start, end) = (start as usize, end_of(u + 1, run.units));
             let first = run.graphemes.partition_point(|&g| (g as usize) < start);
@@ -288,42 +257,59 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                 inked -= 1;
             }
             let word_end = end_of(first + inked, run.graphemes).min(end);
-            let prefix_base = prefix_ends.len();
-            if word_end > start && inked > 0 {
-                let u16_start = utf16_at(start, &mut byte_cursor, &mut utf16_cursor);
-                let mut utf16 = 0u32;
-                for i in 0..inked {
-                    let from = end_of(first + i, run.graphemes).min(word_end).max(start);
-                    let to = end_of(first + i + 1, run.graphemes).min(word_end);
-                    utf16 += run.text[from..to].encode_utf16().count() as u32;
-                    prefix_ends.push(utf16);
+            let word_widths = if word_end > start && inked > 0 {
+                let word = &run.text[start..word_end];
+                if let Some(&src) = run_units.get(&(word, inked)) {
+                    Some(src)
+                } else if let Some(hit) = bucket.and_then(|b| b.get(word)).filter(|w| w.len() == inked) {
+                    let idx = cached_widths.len();
+                    cached_widths.push(hit.clone());
+                    let src = WidthSource::Cached(idx);
+                    run_units.insert((word, inked), src);
+                    Some(src)
+                } else {
+                    let base = prefix_ends.len();
+                    let u16_start = utf16_at(start, &mut byte_cursor, &mut utf16_cursor);
+                    let mut utf16 = 0u32;
+                    for i in 0..inked {
+                        let from = end_of(first + i, run.graphemes).min(word_end).max(start);
+                        let to = end_of(first + i + 1, run.graphemes).min(word_end);
+                        utf16 += run.text[from..to].encode_utf16().count() as u32;
+                        prefix_ends.push(utf16);
+                    }
+                    let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
+                    spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
+                    uncached.push((word, base, inked));
+                    let src = WidthSource::Measured(base);
+                    run_units.insert((word, inked), src);
+                    Some(src)
                 }
-                let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
-                spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
-            }
+            } else {
+                None
+            };
             for i in inked..graphemes.len() {
                 let s_from = graphemes[i] as usize;
                 let s_to = end_of(first + i + 1, run.graphemes).min(end);
                 let space = &run.text[s_from..s_to];
-                if run_spaces.contains_key(space) {
+                if run_units.contains_key(&(space, 1)) {
                     continue;
                 }
-                if let Some(&width) = bucket.and_then(|b| b.get(space)) {
-                    run_spaces.insert(space, width);
+                if let Some(hit) = bucket.and_then(|b| b.get(space)).filter(|w| w.len() == 1) {
+                    let idx = cached_widths.len();
+                    cached_widths.push(hit.clone());
+                    run_units.insert((space, 1), WidthSource::Cached(idx));
                     continue;
                 }
-                if !seen_uncached.contains(&space) {
-                    let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
-                    let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
-                    let u16_len = u16_end.saturating_sub(u16_start);
-                    seen_uncached.push(space);
-                    let out_idx = prefix_ends.len();
-                    uncached_spaces.push((s_from, s_to, out_idx));
-                    spans.extend_from_slice(&[u16_start, u16_end, 1]);
-                    prefix_ends.push(u16_len);
-                }
+                let base = prefix_ends.len();
+                let u16_start = utf16_at(s_from, &mut byte_cursor, &mut utf16_cursor);
+                let u16_end = utf16_at(s_to, &mut byte_cursor, &mut utf16_cursor);
+                let u16_len = u16_end.saturating_sub(u16_start);
+                spans.extend_from_slice(&[u16_start, u16_end, 1]);
+                prefix_ends.push(u16_len);
+                uncached.push((space, base, 1));
+                run_units.insert((space, 1), WidthSource::Measured(base));
             }
-            plans.push(UnitPlan { start, end, word_end, first, last, inked, prefix_base });
+            plans.push(UnitPlan { start, end, word_end, first, last, inked, word_widths });
         }
     });
 
@@ -333,19 +319,38 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         measure_run(&font, run.text, run.rtl, lang, &spans, &prefix_ends)
     };
 
-    if !uncached_spaces.is_empty() {
-        for &(s_from, s_to, out_idx) in &uncached_spaces {
-            let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
-            run_spaces.insert(&run.text[s_from..s_to], width);
-        }
-        SPACE_CACHE.with_borrow_mut(|cache| {
+    if !uncached.is_empty() {
+        let mut scratch: Vec<f32> = Vec::new();
+        WIDTH_CACHE.with_borrow_mut(|cache| {
             cache.sync_generation(current_gen);
-            for &(s_from, s_to, out_idx) in &uncached_spaces {
-                let width = measured.get(out_idx).copied().unwrap_or(0.0) as f32;
-                cache.insert(&font_key, &run.text[s_from..s_to], width);
+            for &(text, base, count) in &uncached {
+                if count > MAX_SINGLE_CACHED_PREFIXES {
+                    continue;
+                }
+                if count == 1 {
+                    if let Some(&raw) = measured.get(base) {
+                        let w = raw as f32;
+                        if w.is_finite() {
+                            cache.insert(&font_key, text, CachedWidths::Single(w));
+                        }
+                    }
+                } else if collect_cacheable_prefixes(&measured, base, count, &mut scratch)
+                    && let Some(cw) = CachedWidths::from_slice(&scratch)
+                {
+                    cache.insert(&font_key, text, cw);
+                }
             }
         });
     }
+
+    let width_at = |src: WidthSource, i: usize, prev: f32| -> f32 {
+        match src {
+            WidthSource::Cached(ci) => cached_widths[ci].as_slice().get(i).copied().unwrap_or(prev),
+            WidthSource::Measured(base) => {
+                measured.get(base + i).map_or(prev, |&raw| sanitize_prefix(raw, prev))
+            }
+        }
+    };
 
     let unit = |text: &str| {
         id_of(Unit {
@@ -367,7 +372,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         let carrier = if run.rtl { plan.inked.saturating_sub(1) } else { 0 };
         let mut before = 0.0f32;
         for i in 0..plan.inked {
-            let width = measured.get(plan.prefix_base + i).map_or(before, |&w| w as f32);
+            let width = plan.word_widths.map_or(before, |src| width_at(src, i, before));
             let id = match id {
                 Some(id) if i == carrier => id,
                 Some(_) => BLANK,
@@ -382,7 +387,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         for i in plan.inked..graphemes.len() {
             let space = &run.text
                 [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
-            let width = run_spaces.get(space).copied().unwrap_or(0.0);
+            let width = run_units.get(&(space, 1)).map_or(0.0, |&src| width_at(src, 0, 0.0));
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }

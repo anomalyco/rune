@@ -382,3 +382,160 @@ test('rasterizeBatch isolates glyphs wider than 2048px into solo strips and shri
         else delete globalThis.OffscreenCanvas;
     }
 });
+
+test('measureRun keeps exact prefix calls at boundary 64 and switches to deduplicated linear fallback above 64', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const calls = [];
+    let fullOverride = null;
+    let segOverride = null;
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push({ text: t, direction: this.direction, len: t.length });
+            if (fullOverride !== null && t.length > 64) return { width: fullOverride(t) };
+            if (segOverride !== null) return { width: segOverride(t) };
+            return { width: t.length * 5 };
+        },
+    };
+    const install = () => {
+        _resetCanvasForTests();
+        calls.length = 0;
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+    };
+    const makeEnds = (n) => Uint32Array.from({ length: n }, (_, i) => i + 1);
+    const assertMonotonic = (arr, expectedFull, label) => {
+        assert.equal(arr[arr.length - 1], expectedFull, `${label}: exact final advance`);
+        for (let i = 1; i < arr.length; i++) {
+            assert.ok(arr[i] >= arr[i - 1], `${label}: non-monotonic at ${i}: ${arr[i - 1]} > ${arr[i]}`);
+        }
+    };
+    try {
+        // Boundary 64: exact prefix-by-prefix path (64 measureText calls).
+        install();
+        const w64 = 'a'.repeat(64);
+        const out64 = measureRun('400 14px sans-serif', w64, false, 'en', new Uint32Array([0, 64, 64]), makeEnds(64));
+        assert.equal(calls.length, 64);
+        assertMonotonic(out64, 320, 'len-64');
+
+        // Boundary 65: deduplicated linear path (full + 'a' = 2 calls).
+        install();
+        const w65 = 'a'.repeat(65);
+        const out65 = measureRun('400 14px sans-serif', w65, false, 'en', new Uint32Array([0, 65, 65]), makeEnds(65));
+        assert.equal(calls.length, 2);
+        assertMonotonic(out65, 325, 'len-65');
+
+        // 800 repeated Arabic letters (RTL): joined width scaled cleanly in 2 calls (801 UTF-16 units, not 320k).
+        install();
+        fullOverride = () => 2400.25;
+        segOverride = () => 7.5;
+        const ar800 = '\u0628'.repeat(800);
+        const outAr = measureRun('400 14px sans-serif', ar800, true, 'ar', new Uint32Array([0, 800, 800]), makeEnds(800));
+        assert.equal(calls.length, 2);
+        assert.equal(calls.reduce((a, c) => a + c.len, 0), 801);
+        assert.equal(calls[0].direction, 'rtl');
+        assertMonotonic(outAr, 2400.25, 'ar-800');
+        assert.ok(Math.abs(outAr[0] - 2400.25 / 800) < 1e-6);
+
+        // Mixed distinct graphemes (200 chars): O(n) UTF-16 units and exact final width.
+        install();
+        fullOverride = () => 999.5;
+        segOverride = (t) => (t.charCodeAt(0) % 7) + 1;
+        const mixed = Array.from({ length: 200 }, (_, i) => String.fromCharCode(0x0620 + (i % 40))).join('');
+        const outMix = measureRun('400 14px sans-serif', mixed, true, 'ar', new Uint32Array([0, 200, 200]), makeEnds(200));
+        assert.equal(calls.length, 41);
+        assert.equal(calls.reduce((a, c) => a + c.len, 0), 240);
+        assertMonotonic(outMix, 999.5, 'mixed-200');
+
+        // sum === 0 with full > 0 distributes evenly and ends at full.
+        install();
+        fullOverride = () => 140;
+        segOverride = () => 0;
+        const outZeroSum = measureRun('400 14px sans-serif', 'b'.repeat(70), false, '', new Uint32Array([0, 70, 70]), makeEnds(70));
+        assertMonotonic(outZeroSum, 140, 'zero-sum');
+        assert.ok(Math.abs(outZeroSum[34] - 70) < 1e-9);
+
+        // full === 0 (or NaN / negative) returns all zeros without measuring isolated graphemes.
+        for (const bad of [0, Number.NaN, -5]) {
+            install();
+            fullOverride = () => bad;
+            segOverride = () => 10;
+            const outBad = measureRun('400 14px sans-serif', 'c'.repeat(70), false, '', new Uint32Array([0, 70, 70]), makeEnds(70));
+            assert.equal(calls.length, 1);
+            assert.ok(outBad.every((v) => v === 0));
+        }
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
+
+test('measureRun preserves decreasing short-word prefixes and tracks outIdx across mixed short/long/short spans', () => {
+    const origOffscreen = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
+    const calls = [];
+    const ctx = {
+        canvas: { width: 64, height: 64 },
+        font: '',
+        direction: 'ltr',
+        lang: 'inherit',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        fontKerning: 'normal',
+        measureText(t) {
+            calls.push(t);
+            if (t === 'A') return { width: 10 };
+            if (t === 'AB') return { width: 8 };
+            if (t.length === 80) return { width: 400 };
+            if (t === '\u0628') return { width: 7 };
+            if (t === 'X') return { width: 12 };
+            if (t === 'XY') return { width: 9 };
+            return { width: t.length * 5 };
+        },
+    };
+    try {
+        _resetCanvasForTests();
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class MockOffscreen { getContext() { return ctx; } },
+            configurable: true,
+            writable: true,
+        });
+
+        const longWord = '\u0628'.repeat(80);
+        const text = `AB ${longWord} XY`;
+        // Span 0: "AB" [0..2], count 2; Span 1: longWord [3..83], count 80; Span 2: "XY" [84..86], count 2.
+        const spans = new Uint32Array([0, 2, 2, 3, 83, 80, 84, 86, 2]);
+        const ends = new Uint32Array([
+            1, 2,
+            ...Array.from({ length: 80 }, (_, i) => i + 1),
+            1, 2,
+        ]);
+        const out = measureRun('400 14px sans-serif', text, false, 'en', spans, ends);
+        assert.equal(out.length, 84);
+        // Short span 0 preserves exact decreasing widths `[10, 8]`.
+        assert.deepEqual(Array.from(out.slice(0, 2)), [10, 8]);
+        // Long span 1 uses deduplicated linear path (full + single grapheme) ending at exact 400.
+        assert.equal(out[2], 5);
+        assert.equal(out[81], 400);
+        for (let i = 3; i <= 81; i++) {
+            assert.ok(out[i] >= out[i - 1], `non-monotonic at ${i}`);
+        }
+        // Short span 2 starts cleanly at outIdx 82 and preserves `[12, 9]`.
+        assert.deepEqual(Array.from(out.slice(82, 84)), [12, 9]);
+        // Total measureText calls: 2 ("A","AB") + 2 (longWord,"\u0628") + 2 ("X","XY") = 6.
+        assert.equal(calls.length, 6);
+    } finally {
+        _resetCanvasForTests();
+        if (origOffscreen) Object.defineProperty(globalThis, 'OffscreenCanvas', origOffscreen);
+        else delete globalThis.OffscreenCanvas;
+    }
+});
