@@ -527,17 +527,17 @@ impl<'a> HlslWriter<'a> {
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, _)) => format_hlsl_f32(*v),
             Expr::Ident(name) => self
-                .try_emit_raw_storage_ident_load(name)
+                .ptr_lets
+                .get(name)
+                .cloned()
+                .or_else(|| self.try_emit_raw_storage_ident_load(name))
                 .unwrap_or_else(|| self.emit_local_ident(name)),
-            Expr::Unary { op, expr } => {
-                let op_s = match op {
-                    UnOp::Neg => "-",
-                    UnOp::Not => "!",
-                    UnOp::BitNot => "~",
-                    UnOp::AddrOf | UnOp::Deref => "",
-                };
-                format!("({op_s}{})", self.emit_expr(expr))
-            }
+            Expr::Unary { op, expr } => match op {
+                UnOp::AddrOf | UnOp::Deref => self.emit_expr(expr),
+                UnOp::Neg => format!("(-{})", self.emit_expr(expr)),
+                UnOp::Not => format!("(!{})", self.emit_expr(expr)),
+                UnOp::BitNot => format!("(~{})", self.emit_expr(expr)),
+            },
             Expr::Binary { op, left, right } => self.emit_binary(*op, left, right),
             Expr::Member { base, field } => {
                 if let Some(load) = self.try_emit_raw_storage_place_load(expr) {
@@ -636,10 +636,11 @@ impl<'a> HlslWriter<'a> {
             };
         }
         if self.struct_names.contains(callee) {
+            let sid = hlsl_ident(callee);
             return if a.is_empty() {
-                format!("(({callee})0)")
+                format!("(({sid})0)")
             } else {
-                format!("_ctor_{callee}({})", a.join(", "))
+                format!("_ctor_{sid}({})", a.join(", "))
             };
         }
         if callee == "array"
@@ -669,7 +670,7 @@ impl<'a> HlslWriter<'a> {
             if a.is_empty() {
                 return format!("(({hlsl_ty})0)");
             }
-            if self.struct_names.contains(&hlsl_ty) {
+            if matches!(self.module.aliases.get(callee), Some(Type::Struct(_))) {
                 return format!("_ctor_{hlsl_ty}({})", a.join(", "));
             }
             if a.len() == 1 {

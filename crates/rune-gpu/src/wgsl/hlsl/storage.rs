@@ -91,17 +91,18 @@ impl<'a> HlslWriter<'a> {
             if sl.fields.iter().any(|fl| matches!(fl.ty, Type::Array { len: None, .. })) {
                 continue;
             }
+            let sid = hlsl_ident(&s.name);
             let is_buf = self.buffer_structs.contains(&s.name);
             for (tag, buf_ty, is_rw) in
                 [("ro", "ByteAddressBuffer", false), ("rw", "RWByteAddressBuffer", true)]
             {
                 writeln!(
                     self.out,
-                    "{} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{",
-                    s.name, s.name
+                    "{sid} _rune_load_{tag}_{}({buf_ty} _b, uint _off) {{",
+                    s.name
                 )
                 .ok();
-                writeln!(self.out, "    {} _r = ({})0;", s.name, s.name).ok();
+                writeln!(self.out, "    {sid} _r = ({sid})0;").ok();
                 for fl in &sl.fields {
                     let fid = hlsl_ident(&fl.name);
                     if is_buf && let Type::Mat(c, 2, Scalar::F32) = fl.ty {
@@ -146,8 +147,8 @@ impl<'a> HlslWriter<'a> {
             }
             writeln!(
                 self.out,
-                "void _rune_store_{}(RWByteAddressBuffer _b, uint _off, {} _v) {{",
-                s.name, s.name
+                "void _rune_store_{}(RWByteAddressBuffer _b, uint _off, {sid} _v) {{",
+                s.name
             )
             .ok();
             for fl in &sl.fields {

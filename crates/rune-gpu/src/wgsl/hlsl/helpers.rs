@@ -81,20 +81,7 @@ pub(super) fn hlsl_emitted_type_size(ty: &Type, module: &ValidatedModule) -> u32
     }
 }
 
-pub(super) fn hlsl_ident(name: &str) -> String {
-    match name {
-        "in" | "out" | "inout" | "sample" | "linear" | "centroid" | "point" | "line"
-        | "half" | "matrix" | "vector" | "register" | "stateblock" | "pass" | "technique"
-        | "string" | "dword" | "min16float" | "cbuffer" | "tbuffer" | "groupshared"
-        | "nointerpolation" | "noperspective" | "precise" | "shared" | "static" | "uniform"
-        | "volatile" | "row_major" | "column_major" | "packoffset" | "globallycoherent"
-        | "snorm" | "unorm" | "double" | "texture" | "triangle" | "triangleadj" | "lineadj"
-        | "compile" | "export" | "extern" | "fxgroup" | "inline" | "namespace" | "typedef"
-        | "unsigned" | "class" | "operator" | "min16int" | "min16uint" | "min12int"
-        | "min10float" => format!("_r_{name}"),
-        _ => name.to_owned(),
-    }
-}
+pub(super) use super::ptr::hlsl_ident;
 
 pub(super) fn entry_stage(attrs: &[Attribute]) -> Option<WgslStage> {
     for a in attrs {
@@ -131,7 +118,8 @@ pub(super) fn hlsl_type_from_resolved(ty: &Type) -> String {
         Type::Scalar(s) | Type::Atomic(s) => hlsl_scalar(*s).to_owned(),
         Type::Vec(n, s) => format!("{}{n}", hlsl_scalar(*s)),
         Type::Mat(c, r, s) => format!("{}{c}x{r}", hlsl_scalar(*s)),
-        Type::Struct(name) => name.clone(),
+        Type::Struct(name) => hlsl_ident(name),
+        Type::Ptr { inner, .. } => hlsl_type_from_resolved(inner),
         Type::Array { elem, .. } => hlsl_type_from_resolved(elem),
         Type::Texture2d(s) => format!("Texture2D<{}4>", hlsl_scalar(*s)),
         Type::Texture3d(s) => format!("Texture3D<{}4>", hlsl_scalar(*s)),
@@ -302,7 +290,7 @@ impl<'a> HlslWriter<'a> {
                 format!("{}.{}", self.emit_lhs_cached(base), hlsl_ident(field))
             }
             Expr::Unary { op: UnOp::AddrOf | UnOp::Deref, expr: inner } => {
-                format!("({})", self.emit_lhs_cached(inner))
+                self.emit_lhs_cached(inner)
             }
             _ => self.emit_expr(expr),
         }
@@ -581,7 +569,7 @@ impl<'a> HlslWriter<'a> {
                     "texture_depth_cube_array" => "TextureCubeArray<float>".to_owned(),
                     "texture_depth_multisampled_2d" => "Texture2DMS<float>".to_owned(),
                     other => parse_mat_alias(other).map_or_else(
-                        || other.to_owned(),
+                        || hlsl_ident(other),
                         |(c, r, s)| format!("{}{c}x{r}", hlsl_scalar(s)),
                     ),
                 }
@@ -597,6 +585,10 @@ impl<'a> HlslWriter<'a> {
                 "atomic" => match args.first() {
                     Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
                     _ => "uint".to_owned(),
+                },
+                "ptr" => match args.get(1) {
+                    Some(TemplateArg::Type(t)) => self.hlsl_type_expr(t),
+                    _ => "float".to_owned(),
                 },
                 _ if parse_mat_dims(name).is_some() => {
                     let s = match args.first() {
@@ -692,7 +684,7 @@ impl<'a> HlslWriter<'a> {
                     }
                     _ => {}
                 }
-                if let Some(sl) = self.module.struct_layout(&base_ty)
+                if let Some(sl) = self.raw_struct_name(&base_ty).and_then(|r| self.module.struct_layout(r))
                     && let Some(fl) = sl.fields.iter().find(|f| f.name == *field)
                 {
                     return hlsl_type_from_resolved(&fl.ty);
@@ -727,7 +719,7 @@ impl<'a> HlslWriter<'a> {
             }
             Expr::Call { callee, template_args, args } => {
                 if self.struct_names.contains(callee) {
-                    return callee.clone();
+                    return hlsl_ident(callee);
                 }
                 if let Some(ty) = self.hlsl_ctor_name(callee, template_args, args) {
                     return ty;
@@ -774,7 +766,7 @@ impl<'a> HlslWriter<'a> {
                 }
                 if let Expr::Member { base: owner, field } = base.as_ref() {
                     let owner_ty = self.infer_hlsl_expr_type(owner);
-                    if let Some(sl) = self.module.struct_layout(&owner_ty)
+                    if let Some(sl) = self.raw_struct_name(&owner_ty).and_then(|r| self.module.struct_layout(r))
                         && let Some(fl) = sl.fields.iter().find(|f| f.name == *field)
                         && let Type::Array { elem, .. } = &fl.ty
                     {
