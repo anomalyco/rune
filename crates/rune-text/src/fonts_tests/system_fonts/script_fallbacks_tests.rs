@@ -17,6 +17,29 @@ fn pa_arab_pk_retries_base_arabic_then_neutral_locale() {
 }
 
 #[test]
+fn tamil_script_fallback_is_registered_with_retry_locale_and_windows_defaults() {
+    let taml = fallback::SCRIPT_FONTS
+        .iter()
+        .find(|sf| sf.script == b"Taml")
+        .expect("Taml entry in SCRIPT_FONTS");
+    assert!(taml.covers('\u{0B80}'));
+    assert!(taml.covers('ச'));
+    assert!(taml.covers('\u{0BC8}'));
+    assert!(taml.covers('\u{0BFF}'));
+    assert!(!taml.covers('a'));
+
+    assert_eq!(fallback_retry_locales(&['ச', '\u{0BC6}'], Some("ta-SG")), vec!["ta", ""]);
+    assert_eq!(fallback_retry_locales(&['ச'], Some("ta")), vec![""]);
+    assert_eq!(fallback_retry_locales(&['ச'], Some("")), vec!["ta"]);
+
+    #[cfg(windows)]
+    {
+        use crate::fonts::system_fonts::script_fallbacks::windows_script_default_families;
+        assert_eq!(windows_script_default_families(b"Taml"), &["Nirmala UI", "Nirmala Text"]);
+    }
+}
+
+#[test]
 fn empty_script_fallback_never_permanently_latches_script_bit() {
     let arab_idx = fallback::SCRIPT_FONTS
         .iter()

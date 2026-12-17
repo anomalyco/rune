@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::be::{Tag, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::ot::complex::{INSERTION_SORT_LIMIT, glyph_mask, sort_by_indic_pos};
+use crate::ot::complex::{INSERTION_SORT_LIMIT, glyph_mask, merge_cluster_range, sort_by_indic_pos};
 use crate::ot::layout::GlyphInfo;
 use rune_unicode::Decomposed;
 
@@ -53,8 +53,8 @@ struct ScriptConfig {
 
 const POS_REPH: u8 = 1;
 const POS_PRE_M: u8 = 2;
-const POS_PRE_C: u8 = 3;
-const POS_BASE_C: u8 = 4;
+pub(crate) const POS_PRE_C: u8 = 3;
+pub(crate) const POS_BASE_C: u8 = 4;
 const POS_AFTER_MAIN: u8 = 5;
 const POS_BELOW_C: u8 = 6;
 const POS_AFTER_SUB: u8 = 7;
@@ -159,14 +159,12 @@ const fn cat_of(g: GlyphInfo) -> IndicCategory {
 }
 
 /// Decomposes canonical two-part matras when both halves exist in `cmap`, segments Indic
-/// syllables, assigns per-glyph feature masks, and performs initial canonical reordering.
+/// syllables, and seeds initial `indic_cat` / `indic_pos` slots ahead of stage-0 `locl`/`ccmp`.
 pub(crate) fn preprocess(
     cmap: &Cmap<'_>,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     script: IndicScript,
-    is_v2: bool,
-    has_rphf: bool,
     max_len: usize,
 ) -> Result<(), FontError> {
     split_two_part_matras(cmap, glyphs, scratch, script, max_len)?;
@@ -184,8 +182,30 @@ pub(crate) fn preprocess(
             }
             g.indic_pos = POS_BASE_C;
         }
-        initial_reorder_syllable(&mut glyphs[i..end], scratch, script, is_v2, has_rphf)?;
         i = end;
+    }
+    Ok(())
+}
+
+/// Assigns per-glyph feature masks and performs initial canonical Indic reordering for every
+/// syllable in `glyphs` (invoked after stage-0 `rvrn`/`locl`/`ccmp`, matching HarfBuzz).
+pub(crate) fn initial_reorder(
+    glyphs: &mut [GlyphInfo],
+    scratch: &mut Vec<GlyphInfo>,
+    script: IndicScript,
+    is_v2: bool,
+    has_rphf: bool,
+) -> Result<(), FontError> {
+    let n = glyphs.len();
+    let mut start = 0usize;
+    while start < n {
+        let id = glyphs[start].syllable;
+        let mut end = start + 1;
+        while end < n && glyphs[end].syllable == id {
+            end += 1;
+        }
+        initial_reorder_syllable(&mut glyphs[start..end], scratch, script, is_v2, has_rphf)?;
+        start = end;
     }
     Ok(())
 }
@@ -363,7 +383,6 @@ fn initial_reorder_syllable(
         i += 1;
     }
 
-    let mut moved = false;
     let post_mask = glyph_mask::PREF | glyph_mask::BLWF | glyph_mask::ABVF | glyph_mask::PSTF;
     let mut p = base + 1;
     while p < len {
@@ -373,7 +392,7 @@ fn initial_reorder_syllable(
                 syl[p + 1].mask |= post_mask;
                 if !is_v2 {
                     syl.swap(p, p + 1);
-                    moved = true;
+                    merge_cluster_range(syl, p, p + 2);
                 }
                 p += 2;
                 continue;
@@ -384,10 +403,9 @@ fn initial_reorder_syllable(
         p += 1;
     }
 
-    moved |= sort_by_indic_pos(syl, scratch)?;
-    if moved {
-        merge_clusters(syl);
-    }
+    // Defer pre-base matra cluster merging to `final_reorder_syllable` (matching HarfBuzz) so
+    // matras moving back past preceding dead consonants leave their clusters unmerged.
+    let _ = sort_by_indic_pos(syl, scratch)?;
     Ok(())
 }
 
@@ -484,7 +502,22 @@ fn final_reorder_syllable(
         return Ok(());
     }
     let cfg = cfg_of(script);
-    let mut changed = false;
+    // Match HarfBuzz `hb-ot-shaper-indic.cc`: Tamil and Malayalam pre-base matras stop immediately
+    // before the base consonant instead of jumping left across ligated `half` forms.
+    let stop_at_base = matches!(script, IndicScript::Tamil | IndicScript::Malayalam);
+    let pre_m_target = |slice: &[GlyphInfo], lo: usize, base: usize| -> Option<usize> {
+        if stop_at_base {
+            return Some(base);
+        }
+        let last_h = (lo..base)
+            .rev()
+            .find(|&k| cat_of(slice[k]) == IndicCategory::Halant)?;
+        let mut target = last_h + 1;
+        if target < base && cat_of(slice[target]) == IndicCategory::Zwnj {
+            target += 1;
+        }
+        Some(target)
+    };
 
     let base_idx = (0..len)
         .find(|&i| syl[i].indic_pos == POS_BASE_C && is_cons(cat_of(syl[i])))
@@ -493,51 +526,65 @@ fn final_reorder_syllable(
         if base <= INSERTION_SORT_LIMIT {
             let mut m = 0usize;
             while m < base {
-                if syl[m].indic_pos == POS_PRE_M {
-                    if let Some(last_h) = ((m + 1)..base).rev().find(|&k| cat_of(syl[k]) == IndicCategory::Halant) {
-                        let mut target = last_h + 1;
-                        if target < base && cat_of(syl[target]) == IndicCategory::Zwnj {
-                            target += 1;
-                        }
-                        if target > m + 1 && target <= base {
-                            syl[m..target].rotate_left(1);
-                            changed = true;
-                            continue;
-                        }
-                    }
+                if syl[m].indic_pos == POS_PRE_M
+                    && let Some(target) = pre_m_target(syl, m + 1, base)
+                    && target > m + 1
+                    && target <= base
+                    && syl[(m + 1)..target].iter().any(|g| g.indic_pos != POS_PRE_M)
+                {
+                    syl[m..target].rotate_left(1);
+                    continue;
                 }
                 m += 1;
             }
-        } else if let Some(last_h) = (0..base).rev().find(|&k| cat_of(syl[k]) == IndicCategory::Halant)
-            && syl[..last_h].iter().any(|g| g.indic_pos == POS_PRE_M)
+        } else if let Some(target) = pre_m_target(syl, 0, base)
+            && let Some(first_pre) = (0..target).find(|&k| syl[k].indic_pos == POS_PRE_M)
+            && syl[first_pre..target].iter().any(|g| g.indic_pos != POS_PRE_M)
         {
-            let mut target = last_h + 1;
-            if target < base && cat_of(syl[target]) == IndicCategory::Zwnj {
-                target += 1;
-            }
             scratch.clear();
             try_reserve(scratch, target)?;
             scratch.extend_from_slice(&syl[..target]);
             let mut write = 0usize;
-            for &g in &scratch[..last_h] {
+            for &g in &scratch[..target] {
                 if g.indic_pos != POS_PRE_M {
                     syl[write] = g;
                     write += 1;
                 }
             }
-            for &g in &scratch[last_h..target] {
-                syl[write] = g;
-                write += 1;
-            }
-            for &g in scratch[..last_h].iter().rev() {
-                if g.indic_pos == POS_PRE_M {
-                    syl[write] = g;
-                    write += 1;
+            if stop_at_base {
+                for &g in &scratch[..target] {
+                    if g.indic_pos == POS_PRE_M {
+                        syl[write] = g;
+                        write += 1;
+                    }
+                }
+            } else {
+                for &g in scratch[..target].iter().rev() {
+                    if g.indic_pos == POS_PRE_M {
+                        syl[write] = g;
+                        write += 1;
+                    }
                 }
             }
             debug_assert_eq!(write, target);
             scratch.clear();
-            changed = true;
+        }
+
+        // Merge only from the leftmost reordered pre-base matra through the base (and any trailing
+        // split/post-base glyphs originating at or before that matra's cluster), keeping preceding
+        // dead consonants on their own clusters (e.g. Tamil `சென்னை`).
+        if let Some(first_pre) = (0..base).find(|&i| syl[i].indic_pos == POS_PRE_M) {
+            let max_pre_c = syl[first_pre..base]
+                .iter()
+                .filter(|g| g.indic_pos == POS_PRE_M)
+                .map(|g| g.cluster)
+                .max()
+                .unwrap_or(0);
+            let mut end = base + 1;
+            while end < len && syl[end].cluster <= max_pre_c {
+                end += 1;
+            }
+            merge_cluster_range(syl, first_pre, end);
         }
     }
 
@@ -556,25 +603,12 @@ fn final_reorder_syllable(
             }
             if target > 1 {
                 syl[0..target].rotate_left(1);
-                changed = true;
+                merge_cluster_range(syl, 0, target);
             }
         }
     }
 
-    if changed {
-        merge_clusters(syl);
-    }
     Ok(())
-}
-
-fn merge_clusters(syl: &mut [GlyphInfo]) {
-    let mut min_c = syl[0].cluster;
-    for g in syl.iter() {
-        min_c = min_c.min(g.cluster);
-    }
-    for g in syl.iter_mut() {
-        g.cluster = min_c;
-    }
 }
 
 /// Returns `Some((stage, mask))` for a default-enabled Indic `GSUB` feature tag.

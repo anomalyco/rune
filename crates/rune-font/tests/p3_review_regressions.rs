@@ -911,7 +911,11 @@ fn myanmar_and_indic_post_gsub_large_syllable_reordering_is_linear_and_exact() {
     indic_expected.extend((100..150u16).rev());
     indic_expected.push(2);
     assert_eq!(shape_gids(&buf), indic_expected);
-    assert_eq!(shape_clusters(&buf), vec![0u32; 55]);
+    // Only the reordered pre-base matras through the base merge (leaving `ka + virama + ZWNJ`
+    // at their own byte offsets, matching HarfBuzz `final_reordering_syllable_indic`).
+    let mut indic_clusters = vec![0u32, 0, 3, 6];
+    indic_clusters.extend(std::iter::repeat_n(9u32, 51));
+    assert_eq!(shape_clusters(&buf), indic_clusters);
 
     // Initial reordering counting sort (> 32 glyphs): unsorted merges, already-sorted preserves.
     let plain_bytes = build_sfnt(SFNT_TRUETYPE, base_tables(16, &indic_cmap, &[]));

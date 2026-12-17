@@ -28,6 +28,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
             b"Hebr" => "he",
             b"Deva" => "hi",
             b"Beng" => "bn",
+            b"Taml" => "ta",
             b"Thai" => "th",
             _ => continue,
         };
@@ -47,7 +48,7 @@ pub fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'sta
 pub fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static str] {
     match script {
         b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
-        b"Deva" | b"Beng" => &["Nirmala UI", "Nirmala Text"],
+        b"Deva" | b"Beng" | b"Taml" => &["Nirmala UI", "Nirmala Text"],
         b"Thai" => &["Leelawadee UI", "Tahoma"],
         _ => &[],
     }

@@ -46,3 +46,18 @@ pub(crate) const fn step_budget(len: usize) -> usize {
     len.saturating_mul(MAX_AAT_STEPS_FACTOR)
         .saturating_add(MAX_AAT_STEPS_BASE)
 }
+
+/// Selects horizontal AAT `morx` / `kerx` versus OpenType `GSUB` / `GPOS`, matching HarfBuzz:
+/// `morx` beats `GSUB`, and `kerx` beats `GPOS` unless OpenType substitution (`!use_morx && has_gsub`)
+/// is active (HarfBuzz #3008).
+#[inline]
+pub(crate) const fn select_aat_tables(
+    has_morx: bool,
+    has_kerx: bool,
+    has_gsub: bool,
+    has_gpos: bool,
+) -> (bool, bool) {
+    let use_morx = has_morx;
+    let use_kerx = has_kerx && (use_morx || !has_gpos || !has_gsub);
+    (use_morx, use_kerx)
+}

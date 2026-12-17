@@ -70,6 +70,7 @@ const HEBREW: &[(u32, u32)] = &[(0x0590, 0x05FF), (0xFB1D, 0xFB4F)];
 const ARABIC: &[(u32, u32)] = &[(0x0600, 0x06FF), (0x0750, 0x077F), (0x0870, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)];
 const DEVANAGARI: &[(u32, u32)] = &[(0x0900, 0x097F), (0xA8E0, 0xA8FF)];
 const BENGALI: &[(u32, u32)] = &[(0x0980, 0x09FF)];
+const TAMIL: &[(u32, u32)] = &[(0x0B80, 0x0BFF)];
 const THAI: &[(u32, u32)] = &[(0x0E00, 0x0E7F)];
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -78,6 +79,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Arab", blocks: ARABIC, files: &["sfarabicttf", "geezapro"] },
     ScriptFonts { script: b"Deva", blocks: DEVANAGARI, files: &["kohinoorttc", "itfdevanagari"] },
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["kohinoorbangla", "banglamn"] },
+    ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["sftamil", "tamilsangammn", "tamilmn"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["thonburi"] },
 ];
 #[cfg(windows)]
@@ -86,6 +88,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Arab", blocks: ARABIC, files: &["segoeuittf", "arialttf"] },
     ScriptFonts { script: b"Deva", blocks: DEVANAGARI, files: &["nirmala"] },
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["nirmala"] },
+    ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["nirmala"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["leelawui", "tahomattf"] },
 ];
 #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
@@ -94,6 +97,7 @@ pub const SCRIPT_FONTS: &[ScriptFonts] = &[
     ScriptFonts { script: b"Arab", blocks: ARABIC, files: &["notosansarabic", "notonaskharabic", "freesans"] },
     ScriptFonts { script: b"Deva", blocks: DEVANAGARI, files: &["notosansdevanagari", "lohitdevanagari", "freesans"] },
     ScriptFonts { script: b"Beng", blocks: BENGALI, files: &["notosansbengali", "lohitbengali", "freesans"] },
+    ScriptFonts { script: b"Taml", blocks: TAMIL, files: &["notosanstamil", "lohittamil", "freesans"] },
     ScriptFonts { script: b"Thai", blocks: THAI, files: &["notosansthai", "tlwg", "freesans"] },
 ];
 
