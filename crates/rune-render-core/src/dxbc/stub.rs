@@ -106,7 +106,7 @@ pub fn shader_from_wgsl(
 pub struct Shaders {
     pub vertex: rune_gpu::ShaderModule,
     pub fragment: rune_gpu::ShaderModule,
-    pub(crate) precompiled: bool,
+    #[doc(hidden)] pub precompiled: bool,
 }
 
 impl Shaders {

@@ -7,12 +7,12 @@
 //! duplicated in `.rodata`.
 //!
 //! `uber_wgsl_gen.rs.inc` is checked byte-for-byte by `uber_wgsl_gen_tests`; regenerate it with
-//! `UPDATE_UBER_WGSL=1 cargo test -p rune-render --lib -- generated_uber_wgsl_is_up_to_date`.
+//! `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`.
 //! When runtime WGSL compilation is enabled, [`classic_blake3`] and [`windfoil_blake3`] compute
 //! live BLAKE3 digests lazily via `OnceLock` from the embedded `include_str!` sources so editing
 //! any `.wgsl` file invalidates stale precompiled bytecode immediately. Full cross-backend archive
-//! freshness runs unconditionally in `cargo test -p rune-render` via
-//! `uber_wgsl_gen_tests::precompiled_dxbc_metallib_and_spv_archives_are_fresh`.
+//! freshness runs unconditionally in `cargo test -p rune-render-fx` via
+//! `fx_wgsl_gen_tests::checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`.
 //!
 //! FX WGSL shader constants, helpers, and FX DXBC metadata (`5` FX `.wgsl` files and `33` FX
 //! `.dxbc` stage files) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
@@ -581,10 +581,10 @@ pub(crate) const fn env_flag_enabled(val: Option<&str>) -> bool {
 /// `.metallib` archives or ABI/WGSL hashes drift.
 ///
 /// Sibling-crate archives (`rune-gpu`, `rune-fx`, `rune-light`, `rune-media`) are intentionally
-/// not pulled in via `include_bytes!("../../...")` so standalone `rune-ui-render` packaging
+/// not pulled in via `include_bytes!("../../...")` so standalone `rune-ui-render-core` packaging
 /// (`scripts/publish-crates.sh`) stays self-contained; they are verified unconditionally by
-/// `uber_wgsl_gen_tests::precompiled_dxbc_metallib_and_spv_archives_are_fresh` in
-/// `cargo test -p rune-render`.
+/// `fx_wgsl_gen_tests::checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh` in
+/// `cargo test -p rune-render-fx`.
 #[cfg(any(feature = "uber-shaders", test))]
 #[doc(hidden)]
 pub const REQUIRE_PRECOMPILED_SHADERS: bool =

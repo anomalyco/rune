@@ -9,7 +9,7 @@
 //! artifacts, refresh the checked-in include with:
 //!
 //! ```text
-//! UPDATE_UBER_WGSL=1 cargo test -p rune-render --lib -- generated_uber_wgsl_is_up_to_date
+//! UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date
 //! ```
 
 use std::fmt::Write as _;

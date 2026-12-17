@@ -64,7 +64,7 @@ pub struct BlockGpuTexture {
     pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
     /// Active `Renderer::images` slots currently binding a view of this texture (O(1) pruning).
-    pub(crate) ref_count: u32,
+    #[doc(hidden)] pub ref_count: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
