@@ -121,11 +121,19 @@ impl Speech {
     }
 
     /// Returns `true` when the underlying speech synthesizer is available on this platform.
+    ///
+    /// On Linux (SSIP) and Windows (SAPI 5), the first call lazily starts or connects to the
+    /// platform speech service and may block the calling thread briefly (bounded by connect and
+    /// handshake timeouts on Linux).
     pub fn is_available(&self) -> bool {
         self.owner.engine.is_available()
     }
 
     /// Returns the currently known platform voice catalog.
+    ///
+    /// On Linux (SSIP) and Windows (SAPI 5), the first call lazily starts or connects to the
+    /// platform speech service and may block the calling thread briefly while loading the initial
+    /// voice list. Call [`Self::refresh_voices`] to request an asynchronous refresh later.
     pub fn voices(&self) -> Arc<[SpeechVoice]> {
         self.owner.engine.voices()
     }

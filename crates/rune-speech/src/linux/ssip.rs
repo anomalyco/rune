@@ -12,6 +12,8 @@ use crate::utf16::next_word_range;
 /// Hard cap on `<mark>` elements injected per utterance so huge documents stay fast.
 pub(crate) const MAX_SSML_MARKS: usize = 4_096;
 
+const DEFAULT_SSIP_PORT: u16 = 6560;
+
 /// Parsed synchronous SSIP command reply (codes `100..=599`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SsipReply {
@@ -239,14 +241,8 @@ pub(crate) fn resolve_endpoint(
                 return Some(SsipEndpoint::Unix(p.to_owned()));
             }
         } else if let Some(rest) = addr.strip_prefix("inet_socket:") {
-            let r = rest.trim();
-            if let Some((host, port_s)) = r.rsplit_once(':') {
-                if let Ok(port) = port_s.parse::<u16>() {
-                    return Some(SsipEndpoint::Tcp { host: host.to_owned(), port });
-                }
-            }
-            if !r.is_empty() {
-                return Some(SsipEndpoint::Tcp { host: r.to_owned(), port: 6560 });
+            if let Some(ep) = parse_inet_socket(rest) {
+                return Some(ep);
             }
         } else {
             return Some(SsipEndpoint::Unix(addr.to_owned()));
@@ -265,6 +261,51 @@ pub(crate) fn resolve_endpoint(
         )));
     }
     None
+}
+
+fn is_valid_ipv6_host(host: &str) -> bool {
+    let ip = match host.split_once('%') {
+        Some((addr, zone))
+            if !zone.is_empty() && !zone.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            addr
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    ip.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+fn parse_inet_socket(raw: &str) -> Option<SsipEndpoint> {
+    let r = raw.trim();
+    if r.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = r.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        let host = host.trim();
+        if !is_valid_ipv6_host(host) {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            DEFAULT_SSIP_PORT
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        return Some(SsipEndpoint::Tcp { host: host.to_owned(), port });
+    }
+    if r.matches(':').count() > 1 {
+        return is_valid_ipv6_host(r)
+            .then(|| SsipEndpoint::Tcp { host: r.to_owned(), port: DEFAULT_SSIP_PORT });
+    }
+    if let Some((host, port_s)) = r.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_s.parse::<u16>().ok()?;
+        return Some(SsipEndpoint::Tcp { host: host.to_owned(), port });
+    }
+    Some(SsipEndpoint::Tcp { host: r.to_owned(), port: DEFAULT_SSIP_PORT })
 }
 
 fn push_xml_escaped(out: &mut String, text: &str) {
