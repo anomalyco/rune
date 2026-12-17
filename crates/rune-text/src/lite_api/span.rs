@@ -248,7 +248,7 @@ impl TextHighlight {
             radius: 4.0,
             vpad: 1.0,
             key: None,
-            caret_width: Self::DEFAULT_CARET_WIDTH,
+            caret_width: 0.0,
             caret_inset: 0.0,
             caret_upstream: false,
         }
@@ -258,9 +258,10 @@ impl TextHighlight {
         h.pad = 0.0;
         h.radius = 0.0;
         h.vpad = 0.0;
+        h.caret_width = Self::DEFAULT_CARET_WIDTH;
         h
     }
-    pub fn is_caret(&self) -> bool { self.start == self.end && self.authored_start == self.authored_end }
+    pub fn is_caret(&self) -> bool { self.start == self.end && self.caret_width > 0.0 }
     pub fn caret_width(mut self, width: f32) -> Self {
         self.caret_width = if width.is_finite() {
             width.clamp(Self::MIN_CARET_WIDTH, Self::MAX_CARET_WIDTH)
@@ -294,8 +295,12 @@ impl TextHighlight {
     pub fn range(&self) -> Range<usize> { self.start as usize..self.end as usize }
     pub fn authored_range(&self) -> Range<usize> { self.authored_start as usize..self.authored_end as usize }
     pub fn with_range(mut self, range: Range<usize>) -> Self {
-        self.start = range.start.min(u32::MAX as usize) as u32;
-        self.end = range.end.min(u32::MAX as usize) as u32;
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
+        self.start = start;
+        self.end = end;
+        self.authored_start = start;
+        self.authored_end = end;
         self
     }
 }
