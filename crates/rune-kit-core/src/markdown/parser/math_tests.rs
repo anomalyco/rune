@@ -368,8 +368,9 @@ fn display_math_respects_code_blocks_and_non_equations() {
     assert_eq!(display(fenced), vec![("\\[\na\n=\nb\n\\]".to_owned(), None)]);
     let indented = "    \\[\n    a\n    =\n    b\n    \\]\n";
     assert_eq!(display(indented), vec![("\\[\na\n=\nb\n\\]".to_owned(), None)]);
-    // Mid-paragraph, empty, unclosed, or unclosed before a fence are not display math.
-    assert!(display("intro\n\\[\na\n=\nb\n\\]\n").is_empty());
+    // Empty, unclosed, 4-space-indented mid-paragraph, or unclosed before a fence are not display math.
+    assert_eq!(display("intro\n\\[\na\n=\nb\n\\]\n"), vec![("a\n=\nb".to_owned(), Some("math".to_owned()))]);
+    assert!(display("intro\n    \\[\n    a\n    =\n    b\n    \\]\n").is_empty());
     assert!(display("\\[\n\\]\n").is_empty());
     assert!(display("$$\n$$\n").is_empty());
     assert!(display("\\[\na\n=\nb\n").is_empty());
