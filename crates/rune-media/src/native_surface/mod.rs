@@ -77,6 +77,7 @@ mod surface_tests;
 #[cfg(test)]
 mod transfer_tests;
 mod types;
+mod video_source;
 
 /// Lazily registers `rune-media`'s precompiled native-surface shader archives (Metal, DXBC,
 /// SPIR-V) so standalone video pipelines resolve without `wgsl-compiler`.
@@ -120,13 +121,14 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
-pub(crate) use pipeline::ImportedToken;
+#[doc(hidden)]
+pub use pipeline::ImportedToken;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
 };
-#[cfg(any(target_os = "windows", test))]
-pub(crate) use reference::{gamut_to_linear_srgb, matrix_kr_kb};
+#[doc(hidden)]
+pub use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;
 pub use rune_image::ColorGamut;
@@ -143,8 +145,15 @@ pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
 };
 #[cfg(any(target_os = "linux", test))]
-pub(crate) use types::PlaneRecycler;
-pub(crate) use types::{Source, validate_orient};
+#[doc(hidden)]
+pub use types::PlaneRecycler;
+pub(crate) use types::Source;
+#[doc(hidden)]
+pub use types::validate_orient;
+#[doc(hidden)]
+pub use video_source::{
+    Clock, Kind, PlayerState, Pulled, Snapshot, SurfaceVideoSource, WAKE_MIN, fold,
+};
 
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -187,14 +196,6 @@ pub struct FrameTiming {
 }
 
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
-
-/// Type-erased video source attached to a [`NativeSurface`].
-#[doc(hidden)]
-pub trait SurfaceVideoSource: std::any::Any + Send + Sync + 'static {
-    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync);
-    #[cfg(target_os = "linux")]
-    fn note_surface_submitted(&self, frame_id: u64);
-}
 
 struct State {
     latest: Option<Arc<Frame>>,
@@ -354,7 +355,8 @@ impl NativeSurface {
     /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
     /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn push_bytes_with_recycler(
+    #[doc(hidden)]
+    pub fn push_bytes_with_recycler(
         &self,
         frame: ByteFrame,
         frame_id: u64,
@@ -573,8 +575,8 @@ impl NativeSurface {
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
     /// `value`.
     #[cfg(target_os = "windows")]
-    #[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
-    pub(crate) fn push_decoded(
+    #[doc(hidden)]
+    pub fn push_decoded(
         &self,
         planes: Arc<windows::DecodedPlanes>,
         value: u64,
@@ -599,7 +601,8 @@ impl NativeSurface {
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
-    pub(crate) fn push_web_video(
+    #[doc(hidden)]
+    pub fn push_web_video(
         &self,
         video: web_sys::HtmlVideoElement,
         size: [u32; 2],
@@ -678,7 +681,8 @@ impl NativeSurface {
             .map(|f| (f, s.mirrored, s.revision, s.latest_byte_delta.clone()))
     }
 
-    pub(crate) fn set_error(&self, error: Option<String>) {
+    #[doc(hidden)]
+    pub fn set_error(&self, error: Option<String>) {
         self.state().error = error;
     }
 

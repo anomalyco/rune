@@ -3,7 +3,8 @@
 use super::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer, hdr};
 
 /// Non-constant-luminance `(Kr, Kb)` weights for `matrix`.
-pub(crate) const fn matrix_kr_kb(matrix: Matrix) -> (f32, f32) {
+#[doc(hidden)]
+pub const fn matrix_kr_kb(matrix: Matrix) -> (f32, f32) {
     match matrix {
         Matrix::Bt601 => (0.299, 0.114),
         Matrix::Bt709 => (0.2126, 0.0722),
@@ -12,7 +13,8 @@ pub(crate) const fn matrix_kr_kb(matrix: Matrix) -> (f32, f32) {
 }
 
 /// Converts linear-light RGB from `gamut` to extended-range linear sRGB (D65).
-pub(crate) fn gamut_to_linear_srgb(lin: [f32; 3], gamut: ColorGamut) -> [f32; 3] {
+#[doc(hidden)]
+pub fn gamut_to_linear_srgb(lin: [f32; 3], gamut: ColorGamut) -> [f32; 3] {
     match gamut {
         ColorGamut::DisplayP3 => rune_core::color::linear_p3_to_srgb(lin),
         ColorGamut::Bt2020 => rune_core::color::linear_bt2020_to_srgb(lin),

@@ -439,19 +439,6 @@ fn rewind_unheard(total_written: u64, final_heard: u64) -> Effects<Effect> {
     }
 }
 
-/// Converts a frame count at `sample_rate` Hz into an exact `Duration` using integer math.
-pub(crate) fn frames_to_duration(frames: u64, sample_rate: u32) -> Duration {
-    if sample_rate == 0 || frames == 0 {
-        return Duration::ZERO;
-    }
-    let rate = u128::from(sample_rate);
-    let f = u128::from(frames);
-    let secs = f / rate;
-    let rem = f % rate;
-    let nanos = (rem * 1_000_000_000) / rate;
-    Duration::new(secs.min(u128::from(u64::MAX)) as u64, nanos as u32)
-}
-
 /// Converts a `Duration` into whole frames at `sample_rate` Hz using integer math.
 pub(crate) fn duration_to_frames(duration: Duration, sample_rate: u32) -> u64 {
     if sample_rate == 0 || duration.is_zero() {

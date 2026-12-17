@@ -9,30 +9,30 @@ use std::sync::{Arc, Mutex};
 
 /// One NV12 picture Rune's video decoder (`video::windows`) wrote into a shared texture it opened
 /// on Rune's D3D12 device. Rune samples its two planes in place (`with_plane_slice`): no copy.
-#[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
-pub(crate) struct DecodedPlanes {
-    pub(crate) resource: ID3D12Resource,
-    pub(crate) size: [u32; 2],
-    pub(crate) fences: Arc<VideoFences>,
+#[doc(hidden)]
+pub struct DecodedPlanes {
+    pub resource: ID3D12Resource,
+    pub size: [u32; 2],
+    pub fences: Arc<VideoFences>,
     /// The raw `ID3D12Device` the resource and fences were opened on.
-    pub(crate) device: usize,
+    pub device: usize,
 }
 
 /// A decoder's two fences on Rune's D3D12 device: it signals `ready` once a picture is written;
 /// Rune waits on it before drawing the picture and signals `release` with the same value after
 /// the submission that drew it, when the decoder may write that texture again.
-#[cfg_attr(not(feature = "windows-media"), allow(dead_code))]
-pub(crate) struct VideoFences {
-    pub(crate) ready: ID3D12Fence,
-    pub(crate) release: ID3D12Fence,
+#[doc(hidden)]
+pub struct VideoFences {
+    pub ready: ID3D12Fence,
+    pub release: ID3D12Fence,
 }
 
 /// The D3D12 device of the last window Rune made with D3D12, which video decoders open their
 /// textures on.
 static DEVICE: Mutex<Option<ID3D12Device>> = Mutex::new(None);
 
-#[cfg(feature = "windows-media")]
-pub(crate) fn presenting_device() -> Option<ID3D12Device> {
+#[doc(hidden)]
+pub fn presenting_device() -> Option<ID3D12Device> {
     crate::native_surface::lock::lock(&DEVICE).clone()
 }
 
@@ -50,8 +50,8 @@ pub(crate) fn release_removed_device() {
 /// was opened on the old device (a decoder's textures and fences) is opened again.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "windows-media")]
-pub(crate) fn device_generation() -> u64 {
+#[doc(hidden)]
+pub fn device_generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
 }
 

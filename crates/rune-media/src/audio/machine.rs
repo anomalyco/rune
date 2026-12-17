@@ -4,7 +4,8 @@
 
 mod rewind;
 
-pub(crate) use rewind::{duration_to_frames, frames_to_duration};
+pub(crate) use crate::clock::frames_to_duration;
+pub(crate) use rewind::duration_to_frames;
 
 use super::{AudioEvent, AudioOutputState, AudioPosition};
 use rewind::{
@@ -317,13 +318,13 @@ impl Phase {
         let heard_frames = self.heard_at(now, sample_rate);
         let latency_frames = self.latency_at(now, sample_rate);
         let accepted_frames = self.accepted_frames().max(heard_frames);
-        AudioPosition {
+        AudioPosition::new_raw(
             heard_frames,
             accepted_frames,
             sample_rate,
             queued_frames,
-            latency: frames_to_duration(latency_frames, sample_rate),
-        }
+            frames_to_duration(latency_frames, sample_rate),
+        )
     }
 }
 

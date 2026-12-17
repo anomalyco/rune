@@ -1,5 +1,9 @@
 //! A clip's handle: what an app calls to play, pause, seek and read state.
 
+pub use crate::native_surface::PlayerState;
+#[doc(hidden)]
+pub use crate::native_surface::{Clock, Kind};
+
 use super::control::{Control, Shared};
 use super::phases::{Event, step};
 use super::MediaRequest;
@@ -7,32 +11,9 @@ use super::source::{MediaSource, MediaStream};
 use super::{BACKEND, HEADLESS, WakerSlot, backend, headless_clock, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::NativeSurface;
-use rune_core::time::Instant;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
-
-/// Playback state. Video reports it as of the last frame that drew it; audio as of its last
-/// tick or edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PlayerState {
-    /// Opening the source (and, for video, decoding its first frame).
-    Loading,
-    /// Loaded and paused.
-    Ready,
-    Playing,
-    /// Reached the end without looping. `play` starts again from the beginning.
-    Ended,
-    Failed(String),
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Video,
-    Audio,
-}
 
 /// A video or audio clip. Clones share one player; dropping the last clone (and, for video,
 /// every element showing it) stops and frees it. Video starts muted; audio starts unmuted.
@@ -715,12 +696,4 @@ impl Player {
         backend::apply(&self.shared);
         self.shared.wake_windows();
     }
-}
-
-/// The clock a pull samples: a window's next presentation, or a headless run's virtual time.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
-pub enum Clock {
-    Display(Instant),
-    Virtual(f64),
 }

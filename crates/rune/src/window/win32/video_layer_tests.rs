@@ -45,7 +45,7 @@ fn a_visual_that_cant_be_made_leaves_none_kept() {
 
 fn test_entry(phase: Phase) -> Entry {
     let player = crate::Player::file("missing.mp4");
-    let video = player.surface().video().expect("player surface carries video");
+    let video = crate::video::surface_shared(player.surface()).expect("player surface carries video");
     Entry {
         key: player.surface().key(),
         video,
@@ -516,7 +516,7 @@ fn test_player_with_frame() -> (crate::Player, usize, usize) {
         )
         .expect("push synthetic test frame");
     let key = player.surface().key();
-    let video_id = Arc::as_ptr(&player.surface().video().expect("player surface carries video")) as usize;
+    let video_id = Arc::as_ptr(&crate::video::surface_shared(player.surface()).expect("player surface carries video")) as usize;
     (player, key, video_id)
 }
 
