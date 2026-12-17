@@ -388,11 +388,10 @@ impl RuntimeCore {
         }
         let mut wrote = false;
         for &i in &lists.drawn_rect {
-            let Some(live) = self.tree.nodes[i]
-                .handlers
-                .get()
-                .and_then(|h| h.drawn_rect.as_ref())
-            else {
+            let Some(h) = self.tree.nodes[i].handlers.get() else {
+                continue;
+            };
+            let Some(live) = h.drawn_rect.as_ref() else {
                 continue;
             };
             if let Some(&drawn) = self.paint.drawn.get(i)
@@ -401,6 +400,10 @@ impl RuntimeCore {
                 // A read-only measurement has no follower to repaint. An
                 // unrelated pending live value must not keep a settled frame awake.
                 wrote |= live.set(drawn) && live.source.has_active_subscribers();
+                if let Some(lw_live) = h.drawn_layout_width.as_ref() {
+                    let t = self.tree.nodes[i].target;
+                    wrote |= lw_live.set((t[2] - t[0]).max(0.0)) && lw_live.source.has_active_subscribers();
+                }
             }
         }
         self.sync_captured_drawn_rects_latest();

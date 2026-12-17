@@ -122,6 +122,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_mount,
         on_unmount,
         drawn_rect,
+        drawn_layout_width,
         reveal_caret,
         on_scroll_offset,
         selection_copy,
@@ -244,6 +245,11 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && opt_rc_eq(&a.on_mount, on_mount)
         && opt_rc_eq(&a.on_unmount, on_unmount)
         && match (&a.drawn_rect, drawn_rect) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
+            _ => false,
+        }
+        && match (&a.drawn_layout_width, drawn_layout_width) {
             (None, None) => true,
             (Some(la), Some(lb)) => std::sync::Arc::ptr_eq(&la.source, &lb.source),
             _ => false,

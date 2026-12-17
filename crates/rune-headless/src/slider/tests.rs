@@ -484,3 +484,80 @@ fn slider_and_range_sanitize_non_finite_bounds_and_drag_inputs() {
     assert_eq!(rt.state.live, 25.0);
     assert!(rt.state.events.is_empty());
 }
+
+#[test]
+fn range_slider_drag_uses_rail_transform_scale_not_handle_height() {
+    struct State {
+        low: f32,
+        high: f32,
+        rail_h: f32,
+        thumb_h: f32,
+        rtl: bool,
+        ancestor_scale: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        // Width 118 with knob 18 gives exact travel = 100, so each point is 1 value unit.
+        let mut container = row().size(118.0, s.rail_h);
+        if s.rtl {
+            container = container.dir(Direction::Rtl);
+        }
+        let slider = RangeSlider::new("rs", s.low, s.high)
+            .range(0.0..=100.0)
+            .knob_size(18.0)
+            .fallback_width(118.0)
+            .container(container)
+            .low_handle(el().size(59.0, s.thumb_h))
+            .high_handle(el().size(59.0, s.thumb_h))
+            .on_change(|st: &mut State, h, v, _| match h {
+                RangeHandle::Low => st.low = v,
+                RangeHandle::High => st.high = v,
+            })
+            .build();
+        let inner = if (s.ancestor_scale - 1.0).abs() > f32::EPSILON {
+            slider.scale(s.ancestor_scale)
+        } else {
+            slider
+        };
+        el().size(600.0, 300.0).padding(100.0).child(inner)
+    }
+
+    let cases = [
+        ("shorter-thumb-touch-ltr", 44.0, 18.0, false, 1.0, 1.0),
+        ("shorter-thumb-touch-rtl", 44.0, 18.0, true, 1.0, 1.0),
+        ("shorter-thumb-hidpi", 44.0, 18.0, false, 1.0, 2.0),
+        ("taller-thumb", 16.0, 28.0, false, 1.0, 1.0),
+        ("zoomed-ancestor-shorter-thumb", 44.0, 18.0, false, 2.0, 1.0),
+    ];
+    for (name, rail_h, thumb_h, rtl, ancestor_scale, dpi) in cases {
+        let mut rt = Runtime::new(
+            State { low: 0.0, high: 100.0, rail_h, thumb_h, rtl, ancestor_scale },
+            view,
+            (600.0, 300.0),
+            Env::new(true, dpi),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        let rr = rect_of(&rt, "rs");
+        let lr = rect_of(&rt, "rs-low");
+        let y = lr[1] + lr[3].min(rr[3]) * 0.5;
+        let x_at = |val: f32| {
+            let lx = 9.0 + val;
+            let frac = if rtl { (118.0 - lx) / 118.0 } else { lx / 118.0 };
+            rr[0] + frac * rr[2]
+        };
+        rt.pointer_down(x_at(30.0), y);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.low - 30.0).abs() < 1.0, "{name}: down expected ~30, got {}", rt.state.low);
+        // Second move after a re-render verifies `rail_layout_w` stays populated when layout is unchanged.
+        rt.pointer_move(x_at(70.0), y);
+        rt.pointer_up(x_at(70.0), y);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.low - 70.0).abs() < 1.0, "{name}: move expected ~70, got {}", rt.state.low);
+        // Fresh drag after release + re-render exercises the newly allocated `rail_layout_w` Live.
+        rt.pointer_down(x_at(15.0), y);
+        rt.pointer_up(x_at(15.0), y);
+        rt.frame(1.0 / 60.0);
+        assert!((rt.state.low - 15.0).abs() < 1.0, "{name}: re-render drag expected ~15, got {}", rt.state.low);
+    }
+}

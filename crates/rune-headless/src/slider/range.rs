@@ -218,6 +218,7 @@ fn handle_drag(
     b: RangeSliderSpec,
     handle: RangeHandle,
     rail_rect: &Live<[f32; 4]>,
+    rail_layout_w: &Live<f32>,
     live_low: &Cell<f32>,
     live_high: &Cell<f32>,
     s: StateAccess<'_>,
@@ -227,13 +228,14 @@ fn handle_drag(
     on_cancel: Option<&TxHandler>,
 ) {
     let rtl = d.direction() == Direction::Rtl;
-    let [rx, _, rw, rh] = rail_rect.get();
-    let (rail_w, start_lx, cur_lx) = if rw > 0.0 && rw.is_finite() {
-        let scale = if d.h > 0.0 && rh > 0.0 && rh.is_finite() {
-            rh / d.h
-        } else {
-            1.0
-        };
+    let [rx, _, rw, _] = rail_rect.get();
+    let (rail_w, start_lx, cur_lx) = if rx.is_finite() && rw > 0.0 && rw.is_finite() {
+        // `drawn_rect` (`rx`, `rw`), `d.window_point()`, and `d.dx` are all in logical window
+        // points (already divided by display DPI). Dividing `rw` by the rail's own pre-scale
+        // local layout width recovers any ancestor `El::scale` without depending on handle height.
+        let lw = rail_layout_w.get();
+        let raw_scale = if lw > 0.0 && lw.is_finite() { rw / lw } else { 1.0 };
+        let scale = if raw_scale > 0.0 && raw_scale.is_finite() { raw_scale } else { 1.0 };
         let rail_w = (rw / scale).max(b.knob);
         let wx = d.window_point()[0];
         let start_phys = (wx - d.dx - rx) / scale;
@@ -445,16 +447,18 @@ impl RangeSlider {
 
         let has_handlers = self.on_change.is_some() || self.on_cancel.is_some();
         let rail_rect = (!disabled && has_handlers).then(|| Live::new([0.0_f32; 4]));
+        let rail_layout_w = (!disabled && has_handlers).then(|| Live::new(0.0_f32));
 
-        if let Some(rect) = rail_rect.as_ref() {
+        if let (Some(rect), Some(layout_w)) = (rail_rect.as_ref(), rail_layout_w.as_ref()) {
             let live_low = Rc::new(Cell::new(b.low));
             let live_high = Rc::new(Cell::new(b.high));
             let (change, cancel) = (self.on_change, self.on_cancel);
             let attach = |mut h_el: El, handle: RangeHandle| -> El {
-                let (change_drag, cancel_drag, rect_drag, lo_drag, hi_drag) = (
+                let (change_drag, cancel_drag, rect_drag, lw_drag, lo_drag, hi_drag) = (
                     change.clone(),
                     cancel.clone(),
                     rect.clone(),
+                    layout_w.clone(),
                     Rc::clone(&live_low),
                     Rc::clone(&live_high),
                 );
@@ -463,6 +467,7 @@ impl RangeSlider {
                         b,
                         handle,
                         &rect_drag,
+                        &lw_drag,
                         &lo_drag,
                         &hi_drag,
                         s,
@@ -510,8 +515,8 @@ impl RangeSlider {
             group = group.key(self.key);
         }
         group = group.role("group").disabled(disabled);
-        if let Some(rect) = &rail_rect {
-            group = group.drawn_rect_into(rect);
+        if let (Some(rect), Some(layout_w)) = (&rail_rect, &rail_layout_w) {
+            group = group.drawn_rect_and_layout_width_into(rect, layout_w);
         }
         if let Some(l) = self.label {
             group = group.label(l);
