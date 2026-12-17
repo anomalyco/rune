@@ -17,7 +17,7 @@ use crate::types::{
 use super::super::Dx12Error;
 use super::super::device::Dx12Device;
 use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError};
-use super::super::sync::Dx12Queue;
+use super::super::sync::{Dx12Queue, Dx12SyncState};
 use super::command::CommandBuffer;
 use super::resources::{self, Buffer, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
@@ -40,10 +40,20 @@ impl Queue {
         self.0.signal_d3d12_fence(fence, value)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn report_error(&self, context: &str, err: &Dx12Error) {
+        if err.is_device_lost() {
+            mark_sync_device_lost(&self.0.sync, format!("In {context}: {err}"));
+        } else {
+            resources::report_dx12_error(self.0.error_hub(), err);
+        }
+    }
+
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
         let Some(raw) = &buffer.raw else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
-            resources::report_dx12_error(&buffer.hub, &err);
+            self.report_error("Queue::write_buffer", &err);
         }
     }
 
@@ -72,13 +82,19 @@ impl Queue {
         if let Err(err) = self.0.write_texture_aspect(
             tex, texture.mip_level, texture.origin, texture.aspect, data, layout, size,
         ) {
-            resources::report_dx12_error(&texture.texture.hub, &err);
+            self.report_error("Queue::write_texture", &err);
         }
     }
 
     pub fn submit<I: IntoIterator<Item = CommandBuffer>>(&self, command_buffers: I) -> SubmissionIndex {
         let cbs: Vec<_> = command_buffers.into_iter().filter_map(|cb| cb.raw).collect();
-        self.0.submit(cbs).unwrap_or_else(|_| SubmissionIndex::new(0))
+        match self.0.submit(cbs) {
+            Ok(index) => index,
+            Err(err) => {
+                self.report_error("Queue::submit", &err);
+                SubmissionIndex::new(0)
+            }
+        }
     }
 
     pub fn present(&self, texture: SurfaceTexture) {
@@ -123,16 +139,18 @@ impl fmt::Debug for SurfaceTexture {
     }
 }
 
-fn mark_device_lost(device: &Dx12Device, message: String) {
-    device.sync.removed.store(true, Ordering::Release);
-    device.sync.fail_and_run_pending_maps_on_loss();
-    device.error_hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
+#[cold]
+#[inline(never)]
+fn mark_sync_device_lost(sync: &Dx12SyncState, message: String) {
+    sync.removed.store(true, Ordering::Release);
+    sync.fail_and_run_pending_maps_on_loss();
+    sync.error_hub.mark_lost_now(crate::types::DeviceLostReason::Unknown, message);
 }
 
 impl SurfaceTexture {
     fn report_transition_error(&self, err: &Dx12Error) {
         if err.is_device_lost() {
-            mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
+            mark_sync_device_lost(&self.device.sync, format!("In SurfaceTexture::present: {err}"));
         } else {
             resources::report_dx12_error(&self.device.error_hub, err);
         }
@@ -162,7 +180,7 @@ impl SurfaceTexture {
         }
         if let Err(err) = st.present() {
             if matches!(err, SurfaceError::Lost) {
-                mark_device_lost(&self.device, format!("In SurfaceTexture::present: {err}"));
+                mark_sync_device_lost(&self.device.sync, format!("In SurfaceTexture::present: {err}"));
             } else {
                 self.device
                     .error_hub
@@ -260,7 +278,7 @@ impl<'window> Surface<'window> {
                 *self.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(device.0.clone());
             }
             Err(SurfaceError::Lost) => {
-                mark_device_lost(&device.0, format!("In Surface::configure: {}", SurfaceError::Lost));
+                mark_sync_device_lost(&device.0.sync, format!("In Surface::configure: {}", SurfaceError::Lost));
             }
             Err(err) => device.0.error_hub.report_validation(format!("In Surface::configure: {err}")),
         }

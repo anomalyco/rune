@@ -761,3 +761,113 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
     drop(surface);
     drop(window);
 }
+
+#[test]
+fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
+    use super::super::sync::PendingMapCallback;
+    use crate::types::{BufferDescriptor, Error, SubmissionIndex};
+
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    }))
+    .expect("WARP adapter on Windows DX12");
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open dx12 device");
+
+    assert!(
+        Arc::ptr_eq(&device.0.error_hub, &queue.0.sync.error_hub),
+        "Dx12Device and Dx12SyncState must share the same ErrorHub",
+    );
+    assert!(core::ptr::eq(queue.0.error_hub(), device.0.error_hub.as_ref()));
+
+    let mapped_src = device.create_buffer(&BufferDescriptor {
+        label: Some("submit_err_mapped_src"),
+        size: 16,
+        usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+        mapped_at_creation: true,
+    });
+    let dst = device.create_buffer(&BufferDescriptor {
+        label: Some("submit_err_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    // 1. Validation error from Queue::submit is captured by ErrorScope and bumps error_gen.
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&mapped_src, 0, &dst, 0, 16);
+    let cb = enc.finish();
+
+    let gen_before = device.error_gen();
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let idx = queue.submit([cb]);
+    assert_eq!(idx, SubmissionIndex::new(0));
+    let captured = rune_core::task::block_on(scope.pop());
+    match captured {
+        Some(Error::Validation { description, .. }) => {
+            assert!(
+                description.contains("mapped buffer"),
+                "unexpected submit validation message: {description}",
+            );
+        }
+        other => panic!("expected validation error captured from Queue::submit, got {other:?}"),
+    }
+    assert_eq!(device.error_gen(), gen_before + 1);
+
+    // 2. Uncaptured Queue::submit error dispatches to Device::on_uncaptured_error.
+    let uncaptured = Arc::new(Mutex::new(None::<String>));
+    let u2 = Arc::clone(&uncaptured);
+    device.on_uncaptured_error(Arc::new(move |err| {
+        *u2.lock().unwrap() = Some(err.to_string());
+    }));
+
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.copy_buffer_to_buffer(&mapped_src, 0, &dst, 0, 16);
+    let cb2 = enc2.finish();
+    assert_eq!(queue.submit([cb2]), SubmissionIndex::new(0));
+    let uncaptured_msg = uncaptured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("uncaptured Queue::submit error must invoke on_uncaptured_error");
+    assert!(
+        uncaptured_msg.contains("mapped buffer"),
+        "unexpected uncaptured submit error: {uncaptured_msg}",
+    );
+    assert_eq!(device.error_gen(), gen_before + 2);
+
+    // 3. Device-lost error from Queue::submit marks ErrorHub lost, fires callback, and fails maps.
+    let (lost_dev, lost_queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open second dx12 device");
+    let lost_event = Arc::new(Mutex::new(None::<(DeviceLostReason, String)>));
+    let le2 = Arc::clone(&lost_event);
+    lost_dev.set_device_lost_callback(Box::new(move |reason, msg| {
+        *le2.lock().unwrap() = Some((reason, msg));
+    }));
+    let map_failed = Arc::new(AtomicBool::new(false));
+    let mf2 = Arc::clone(&map_failed);
+    lost_dev.0.sync.map_callbacks.lock().unwrap().push(PendingMapCallback {
+        submission: 1,
+        callback: Box::new(move |res| {
+            if res.is_err() {
+                mf2.store(true, Ordering::Release);
+            }
+        }),
+    });
+
+    lost_dev.0.sync.removed.store(true, Ordering::Release);
+    assert_eq!(lost_queue.submit([]), SubmissionIndex::new(0));
+    assert!(lost_dev.0.error_hub.is_lost(), "Queue::submit loss must mark ErrorHub lost");
+    assert!(map_failed.load(Ordering::Acquire), "Queue::submit loss must fail pending map callbacks");
+    let (reason, msg) = lost_event
+        .lock()
+        .unwrap()
+        .take()
+        .expect("Queue::submit loss must invoke device-lost callback");
+    assert_eq!(reason, DeviceLostReason::Unknown);
+    assert!(msg.contains("Queue::submit"), "expected Queue::submit context in lost msg: {msg}");
+}

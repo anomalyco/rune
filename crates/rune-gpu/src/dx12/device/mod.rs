@@ -391,7 +391,7 @@ impl Dx12Adapter {
             allocator,
             sync: Arc::clone(&sync),
             cmd_sigs: Arc::new(OnceLock::new()),
-            error_hub: ErrorHub::new(),
+            error_hub: Arc::clone(&sync.error_hub),
             counters: Arc::new(Dx12Counters::default()),
         };
         let queue = Dx12Queue { sync };

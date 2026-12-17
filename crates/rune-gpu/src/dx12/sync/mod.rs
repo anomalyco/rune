@@ -24,6 +24,7 @@ use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::BufferMapState;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, UploadRing, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
+use crate::error_hub::ErrorHub;
 use crate::types;
 
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
@@ -106,6 +107,7 @@ pub struct Dx12SyncState {
     pub drain: DrainTracker,
     pub upload_ring: Arc<UploadRing>,
     pub removed: Arc<AtomicBool>,
+    pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) submit_lock: Mutex<()>,
     reap_lock: Mutex<()>,
     allocator_pool: Mutex<Vec<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
@@ -137,6 +139,7 @@ impl Dx12SyncState {
             drain,
             upload_ring,
             removed,
+            error_hub: ErrorHub::new(),
             submit_lock: Mutex::new(()),
             reap_lock: Mutex::new(()),
             allocator_pool: Mutex::new(Vec::new()),
@@ -541,6 +544,9 @@ impl Dx12Queue {
     pub fn raw_queue(&self) -> &ID3D12CommandQueue {
         &self.sync.queue
     }
+
+    #[inline]
+    pub(crate) fn error_hub(&self) -> &ErrorHub { &self.sync.error_hub }
 
     pub fn queue_wait_fence(&self, fence: &ID3D12Fence, value: u64) -> Result<(), Dx12Error> {
         if self.sync.removal_fence.is_removed(&self.sync.device) {
