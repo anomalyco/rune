@@ -186,7 +186,7 @@ fn virtual_frame_begins_impl(
 #[cold]
 #[inline(never)]
 fn register_virtual_cold() {
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     VIRTUAL_HOOK.register(VirtualHooks {
         window_tree: window_tree_fn,
         window_tree_inner: window_tree_inner_fn,

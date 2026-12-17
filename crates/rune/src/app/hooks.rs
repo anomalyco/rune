@@ -43,12 +43,12 @@ impl<S: 'static> App<S> {
     app_setters! { @opt_hook
         /// Called once per native focus transition, including while hidden or occluded.
         /// Headless scripts deliver the same callback with `{"focus": false}`.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => runtime.on_focus; rune_render::layers::register_layer_isolation;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => runtime.on_focus; rune_core::render_used::mark_layer_isolation;
         /// Window-wide key-release hook: hears every non-IME key coming up before elements do,
         /// regardless of active modal scope, mirroring [`App::on_key_capture`]. Return `true` to
         /// consume the release (use [`Tx::live_only`] when the view need not rebuild); return `false`
         /// to observe and let normal element `El::on_key_up` dispatch continue.
-        on_key_up_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_up_capture; rune_render::layers::register_layer_isolation;
+        on_key_up_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_up_capture; rune_core::render_used::mark_layer_isolation;
         /// Hears the modifier keys held down (Shift, Control, Alt or Option, the logo key) each time
         /// they change, wherever focus is and whether or not anything takes the key, as a web page's
         /// window-level `keydown`/`keyup` for `Alt` hear it; and none held once the window loses
@@ -65,7 +65,7 @@ impl<S: 'static> App<S> {
         /// app.on_modifiers(|s: &mut App, mods, _| s.alt_held = mods.alt)
         /// # ;
         /// ```
-        on_modifiers(f: fn(&mut S, crate::Mods, &mut Tx)) => runtime.on_mods; rune_render::layers::register_layer_isolation; } app_setters! { @opt
+        on_modifiers(f: fn(&mut S, crate::Mods, &mut Tx)) => runtime.on_mods; rune_core::render_used::mark_layer_isolation; } app_setters! { @opt
         /// Hears the window go off screen (minimised, hidden, or covered whole by other windows
         /// where the system says so) and come back, with whether it shows now, as a web page's
         /// `visibilitychange`, `pagehide`, and `freeze` report hiding: for work that should wait
@@ -158,7 +158,7 @@ impl<S: 'static> App<S> {
         ///     true
         /// });
         /// ```
-        on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap; rune_render::layers::register_layer_isolation;
+        on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap; rune_core::render_used::mark_layer_isolation;
         /// Window-level fallback handler for predictive back gestures (`Started`, `Progressed`,
         /// `Cancelled`, `Committed`) when no live, enabled, modal-allowed element handles the
         /// gesture via [`El::on_back_gesture`](crate::El::on_back_gesture).
@@ -183,7 +183,7 @@ impl<S: 'static> App<S> {
         ///     BackGestureEvent::Committed => false,
         /// });
         /// ```
-        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture; rune_render::layers::register_layer_isolation;
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture; rune_core::render_used::mark_layer_isolation;
     } app_setters! { @opt_hook
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
@@ -242,7 +242,7 @@ impl<S: 'static> App<S> {
         ///     })
         ///     .run();
         /// ```
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_isolation; } app_setters! { @opt
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_core::render_used::mark_layer_isolation; } app_setters! { @opt
         /// Runs once with the failure reason when initial native creation fails and the host finishes,
         /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs, and the window's
         /// [`WindowHandle`](crate::WindowHandle) is already closed with its `failure()` set.
