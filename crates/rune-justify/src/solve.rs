@@ -28,6 +28,32 @@ fn overflow_cost(residual: f64, mode: Mode) -> f64 {
     }
 }
 
+#[inline]
+fn clamp_finite(v: f64) -> f64 {
+    v.clamp(-f64::MAX, f64::MAX)
+}
+
+#[inline]
+fn space_flex_budget(gaps: f64, space: f64, flex: f64) -> f64 {
+    if gaps <= 0.0 || flex <= 0.0 {
+        return 0.0;
+    }
+    let total = gaps * (space * flex);
+    if total == 0.0 { gaps * space * flex } else { total }
+}
+
+fn span_bounds(s: &[f64]) -> (f64, f64) {
+    let Some((&first, rest)) = s.split_first() else {
+        return (0.0, 0.0);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for &v in rest {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo, hi)
+}
+
 fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f64], Invalid> {
     if measure.is_empty() || measure.iter().any(|w| !w.is_finite() || *w <= 0.0) {
         return Err(Invalid::Measure);
@@ -63,6 +89,29 @@ fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f
     {
         return Err(Invalid::Measure);
     }
+    let (width_lo, width_hi) = span_bounds(&p.widths);
+    let (gap_lo, gap_hi) = span_bounds(&p.gaps);
+    let width_span = width_hi - width_lo;
+    let gap_span = gap_hi - gap_lo;
+    let opp_lo = p.opportunities.first().copied().unwrap_or(0.0);
+    let opp_hi = p.opportunities.last().copied().unwrap_or(0.0);
+    let inner_lo = p.inner.first().copied().unwrap_or(0.0);
+    let inner_hi = p.inner.last().copied().unwrap_or(0.0);
+    let char_lo = p.characters.first().copied().unwrap_or(0.0);
+    let char_hi = p.characters.last().copied().unwrap_or(0.0);
+    if !width_span.is_finite()
+        || !gap_span.is_finite()
+        || !(width_span + gap_span).is_finite()
+        || !(width_span + gap_hi - gap_lo).is_finite()
+        || !(-width_span + gap_lo - gap_hi).is_finite()
+        || !(opp_hi - opp_lo).is_finite()
+        || !(opp_hi + inner_hi).is_finite()
+        || !(opp_hi - opp_lo + inner_hi - inner_lo).is_finite()
+        || !(char_hi - char_lo + n as f64).is_finite()
+        || !(char_hi + n as f64).is_finite()
+    {
+        return Err(Invalid::Measure);
+    }
     if o.lines == Some(LineCount::Exactly(0)) {
         return Err(Invalid::LineCount);
     }
@@ -87,38 +136,77 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
         Some(s) => s[start] * o.protrusion,
         None => p.start_hangs[start] * o.opening,
     };
-    let target = width + hanging + opening;
-    let delta = if last && natural <= target { 0.0 } else { target - natural };
-    let space_budget = gaps * p.space * if delta >= 0.0 { o.stretch } else { o.shrink };
+    let target = clamp_finite(width + hanging + opening);
+    let delta = if last && natural <= target { 0.0 } else { clamp_finite(target - natural) };
+    let flex = if delta >= 0.0 { o.stretch } else { o.shrink };
+    let space_budget = space_flex_budget(gaps, p.space, flex);
     let track_budget = chars * o.tracking;
     let capacity = space_budget + track_budget;
-    let ratio = if capacity != 0.0 { (delta.abs() / capacity).min(1.0) } else { 0.0 };
     let s = sign(delta);
-    let word_spacing = if gaps > 0.0 { s * ratio * space_budget / gaps } else { 0.0 };
-    let tracking = s * ratio * o.tracking;
-    let residual = delta - s * ratio * capacity;
+    let (ratio, word_spacing, tracking, residual, unbounded) = if delta == 0.0 {
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    } else if capacity == 0.0 {
+        (0.0, 0.0, 0.0, delta, s * f64::INFINITY)
+    } else if capacity.is_finite() {
+        let ratio = (delta.abs() / capacity).min(1.0);
+        let word_spacing = if gaps > 0.0 { clamp_finite(s * ratio * space_budget / gaps) } else { 0.0 };
+        let tracking = s * ratio * o.tracking;
+        let residual = delta - s * ratio * capacity;
+        (ratio, word_spacing, tracking, residual, delta / capacity)
+    } else {
+        let max_ws = clamp_finite(p.space * flex);
+        let (space_frac, track_frac, ratio, unbounded) = if space_budget.is_finite() && track_budget.is_finite() {
+            let half_space = space_budget * 0.5;
+            let half_track = track_budget * 0.5;
+            let half_cap = half_space + half_track;
+            (half_space / half_cap, half_track / half_cap, ((delta.abs() * 0.5) / half_cap).min(1.0), (delta * 0.5) / half_cap)
+        } else if space_budget.is_infinite() && track_budget.is_finite() {
+            (1.0, 0.0, 0.0, 0.0)
+        } else if space_budget.is_finite() && track_budget.is_infinite() {
+            (0.0, 1.0, 0.0, 0.0)
+        } else {
+            (0.5, 0.5, 0.0, 0.0)
+        };
+        let word_spacing = if gaps > 0.0 { clamp_finite(delta * space_frac / gaps).clamp(-max_ws, max_ws) } else { 0.0 };
+        let tracking = if chars > 0.0 { clamp_finite(delta * track_frac / chars).clamp(-o.tracking, o.tracking) } else { 0.0 };
+        (ratio, word_spacing, tracking, 0.0, unbounded)
+    };
     // Price preferred-limit strain, but tell a fillable loose line from a real overflow, and
     // give emergency credit only as far as the line's own spaces can carry it.
     let strain = if emergency && delta > 0.0 {
-        100.0 * cube(delta / p.space.max(capacity + (width * o.emergency_stretch).min(gaps * p.space)))
+        let extra = (width * o.emergency_stretch).min(gaps * p.space);
+        if capacity.is_finite() {
+            100.0 * cube(delta / p.space.max(capacity + extra))
+        } else if space_budget.is_finite() && track_budget.is_finite() {
+            let denom = (p.space * 0.25).max(space_budget * 0.25 + track_budget * 0.25 + extra * 0.25);
+            100.0 * cube((delta * 0.25) / denom)
+        } else {
+            0.0
+        }
     } else if o.mode == Mode::Balanced {
         100.0 * cube(ratio + residual.abs() / capacity.max(gaps * p.space).max(p.space))
     } else {
         cube(ratio) * 100.0
     };
-    let missing = (o.last_line * width - natural).max(0.0);
-    let ending = if last && start > 0 {
+    let missing = clamp_finite(o.last_line * width - natural).max(0.0);
+    let ending = if last && start > 0 && o.widow_penalty > 0.0 && missing > 0.0 {
         match o.ending {
-            Ending::Fit => o.widow_penalty / 300.0 * (100.0 * cube(missing / p.space.max(gaps * p.space * o.stretch + track_budget))).min(10000.0),
+            Ending::Fit => {
+                let stretch_budget = if delta >= 0.0 { space_budget } else { space_flex_budget(gaps, p.space, o.stretch) };
+                o.widow_penalty / 300.0 * (100.0 * cube(missing / p.space.max(stretch_budget + track_budget))).min(10000.0)
+            }
             Ending::Soft => {
-                let ratio = missing / width;
-                o.widow_penalty * (ratio * ratio)
+                if width > 0.0 {
+                    let ratio = missing / width;
+                    o.widow_penalty * (ratio * ratio)
+                } else {
+                    0.0
+                }
             }
         }
     } else {
         0.0
     };
-    let unbounded = if capacity != 0.0 { delta / capacity } else if delta == 0.0 { 0.0 } else { s * f64::INFINITY };
     *out = Line {
         start,
         end,
@@ -138,7 +226,12 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
     let remaining = out.residual;
     let failure = if remaining.abs() > 0.01 { overflow_cost(remaining, if remaining < 0.0 { o.mode } else { Mode::Strict }) } else { 0.0 };
     let max_cost = max_line_cost(p.len());
-    out.cost = (1.0 + strain * if delta < 0.0 { o.compression_penalty } else { 1.0 } + failure + ending).min(max_cost);
+    let weighted_strain = if delta < 0.0 {
+        if o.compression_penalty == 0.0 { 0.0 } else { strain * o.compression_penalty }
+    } else {
+        strain
+    };
+    out.cost = (1.0 + weighted_strain + failure + ending).min(max_cost);
     if o.mode == Mode::Balanced && o.emergency_stretch > 0.0 && !emergency && (delta > capacity * CUBE_ROOT_2 + 0.01 || remaining.abs() > 0.01) {
         out.cost = f64::INFINITY;
     }
@@ -148,13 +241,22 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
 /// within the shrink limit. Single words and unfit material keep their residual.
 fn finish(line: &mut Line, p: &Paragraph, o: &Options) {
     let gaps = p.opportunities(line.start, line.end);
-    if o.mode == Mode::Strict || gaps == 0.0 || line.residual == 0.0 {
+    if o.mode == Mode::Strict || gaps <= 0.0 || line.residual == 0.0 {
         return;
     }
-    let spacing = (-p.space * o.shrink).max(line.word_spacing + line.residual / gaps);
+    let min_spacing = clamp_finite(-p.space * o.shrink);
+    let step = line.residual / gaps;
+    let spacing = if step.is_finite() {
+        (line.word_spacing + step).clamp(min_spacing, f64::MAX)
+    } else if step > 0.0 {
+        f64::MAX
+    } else {
+        min_spacing
+    };
     let adjustment = spacing - line.word_spacing;
     line.relaxed = adjustment.abs() > 1e-9;
-    line.residual -= adjustment * gaps;
+    let consumed = adjustment * gaps;
+    line.residual = if consumed.is_finite() { clamp_finite(line.residual - consumed) } else { 0.0 };
     if line.residual.abs() < 1e-9 {
         line.residual = 0.0;
     }
