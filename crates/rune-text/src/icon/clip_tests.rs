@@ -446,6 +446,7 @@ fn icon_parsers_guard_utf8_clip_path_quoted_attrs_non_finite_numbers_and_stray_l
     // Stray `<` in text content does not swallow `</svg>` (including nested `<svg>`).
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1 < 2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1<2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
+    assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">1<·2</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><title>a << 'b</title></svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16">a<"b</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
     assert_eq!(view_box::resolve(r#"<svg viewBox="0 0 16 16"><svg viewBox="0 0 4 4">a < b</svg>c < d</svg>"#, 0.0), Some([0.0, 0.0, 16.0, 16.0]));
