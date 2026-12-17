@@ -1,6 +1,7 @@
 //! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
 //! committed inside the DOM handler when the input needs a user activation.
 
+use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 

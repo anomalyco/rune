@@ -3,6 +3,8 @@
 //! keep slots), `PAINT_GAUGE` (`retained_bytes`) accounting, and full reuse/scroll-shift parity.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{

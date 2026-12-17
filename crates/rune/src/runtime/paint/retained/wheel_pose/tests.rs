@@ -7,6 +7,8 @@
 //! - capping consecutive zero-yield arm-then-reject cycles (`MAX_ZERO_YIELD_REARMS == 2`) so
 //!   persistent blockers never thrash `ArmAndDraw -> Disarm`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
 use std::rc::Rc;
 

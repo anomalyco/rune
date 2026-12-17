@@ -6,6 +6,8 @@
 //!   `cursor + 1`) and suffix-only `by_id` population parity.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use std::collections::HashMap;
 

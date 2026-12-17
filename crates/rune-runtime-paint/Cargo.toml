@@ -1,0 +1,83 @@
+[package]
+name = "rune-runtime-paint"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Frame paint pass, PaintKeep reuse engine, layer/quad caches, vector/text/grid leaf painters, retained-pose bridge, and headless snapshot/probe builders for Rune."
+
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which
+# `rune-runtime-paint` cannot depend on without a cycle. Disabled until a follow-up converts them
+# to facade-free examples; CI doc-test filters honor Cargo target `doctest` flags directly (#9167).
+doctest = false
+
+[features]
+default = [
+    "a11y-tree",
+    "desktop-shell",
+    "devtools",
+    "headless",
+    "hunspell",
+    "json",
+    "media",
+    "retained-paint",
+    "spellcheck",
+    "text-edit",
+    "text-selection",
+    "web-video",
+]
+a11y-tree = ["rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile", "rune-runtime/frame-profile"]
+headless = ["rune-el/headless", "rune-runtime/headless"]
+hot = ["devtools", "rune-runtime/hot"]
+hunspell = ["spellcheck", "rune-spell?/hunspell", "rune-runtime/hunspell"]
+json = ["rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
+media = ["dep:rune-media-surface", "rune-render/media", "rune-el/media", "rune-runtime/media"]
+retained-paint = ["rune-runtime/retained-paint"]
+spellcheck = ["dep:rune-spell", "rune-el/spellcheck", "rune-runtime/spellcheck"]
+test-helpers = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "retained-paint",
+    "text-selection",
+    "rune-el/test-helpers",
+    "rune-runtime/test-helpers",
+]
+text-edit = ["text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit"]
+text-selection = ["rune-runtime/text-selection"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+web-video = ["media", "rune-media-surface?/web-video", "rune-runtime/web-video"]
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-edit = { workspace = true, optional = true }
+rune-el = { workspace = true }
+rune-image = { workspace = true }
+rune-layout = { workspace = true }
+rune-media-surface = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-render = { workspace = true, default-features = false }
+rune-runtime = { workspace = true }
+rune-spell = { workspace = true, default-features = false, optional = true }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+
+[dev-dependencies]
+rune-runtime = { workspace = true, features = [
+    "a11y-tree",
+    "devtools",
+    "headless",
+    "retained-paint",
+    "test-helpers",
+    "text-selection",
+] }
+
+[lints]
+workspace = true

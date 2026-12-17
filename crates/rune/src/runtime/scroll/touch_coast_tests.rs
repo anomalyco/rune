@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::present::{
     PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
 };

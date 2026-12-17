@@ -22,7 +22,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     .expect("read crates/rune-render/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render/media", "rune-el/media", "rune-runtime/media", "rune-host/media"]"#),
+        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]"#),
         "rune must define media feature enabling full-runtime, dep:rune-media-surface, dep:rune-media-av, rune-render/media, rune-el/media, and rune-runtime/media"
     );
 
@@ -66,7 +66,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         "macos-media must imply media and use weak rune-media-av?/macos-media"
     );
     assert!(
-        rune_manifest.contains(r#"web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-host/web-video"]"#),
+        rune_manifest.contains(r#"web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
         "web-video must imply media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
     );
     assert!(

@@ -1,6 +1,8 @@
 //! Unit tests for `Rewind` fast-path unblocking (`Tape::record_unchanged`, `RecState`,
 //! `idle_paint`, `loop_step` opacity/cycle/slide guards), `REWIND_GAUGE`, and `trim_unused`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use super::tape::{REWIND_GAUGE, RecEvent, RecState, Tape, quantize};

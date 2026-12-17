@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::upload::{BLOCK, same};
 use crate::{Color, Cx, El, Env, LiveText, Runtime, TextStyle, col, el, row, text};

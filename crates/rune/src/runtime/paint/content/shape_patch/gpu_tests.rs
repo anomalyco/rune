@@ -2,6 +2,8 @@
 //! under `last_build_tree_order` (`arm_loop_inline` and web `paint_cycle_tick` / `arm_cycle`).
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;

@@ -124,7 +124,7 @@ fn grid_paint_cold() -> Option<&'static GridPaintHooks> {
     ensure_grid_paint();
     GRID_PAINT_HOOK
         .get()
-        .or_else(|| Some(super::paint::in_crate_grid_paint()))
+        .or(Some(&DEFAULT_GRID_PAINT_HOOKS))
 }
 
 #[inline(always)]

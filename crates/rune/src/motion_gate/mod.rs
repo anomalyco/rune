@@ -49,6 +49,7 @@
 //! for blur alone). A `Spring::NONE` it inherits, takes from a theme or token
 //! (`El::token_motion`) or gets under Reduce Motion marks nothing, since no one chose it there.
 
+use rune_runtime_paint::paint_ext::PaintProbeCoreExt as _;
 pub mod check;
 mod gate;
 pub mod metrics;

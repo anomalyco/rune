@@ -3,6 +3,8 @@
 //! failing closed on active inner scroll motion or wheel targeting an inner scroller.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;

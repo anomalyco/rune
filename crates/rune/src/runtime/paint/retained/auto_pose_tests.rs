@@ -2,6 +2,8 @@
 //! switching, `after_presented` decoupling and completion/abort draining, in-certificate
 //! programmatic `Tx::scroll_to_y` end-to-end routing, and disjoint offscreen image shelf uploads.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;

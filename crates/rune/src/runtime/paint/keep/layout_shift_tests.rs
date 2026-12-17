@@ -10,6 +10,8 @@
 //!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::Instance;
 use crate::text::outline::Support;

@@ -17,7 +17,7 @@ use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
 use crate::runtime::paint::state::PaintState;
 
-use super::{load_slot, slot_defaults};
+use super::load_slot;
 
 /// Snapshot of `PaintFastState` idle-build flags read in one call by `frame::idle_paint`.
 #[derive(Clone, Copy, Default)]
@@ -169,7 +169,7 @@ pub fn register_slot_ops(hooks: PaintSlotHooks) -> &'static PaintSlotHooks {
 
 #[inline(always)]
 fn slot_ops() -> &'static PaintSlotHooks {
-    load_slot(&PAINT_SLOT_HOOK, &PAINT_SLOT_BOOTSTRAP, slot_defaults::in_crate_slot_hooks())
+    load_slot(&PAINT_SLOT_HOOK, &PAINT_SLOT_BOOTSTRAP, &DEFAULT_PAINT_SLOT_HOOKS)
 }
 
 #[inline] #[doc(hidden)] pub fn set_keep_off_once(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().set_keep_off_once)(ps); } }

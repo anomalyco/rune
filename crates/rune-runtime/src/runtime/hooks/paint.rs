@@ -1,13 +1,12 @@
 //! Lazy `OnceLock` function-pointer dispatch tables decoupling `runtime::{frame, api, commit,
-//! input, motion, scroll, hooks}` from concrete paint implementations ahead of extracting
+//! input, motion, scroll, hooks}` from concrete paint implementations implemented in
 //! `crates/rune-runtime-paint`.
 //!
 //! Each slot invokes any registered `OnceLock<fn()>` bootstrap first (retrying
 //! [`crate::runtime::host_hooks::ensure_el_hooks`] on the cold path when no bootstrap is installed
 //! yet, e.g. on `wasm32` where no pre-main constructor runs) and never poisons the `OnceLock` on a
-//! miss. While the paint modules still reside in `rune-runtime`, unregistered lookups fall back to
-//! the transitional in-crate `static` tables in `defaults` (constructed via `..DEFAULT_*` FRU
-//! syntax). Optional subsystems (retained presentation, vector/shape, video/media, icon,
+//! miss. Unregistered lookups (for example inside standalone `rune-runtime` unit tests) return
+//! non-poisoning references to `&DEFAULT_*` without writing to the `OnceLock`. Optional subsystems (retained presentation, vector/shape, video/media, icon,
 //! selectable text paint, native-view paint, and erased paint-slot operations) keep independent
 //! lazy `OnceLock` slots so unused subsystems remain eligible for Thin LTO dead-stripping.
 
@@ -39,15 +38,10 @@ use crate::runtime::paint::{FrameSnapshot, ScaledPaint, SnapshotFrame};
 use crate::runtime::{AppDriver, Node, RuntimeCore, ViewDriver, types};
 use crate::text::TextSystem;
 
-mod defaults;
 mod runtime;
-mod slot_defaults;
 mod slot_ops;
 mod subtables;
 
-#[cfg(feature = "text-edit")]
-pub(super) use defaults::in_crate_edit_paint;
-pub(super) use defaults::in_crate_grid_paint;
 #[doc(hidden)]
 pub use slot_ops::{
     DEFAULT_PAINT_SLOT_HOOKS, IdleFastSnapshot, PaintSlotHooks, begin_frame_telemetry,
@@ -89,7 +83,14 @@ pub use subtables::{
     route_wheel_to_retained_pose, step_retained_pose_only, step_retained_present_after_motion,
     sync_captured_drawn_rects_latest, sync_presented_scroll_chrome_for_input,
     sync_retained_present_for_upload, vector_paint, verify_armed_virtual_window_live_for_slide,
-    viewport_allows_pose_only_scroll,
+    armed_pose_idle_unchanged, can_pose_only_frame_ignoring_poll, can_pre_poll_for_pose,
+    clear_retained_pose_chrome_watch, dirty_images_safe_for_pose_only, has_busy_retained_layers,
+    has_continuous_pose_blocker, has_pending_present_confirmations,
+    has_uncomposited_retained_frame, invalidate_armed_pose_from_host,
+    last_composited_present_frame_id, pre_poll_for_pose, reconcile_retired_pose_frame,
+    record_pose_gate_rejection, retained_present_animating, retained_present_wake_deadline,
+    retire_and_reconcile_failed_pose, step_retained_pose_only_with_driver,
+    viewport_allows_pose_only_scroll, wants_pending_pose_arm,
 };
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[doc(hidden)]
@@ -242,6 +243,14 @@ pub struct PaintHooks {
     #[doc(hidden)] pub note_unresolved_anchor: fn(&mut PaintState, &str, &str) -> bool,
     #[doc(hidden)] pub is_snapshot: fn(&PaintState) -> bool,
     #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &[Node], &types::NodeTables, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
+    #[doc(hidden)] pub has_dirty_versioned_shape: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub repaint_dirty_versioned_shapes: fn(&mut RuntimeCore) -> bool,
+    #[doc(hidden)] pub note_upload_prefix_submitted: fn(&mut RuntimeCore, u64, Option<UploadPrefixProof>, usize),
+    #[doc(hidden)] pub restore_unchanged_upload_prefix: fn(&mut RuntimeCore),
+    #[doc(hidden)] pub upload_baseline_paint: fn(&RuntimeCore, bool) -> u64,
+    #[doc(hidden)] pub instances_digest_key: fn(&RuntimeCore) -> (u64, u64, u64, usize),
+    #[doc(hidden)] pub loop_step_into: fn(&mut RuntimeCore, f64, &mut Vec<u32>) -> Result<(), &'static str>,
+    #[doc(hidden)] pub needs_gpu_element_label: fn(&RuntimeCore, crate::render::cpu_boot::NeedsGpu, Option<usize>) -> Option<String>,
 }
 
 /// No-op baseline [`PaintHooks`] used for feature-unification-safe struct-update construction
@@ -344,6 +353,14 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     note_unresolved_anchor: |_, _, _| false,
     is_snapshot: |_| false,
     draw_text_flights: |_, _, _, _, _, _, _, _, _, _, _, _| false,
+    has_dirty_versioned_shape: |_| false,
+    repaint_dirty_versioned_shapes: |_| false,
+    note_upload_prefix_submitted: |_, _, _, _| {},
+    restore_unchanged_upload_prefix: |_| {},
+    upload_baseline_paint: |_, _| 0,
+    instances_digest_key: |_| (0, 0, 0, 0),
+    loop_step_into: |_, _, _| Err("paint hooks not registered"),
+    needs_gpu_element_label: |_, _, _| None,
 };
 
 static PAINT_HOOK: OnceLock<PaintHooks> = OnceLock::new();
@@ -363,7 +380,7 @@ pub fn register(hooks: PaintHooks) -> &'static PaintHooks {
 
 #[inline(always)]
 fn table() -> &'static PaintHooks {
-    load_slot(&PAINT_HOOK, &PAINT_BOOTSTRAP, defaults::in_crate_paint_hooks())
+    load_slot(&PAINT_HOOK, &PAINT_BOOTSTRAP, &DEFAULT_PAINT_HOOKS)
 }
 
 // ---------------------------------------------------------------------------
@@ -464,3 +481,11 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn is_snapshot(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (table().is_snapshot)(ps) }
 #[allow(clippy::too_many_arguments)]
 #[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, nodes: &[Node], tables: &types::NodeTables, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, nodes, tables, scene, text, images, instances, s, now, reduced, viewport) }
+#[inline] #[doc(hidden)] pub fn has_dirty_versioned_shape(rt: &RuntimeCore) -> bool { (table().has_dirty_versioned_shape)(rt) }
+#[inline] #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(rt: &mut RuntimeCore) -> bool { (table().repaint_dirty_versioned_shapes)(rt) }
+#[inline] #[doc(hidden)] pub fn note_upload_prefix_submitted(rt: &mut RuntimeCore, paint: u64, proof: Option<UploadPrefixProof>, len: usize) { (table().note_upload_prefix_submitted)(rt, paint, proof, len) }
+#[inline] #[doc(hidden)] pub fn restore_unchanged_upload_prefix(rt: &mut RuntimeCore) { (table().restore_unchanged_upload_prefix)(rt) }
+#[inline] #[doc(hidden)] pub fn upload_baseline_paint(rt: &RuntimeCore, looped: bool) -> u64 { (table().upload_baseline_paint)(rt, looped) }
+#[inline] #[doc(hidden)] pub fn instances_digest_key(rt: &RuntimeCore) -> (u64, u64, u64, usize) { (table().instances_digest_key)(rt) }
+#[inline] #[doc(hidden)] pub fn loop_step_into(rt: &mut RuntimeCore, dt: f64, out: &mut Vec<u32>) -> Result<(), &'static str> { (table().loop_step_into)(rt, dt, out) }
+#[inline] #[doc(hidden)] pub fn needs_gpu_element_label(rt: &RuntimeCore, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> { (table().needs_gpu_element_label)(rt, why, instance_index) }

@@ -2,6 +2,8 @@
 //! `keep_copy_siblings` coalescing under both `strict` verify and `force_copy` modes.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, el, row, text};

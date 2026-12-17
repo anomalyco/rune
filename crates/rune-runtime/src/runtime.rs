@@ -119,8 +119,6 @@ use node_index::NodeIndex;
 #[doc(hidden)] pub use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
 pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
-#[doc(hidden)] pub mod paint_probe;
 #[doc(hidden)] pub mod panic_recovery;
 #[doc(hidden)] pub mod pick;
 #[doc(hidden)] pub mod playground;
@@ -142,7 +140,6 @@ pub use rest::{
 #[doc(hidden)] pub use shared_state::SharedState;
 #[doc(hidden)] pub mod subtree_capture;
 #[doc(hidden)] pub mod system_settings;
-#[doc(hidden)] pub mod text_fill;
 #[doc(hidden)] pub mod tooling_hooks;
 #[doc(hidden)] pub mod turn;
 #[doc(hidden)] pub mod types;

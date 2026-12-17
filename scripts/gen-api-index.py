@@ -528,6 +528,9 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     rune_runtime_a11y_src = repo_root / "crates" / "rune-runtime-a11y" / "src"
     if rune_runtime_a11y_src.is_dir():
         src_roots.append(rune_runtime_a11y_src)
+    rune_runtime_paint_src = repo_root / "crates" / "rune-runtime-paint" / "src"
+    if rune_runtime_paint_src.is_dir():
+        src_roots.append(rune_runtime_paint_src)
     rune_host_src = repo_root / "crates" / "rune-host" / "src"
     if rune_host_src.is_dir():
         src_roots.append(rune_host_src)

@@ -2,6 +2,8 @@
 //! route switches, exit transitions, quiet `IdleBuildSkip::Skipped` pacing, mid-exit/mid-drain
 //! return, shared-view pinning, and `time_scale == 0.0`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 use std::time::Duration;

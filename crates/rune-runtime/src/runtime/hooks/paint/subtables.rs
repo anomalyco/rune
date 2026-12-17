@@ -13,7 +13,7 @@ use rune_motion::{NodeId, Scene, Vec2};
 
 use crate::color::Color;
 use crate::present::{
-    ArmedPoseLayer, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect,
+    ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect,
 };
 use crate::render::Instance;
 #[cfg(feature = "media")]
@@ -21,10 +21,10 @@ use crate::runtime::HashMap;
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::state::TextLeaf;
 use crate::runtime::paint::state::{LeafBox, PaintState};
-use crate::runtime::{RuntimeCore, types};
+use crate::runtime::{AppDriver, RuntimeCore, types};
 use crate::text::TextSystem;
 
-use super::{defaults, load_slot};
+use super::load_slot;
 
 fn default_ensure_present_bridge(rt: &mut RuntimeCore, prefer_threaded: bool) -> &mut PresentBridge {
     rune_core::render_used::mark_retained_layer();
@@ -77,6 +77,25 @@ pub struct RetainedPresentHooks {
     #[doc(hidden)] pub sync_presented_scroll_chrome_for_input: fn(&mut RuntimeCore),
     #[doc(hidden)] pub lazy_pose_arm_viewport: fn(&RuntimeCore) -> Option<NodeId>,
     #[doc(hidden)] pub invalidate_pose_for_programmatic_scroll: fn(&mut RuntimeCore),
+    #[doc(hidden)] pub wants_pending_pose_arm: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub armed_pose_idle_unchanged: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub can_pose_only_frame_ignoring_poll: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub can_pre_poll_for_pose: fn(&RuntimeCore, bool) -> bool,
+    #[doc(hidden)] pub clear_retained_pose_chrome_watch: fn(&mut RuntimeCore),
+    #[doc(hidden)] pub dirty_images_safe_for_pose_only: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub invalidate_armed_pose_from_host: fn(&mut RuntimeCore, PoseRejectReason),
+    #[doc(hidden)] pub pre_poll_for_pose: fn(&mut RuntimeCore, &mut dyn AppDriver) -> bool,
+    #[doc(hidden)] pub reconcile_retired_pose_frame: fn(&mut RuntimeCore),
+    #[doc(hidden)] pub record_pose_gate_rejection: fn(&mut RuntimeCore, bool, bool, Result<(), PoseRejectReason>, bool, bool),
+    #[doc(hidden)] pub retire_and_reconcile_failed_pose: fn(&mut RuntimeCore, FrameId, PoseRejectReason),
+    #[doc(hidden)] pub step_retained_pose_only_with_driver: fn(&mut RuntimeCore, &mut dyn AppDriver, [u32; 2], u64, u64) -> Result<PosePlan, PoseRejectReason>,
+    #[doc(hidden)] pub has_busy_retained_layers: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub has_pending_present_confirmations: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub has_uncomposited_retained_frame: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub last_composited_present_frame_id: fn(&RuntimeCore) -> Option<FrameId>,
+    #[doc(hidden)] pub retained_present_animating: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub retained_present_wake_deadline: fn(&RuntimeCore) -> Option<crate::time::Instant>,
+    #[doc(hidden)] pub has_continuous_pose_blocker: fn(&RuntimeCore) -> bool,
 }
 
 #[doc(hidden)]
@@ -106,6 +125,25 @@ pub const DEFAULT_RETAINED_PRESENT_HOOKS: RetainedPresentHooks = RetainedPresent
     sync_presented_scroll_chrome_for_input: |_| {},
     lazy_pose_arm_viewport: |_| None,
     invalidate_pose_for_programmatic_scroll: |_| {},
+    wants_pending_pose_arm: |_| false,
+    armed_pose_idle_unchanged: |_| false,
+    can_pose_only_frame_ignoring_poll: |_| false,
+    can_pre_poll_for_pose: |_, _| false,
+    clear_retained_pose_chrome_watch: |_| {},
+    dirty_images_safe_for_pose_only: |_| false,
+    invalidate_armed_pose_from_host: |_, _| {},
+    pre_poll_for_pose: |_, _| true,
+    reconcile_retired_pose_frame: |_| {},
+    record_pose_gate_rejection: |_, _, _, _, _, _| {},
+    retire_and_reconcile_failed_pose: |_, _, _| {},
+    step_retained_pose_only_with_driver: |_, _, _, _, _| Err(PoseRejectReason::NoArmedLayer),
+    has_busy_retained_layers: |_| false,
+    has_pending_present_confirmations: |_| false,
+    has_uncomposited_retained_frame: |_| false,
+    last_composited_present_frame_id: |_| None,
+    retained_present_animating: |_| false,
+    retained_present_wake_deadline: |_| None,
+    has_continuous_pose_blocker: |_| true,
 };
 
 static RETAINED_PRESENT_HOOK: OnceLock<RetainedPresentHooks> = OnceLock::new();
@@ -127,7 +165,7 @@ fn retained_present() -> &'static RetainedPresentHooks {
     load_slot(
         &RETAINED_PRESENT_HOOK,
         &RETAINED_PRESENT_BOOTSTRAP,
-        defaults::in_crate_retained_present_hooks(),
+        &DEFAULT_RETAINED_PRESENT_HOOKS,
     )
 }
 
@@ -170,7 +208,7 @@ pub fn vector_paint() -> &'static VectorPaintHooks {
     load_slot(
         &VECTOR_PAINT_HOOK,
         &VECTOR_PAINT_BOOTSTRAP,
-        defaults::in_crate_vector_paint_hooks(),
+        &DEFAULT_VECTOR_PAINT_HOOKS,
     )
 }
 
@@ -214,7 +252,7 @@ pub fn video_paint() -> &'static VideoPaintHooks {
     load_slot(
         &VIDEO_PAINT_HOOK,
         &VIDEO_PAINT_BOOTSTRAP,
-        defaults::in_crate_video_paint_hooks(),
+        &DEFAULT_VIDEO_PAINT_HOOKS,
     )
 }
 
@@ -258,7 +296,7 @@ pub fn icon_paint() -> &'static IconPaintHooks {
     load_slot(
         &ICON_PAINT_HOOK,
         &ICON_PAINT_BOOTSTRAP,
-        defaults::in_crate_icon_paint_hooks(),
+        &DEFAULT_ICON_PAINT_HOOKS,
     )
 }
 
@@ -300,7 +338,7 @@ pub fn selection_paint() -> &'static SelectionPaintHooks {
     load_slot(
         &SELECTION_PAINT_HOOK,
         &SELECTION_PAINT_BOOTSTRAP,
-        defaults::in_crate_selection_paint_hooks(),
+        &DEFAULT_SELECTION_PAINT_HOOKS,
     )
 }
 
@@ -341,7 +379,7 @@ fn native_view_control() -> &'static NativeViewPaintControl {
     load_slot(
         &NATIVE_VIEW_CONTROL,
         &NATIVE_VIEW_BOOTSTRAP,
-        defaults::in_crate_native_view_control(),
+        &DEFAULT_NATIVE_VIEW_CONTROL,
     )
 }
 
@@ -389,3 +427,23 @@ pub fn native_view_paint_hook_registered() -> bool {
 #[inline] #[doc(hidden)] pub fn sync_presented_scroll_chrome_for_input(rt: &mut RuntimeCore) { if rune_core::render_used::retained_layer_used() { (retained_present().sync_presented_scroll_chrome_for_input)(rt); } }
 #[inline] #[doc(hidden)] pub fn lazy_pose_arm_viewport(rt: &RuntimeCore) -> Option<NodeId> { if !rune_core::render_used::retained_layer_used() { return None; } (retained_present().lazy_pose_arm_viewport)(rt) }
 #[inline] #[doc(hidden)] pub fn invalidate_pose_for_programmatic_scroll(rt: &mut RuntimeCore) { if rune_core::render_used::retained_layer_used() { (retained_present().invalidate_pose_for_programmatic_scroll)(rt); } }
+#[inline] #[doc(hidden)] pub fn wants_pending_pose_arm(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().wants_pending_pose_arm)(rt) }
+#[inline] #[doc(hidden)] pub fn armed_pose_idle_unchanged(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().armed_pose_idle_unchanged)(rt) }
+#[inline] #[doc(hidden)] pub fn can_pose_only_frame_ignoring_poll(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().can_pose_only_frame_ignoring_poll)(rt) }
+#[inline] #[doc(hidden)] pub fn can_pre_poll_for_pose(rt: &RuntimeCore, app_wake_pending: bool) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().can_pre_poll_for_pose)(rt, app_wake_pending) }
+#[inline] #[doc(hidden)] pub fn clear_retained_pose_chrome_watch(rt: &mut RuntimeCore) { if rune_core::render_used::retained_layer_used() { (retained_present().clear_retained_pose_chrome_watch)(rt); } }
+#[inline] #[doc(hidden)] pub fn dirty_images_safe_for_pose_only(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().dirty_images_safe_for_pose_only)(rt) }
+#[inline] #[doc(hidden)] pub fn invalidate_armed_pose_from_host(rt: &mut RuntimeCore, reason: PoseRejectReason) { if rune_core::render_used::retained_layer_used() { (retained_present().invalidate_armed_pose_from_host)(rt, reason); } }
+#[inline] #[doc(hidden)] pub fn pre_poll_for_pose(rt: &mut RuntimeCore, app: &mut dyn AppDriver) -> bool { if !rune_core::render_used::retained_layer_used() { return true; } (retained_present().pre_poll_for_pose)(rt, app) }
+#[inline] #[doc(hidden)] pub fn reconcile_retired_pose_frame(rt: &mut RuntimeCore) { if rune_core::render_used::retained_layer_used() { (retained_present().reconcile_retired_pose_frame)(rt); } }
+#[allow(clippy::too_many_arguments)]
+#[inline] #[doc(hidden)] pub fn record_pose_gate_rejection(rt: &mut RuntimeCore, wheel_only: bool, other_input: bool, runtime_pose: Result<(), PoseRejectReason>, resize_or_moving: bool, comp_or_srgb: bool) { if rune_core::render_used::retained_layer_used() { (retained_present().record_pose_gate_rejection)(rt, wheel_only, other_input, runtime_pose, resize_or_moving, comp_or_srgb); } }
+#[inline] #[doc(hidden)] pub fn retire_and_reconcile_failed_pose(rt: &mut RuntimeCore, encoded_frame_id: FrameId, reason: PoseRejectReason) { if rune_core::render_used::retained_layer_used() { (retained_present().retire_and_reconcile_failed_pose)(rt, encoded_frame_id, reason); } }
+#[inline] #[doc(hidden)] pub fn step_retained_pose_only_with_driver(rt: &mut RuntimeCore, app: &mut dyn AppDriver, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason> { if !rune_core::render_used::retained_layer_used() { return Err(PoseRejectReason::NoArmedLayer); } (retained_present().step_retained_pose_only_with_driver)(rt, app, target_size_px, atlas_epoch, binding_epoch) }
+#[inline] #[doc(hidden)] pub fn has_busy_retained_layers(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().has_busy_retained_layers)(rt) }
+#[inline] #[doc(hidden)] pub fn has_pending_present_confirmations(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().has_pending_present_confirmations)(rt) }
+#[inline] #[doc(hidden)] pub fn has_uncomposited_retained_frame(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().has_uncomposited_retained_frame)(rt) }
+#[inline] #[doc(hidden)] pub fn last_composited_present_frame_id(rt: &RuntimeCore) -> Option<FrameId> { if !rune_core::render_used::retained_layer_used() { return None; } (retained_present().last_composited_present_frame_id)(rt) }
+#[inline] #[doc(hidden)] pub fn retained_present_animating(rt: &RuntimeCore) -> bool { rune_core::render_used::retained_layer_used() && (retained_present().retained_present_animating)(rt) }
+#[inline] #[doc(hidden)] pub fn retained_present_wake_deadline(rt: &RuntimeCore) -> Option<crate::time::Instant> { if !rune_core::render_used::retained_layer_used() { return None; } (retained_present().retained_present_wake_deadline)(rt) }
+#[inline] #[doc(hidden)] pub fn has_continuous_pose_blocker(rt: &RuntimeCore) -> bool { !rune_core::render_used::retained_layer_used() || (retained_present().has_continuous_pose_blocker)(rt) }

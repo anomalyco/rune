@@ -1300,6 +1300,7 @@ dependencies = [
  "rune-render",
  "rune-runtime",
  "rune-runtime-a11y",
+ "rune-runtime-paint",
  "rune-shape",
  "rune-speech",
  "rune-spell",
@@ -1928,6 +1929,27 @@ dependencies = [
  "rune-layout",
  "rune-motion",
  "rune-runtime",
+ "rune-text",
+]
+
+[[package]]
+name = "rune-runtime-paint"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-edit",
+ "rune-el",
+ "rune-image",
+ "rune-layout",
+ "rune-media-surface",
+ "rune-motion",
+ "rune-paint",
+ "rune-present",
+ "rune-render",
+ "rune-runtime",
+ "rune-spell",
  "rune-text",
 ]
 

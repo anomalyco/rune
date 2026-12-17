@@ -256,7 +256,7 @@ fn edit_paint_cold() -> Option<&'static EditPaintHooks> {
     ensure_edit_paint();
     EDIT_PAINT_HOOK
         .get()
-        .or_else(|| Some(super::paint::in_crate_edit_paint()))
+        .or(Some(&DEFAULT_EDIT_PAINT_HOOKS))
 }
 
 #[cfg(feature = "text-edit")]

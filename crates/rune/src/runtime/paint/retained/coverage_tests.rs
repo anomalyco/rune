@@ -11,6 +11,8 @@
 //! - `.scroll_fade(...)` on a retained scrollport falls back cleanly with `NonRectangularClip` even
 //!   when top fade is zero at `offset == 0`
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use rune_motion::Vec2;
 use rune_paint::KIND_GLYPH;
 use rune_present::POSE_MAX_CAPTURE_OVERSCAN_VP;

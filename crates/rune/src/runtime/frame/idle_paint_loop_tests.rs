@@ -2,6 +2,8 @@
 //! `UploadPrefixProof` soundness across quiet patches, and `ScrollMode` hand-latch preservation
 //! on clamped wheel events.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{icon, row};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};

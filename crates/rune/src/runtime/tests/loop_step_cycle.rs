@@ -1,6 +1,8 @@
 //! Regression tests for `El::cycle` loop-only stepping on elements with children or leaf text,
 //! icons, and borders (#3621).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use super::*;
