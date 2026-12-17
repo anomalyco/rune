@@ -197,6 +197,7 @@ fn stage1_prng_edit_trace_0ulp_parity_ascii_and_harfrust() {
                 has_bidi,
                 has_brackets_or_explicit: has_brack,
                 verified_faces: None,
+                old_certified_ascii_table: None,
             };
             let cold = shape_cold(&fonts, &span, &text, BaseDirection::Auto, ascii_fast);
             if let Some(out) = scratch.try_shape_incremental(&fonts, &params) {
@@ -247,6 +248,7 @@ fn stage1_scaling_2k_vs_32k_bounded_work_counters() {
             has_bidi: false,
             has_brackets_or_explicit: false,
             verified_faces: None,
+            old_certified_ascii_table: None,
         };
         let out = scratch.try_shape_incremental(&fonts, &params).expect("incremental hit");
         let delta_analyzed = scratch.analyzer.analyzed_bytes() - before_analyzed;
@@ -289,6 +291,7 @@ fn stage1_fail_closed_on_brackets_newlines_controls_and_unseen_face() {
             has_bidi: false,
             has_brackets_or_explicit: false,
             verified_faces: None,
+            old_certified_ascii_table: None,
         };
         assert!(scratch.try_shape_incremental(&fonts, &params).is_none(), "must fail closed on {bad:?}");
     }
@@ -312,6 +315,7 @@ fn stage1_fail_closed_on_brackets_newlines_controls_and_unseen_face() {
         has_bidi: false,
         has_brackets_or_explicit: false,
         verified_faces: Some(&[VerifiedFace { blob_id: 0xDEAD_BEEF, face_index: 99, window_safe: true }]),
+        old_certified_ascii_table: None,
     };
     assert!(scratch.try_shape_incremental(&fonts, &params).is_none(), "unseen face must abort");
 }
@@ -360,6 +364,7 @@ fn stage1_preserves_adjacent_same_face_distinct_script_prefix_and_suffix_runs() 
         has_bidi: false,
         has_brackets_or_explicit: false,
         verified_faces: None,
+        old_certified_ascii_table: None,
     };
     let out = scratch.try_shape_incremental(&fonts, &params).expect("must hit Stage-1 incremental");
     assert_eq!(out.run_delta, 0, "untouched prefix/suffix distinct-script runs must not coalesce");
@@ -422,6 +427,7 @@ fn stage1_run_advance_0ulp_parity_on_2048_n_to_h_no_kern_14px() {
             has_bidi: false,
             has_brackets_or_explicit: false,
             verified_faces: None,
+            old_certified_ascii_table: None,
         };
         let out = scratch.try_shape_incremental(&fonts, &params).expect("must hit Stage-1 incremental");
         let cold = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, ascii_fast);
@@ -472,6 +478,7 @@ fn stage1_contextual_face_audit_certifies_clean_ascii_and_rejects_harfrust_windo
         has_bidi: false,
         has_brackets_or_explicit: false,
         verified_faces: None,
+        old_certified_ascii_table: None,
     };
     let out = fast_sc.try_shape_incremental(&fonts, &params).expect("clean ASCII on Inter must hit via AsciiShapeTable");
     let cold = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, false);

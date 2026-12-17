@@ -495,6 +495,7 @@ impl TextSystem {
         default_span.overflow_wrap = spec.wrap_anywhere;
 
         self.engine_scratch.shaper.ascii_font_hint = plan.hint;
+        self.engine_scratch.shaper.clear_last_certified_ascii_table();
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
             text, sans, &[], mono_style, &[], &[],
             || {
@@ -514,6 +515,7 @@ impl TextSystem {
             },
         );
         self.engine_scratch.shaper.ascii_font_hint = None;
+        let certified_ascii = self.engine_scratch.shaper.take_last_certified_ascii_table();
         let params = EngineBreakParams {
             max_width,
             alignment: align,
@@ -575,9 +577,12 @@ impl TextSystem {
             g,
         );
         if let Some(span) = owned_span {
+            let cert = certified_ascii.filter(|_| {
+                finished.shaped.runs.len() == 1 && finished.shaped.faces.len() == 1 && !finished.shaped.base_level.is_rtl()
+            });
             self.record_incremental_slot(
                 spec, scale, max_width, keep, stamp_id, base, byte_order,
-                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, span,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, span, cert,
             );
         }
         Some(finished)

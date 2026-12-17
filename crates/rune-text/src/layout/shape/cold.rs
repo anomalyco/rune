@@ -308,6 +308,7 @@ impl TextSystem {
             && !(mono_style && !scan.is_ascii)
             && pua_routed.is_empty();
         let mut final_default_span: Option<incremental::OwnedDefaultSpan> = None;
+        let mut final_certified_ascii = None;
         let mut arena = SpanArena::default();
         let mut engine_boxes = Vec::new();
         let mut build_into = |target: &mut BrokenParagraph,
@@ -474,6 +475,8 @@ impl TextSystem {
                 };
             }
             engine_scratch.shaper.ascii_font_hint = None;
+            final_certified_ascii = None;
+            engine_scratch.shaper.clear_last_certified_ascii_table();
             let recycled = recycled_shaped.or_else(|| target.take_shaped_if_unique());
             let shaped = crate::fonts::web_fallback::with_platform_family_scope(
                 text, sans, mono, mono_style, spans, &scratch.resolved_styles.families,
@@ -489,6 +492,7 @@ impl TextSystem {
                     )
                 },
             );
+            final_certified_ascii = engine_scratch.shaper.take_last_certified_ascii_table();
             line_break::break_new(
                 engine_scratch,
                 target,
@@ -669,9 +673,12 @@ impl TextSystem {
             && finished.shaped.isolate_events.is_empty()
             && finished.shaped.inline_boxes.is_empty()
         {
+            let cert = final_certified_ascii.filter(|_| {
+                finished.shaped.runs.len() == 1 && finished.shaped.faces.len() == 1 && !finished.shaped.base_level.is_rtl()
+            });
             self.record_incremental_slot(
                 spec, scale, max_width, keep, stamp_id, base, byte_order,
-                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, owned_span, cert,
             );
         }
         finished
