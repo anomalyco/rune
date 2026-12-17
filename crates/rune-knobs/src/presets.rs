@@ -144,7 +144,7 @@ impl Knobs {
             write!(num, "{v:.3}").ok();
             let trimmed = num.trim_end_matches('0').trim_end_matches('.');
             let trimmed = if trimmed == "-0" { "0" } else { trimmed };
-            match k.labels.get(v as usize) {
+            match k.labels.get(k.choice_index(v)) {
                 Some(label) => {
                     write!(out, "{} = {trimmed} ({label})", k.name).ok();
                 }

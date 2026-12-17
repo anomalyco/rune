@@ -34,7 +34,7 @@ pub(crate) enum Layout {
 }
 
 pub(crate) fn layout(k: &Knobs) -> Layout {
-    match k.get(&LAYOUT).round() as usize {
+    match LAYOUT.choice_index(k.get(&LAYOUT)) {
         1 => Layout::OnScreen,
         2 => Layout::Tabs,
         _ => Layout::Tree,
@@ -347,7 +347,7 @@ impl Knobs {
                 }
                 Some(Node::Knob(g, i)) if !ev.mods.shift && !groups[g].knobs[i].labels.is_empty() => {
                     let d = groups[g].knobs[i];
-                    let cur = self.get(&d).round() as usize;
+                    let cur = d.choice_index(self.get(&d));
                     self.cursor = i;
                     self.step_menu(crate::menu::Event::ToggleChoice {
                         group: groups[g].name,
@@ -361,7 +361,7 @@ impl Knobs {
             Key::Text(t) if t == " " && !ev.mods.shift => match self.at.filter(|_| here.is_some()) {
                 Some(Node::Knob(g, i)) if !groups[g].knobs[i].labels.is_empty() => {
                     let d = groups[g].knobs[i];
-                    let cur = self.get(&d).round() as usize;
+                    let cur = d.choice_index(self.get(&d));
                     self.cursor = i;
                     self.step_menu(crate::menu::Event::ToggleChoice {
                         group: groups[g].name,
@@ -390,7 +390,7 @@ impl Knobs {
                     Some(Node::Knob(g, i)) if n < groups[g].knobs[i].labels.len() => {
                         let d = groups[g].knobs[i];
                         self.checkpoint();
-                        self.set(&d, n as f32);
+                        self.set(&d, d.choice_value(n));
                         Did::Now
                     }
                     // Taken even so: the page's own number keys (a decision's options) wait for the panel to let go.

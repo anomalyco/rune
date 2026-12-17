@@ -248,7 +248,7 @@ impl Knobs {
             g.page().clone_into(tab);
         }
         self.pick(g.name);
-        let cur = self.get(&d).round() as usize;
+        let cur = d.choice_index(self.get(&d));
         self.step_menu(menu::Event::ToggleChoice {
             group: g.name,
             knob: d.name,
@@ -318,7 +318,7 @@ impl Knobs {
                 if d.labels.is_empty() {
                     return false;
                 }
-                let cur = self.get(&d).round() as usize;
+                let cur = d.choice_index(self.get(&d));
                 self.step_menu(menu::Event::ToggleChoice {
                     group: g.name,
                     knob: d.name,
@@ -330,7 +330,7 @@ impl Knobs {
                 if d.labels.is_empty() {
                     return false;
                 }
-                let cur = self.get(&d).round() as usize;
+                let cur = d.choice_index(self.get(&d));
                 self.step_menu(menu::Event::ToggleChoice {
                     group: g.name,
                     knob: d.name,
@@ -344,7 +344,7 @@ impl Knobs {
                 }
                 let pick = (t.as_bytes()[0] - b'1') as usize;
                 if pick < d.labels.len() {
-                    self.change(d, pick as f32);
+                    self.change(d, d.choice_value(pick));
                 }
             }
             Key::Tab | Key::Text(_) => {

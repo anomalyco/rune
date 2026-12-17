@@ -272,8 +272,10 @@ impl Knobs {
             self.seed ^= self.seed << 13;
             self.seed ^= self.seed >> 7;
             self.seed ^= self.seed << 17;
-            let f = (self.seed >> 40) as f32 / (1u64 << 24) as f32;
-            self.set(k, k.min + f * (k.max - k.min));
+            let (lo, hi) = k.bounds();
+            let (lo, hi) = (lo as f64, hi as f64);
+            let f = (self.seed >> 40) as f64 / (1u64 << 24) as f64;
+            self.set(k, (lo + f * (hi - lo)).clamp(lo, hi) as f32);
         }
     }
 

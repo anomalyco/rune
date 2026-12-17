@@ -297,3 +297,168 @@ fn light_and_dark_styles_keep_hover_distinct_from_wells_and_cards() {
         assert_ne!(st.fill_selected, st.fill_hover);
     }
 }
+
+#[test]
+fn choice_index_and_value_respect_nonzero_min_and_edge_inputs() {
+    const NEG: Knob = Knob { min: -2.0, max: 0.0, default: -1.0, ..Knob::choice("Neg", &["low", "mid", "high"], 0) };
+    const POS: Knob = Knob { min: 5.0, max: 7.0, default: 6.0, ..Knob::choice("Pos", &["alpha", "beta", "gamma"], 0) };
+    const EMPTY: Knob = Knob::choice("Empty", &[], 0);
+    const INF_MIN: Knob = Knob { min: f32::NEG_INFINITY, max: 2.0, default: 1.0, ..Knob::choice("InfMin", &["a", "b"], 0) };
+    const NAN_MIN: Knob = Knob { min: f32::NAN, max: 2.0, default: 1.0, ..Knob::choice("NanMin", &["a", "b"], 0) };
+
+    for (idx, val) in [(0, -2.0), (1, -1.0), (2, 0.0)] {
+        assert_eq!(NEG.choice_value(idx), val);
+        assert_eq!(NEG.choice_index(val), idx);
+    }
+    assert_eq!((NEG.choice_index(-10.0), NEG.choice_index(-1.6), NEG.choice_index(-1.4), NEG.choice_index(10.0)), (0, 0, 1, 2));
+    assert_eq!(NEG.choice_value(9), 0.0);
+
+    for (idx, val) in [(0, 5.0), (1, 6.0), (2, 7.0)] {
+        assert_eq!(POS.choice_value(idx), val);
+        assert_eq!(POS.choice_index(val), idx);
+    }
+    assert_eq!((POS.choice_index(0.0), POS.choice_index(5.4), POS.choice_index(5.6), POS.choice_index(99.0)), (0, 0, 1, 2));
+    assert_eq!(POS.choice_value(9), 7.0);
+
+    assert_eq!((EMPTY.choice_index(0.0), EMPTY.choice_index(-3.0)), (0, 0));
+    assert_eq!((EMPTY.choice_value(0), EMPTY.choice_value(3)), (0.0, 0.0));
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(POS.choice_index(bad), 0);
+    }
+    assert_eq!((INF_MIN.choice_index(1.0), NAN_MIN.choice_index(1.0)), (0, 0));
+    assert!(INF_MIN.choice_value(1).is_finite());
+    assert!(NAN_MIN.choice_value(1).is_finite());
+}
+
+#[test]
+fn shifted_choice_presets_keys_menu_and_tree_use_min_offset() {
+    use rune::{Key, KeyEvent, Mods};
+
+    const NEG: Knob = Knob { min: -2.0, max: 0.0, default: -1.0, ..Knob::choice("Neg", &["low", "mid", "high"], 0) };
+    const POS: Knob = Knob { min: 5.0, max: 7.0, default: 6.0, ..Knob::choice("Pos", &["alpha", "beta", "gamma"], 0) };
+    const OFFSET_G: Group = Group::new("Offset", "off", &[NEG, POS]);
+    const GS: &[Group] = &[OFFSET_G];
+
+    let plain = |key| KeyEvent { key, mods: Mods::default() };
+    let mut k = Knobs::default();
+    k.show();
+
+    assert_eq!(k.code(&OFFSET_G), "Neg = -1 (mid)\nPos = 6 (beta)");
+    k.set(&NEG, -2.0);
+    k.set(&POS, 7.0);
+    assert_eq!(k.code(&OFFSET_G), "Neg = -2 (low)\nPos = 7 (gamma)");
+
+    assert!(k.open_choice(GS, "Pos"));
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 2, .. }));
+    assert!(k.panel_key(GS, &plain(Key::Enter)));
+    assert!(!k.menu_open());
+    assert_eq!(k.get(&POS), 7.0);
+
+    assert!(k.open_choice(GS, "Pos"));
+    assert!(k.panel_key(GS, &plain(Key::Down)));
+    assert!(k.panel_key(GS, &plain(Key::Text(" ".into()))));
+    assert_eq!(k.get(&POS), 5.0);
+
+    assert!(k.open_choice(GS, "Pos"));
+    assert!(k.panel_key(GS, &plain(Key::Text("2".into()))));
+    assert_eq!(k.get(&POS), 6.0);
+
+    assert!(k.open_choice(GS, "Neg"));
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 0, .. }));
+    assert!(k.panel_key(GS, &plain(Key::Down)));
+    assert!(k.panel_key(GS, &plain(Key::Enter)));
+    assert_eq!(k.get(&NEG), -1.0);
+
+    k.cursor = 0;
+    assert!(k.panel_key(GS, &plain(Key::Enter)));
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 1, .. }));
+    assert!(k.panel_key(GS, &plain(Key::Escape)));
+    assert!(k.panel_key(GS, &plain(Key::Text(" ".into()))));
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 1, .. }));
+    assert!(k.panel_key(GS, &plain(Key::Escape)));
+    assert!(k.panel_key(GS, &plain(Key::Text("3".into()))));
+    assert_eq!(k.get(&NEG), 0.0);
+
+    k.cursor = 1;
+    assert!(k.panel_key(GS, &plain(Key::Text("1".into()))));
+    assert_eq!(k.get(&POS), 5.0);
+
+    k.set_folded("Offset", false);
+    let plan = tree::plan(&k, GS, BTreeSet::new());
+    k.set_at(Some(tree::Node::Knob(0, 0)), GS);
+    assert_eq!(k.tree_key(GS, &plan, &plain(Key::Enter)), tree::Did::Now);
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 2, .. }));
+    k.close_menu();
+    assert_eq!(k.tree_key(GS, &plan, &plain(Key::Text(" ".into()))), tree::Did::Now);
+    assert!(matches!(k.menu, menu::Menu::Choice { cursor: 2, .. }));
+    k.close_menu();
+    assert_eq!(k.tree_key(GS, &plan, &plain(Key::Text("1".into()))), tree::Did::Now);
+    assert_eq!(k.get(&NEG), -2.0);
+}
+
+#[test]
+fn clamp_and_random_stay_finite_for_infinite_and_full_f32_bounds() {
+    const INF_BOTH: Knob = Knob::new("InfBoth", f32::NEG_INFINITY, f32::INFINITY, 5.0).step(1.0);
+    const INF_LO: Knob = Knob::new("InfLo", f32::NEG_INFINITY, 10.0, 2.0);
+    const INF_HI: Knob = Knob::new("InfHi", 0.0, f32::INFINITY, 2.0).step(0.5);
+    const INF_INV: Knob = Knob::new("InfInv", f32::INFINITY, f32::NEG_INFINITY, 5.0);
+    const INF_POS_EQ: Knob = Knob::new("InfPosEq", f32::INFINITY, f32::INFINITY, 3.0);
+    const INF_NEG_EQ: Knob = Knob::new("InfNegEq", f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NAN);
+    const INF_INV_FIN: Knob = Knob::new("InfInvFin", f32::INFINITY, 2.0, 5.0);
+    const INF_DEFAULT: Knob = Knob::new("InfDef", f32::NAN, f32::NAN, f32::INFINITY);
+    const FULL: Knob = Knob::new("Full", -f32::MAX, f32::MAX, 0.0);
+    const FULL_STEP: Knob = Knob::new("FullStep", -f32::MAX, f32::MAX, 0.0).step(1.0);
+    const FULL_HALF: Knob = Knob::new("FullHalf", -f32::MAX, f32::MAX, 0.0).step(0.5);
+    const EXTREME_G: Group = Group::new(
+        "Ext",
+        "e",
+        &[INF_BOTH, INF_LO, INF_HI, INF_INV, INF_POS_EQ, INF_NEG_EQ, INF_INV_FIN, INF_DEFAULT, FULL, FULL_STEP],
+    );
+    const ZERO_INF: Group = Group::new("ZeroInf", "z1", &[INF_BOTH]);
+    const ZERO_FULL: Group = Group::new("ZeroFull", "z2", &[FULL]);
+
+    for d in EXTREME_G.knobs {
+        let (lo, hi) = d.bounds();
+        assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "{}: ({lo}, {hi})", d.name);
+        for input in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -f32::MAX, 0.0, 6.0, f32::MAX] {
+            let out = d.clamp(input);
+            assert!(out.is_finite() && (lo..=hi).contains(&out), "{}({input}) = {out}", d.name);
+        }
+    }
+    assert_eq!(INF_BOTH.clamp(6.0), 6.0);
+    assert_eq!((INF_BOTH.clamp(f32::NEG_INFINITY), INF_BOTH.clamp(f32::INFINITY)), (-f32::MAX, f32::MAX));
+    assert_eq!((INF_HI.clamp(2.3), INF_HI.clamp(f32::INFINITY), INF_LO.clamp(20.0)), (2.5, f32::MAX, 10.0));
+    assert_eq!(INF_INV.clamp(1.0), 5.0);
+    assert_eq!(INF_POS_EQ.clamp(1.0), 3.0);
+    assert_eq!(INF_NEG_EQ.clamp(1.0), 0.0);
+    assert_eq!(INF_INV_FIN.clamp(1.0), 2.0);
+    assert_eq!(INF_DEFAULT.clamp(1.0), 0.0);
+    assert_eq!(FULL_HALF.clamp(6.0), 6.0);
+    assert_eq!(FULL_STEP.clamp(6.0), 6.0);
+    assert_eq!((FULL_HALF.clamp(f32::NEG_INFINITY), FULL_HALF.clamp(f32::INFINITY)), (-f32::MAX, f32::MAX));
+
+    let mut k = Knobs::default();
+    // Seed 1 yields `(seed >> 40) == 0` on the first xorshift64 step, exercising `f == 0.0`.
+    k.seed = 1;
+    k.random(&ZERO_INF);
+    assert_eq!(k.get(&INF_BOTH), -f32::MAX);
+    k.seed = 1;
+    k.random(&ZERO_FULL);
+    assert_eq!(k.get(&FULL), -f32::MAX);
+
+    k.seed = 0x9e37_79b9_7f4a_7c15;
+    let mut saw_interior = false;
+    for _ in 0..64 {
+        k.random(&EXTREME_G);
+        for d in EXTREME_G.knobs {
+            let v = k.get(d);
+            let (lo, hi) = d.bounds();
+            assert!(v.is_finite() && (lo..=hi).contains(&v), "{} = {v}", d.name);
+        }
+        if k.get(&FULL).abs() < f32::MAX * 0.9 {
+            saw_interior = true;
+        }
+    }
+    assert!(saw_interior, "random over [-f32::MAX, f32::MAX] must span interior values");
+}

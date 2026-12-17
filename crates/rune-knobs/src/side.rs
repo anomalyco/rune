@@ -258,7 +258,7 @@ fn about(k: &Knobs, groups: &[Group], st: Style) -> El {
             let c = if d.describe().is_empty() { c } else { c.child(text(d.describe()).key("knobs-about-line").font(ABOUT).color(st.fg3).wrap()) };
             let opt = match &k.hot_opt {
                 Some((n, j)) if *n == d.name => Some(*j),
-                _ if !d.labels.is_empty() => Some(k.get(d).round() as usize),
+                _ if !d.labels.is_empty() => Some(d.choice_index(k.get(d))),
                 _ => None,
             };
             match opt.and_then(|j| Some((d.labels.get(j)?, d.hint(j)))) {
