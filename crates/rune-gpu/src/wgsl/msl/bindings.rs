@@ -94,12 +94,14 @@ pub(super) fn resolve_scoped_globals(
             let (_, reach_g) = collect_reachable_from_fn(module, &f.name);
             let globals =
                 all_globals.iter().filter(|g| reach_g.contains(&g.name)).cloned().collect();
+            let workgroup_globals =
+                all_workgroups.iter().filter(|(n, _)| reach_g.contains(n)).cloned().collect();
             let private_globals =
                 all_privates.iter().filter(|pg| reach_g.contains(&pg.name)).cloned().collect();
             let sizes_buffer = array_len_fns.contains(&f.name).then_some(0);
             scopes.insert(
                 f.name.clone(),
-                FnScope { globals, workgroup_globals: Vec::new(), private_globals, sizes_buffer },
+                FnScope { globals, workgroup_globals, private_globals, sizes_buffer },
             );
         }
     }

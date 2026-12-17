@@ -8,10 +8,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use super::bindings::{alloc_helper_name, collect_module_names};
-use super::helpers::{
-    bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar,
-    msl_type_from_resolved,
-};
+use super::helpers::{bin_op_str, format_msl_float, infer_msl_elem_type, msl_ident, msl_scalar};
 use super::ptr_ident::{emit_angle_conv, emit_fmod_binary};
 use super::MslWriter;
 use crate::wgsl::ast::*;
@@ -64,6 +61,10 @@ impl MslHelperNames {
 
     pub(super) fn alloc(&mut self, base: &str) -> String {
         alloc_helper_name(&mut self.used, base)
+    }
+
+    pub(super) fn reserve(&mut self, name: &str) {
+        self.used.insert(name.to_owned());
     }
 
     pub(super) fn alloc_ext_tex(&mut self, base: &str) -> [String; 4] {
@@ -174,7 +175,8 @@ impl<'a> MslWriter<'a> {
             self.used_names.insert(ptr.clone());
             if !*first { self.out.push_str(", "); }
             *first = false;
-            write!(self.out, "threadgroup {}* {ptr} [[threadgroup({idx})]]", msl_type_from_resolved(ty)).ok();
+            let msl_ty = self.msl_type_resolved(ty);
+            write!(self.out, "threadgroup {msl_ty}* {ptr} [[threadgroup({idx})]]").ok();
         }
     }
 
@@ -182,23 +184,25 @@ impl<'a> MslWriter<'a> {
         let mut targets = Vec::with_capacity(workgroups.len());
         for (name, ty) in workgroups {
             let ptr = self.wg_ptr_names[name.as_str()].clone();
-            let base = msl_ident(name);
-            let msl_ty = msl_type_from_resolved(ty);
-            if self.param_names.contains(&base) || self.param_names.contains(name.as_str()) {
+            let base = self.module_ident(name);
+            let msl_ty = self.msl_type_resolved(ty);
+            let target = if self.param_names.contains(&base) {
                 if !self.locals.contains_key(name) {
                     let alias = self.alloc_numbered(&format!("_rune_wg_{name}"));
                     self.param_names.insert(alias.clone());
                     self.renames.insert(name.clone(), alias.clone());
                     writeln!(self.out, "    threadgroup {msl_ty}& {alias} = *{ptr};").ok();
-                    targets.push(alias);
+                    alias
                 } else {
-                    targets.push(format!("(*{ptr})"));
+                    format!("(*{ptr})")
                 }
             } else {
                 self.param_names.insert(base.clone());
                 writeln!(self.out, "    threadgroup {msl_ty}& {base} = *{ptr};").ok();
-                targets.push(base);
-            }
+                base
+            };
+            self.wg_arg_names.insert(name.clone(), target.clone());
+            targets.push(target);
         }
         if let Some(li_name) = li {
             writeln!(self.out, "    if ({li_name} == 0u) {{").ok();
@@ -273,7 +277,7 @@ impl<'a> MslWriter<'a> {
                     let &idx = self.sized_indices.get(name)?;
                     let g = self.globals.iter().find(|g| g.name == *name)?;
                     let Type::Array { elem, len: None, .. } = &g.ty else { return None };
-                    Some((idx, 0, msl_type_from_resolved(elem)))
+                    Some((idx, 0, self.msl_type_resolved(elem)))
                 }
                 Expr::Member { base, field } => {
                     let root = match base.as_ref() {
@@ -287,7 +291,7 @@ impl<'a> MslWriter<'a> {
                     let Type::Struct(sn) = &g.ty else { return None };
                     let fl = self.module.struct_layout(sn)?.fields.iter().find(|f| f.name == *field)?;
                     let Type::Array { elem, len: None, .. } = &fl.ty else { return None };
-                    Some((idx, fl.offset, msl_type_from_resolved(elem)))
+                    Some((idx, fl.offset, self.msl_type_resolved(elem)))
                 }
                 _ => None,
             },
@@ -333,6 +337,9 @@ impl<'a> MslWriter<'a> {
                 }
                 if self.locals.contains_key(name) {
                     return ScalarClass::Unknown;
+                }
+                if self.f16_consts.contains(name.as_str()) {
+                    return ScalarClass::Concrete(Scalar::F16);
                 }
                 if let Some(cv) = self.module.const_value(name) {
                     return match cv {
@@ -598,12 +605,14 @@ impl<'a> MslWriter<'a> {
             Expr::Lit(Literal::Int(v, Some('u'))) => format!("{}u", *v as u32),
             Expr::Lit(Literal::Int(v, _)) => format!("{v}"),
             Expr::Lit(Literal::Float(v, sfx)) => format_msl_float(*v, *sfx),
-            Expr::Ident(name) => self.renames.get(name).cloned().unwrap_or_else(|| msl_ident(name)),
+            Expr::Ident(name) => self.renames.get(name).cloned().unwrap_or_else(|| {
+                if self.locals.contains_key(name) { msl_ident(name) } else { self.module_ident(name) }
+            }),
             Expr::Unary { op, expr } => {
                 if *op == UnOp::AddrOf
-                    && let Some(rta) = self.emit_addr_of_rta(expr)
+                    && let Some(sa) = self.emit_addr_of_storage_array(expr)
                 {
-                    return rta;
+                    return sa;
                 }
                 if *op == UnOp::Neg
                     && let Some(Type::Mat(_, _, s)) = self.resolve_msl_expr_type(expr, expected)
@@ -665,11 +674,14 @@ impl<'a> MslWriter<'a> {
                 args.iter().map(|e| self.emit_expr_with_expected(e, Some(scalar))).collect();
             return format!("{}{}({})", msl_scalar(scalar), &callee[3..4], emitted.join(", "));
         }
-        if callee == "arrayLength"
-            && args.len() == 1
-            && let Some(expr) = self.try_emit_array_length(&args[0])
-        {
-            return expr;
+        if callee == "arrayLength" && args.len() == 1 {
+            if let Some(expr) = self.try_emit_array_length(&args[0]) {
+                return expr;
+            }
+            if !self.helper_names.contains("arrayLength") {
+                self.record_array_length_error();
+                return "0u".to_owned();
+            }
         }
         if callee == "array" {
             let elem_exp = match template_args.first() {
@@ -683,7 +695,7 @@ impl<'a> MslWriter<'a> {
                 _ => args
                     .first()
                     .and_then(|e| self.resolve_msl_expr_type(e, elem_exp))
-                    .map(|t| msl_type_from_resolved(&t))
+                    .map(|t| self.msl_type_resolved(&t))
                     .unwrap_or_else(|| infer_msl_elem_type(args.first())),
             };
             return format!("metal::array<{elem_ty}, {}>{{{}}}", emitted.len(), emitted.join(", "));
@@ -728,7 +740,7 @@ impl<'a> MslWriter<'a> {
             "atomicExchange" if a.len() == 2 => format!("atomic_exchange_explicit({}, {}, memory_order_relaxed)", a[0], a[1]),
             "select" if a.len() == 3 => format!("metal::select({}, {}, {})", a[0], a[1], a[2]),
             _ if self.struct_names.contains(callee) => {
-                format!("{}{{{}}}", msl_ident(callee), a.join(", "))
+                format!("{}{{{}}}", self.module_ident(callee), a.join(", "))
             }
             _ => {
                 if let Some(msl_ty) = self.msl_ctor_name(callee, template_args) {

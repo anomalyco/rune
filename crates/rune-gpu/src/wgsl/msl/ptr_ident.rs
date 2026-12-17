@@ -3,18 +3,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::bindings::PrivateGlobal;
 use super::ext_sizes::scalar_of_type;
 use super::helpers::{
-    assign_op_str, builtin_attr_name, msl_global_param, msl_scalar, msl_type_from_resolved,
-    msl_uniform_array_wrap,
+    assign_op_str, builtin_attr_name, entry_stage, msl_global_param, msl_scalar,
+    msl_type_from_resolved_with, msl_uniform_array_wrap,
 };
 use super::stage_in::{StageInPlan, expr_contains_call};
 use super::texture::format_ext_tex_params;
 use super::{GlobalSlot, MslWriter};
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::*;
 use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
@@ -89,6 +90,52 @@ pub(super) fn msl_fn_name(name: &str, _is_entry: bool) -> String {
     if name == "main" { "main_".to_owned() } else { msl_ident(name) }
 }
 
+fn alloc_mod_ident(claimed: &mut HashSet<String>, raw: &HashSet<String>, preferred: String) -> String {
+    if claimed.insert(preferred.clone()) {
+        return preferred;
+    }
+    let mut id = 0usize;
+    loop {
+        let cand = format!("{preferred}_{id}");
+        id += 1;
+        if !raw.contains(&cand)
+            && MSL_RESERVED_IDENTS.binary_search(&cand.as_str()).is_err()
+            && claimed.insert(cand.clone())
+        {
+            return cand;
+        }
+    }
+}
+
+/// Assigns collision-free emitted MSL names for all module-scope declarations (`const`,
+/// `override`, `struct`, `var`, `fn`), returning `(wgsl -> emitted, emitted -> wgsl)`.
+pub(super) fn build_module_idents(
+    module: &ValidatedModule,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut raw = HashSet::new();
+    for c in &module.ast.consts { raw.insert(c.name.clone()); }
+    for o in &module.ast.overrides { raw.insert(o.name.clone()); }
+    for s in &module.ast.structs { raw.insert(s.name.clone()); }
+    for g in module.globals() { raw.insert(g.name.clone()); }
+    for f in &module.ast.functions { raw.insert(f.name.clone()); }
+    let mut claimed = HashSet::with_capacity(raw.len());
+    let mut idents = HashMap::with_capacity(raw.len());
+    let mut owners = HashMap::with_capacity(raw.len());
+    let mut reg = |wgsl: &str, preferred: String| {
+        let chosen = alloc_mod_ident(&mut claimed, &raw, preferred);
+        owners.insert(chosen.clone(), wgsl.to_owned());
+        idents.insert(wgsl.to_owned(), chosen);
+    };
+    for c in &module.ast.consts { reg(&c.name, msl_ident(&c.name)); }
+    for o in &module.ast.overrides { reg(&o.name, msl_ident(&o.name)); }
+    for s in &module.ast.structs { reg(&s.name, msl_ident(&s.name)); }
+    for g in module.globals() { reg(&g.name, msl_ident(&g.name)); }
+    for f in &module.ast.functions {
+        reg(&f.name, msl_fn_name(&f.name, entry_stage(&f.attrs).is_some()));
+    }
+    (idents, owners)
+}
+
 /// Address-space-overloaded compound matrix multiply-assign helpers so side-effecting LHS
 /// expressions evaluate exactly once in both statements and `for`-loop updates.
 pub(super) fn write_msl_mat_mul_assign_helpers(out: &mut String, name: &str) {
@@ -159,6 +206,7 @@ pub(super) fn msl_workgroup_type_size(ty: &Type, module: &ValidatedModule) -> u3
 pub(super) fn existing_local_idx_param(
     f: &FnDecl,
     stage_in: Option<&StageInPlan>,
+    renames: &HashMap<String, String>,
 ) -> Option<String> {
     if let Some(plan) = stage_in {
         return plan.extra_params.iter().find_map(|ep| {
@@ -170,7 +218,7 @@ pub(super) fn existing_local_idx_param(
     f.params
         .iter()
         .find(|p| builtin_attr_name(&p.attrs) == Some("local_invocation_index"))
-        .map(|p| msl_ident(&p.name))
+        .map(|p| renames.get(&p.name).cloned().unwrap_or_else(|| msl_ident(&p.name)))
 }
 
 /// Parses 2- or 3-argument WGSL `ptr<space, T[, access]>` template arguments with WGSL defaults.
@@ -219,12 +267,15 @@ pub(super) fn format_msl_ptr_type(
     inner: &Type,
     access: AccessMode,
     shared: Option<&HashSet<String>>,
+    idents: Option<&HashMap<String, String>>,
 ) -> String {
     match space {
         AddressSpace::Function | AddressSpace::Private => {
-            format!("thread {}*", msl_type_from_resolved(inner))
+            format!("thread {}*", msl_type_from_resolved_with(inner, idents))
         }
-        AddressSpace::Workgroup => format!("threadgroup {}*", msl_type_from_resolved(inner)),
+        AddressSpace::Workgroup => {
+            format!("threadgroup {}*", msl_type_from_resolved_with(inner, idents))
+        }
         AddressSpace::Uniform => {
             let is_shared = |sn: &str| shared.is_some_and(|s| s.contains(sn));
             match inner {
@@ -236,32 +287,39 @@ pub(super) fn format_msl_ptr_type(
                     {
                         format!("constant metal::array<_rune_u_{sn}, {n}>*")
                     } else {
-                        format!("constant metal::array<{}, {n}>*", msl_type_from_resolved(elem))
+                        format!(
+                            "constant metal::array<{}, {n}>*",
+                            msl_type_from_resolved_with(elem, idents)
+                        )
                     }
                 }
                 Type::Struct(sn) if is_shared(sn) => format!("constant _rune_u_{sn}*"),
-                _ => format!("constant {}*", msl_type_from_resolved(inner)),
+                _ => format!("constant {}*", msl_type_from_resolved_with(inner, idents)),
             }
         }
         AddressSpace::Storage => {
             let qual = if access == AccessMode::Read { "const device" } else { "device" };
             match inner {
-                Type::Array { elem, len: None, .. } => {
-                    format!("{qual} {}*", msl_type_from_resolved(elem))
+                Type::Array { elem, .. } => {
+                    format!("{qual} {}*", msl_type_from_resolved_with(elem, idents))
                 }
-                _ => format!("{qual} {}*", msl_type_from_resolved(inner)),
+                _ => format!("{qual} {}*", msl_type_from_resolved_with(inner, idents)),
             }
         }
-        _ => format!("thread {}*", msl_type_from_resolved(inner)),
+        _ => format!("thread {}*", msl_type_from_resolved_with(inner, idents)),
     }
 }
 
-pub(super) fn msl_type_with_shared(ty: &Type, shared: &HashSet<String>) -> String {
+pub(super) fn msl_type_with_shared(
+    ty: &Type,
+    shared: &HashSet<String>,
+    idents: &HashMap<String, String>,
+) -> String {
     match ty {
         Type::Ptr { space, inner, access } => {
-            format_msl_ptr_type(*space, inner, *access, Some(shared))
+            format_msl_ptr_type(*space, inner, *access, Some(shared), Some(idents))
         }
-        other => msl_type_from_resolved(other),
+        other => msl_type_from_resolved_with(other, Some(idents)),
     }
 }
 
@@ -315,15 +373,32 @@ pub(super) fn emit_fmod_binary(
     format!("metal::fmod({l}, {r})")
 }
 
-fn is_storage_rta_ptr(ty: &Type) -> bool {
+fn is_storage_array_ptr(ty: &Type) -> bool {
     matches!(
         ty,
         Type::Ptr { space: AddressSpace::Storage, inner, .. }
-            if matches!(inner.as_ref(), Type::Array { len: None, .. })
+            if matches!(inner.as_ref(), Type::Array { .. })
     )
 }
 
 impl<'a> MslWriter<'a> {
+    pub(super) fn module_ident(&self, name: &str) -> String {
+        self.module_idents.get(name).cloned().unwrap_or_else(|| msl_ident(name))
+    }
+
+    pub(super) fn module_fn_name(&self, name: &str) -> String {
+        self.module_idents.get(name).cloned().unwrap_or_else(|| msl_fn_name(name, false))
+    }
+
+    pub(super) fn record_array_length_error(&self) {
+        let mut slot = self.emit_error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(WgslError::msg(
+                "MSL: arrayLength on pointer parameter is not supported; pass a direct storage binding or local alias",
+            ));
+        }
+    }
+
     pub(super) fn msl_ptr_type_from_ast(&self, args: &[TemplateArg]) -> Option<String> {
         let (space, inner_te, access) = parse_ptr_args(args)?;
         match space {
@@ -340,6 +415,7 @@ impl<'a> MslWriter<'a> {
                     &inner,
                     access,
                     Some(&self.shared_uniform_structs),
+                    Some(&self.module_idents),
                 ))
             }
             _ => None,
@@ -383,26 +459,34 @@ impl<'a> MslWriter<'a> {
         }
     }
 
-    fn is_rta_ptr_expr(&self, expr: &Expr) -> bool {
-        self.resolve_msl_expr_type(expr, None).as_ref().is_some_and(is_storage_rta_ptr)
+    fn is_storage_array_ptr_expr(&self, expr: &Expr) -> bool {
+        self.resolve_msl_expr_type(expr, None).as_ref().is_some_and(is_storage_array_ptr)
     }
 
-    pub(super) fn emit_addr_of_rta(&self, inner: &Expr) -> Option<String> {
+    pub(super) fn emit_addr_of_storage_array(&self, inner: &Expr) -> Option<String> {
         match inner {
-            Expr::Unary { op: UnOp::Deref, expr: ptr } if self.is_rta_ptr_expr(ptr) => {
+            Expr::Unary { op: UnOp::Deref, expr: ptr } if self.is_storage_array_ptr_expr(ptr) => {
                 Some(self.emit_expr(ptr))
             }
             Expr::Ident(name) if !self.locals.contains_key(name) => {
-                let is_rta = self.globals.iter().any(|g| {
+                let is_sa = self.globals.iter().any(|g| {
                     g.name == *name
                         && g.space == AddressSpace::Storage
-                        && matches!(g.ty, Type::Array { len: None, .. })
+                        && matches!(g.ty, Type::Array { .. })
                 });
-                is_rta.then(|| self.emit_expr(inner))
+                is_sa.then(|| self.emit_expr(inner))
             }
-            Expr::Member { .. } => {
-                matches!(self.resolve_msl_expr_type(inner, None), Some(Type::Array { len: None, .. }))
-                    .then(|| self.emit_expr(inner))
+            Expr::Member { .. } | Expr::Index { .. } => {
+                if self.resolve_place_view(inner).0 != AddressSpace::Storage {
+                    return None;
+                }
+                match self.resolve_msl_expr_type(inner, None) {
+                    Some(Type::Array { len: None, .. }) => Some(self.emit_expr(inner)),
+                    Some(Type::Array { len: Some(_), .. }) => {
+                        Some(format!("{}.data()", self.emit_expr(inner)))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         }
@@ -422,7 +506,7 @@ impl<'a> MslWriter<'a> {
         let idx_str = self.emit_expr_with_expected(index, None);
         let suffix = if self.is_wrapped_msl_uniform_array(base) { ".v" } else { "" };
         if let Expr::Unary { op: UnOp::Deref, expr: ptr } = base
-            && self.is_rta_ptr_expr(ptr)
+            && self.is_storage_array_ptr_expr(ptr)
         {
             return format!("{}[{idx_str}]{suffix}", self.emit_expr_with_expected(ptr, None));
         }
@@ -430,7 +514,7 @@ impl<'a> MslWriter<'a> {
         if let Some(ty) = self.resolve_msl_expr_type(base, None)
             && matches!(ty, Type::Ptr { .. })
         {
-            if is_storage_rta_ptr(&ty) {
+            if is_storage_array_ptr(&ty) {
                 format!("{base_str}[{idx_str}]{suffix}")
             } else {
                 format!("(*{base_str})[{idx_str}]{suffix}")
@@ -446,23 +530,29 @@ impl<'a> MslWriter<'a> {
         args: &[Expr],
         emitted: Vec<String>,
     ) -> String {
-        let (callee_globals, callee_privates, pass_sizes) = match &self.fn_scopes {
+        let (callee_globals, callee_privates, callee_workgroups, pass_sizes) = match &self.fn_scopes {
             Some(scopes) => match scopes.get(callee) {
                 Some(sc) => (
                     sc.globals.as_slice(),
                     sc.private_globals.as_slice(),
+                    sc.workgroup_globals.as_slice(),
                     sc.sizes_buffer.is_some(),
                 ),
-                None => (&[][..], &[][..], false),
+                None => (&[][..], &[][..], &[][..], false),
             },
             None => (
                 self.globals.as_slice(),
                 self.private_globals.as_slice(),
+                &[][..],
                 self.sizes_buffer.is_some() && self.array_len_fns.contains(callee),
             ),
         };
         let mut full = Vec::with_capacity(
-            emitted.len() + callee_globals.len() + callee_privates.len() + usize::from(pass_sizes),
+            emitted.len()
+                + callee_globals.len()
+                + callee_privates.len()
+                + callee_workgroups.len()
+                + usize::from(pass_sizes),
         );
         for (arg_expr, arg_str) in args.iter().zip(emitted) {
             if let Some(parts) = self.ext_tex_parts_of(Some(arg_expr)) {
@@ -485,7 +575,7 @@ impl<'a> MslWriter<'a> {
                     .global_arg_names
                     .get(&g.name)
                     .cloned()
-                    .unwrap_or_else(|| msl_ident(&g.name));
+                    .unwrap_or_else(|| self.module_ident(&g.name));
                 full.push(arg);
             }
         }
@@ -494,13 +584,21 @@ impl<'a> MslWriter<'a> {
                 .private_arg_names
                 .get(&pg.name)
                 .cloned()
-                .unwrap_or_else(|| msl_ident(&pg.name));
+                .unwrap_or_else(|| self.module_ident(&pg.name));
+            full.push(arg);
+        }
+        for (wname, _) in callee_workgroups {
+            let arg = self
+                .wg_arg_names
+                .get(wname)
+                .cloned()
+                .unwrap_or_else(|| self.module_ident(wname));
             full.push(arg);
         }
         if pass_sizes {
             full.push(self.names.sizes_param.clone());
         }
-        format!("{}({})", msl_fn_name(callee, false), full.join(", "))
+        format!("{}({})", self.module_fn_name(callee), full.join(", "))
     }
 
     pub(super) fn emit_assign_expr(&mut self, lhs: &Expr, op: AssignOp, rhs: &Expr) -> String {
@@ -544,7 +642,8 @@ impl<'a> MslWriter<'a> {
 
     pub(super) fn bind_param(&mut self, name: &str) -> String {
         let base = msl_ident(name);
-        if self.param_names.contains(&base) {
+        let collides_mod = self.module_ident_owners.get(&base).is_some_and(|o| o != name);
+        if self.param_names.contains(&base) || collides_mod {
             let renamed = self.alloc_numbered(&format!("_rune_param_{name}"));
             self.param_names.insert(renamed.clone());
             self.renames.insert(name.to_owned(), renamed.clone());
@@ -557,8 +656,8 @@ impl<'a> MslWriter<'a> {
     }
 
     pub(super) fn resolve_global_name(&mut self, wgsl_name: &str) -> String {
-        let base = msl_ident(wgsl_name);
-        let name = if self.param_names.contains(&base) || self.param_names.contains(wgsl_name) {
+        let base = self.module_ident(wgsl_name);
+        let name = if self.param_names.contains(&base) {
             let renamed = self.alloc_numbered(&format!("_rune_glob_{wgsl_name}"));
             self.param_names.insert(renamed.clone());
             if !self.locals.contains_key(wgsl_name) {
@@ -567,9 +666,6 @@ impl<'a> MslWriter<'a> {
             renamed
         } else {
             self.param_names.insert(base.clone());
-            if base != wgsl_name {
-                self.param_names.insert(wgsl_name.to_owned());
-            }
             base
         };
         self.global_arg_names.insert(wgsl_name.to_owned(), name.clone());
@@ -585,7 +681,7 @@ impl<'a> MslWriter<'a> {
             self.param_names.insert(part.clone());
             self.used_names.insert(part.clone());
         }
-        let base = msl_ident(wgsl_name);
+        let base = self.module_ident(wgsl_name);
         self.param_names.insert(wgsl_name.to_owned());
         if base != wgsl_name {
             self.param_names.insert(base);
@@ -611,31 +707,45 @@ impl<'a> MslWriter<'a> {
                 format_ext_tex_params(&parts, slots, &self.names.ext_params)
             } else {
                 let emitted = self.resolve_global_name(&g.name);
-                msl_global_param(g, &emitted, is_entry, &self.shared_uniform_structs, self.module)
+                msl_global_param(
+                    g,
+                    &emitted,
+                    is_entry,
+                    &self.shared_uniform_structs,
+                    &self.module_idents,
+                    self.module,
+                )
             };
             self.out.push_str(&decl);
         }
     }
 
-    pub(super) fn resolve_private_name(&mut self, pg: &PrivateGlobal) -> String {
-        let base = msl_ident(&pg.name);
-        let name = if self.param_names.contains(&base) || self.param_names.contains(&pg.name) {
-            let renamed = self.alloc_numbered(&format!("_rune_priv_{}", pg.name));
+    fn resolve_scoped_global_name(&mut self, wgsl_name: &str, ty: &Type, prefix: &str) -> String {
+        let base = self.module_ident(wgsl_name);
+        if self.param_names.contains(&base) {
+            let renamed = self.alloc_numbered(&format!("{prefix}_{wgsl_name}"));
             self.param_names.insert(renamed.clone());
-            if !self.locals.contains_key(&pg.name) {
-                self.renames.insert(pg.name.clone(), renamed.clone());
-                self.local_tys.insert(pg.name.clone(), pg.ty.clone());
+            if !self.locals.contains_key(wgsl_name) {
+                self.renames.insert(wgsl_name.to_owned(), renamed.clone());
+                self.local_tys.insert(wgsl_name.to_owned(), ty.clone());
             }
             renamed
         } else {
             self.param_names.insert(base.clone());
-            if base != pg.name {
-                self.param_names.insert(pg.name.clone());
-            }
-            self.local_tys.insert(pg.name.clone(), pg.ty.clone());
+            self.local_tys.insert(wgsl_name.to_owned(), ty.clone());
             base
-        };
+        }
+    }
+
+    pub(super) fn resolve_private_name(&mut self, pg: &PrivateGlobal) -> String {
+        let name = self.resolve_scoped_global_name(&pg.name, &pg.ty, "_rune_priv");
         self.private_arg_names.insert(pg.name.clone(), name.clone());
+        name
+    }
+
+    pub(super) fn resolve_workgroup_name(&mut self, wgsl_name: &str, ty: &Type) -> String {
+        let name = self.resolve_scoped_global_name(wgsl_name, ty, "_rune_wg");
+        self.wg_arg_names.insert(wgsl_name.to_owned(), name.clone());
         name
     }
 
@@ -644,7 +754,8 @@ impl<'a> MslWriter<'a> {
         let needs_rename = self.param_names.contains(name)
             || self.param_names.contains(&base)
             || self.renames.contains_key(name)
-            || self.emitted_locals.get(&base).is_some_and(|prev| prev != name);
+            || self.emitted_locals.get(&base).is_some_and(|prev| prev != name)
+            || self.module_ident_owners.get(&base).is_some_and(|o| o != name);
         self.locals.insert(name.to_owned(), init_uniform);
         if needs_rename {
             let renamed = loop {

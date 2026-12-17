@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::ptr_ident::{format_msl_ptr_type, msl_type_with_shared};
@@ -163,7 +163,10 @@ pub(super) fn entry_stage(attrs: &[Attribute]) -> Option<WgslStage> {
     None
 }
 
-pub(super) fn msl_type_from_resolved(ty: &Type) -> String {
+pub(super) fn msl_type_from_resolved_with(
+    ty: &Type,
+    idents: Option<&HashMap<String, String>>,
+) -> String {
     match ty {
         Type::Void => "void".to_owned(),
         Type::Scalar(s) => msl_scalar(*s).to_owned(),
@@ -173,10 +176,12 @@ pub(super) fn msl_type_from_resolved(ty: &Type) -> String {
         Type::Vec(n, s) => format!("{}{n}", msl_scalar(*s)),
         Type::Mat(c, r, s) => format!("{}{c}x{r}", msl_scalar(*s)),
         Type::Array { elem, len: Some(n), .. } => {
-            format!("metal::array<{}, {n}>", msl_type_from_resolved(elem))
+            format!("metal::array<{}, {n}>", msl_type_from_resolved_with(elem, idents))
         }
-        Type::Array { elem, len: None, .. } => msl_type_from_resolved(elem),
-        Type::Struct(name) => msl_ident(name),
+        Type::Array { elem, len: None, .. } => msl_type_from_resolved_with(elem, idents),
+        Type::Struct(name) => {
+            idents.and_then(|m| m.get(name)).cloned().unwrap_or_else(|| msl_ident(name))
+        }
         Type::Texture2d(s) => format!("texture2d<{}>", msl_scalar(*s)),
         Type::Texture3d(s) => format!("texture3d<{}>", msl_scalar(*s)),
         Type::Texture2dArray(s) => format!("texture2d_array<{}>", msl_scalar(*s)),
@@ -192,7 +197,9 @@ pub(super) fn msl_type_from_resolved(ty: &Type) -> String {
             format!("texture2d<{elem}, {acc}>")
         }
         Type::Sampler | Type::SamplerComparison => "sampler".to_owned(),
-        Type::Ptr { space, inner, access } => format_msl_ptr_type(*space, inner, *access, None),
+        Type::Ptr { space, inner, access } => {
+            format_msl_ptr_type(*space, inner, *access, None, idents)
+        }
         _ => "float4".to_owned(),
     }
 }
@@ -212,6 +219,7 @@ pub(super) fn msl_global_param(
     emitted_name: &str,
     with_attr: bool,
     shared: &HashSet<String>,
+    idents: &HashMap<String, String>,
     module: &ValidatedModule,
 ) -> String {
     let attr = if !with_attr {
@@ -239,19 +247,19 @@ pub(super) fn msl_global_param(
                 .find(|ag| ag.name == g.name)
                 .and_then(|ag| ag.ty.as_ref())
                 .and_then(|te| msl_texture_type_from_ast(module, te))
-                .unwrap_or_else(|| msl_type_from_resolved(&g.ty));
+                .unwrap_or_else(|| msl_type_from_resolved_with(&g.ty, Some(idents)));
             format!("{ty} {emitted_name}{attr}")
         }
         Type::Sampler | Type::SamplerComparison => {
-            format!("{} {emitted_name}{attr}", msl_type_from_resolved(&g.ty))
+            format!("{} {emitted_name}{attr}", msl_type_from_resolved_with(&g.ty, Some(idents)))
         }
         Type::Array { elem, .. } if g.space == AddressSpace::Storage => {
             let qual = if g.access == Some(AccessMode::Read) { "const device" } else { "device" };
-            format!("{qual} {}* {emitted_name}{attr}", msl_type_from_resolved(elem))
+            format!("{qual} {}* {emitted_name}{attr}", msl_type_from_resolved_with(elem, Some(idents)))
         }
         _ if g.space == AddressSpace::Storage => {
             let qual = if g.access == Some(AccessMode::Read) { "const device" } else { "device" };
-            format!("{qual} {}& {emitted_name}{attr}", msl_type_from_resolved(&g.ty))
+            format!("{qual} {}& {emitted_name}{attr}", msl_type_from_resolved_with(&g.ty, Some(idents)))
         }
         Type::Array { elem, len: Some(n), .. } if g.space == AddressSpace::Uniform => {
             if let Some((tag, _, _)) = msl_uniform_array_wrap(elem) {
@@ -259,14 +267,14 @@ pub(super) fn msl_global_param(
             } else if let Type::Struct(sn) = &**elem && shared.contains(sn) {
                 format!("constant metal::array<_rune_u_{sn}, {n}>& {emitted_name}{attr}")
             } else {
-                format!("constant metal::array<{}, {n}>& {emitted_name}{attr}", msl_type_from_resolved(elem))
+                format!("constant metal::array<{}, {n}>& {emitted_name}{attr}", msl_type_from_resolved_with(elem, Some(idents)))
             }
         }
         Type::Struct(sn) if g.space == AddressSpace::Uniform && shared.contains(sn) => {
             format!("constant _rune_u_{sn}& {emitted_name}{attr}")
         }
         _ => {
-            format!("constant {}& {emitted_name}{attr}", msl_type_from_resolved(&g.ty))
+            format!("constant {}& {emitted_name}{attr}", msl_type_from_resolved_with(&g.ty, Some(idents)))
         }
     }
 }
@@ -440,6 +448,10 @@ pub(super) fn assign_op_str(op: AssignOp) -> &'static str {
 }
 
 impl<'a> MslWriter<'a> {
+    pub(super) fn msl_type_resolved(&self, ty: &Type) -> String {
+        msl_type_from_resolved_with(ty, Some(&self.module_idents))
+    }
+
     pub(super) fn write_msl_uniform_array_helpers(&mut self) {
         let mut needed: BTreeSet<(String, String)> = BTreeSet::new();
         let mut record = |ty: &Type| {
@@ -471,7 +483,7 @@ impl<'a> MslWriter<'a> {
 
     pub(super) fn write_msl_struct(&mut self, s: &StructDecl) {
         let is_buf = self.buffer_structs.contains(&s.name);
-        let msl_name = msl_ident(&s.name);
+        let msl_name = self.module_ident(&s.name);
         if self.shared_uniform_structs.contains(&s.name) {
             self.write_msl_struct_variant(s, &msl_name, is_buf, false);
             let u_name = format!("_rune_u_{}", s.name);
@@ -515,7 +527,7 @@ impl<'a> MslWriter<'a> {
                     pad_idx += 1;
                 }
                 if let Type::Array { elem, len: None, .. } = &fl.ty {
-                    writeln!(self.out, "    {} {}[1];", msl_type_from_resolved(elem), msl_ident(&f.name)).ok();
+                    writeln!(self.out, "    {} {}[1];", self.msl_type_resolved(elem), msl_ident(&f.name)).ok();
                     has_rta = true;
                     cursor = fl.offset;
                     continue;
@@ -658,7 +670,7 @@ impl<'a> MslWriter<'a> {
                     };
                     Some(format!("{scalar}{c}x{r}"))
                 } else {
-                    self.module.aliases.get(other).map(msl_type_from_resolved)
+                    self.module.aliases.get(other).map(|t| self.msl_type_resolved(t))
                 }
             }
         }
@@ -671,7 +683,11 @@ impl<'a> MslWriter<'a> {
         match ty {
             TypeExpr::Named(n) => {
                 if let Some(aliased) = self.module.aliases.get(n) {
-                    return msl_type_with_shared(aliased, &self.shared_uniform_structs);
+                    return msl_type_with_shared(
+                        aliased,
+                        &self.shared_uniform_structs,
+                        &self.module_idents,
+                    );
                 }
                 match n.as_str() {
                     "f32" => "float".to_owned(),
@@ -693,7 +709,7 @@ impl<'a> MslWriter<'a> {
                     "vec4h" => "half4".to_owned(),
                     "sampler" | "sampler_comparison" => "sampler".to_owned(),
                     other => parse_mat_alias(other).map_or_else(
-                        || msl_ident(other),
+                        || self.module_ident(other),
                         |(c, r, s)| format!("{}{c}x{r}", msl_scalar(s)),
                     ),
                 }

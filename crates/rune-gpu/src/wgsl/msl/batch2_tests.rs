@@ -486,3 +486,233 @@ fn cs_b() {
     assert!(out.source.contains("helper_shared(shared_u)"), "MSL:\n{}", out.source);
     verify_msl_with_xcrun("issue_8518_shared_bindings", &out.source);
 }
+
+#[test]
+fn issue_8510_fixed_size_storage_array_pointers_match_global_element_ptr() {
+    let src = r#"
+struct WithArr {
+    arr: array<f32, 4>,
+}
+@group(0) @binding(0) var<storage, read_write> fixed_g: array<f32, 4>;
+@group(0) @binding(1) var<storage, read> fixed_ro: array<f32, 4>;
+@group(0) @binding(2) var<storage, read_write> holder: WithArr;
+@group(0) @binding(3) var<storage, read> ro_holder: WithArr;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+fn write_fixed(p: ptr<storage, array<f32, 4>, read_write>, v: f32) {
+    p[0u] = v;
+    (*p)[1u] = v + 1.0;
+}
+
+fn read_fixed(p: ptr<storage, array<f32, 4>, read>) -> f32 {
+    return p[0u] + (*p)[1u];
+}
+
+@compute @workgroup_size(1)
+fn cs_fixed() {
+    write_fixed(&fixed_g, 2.0);
+    write_fixed(&holder.arr, 3.0);
+    let local_p: ptr<storage, array<f32, 4>, read_write> = &holder.arr;
+    local_p[2u] = 4.0;
+    let g_p = &fixed_ro;
+    out[0u] = read_fixed(&fixed_ro) + read_fixed(&ro_holder.arr) + g_p[0u] + local_p[2u];
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile fixed storage array ptr");
+    for expected in [
+        "void write_fixed(device float* p, float v",
+        "p[0u] = v;",
+        "p[1u] = (v + 1.0f);",
+        "float read_fixed(const device float* p",
+        "return (p[0u] + p[1u]);",
+        "write_fixed(fixed_g, 2.0f,",
+        "write_fixed(holder.arr.data(), 3.0f,",
+        "device float* const local_p = holder.arr.data();",
+        "local_p[2u] = 4.0f;",
+        "const auto g_p = fixed_ro;",
+        "read_fixed(fixed_ro,",
+        "read_fixed(ro_holder.arr.data(),",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    assert!(!out.source.contains("(&fixed_g)"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("(&fixed_ro)"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("(&holder.arr)"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("(*p)[1u]"), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("issue_8510_fixed_storage_arr_ptr", &out.source);
+}
+
+#[test]
+fn issue_8510_array_length_on_ptr_param_fails_closed() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> items: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+fn len_of(p: ptr<storage, array<u32>, read>) -> u32 {
+    return arrayLength(p);
+}
+
+@compute @workgroup_size(1)
+fn cs() {
+    out[0u] = len_of(&items);
+}
+"#;
+    let err = compile_to_msl(src, &MslOptions::default())
+        .expect_err("arrayLength on pointer parameter must return WgslError");
+    assert!(
+        err.message.contains("arrayLength on pointer parameter"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[test]
+fn issue_8518_multi_entry_point_forwards_reachable_workgroup_globals() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> buf_a: array<u32>;
+@group(0) @binding(0) var<storage, read> buf_b: array<u32>;
+@group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+
+var<workgroup> wg_a: u32;
+var<workgroup> wg_arr: array<u32, 4>;
+
+fn wg_leaf(idx: u32) -> u32 {
+    wg_a = wg_a + buf_a[0u];
+    return wg_arr[idx] + wg_a;
+}
+
+fn wg_mid(idx: u32) -> u32 {
+    return wg_leaf(idx);
+}
+
+fn read_b() -> u32 {
+    return buf_b[0u];
+}
+
+@compute @workgroup_size(1)
+fn cs_wg_a() {
+    out_buf[0u] = wg_mid(0u);
+}
+
+@compute @workgroup_size(1)
+fn cs_b() {
+    out_buf[0u] = read_b();
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile #8518 workgroup MSL");
+    let leaf_sig = fn_signature(&out.source, "uint wg_leaf(");
+    assert_eq!(
+        leaf_sig,
+        "uint wg_leaf(uint idx, const device uint* buf_a, threadgroup uint& wg_a, threadgroup metal::array<uint, 4>& wg_arr)"
+    );
+    let mid_sig = fn_signature(&out.source, "uint wg_mid(");
+    assert_eq!(
+        mid_sig,
+        "uint wg_mid(uint idx, const device uint* buf_a, threadgroup uint& wg_a, threadgroup metal::array<uint, 4>& wg_arr)"
+    );
+    assert_eq!(fn_signature(&out.source, "uint read_b("), "uint read_b(const device uint* buf_b)");
+    assert!(out.source.contains("wg_leaf(idx, buf_a, wg_a, wg_arr)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_mid(0u, buf_a, wg_a, wg_arr)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("read_b(buf_b)"), "MSL:\n{}", out.source);
+    let cs_b_sig = fn_signature(&out.source, "kernel void cs_b(");
+    assert!(!cs_b_sig.contains("threadgroup"), "cs_b leaked workgroup param:\n{cs_b_sig}");
+    verify_msl_with_xcrun("issue_8518_workgroup_forward", &out.source);
+}
+
+#[test]
+fn issue_8512_module_f16_consts_emit_half_angle_factors() {
+    let src = r#"
+enable f16;
+
+const H_TYPED: f16 = 90.0h;
+const H_LIT = 45.0h;
+const H_CAST = f16(180.0);
+const H_CHAIN = H_TYPED + 10.0h;
+const H_VEC: vec2<f16> = vec2<f16>(30.0h, 60.0h);
+override H_OVR: f16 = 15.0h;
+
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+
+@compute @workgroup_size(1)
+fn cs_f16_consts() {
+    let a = radians(H_TYPED);
+    let b = degrees(H_LIT);
+    let c = radians(H_CAST);
+    let d = radians(H_CHAIN);
+    let e = radians(H_VEC);
+    let f = degrees(H_OVR);
+    var sum = f32(a + b + c + d + e.x + f);
+    {
+        let H_TYPED = 180.0f;
+        sum = sum + radians(H_TYPED);
+    }
+    out[0u] = sum;
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile #8512 f16 consts");
+    for expected in [
+        "(H_TYPED * 0.017453292h)",
+        "(H_LIT * 57.29578h)",
+        "(H_CAST * 0.017453292h)",
+        "(H_CHAIN * 0.017453292h)",
+        "(H_VEC * 0.017453292h)",
+        "(H_OVR * 57.29578h)",
+        "(H_TYPED * 0.017453292519943295f)",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_8512_f16_consts", &out.source);
+}
+
+#[test]
+fn issue_8517_module_scope_identifier_collisions_disambiguate() {
+    let src = r#"
+const kernel: f32 = 1.0;
+const _r_kernel: f32 = 2.0;
+
+struct device {
+    x: f32,
+}
+struct _r_device {
+    x: f32,
+}
+
+@group(0) @binding(0) var<uniform> d1: device;
+@group(0) @binding(1) var<uniform> d2: _r_device;
+@group(0) @binding(2) var<uniform> thread: f32;
+@group(0) @binding(3) var<uniform> _r_thread: f32;
+@group(0) @binding(4) var<storage, read_write> out: array<f32>;
+
+fn main_() -> f32 {
+    return kernel + _r_kernel + d1.x + d2.x + thread + _r_thread;
+}
+
+@compute @workgroup_size(1)
+fn main() {
+    let a = device(1.0);
+    let b = _r_device(2.0);
+    out[0u] = main_() + a.x + b.x;
+}
+"#;
+    let out = compile_to_msl(src, &MslOptions::default()).expect("compile #8517 module collisions");
+    assert_eq!(out.entry_points, vec![("main__0".to_owned(), WgslStage::Compute, [1, 1, 1])]);
+    for expected in [
+        "constant float _r_kernel = 1.0f;",
+        "constant float _r_kernel_0 = 2.0f;",
+        "struct _r_device {",
+        "struct _r_device_0 {",
+        "constant _r_device& d1",
+        "constant _r_device_0& d2",
+        "constant float& _r_thread",
+        "constant float& _r_thread_0",
+        "float main_(",
+        "kernel void main__0(",
+        "(_r_kernel + _r_kernel_0)",
+        "_r_device{1.0f}",
+        "_r_device_0{2.0f}",
+        "main_(d1, d2, _r_thread, _r_thread_0, out)",
+    ] {
+        assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_8517_module_collisions", &out.source);
+}
