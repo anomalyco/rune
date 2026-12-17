@@ -20,7 +20,7 @@ pub mod gpu;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
-mod rebind;
+pub(crate) mod rebind;
 pub mod wgsl;
 
 use std::mem::{offset_of, size_of};

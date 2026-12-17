@@ -1,4 +1,9 @@
-use super::*;
+#[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
+use rune_paint::{
+    Instance, Kind, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM, LAYER_MOTION_BLUR_PARAM,
+    LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM,
+};
+use rune_paint::{Blend, NO_CLIP};
 
 /// True for the 8-bit SDR render formats that use 4 B/px isolated layers; HDR, wide-color, and
 /// 10-bit (`Rgb10a2Unorm`) formats stay on `Rgba16Float` (8 B/px).
@@ -70,14 +75,7 @@ pub const MAX_RETAINED_TARGETS: usize = 896;
 pub const MAX_SPARE_TARGETS: usize = 512;
 #[cfg(target_arch = "wasm32")]
 pub const MAX_SPARE_TARGETS: usize = 256;
-/// Maximum width or height of a cached subtree's offscreen texture in device pixels.
-#[cfg(not(target_arch = "wasm32"))]
-pub const MAX_CACHE_DIM: u32 = 4096;
-/// Maximum width or height of a cached subtree's offscreen texture in device pixels on `wasm32`
-/// (3072 px fits 3x mobile viewports such as 1290×2796 monolithic; larger subtrees route to
-/// viewport-culled `512×512` tiled backing).
-#[cfg(target_arch = "wasm32")]
-pub const MAX_CACHE_DIM: u32 = 3072;
+pub use rune_paint::MAX_CACHE_DIM;
 
 /// Scales [`DEFAULT_CACHE_BUDGET`] proportionally to `bpp` (16 MiB at 4 B/px SDR, 32 MiB at 8 B/px HDR).
 #[inline]
@@ -134,7 +132,7 @@ impl SparePolicy {
     pub const STANDARD: Self = Self {
         max_targets: MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: SPARE_BYTES,
-        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
+        trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: None,
     };
 
@@ -144,7 +142,7 @@ impl SparePolicy {
     pub const INTEGRATED_GPU: Self = Self {
         max_targets: IGPU_MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: IGPU_SPARE_BYTES,
-        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
+        trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: Some(IGPU_EXCESS_SPARE_GRACE_FRAMES),
     };
 
@@ -311,7 +309,7 @@ pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
                     if hidden { FLAG_HIDDEN } else { 0 } | if additive { FLAG_ADDITIVE } else { 0 },
                 );
                 if !hidden {
-                    let sigma = layer_blur::sigma(i.params[2]);
+                    let sigma = rune_paint::layer_blur_sigma(i.params[2]);
                     let cache = i.params[3] == 1.0;
                     let shader = i.params[3] == LAYER_SHADER_PARAM
                         || i.params[3] == LAYER_MASK_PARAM

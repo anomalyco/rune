@@ -410,7 +410,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                     let f = desk.snapshot(i, real_t);
                     json!({ "key": f.key, "frame": f.frame, "visible": f.visible, "focused": f.focused })
                 }).collect::<Vec<_>>().into();
-                crate::tooling::apply_rune_tree_hook(&mut tree);
+                crate::tooling::apply_tree_hook(&mut tree);
                 crate::tooling::sanitize_non_finite(&mut tree);
                 let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap {

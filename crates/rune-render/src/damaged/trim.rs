@@ -400,7 +400,7 @@ impl Renderer {
             let Some(since) = d.retained.unfocused_since() else {
                 return false;
             };
-            if d.retained.as_allocated().is_none() && self.layers.spare.is_empty() {
+            if d.retained.as_allocated().is_none() && !self.layers.has_spares() {
                 return false;
             }
             let now = rune_core::time::now();
@@ -421,7 +421,7 @@ impl Renderer {
             return false;
         }
         let dropped_damage = self.trim_damage_active_at(now);
-        let had_spares = !self.layers.spare.is_empty();
+        let had_spares = self.layers.has_spares();
         self.layers.trim_spare(0);
         self.trim_layer_slabs();
         self.sync_layers_and_staging_gauges();

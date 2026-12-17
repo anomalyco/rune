@@ -30,14 +30,8 @@ pub(crate) use values::{
     parse_tree_at, try_num,
 };
 
-/// Whether this build reads Rune's developer flags from the process command line and starts
-/// interaction timing from an ambient `OTEL_EXPORTER_OTLP_ENDPOINT`. Always on in debug builds,
-/// and in release builds compiled with Rune's `tooling` (or `hot`) feature.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[inline]
-pub(crate) const fn dev_tooling_enabled() -> bool {
-    cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))
-}
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use crate::app::flags::dev_tooling_enabled;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn process_argv() -> Vec<String> {

@@ -217,13 +217,11 @@ fn flags_to_json(f: &SemanticFlags) -> Value {
     Value::Object(obj)
 }
 
-pub(crate) fn semantic_snapshot_to_json(s: &SemanticSnapshot) -> serde_json::Value {
-    let value = json!({
+pub(crate) fn semantic_snapshot_to_json(s: &SemanticSnapshot) -> Value {
+    json!({
         "revision": s.revision,
         "nodes": s.nodes.iter().map(semantic_node_to_json).collect::<Vec<_>>(),
-    });
-    // Transitional bridge while `rewind::replay::ReplayPlan::to_json` still uses `serde_json`.
-    serde_json::from_str(&value.to_string()).unwrap_or(serde_json::Value::Null)
+    })
 }
 
 pub(crate) fn semantic_delta_to_json(d: &SemanticDelta) -> Value {

@@ -633,8 +633,8 @@ fn fractional_clip_edge_shift_changes_valid_bounds_and_misses_strip_cache() {
     // while differing in Pass 1 `valid_bounds[2]` (`hi_x`).
     let (draw_a, begin_a) = make_top_sfb([0.0, 0.0, 127.8, 128.0], 24.0);
     let (draw_b, begin_b) = make_top_sfb([0.0, 0.0, 127.2, 128.0], 24.0);
-    let geom_a = draw_a.strip_layout().strips[1].expect("strip a");
-    let geom_b = draw_b.strip_layout().strips[1].expect("strip b");
+    let geom_a = StripLayout::from_draw(&draw_a).strips[1].expect("strip a");
+    let geom_b = StripLayout::from_draw(&draw_b).strips[1].expect("strip b");
     assert_eq!(geom_a.cap_rect, geom_b.cap_rect);
     assert_eq!(geom_a.tmp_rect, geom_b.tmp_rect);
     assert_eq!(geom_a.edge_dir, geom_b.edge_dir);

@@ -1,8 +1,7 @@
 use super::*;
 
-impl Renderer {
-    #[doc(hidden)]
-    pub fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
+impl BackdropBlurDrawFxExt for crate::Renderer {
+    fn set_backdrop_filters(&mut self, filters: &[BackdropFilterDraw]) {
         self.layers.pending_backdrop_filters.clear();
         self.layers.pending_backdrop_filters.extend_from_slice(filters);
         if !self.layers.pending_backdrop_filters.is_sorted_by_key(|f| f.instance) {
@@ -15,38 +14,38 @@ impl Renderer {
 
     /// Whether root-pass occlusion culling may skip a `Kind::BackdropBlur` at `at`.
     #[inline]
-    pub(crate) fn root_blur_occluded(&self, at: u32, cull_root_blurs: bool) -> bool {
+    fn root_blur_occluded(&self, at: u32, cull_root_blurs: bool) -> bool {
         cull_root_blurs
             && !self.layer_has_shader(None)
             && self.layer_blend(None) != Blend::PlusLighter
             && self.uploads.occlusion.is_occluded_within(at, self.count)
     }
 
-    pub fn has_backdrop_blur(&self) -> bool {
+    fn has_backdrop_blur(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| !b.records.is_empty())
     }
 
-    pub fn has_backdrop_blur_at(&self, at: u32) -> bool {
+    fn has_backdrop_blur_at(&self, at: u32) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| b.records.binary_search_by_key(&at, |r| r.at).is_ok())
     }
 
-    pub fn is_backdrop_blur_single_batch(&self) -> bool {
+    fn is_backdrop_blur_single_batch(&self) -> bool {
         self.backdrop_blur.as_ref().is_some_and(|b| b.batches.len() == 1)
     }
 
-    pub fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
+    fn backdrop_blur_pyramid_epoch(&self) -> Option<u64> {
         let pyr = self.backdrop_blur.as_ref()?.pyramid.as_ref()?;
         pyr.encoded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|e| e.epoch)
     }
 
-    pub fn has_cached_backdrop_blur(&self, at: u32, format: rune_gpu::TextureFormat, expected_epoch: u64) -> bool {
+    fn has_cached_backdrop_blur(&self, at: u32, format: rune_gpu::TextureFormat, expected_epoch: u64) -> bool {
         let Some(blur) = &self.backdrop_blur else { return false };
         let Ok(k) = blur.records.binary_search_by_key(&at, |r| r.at) else { return false };
         blur.record_matches_pyramid(&blur.records[k], format, expected_epoch, self.partial_blur_residency_ctx())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn backdrop_blur_encoded_passes(&self) -> u64 {
+    fn backdrop_blur_encoded_passes(&self) -> u64 {
         self.backdrop_blur.as_ref().map_or(0, |b| b.encoded_passes.load(std::sync::atomic::Ordering::Relaxed))
     }
 
@@ -54,7 +53,7 @@ impl Renderer {
     /// within each pass, packs their pyramid tiles, and writes their dynamic uniforms.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn prepare_backdrop_blur(
+    fn prepare_backdrop_blur(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -84,7 +83,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_backdrop_blur_impl(
+    fn prepare_backdrop_blur_impl(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -356,7 +355,7 @@ impl Renderer {
     /// fill) when the pass can't be split, the record is fully occluded in this pass, or the record
     /// wasn't prepared.
     #[inline]
-    pub fn draw_backdrop_blur(
+    fn draw_backdrop_blur(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -375,7 +374,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn draw_backdrop_blur_impl(
+    fn draw_backdrop_blur_impl(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -591,6 +590,23 @@ impl Renderer {
         }
         pass.set_scissor(restore_scope, pass_size);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait BackdropBlurDrawFxExt {
+    fn set_backdrop_filters(&mut self, p0: &[BackdropFilterDraw]);
+    fn root_blur_occluded(&self, p0: u32, p1: bool) -> bool;
+    fn has_backdrop_blur(&self) -> bool;
+    fn has_backdrop_blur_at(&self, p0: u32) -> bool;
+    fn is_backdrop_blur_single_batch(&self) -> bool;
+    fn backdrop_blur_pyramid_epoch(&self) -> Option<u64>;
+    fn has_cached_backdrop_blur(&self, p0: u32, p1: rune_gpu::TextureFormat, p2: u64) -> bool;
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn backdrop_blur_encoded_passes(&self) -> u64;
+    fn prepare_backdrop_blur(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: bool, p5: bool, p6: bool);
+    fn prepare_backdrop_blur_impl(&mut self, p0: &rune_gpu::Device, p1: &rune_gpu::Queue, p2: &[Instance], p3: (u32, u32), p4: bool, p5: bool, p6: bool);
+    fn draw_backdrop_blur(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: u32, p3: &Instance, p4: Option<usize>, p5: u32);
+    fn draw_backdrop_blur_impl(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: u32, p3: &Instance, p4: Option<usize>, p5: u32);
 }
 
 #[inline]

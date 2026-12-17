@@ -200,7 +200,7 @@ impl Drop for VulkanPipelineCache {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RenderPassKey {
-    pub color_attachments: Vec<ColorAttachmentKey>,
+    pub color_attachments: Vec<Option<ColorAttachmentKey>>,
     pub depth_stencil: Option<DepthStencilAttachmentKey>,
 }
 
@@ -246,7 +246,13 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
     let (mut descriptions, mut color_refs, mut resolve_refs) = (Vec::new(), Vec::new(), Vec::new());
     let mut any_resolve = false;
 
-    for att in &key.color_attachments {
+    for att_opt in &key.color_attachments {
+        let Some(att) = att_opt else {
+            let unused = vk::AttachmentReference { attachment: vk::ATTACHMENT_UNUSED, layout: vk::ImageLayout::UNDEFINED };
+            color_refs.push(unused);
+            resolve_refs.push(unused);
+            continue;
+        };
         let idx = descriptions.len() as u32;
         descriptions.push(vk::AttachmentDescription {
             format: super::texture_format_to_vk(att.format),
@@ -362,9 +368,9 @@ pub struct ColorTargetDesc {
 pub struct RenderPipelineDesc<'a> {
     pub layout: &'a Arc<VulkanPipelineLayout>,
     pub vertex_entry: &'a str,
-    pub vertex_buffers: &'a [VertexBufferDesc<'a>],
+    pub vertex_buffers: &'a [Option<VertexBufferDesc<'a>>],
     pub fragment_entry: Option<&'a str>,
-    pub targets: &'a [ColorTargetDesc],
+    pub targets: &'a [Option<ColorTargetDesc>],
     pub primitive: PrimitiveState,
     pub depth_stencil: Option<DepthStencilState>,
     pub multisample: MultisampleState,
@@ -413,6 +419,8 @@ impl VulkanRenderPipeline {
     ) -> Result<Self, VulkanError> {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
+        if desc.vertex_buffers.len() > shared.limits.max_vertex_buffers as usize { return Err(VulkanError::InvalidArgument("vertex buffer slots exceed max_vertex_buffers")); }
+        if desc.targets.len() > shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color targets exceed max_color_attachments")); }
 
         let vert_cstr = CString::new(desc.vertex_entry).map_err(|_| ShaderError::InvalidEntryPoint)?;
         let frag_cstr = desc.fragment_entry.map(CString::new).transpose().map_err(|_| ShaderError::InvalidEntryPoint)?;
@@ -434,7 +442,8 @@ impl VulkanRenderPipeline {
 
         let mut bindings = Vec::with_capacity(desc.vertex_buffers.len());
         let mut attrs = Vec::new();
-        for (slot, vb) in desc.vertex_buffers.iter().enumerate() {
+        for (slot, vb_opt) in desc.vertex_buffers.iter().enumerate() {
+            let Some(vb) = vb_opt else { continue };
             bindings.push(vk::VertexInputBindingDescription {
                 binding: slot as u32,
                 stride: vb.array_stride as u32,
@@ -494,7 +503,7 @@ impl VulkanRenderPipeline {
         };
 
         let depth_stencil = desc.depth_stencil.as_ref().map(build_depth_stencil_state);
-        let blend_attachments: Vec<_> = desc.targets.iter().map(build_color_blend_attachment).collect();
+        let blend_attachments = build_color_blend_attachments(desc.targets, shared.has_independent_blend)?;
         let color_blend = vk::PipelineColorBlendStateCreateInfo {
             attachment_count: blend_attachments.len() as u32,
             p_attachments: blend_attachments.as_ptr(),
@@ -511,12 +520,12 @@ impl VulkanRenderPipeline {
         };
 
         let rp_key = RenderPassKey {
-            color_attachments: desc.targets.iter().map(|t| ColorAttachmentKey {
+            color_attachments: desc.targets.iter().map(|t_opt| t_opt.as_ref().map(|t| ColorAttachmentKey {
                 format: t.format, samples: desc.multisample.count.max(1), load_op: 0, store_op: 0,
                 has_resolve: false,
                 initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            }).collect(),
+            })).collect(),
             depth_stencil: desc.depth_stencil.as_ref().map(|ds| DepthStencilAttachmentKey {
                 format: ds.format, samples: desc.multisample.count.max(1),
                 depth_load: 0, depth_store: 0, stencil_load: 0, stencil_store: 0,
@@ -707,6 +716,20 @@ fn build_color_blend_attachment(t: &ColorTargetDesc) -> vk::PipelineColorBlendAt
     } else {
         vk::PipelineColorBlendAttachmentState { blend_enable: vk::FALSE, color_write_mask: mask, ..Default::default() }
     }
+}
+pub(crate) fn blend_attachment_eq(a: &vk::PipelineColorBlendAttachmentState, b: &vk::PipelineColorBlendAttachmentState) -> bool {
+    (a.blend_enable, a.src_color_blend_factor, a.dst_color_blend_factor, a.color_blend_op, a.src_alpha_blend_factor, a.dst_alpha_blend_factor, a.alpha_blend_op, a.color_write_mask)
+        == (b.blend_enable, b.src_color_blend_factor, b.dst_color_blend_factor, b.color_blend_op, b.src_alpha_blend_factor, b.dst_alpha_blend_factor, b.alpha_blend_op, b.color_write_mask)
+}
+pub(crate) fn build_color_blend_attachments(targets: &[Option<ColorTargetDesc>], independent_blend: bool) -> Result<Vec<vk::PipelineColorBlendAttachmentState>, VulkanError> {
+    if independent_blend { return Ok(targets.iter().map(|t| t.as_ref().map_or_else(vk::PipelineColorBlendAttachmentState::default, build_color_blend_attachment)).collect()); }
+    let mut fill = None;
+    for t in targets.iter().flatten() {
+        let state = build_color_blend_attachment(t);
+        if fill.is_some_and(|first| !blend_attachment_eq(&first, &state)) { return Err(VulkanError::InvalidArgument("distinct color target blend states require independentBlend")); }
+        fill.get_or_insert(state);
+    }
+    Ok(vec![fill.unwrap_or_default(); targets.len()])
 }
 pub const COMMAND_SPIKE_MIN: u32 = 512;
 pub const COMMAND_SHRINK_FACTOR: u32 = 4;

@@ -3,7 +3,7 @@
 //! Kept in `window::host` so `window` never imports `crate::tooling::inspect_socket`.
 //! The `SemanticTracker` payload owned by `tooling::inspect_socket::desktop_host` is
 //! stored lazily in a type-erased `Box<dyn Any>` slot so `window` stays independent of
-//! `rewind::capture` and `serde_json`.
+//! `rewind::capture` and `rune_json`.
 
 use std::any::Any;
 use std::sync::Arc;

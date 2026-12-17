@@ -8,8 +8,9 @@ use crate::Lang;
 use super::auto_doc::AutoDoc;
 use super::edit::{PlainDoc, push_coalesced_line_change};
 use super::{
-    EditError, EditReport, Engine, HighlightSession, LineBytePos, LineChange, LineEnding,
-    SessionEdit, Utf16Pos, can_replace_compacted_live, init_engine,
+    COMPACT_MIN_BYTES, CompactFloor, EditError, EditReport, Engine, FreezeState, HighlightSession,
+    LineBytePos, LineChange, LineEnding, PendingCursor, SessionEdit, Utf16Pos,
+    can_replace_compacted_live, init_engine, should_compact,
 };
 
 fn assert_conserving_line_changes(report: &EditReport, ctx: &str) {
@@ -370,4 +371,222 @@ fn compaction_replacement_guard_rejects_faulted_and_non_live_engines() {
     assert!(!auto_session.compact());
     auto_session.engine = Engine::Faulted;
     assert!(!auto_session.compact());
+}
+
+#[test]
+fn edit_compaction_guard_preserves_live_engine_and_rebases_floor_on_rejection() {
+    let c_lang = Lang::from_name("c").expect("registered C language");
+    let mut session = HighlightSession::new(c_lang, "int x = 1;\n");
+    session.flush();
+    let sentinel_floor = CompactFloor::Initial { bytes: 999_999 };
+    let (orig_ptr, orig_cap) = match &mut session.engine {
+        Engine::Live { wasm, compact_floor, .. } => {
+            *compact_floor = sentinel_floor;
+            (std::ptr::from_ref(wasm.as_ref()), wasm.memory_bytes())
+        }
+        _ => {
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            return;
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            panic!("expected Engine::Live for C on native target");
+        }
+    };
+    session.revision = 7;
+
+    let incremental = vec![LineChange { old_lines: 1..2, new_lines: 1..3 }];
+    let rejected_non_live = [
+        ("faulted", Engine::Faulted),
+        ("evicted", Engine::Evicted),
+        ("plain", Engine::Plain(PlainDoc::new("int x = 1;\n"))),
+        ("auto", Engine::Auto(AutoDoc::new("int x = 1;\n"))),
+    ];
+    for (label, candidate) in rejected_non_live {
+        let rep = session.try_replace_compacted_after_edit(
+            candidate,
+            orig_cap,
+            2,
+            3,
+            11,
+            None,
+            incremental.clone(),
+        );
+        assert_eq!(rep.revision, 7, "{label}: revision");
+        assert!(rep.changed, "{label}: changed");
+        assert_eq!(rep.previous_line_count, 2, "{label}: previous_line_count");
+        assert_eq!(rep.line_count, 3, "{label}: line_count");
+        assert!(!rep.pending, "{label}: pending");
+        assert_eq!(rep.next_pending_line, None, "{label}: next_pending_line");
+        assert_eq!(rep.line_changes, incremental, "{label}: incremental line_changes");
+        assert!(!session.is_faulted(), "{label}: must not fault live session");
+        match &session.engine {
+            Engine::Live { wasm, compact_floor, .. } => {
+                assert_eq!(std::ptr::from_ref(wasm.as_ref()), orig_ptr, "{label}: kept live engine");
+                assert_eq!(*compact_floor, sentinel_floor, "{label}: floor untouched");
+            }
+            _ => panic!("{label}: expected live engine to remain installed"),
+        }
+    }
+
+    // Non-shrinking live candidate (settled): preserve live engine and rebase to Settled floor.
+    let same_settled = init_engine(c_lang, "int x = 1;\n");
+    let same_cap = match &same_settled {
+        Engine::Live { wasm, .. } => wasm.memory_bytes(),
+        _ => panic!("expected Engine::Live candidate"),
+    };
+    let rep = session.try_replace_compacted_after_edit(
+        same_settled,
+        same_cap,
+        2,
+        3,
+        42,
+        None,
+        incremental.clone(),
+    );
+    assert_eq!(rep.line_changes, incremental);
+    assert!(!rep.pending);
+    assert_eq!(rep.next_pending_line, None);
+    let expected_settled =
+        CompactFloor::Settled { cap: same_cap, bytes: 42, freeze: FreezeState::Eligible };
+    match &session.engine {
+        Engine::Live { wasm, compact_floor, .. } => {
+            assert_eq!(std::ptr::from_ref(wasm.as_ref()), orig_ptr);
+            assert_eq!(*compact_floor, expected_settled);
+        }
+        _ => panic!("expected live engine after non-shrinking settled candidate"),
+    }
+    assert!(!should_compact(same_cap, 42, 3, expected_settled, false));
+
+    // Non-shrinking live candidate (pending): preserve live engine and rebase to Initial floor.
+    let larger_pending = init_engine(c_lang, "int x = 1;\n");
+    let larger_cap = match &larger_pending {
+        Engine::Live { wasm, .. } => wasm.memory_bytes(),
+        _ => panic!("expected Engine::Live candidate"),
+    };
+    let cursor = PendingCursor { next_line: 1, mid_line: false, scanned_bytes: 0 };
+    let rep = session.try_replace_compacted_after_edit(
+        larger_pending,
+        larger_cap.saturating_sub(1),
+        2,
+        3,
+        64,
+        Some(cursor),
+        incremental.clone(),
+    );
+    assert_eq!(rep.line_changes, incremental);
+    assert!(rep.pending);
+    assert_eq!(rep.next_pending_line, Some(1));
+    match &session.engine {
+        Engine::Live { wasm, compact_floor, .. } => {
+            assert_eq!(std::ptr::from_ref(wasm.as_ref()), orig_ptr);
+            assert_eq!(*compact_floor, CompactFloor::Initial { bytes: 64 });
+        }
+        _ => panic!("expected live engine after non-shrinking pending candidate"),
+    }
+
+    // Strictly-shrinking live candidate: replace engine and emit full-document LineChange span.
+    let smaller = init_engine(c_lang, "int y = 2;\nreturn y;\n");
+    let (smaller_ptr, smaller_cap, smaller_lc, smaller_pending) = match &smaller {
+        Engine::Live { wasm, line_count, pending, .. } => {
+            (std::ptr::from_ref(wasm.as_ref()), wasm.memory_bytes(), *line_count, *pending)
+        }
+        _ => panic!("expected Engine::Live candidate"),
+    };
+    let rep = session.try_replace_compacted_after_edit(
+        smaller,
+        smaller_cap + 1,
+        5,
+        5,
+        21,
+        None,
+        incremental,
+    );
+    assert_eq!(rep.revision, 7);
+    assert!(rep.changed);
+    assert_eq!(rep.previous_line_count, 5);
+    assert_eq!(rep.line_count, smaller_lc);
+    assert_eq!(rep.pending, smaller_pending.is_some());
+    assert_eq!(rep.next_pending_line, smaller_pending.map(|c| c.next_line));
+    assert_eq!(rep.line_changes, vec![LineChange { old_lines: 0..5, new_lines: 0..smaller_lc }]);
+    match &session.engine {
+        Engine::Live { wasm, .. } => assert_eq!(std::ptr::from_ref(wasm.as_ref()), smaller_ptr),
+        _ => panic!("expected compacted live engine to be installed"),
+    }
+    assert_eq!(session.text(), "int y = 2;\nreturn y;\n");
+}
+
+#[test]
+fn paste_then_delete_churn_compacts_via_apply_edit_and_preserves_tokens() {
+    let c_lang = Lang::from_name("c").expect("registered C language");
+    let kept = "int keep = 1;\nreturn keep;\n";
+    let mut session = HighlightSession::new(c_lang, kept);
+    session.flush();
+    if !matches!(session.engine, Engine::Live { .. }) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        return;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        panic!("expected Engine::Live for C on native target");
+    }
+
+    let paste_lines = 12_288usize;
+    let mut row = String::with_capacity(256);
+    row.push_str("// ");
+    row.push_str(&"a".repeat(252));
+    row.push('\n');
+    let chunk = row.repeat(paste_lines);
+    assert!(chunk.len() > COMPACT_MIN_BYTES);
+
+    let init_rev = session.revision();
+    let paste_rep = session
+        .apply_edit(SessionEdit::from_line_bytes(
+            LineBytePos::new(1, 0),
+            LineBytePos::new(1, 0),
+            &chunk,
+        ))
+        .expect("paste churn");
+    assert!(paste_rep.changed);
+    assert_eq!(paste_rep.revision, init_rev + 1);
+    let peak_mem = session.memory_bytes();
+    let peak_lc = session.line_count();
+    assert!(
+        peak_mem > COMPACT_MIN_BYTES,
+        "expected paste to grow past COMPACT_MIN_BYTES ({COMPACT_MIN_BYTES}), got {peak_mem}"
+    );
+    assert_eq!(peak_lc, 3 + paste_lines);
+
+    let del_rep = session
+        .apply_edit(SessionEdit::from_line_bytes(
+            LineBytePos::new(1, 0),
+            LineBytePos::new(1 + paste_lines, 0),
+            "",
+        ))
+        .expect("delete churn");
+    assert!(del_rep.changed);
+    assert_eq!(del_rep.revision, init_rev + 2, "compacting edit must bump revision once");
+    assert_eq!(session.revision(), init_rev + 2);
+    assert_eq!(del_rep.previous_line_count, peak_lc);
+    assert_eq!(del_rep.line_count, 3);
+    assert_eq!(del_rep.line_changes, vec![LineChange { old_lines: 0..peak_lc, new_lines: 0..3 }]);
+    assert!(
+        session.memory_bytes() < peak_mem,
+        "expected apply_edit compaction to shrink below {peak_mem}, got {}",
+        session.memory_bytes()
+    );
+    assert!(matches!(session.engine, Engine::Live { .. }));
+    assert_eq!(session.text(), kept);
+
+    session.flush();
+    let mut fresh = HighlightSession::new(c_lang, kept);
+    fresh.flush();
+    assert_eq!(session.line_count(), fresh.line_count());
+    for line in 0..fresh.line_count() {
+        let got = session.line_tokens(line).expect("compacted line tokens");
+        let want = fresh.line_tokens(line).expect("fresh line tokens");
+        assert_eq!(got.revision, init_rev + 2, "line {line} revision after compaction");
+        assert_eq!(want.revision, 0, "fresh line {line} revision");
+        assert_eq!(
+            (got.status, &got.runs),
+            (want.status, &want.runs),
+            "line {line} tokens diverged after apply_edit compaction"
+        );
+    }
 }

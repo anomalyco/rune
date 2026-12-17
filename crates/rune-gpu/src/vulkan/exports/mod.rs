@@ -603,28 +603,30 @@ impl Device {
         };
         let vs = vs_arc.as_ref();
         let fs = fs_arc.as_deref();
-        let vbs: Vec<VertexBufferDesc<'_>> = desc
+        let vbs: Vec<Option<VertexBufferDesc<'_>>> = desc
             .vertex
             .buffers
             .iter()
-            .flatten()
-            .map(|vb| VertexBufferDesc {
-                array_stride: vb.array_stride,
-                step_mode: vb.step_mode,
-                attributes: vb.attributes,
+            .map(|vb_opt| {
+                vb_opt.as_ref().map(|vb| VertexBufferDesc {
+                    array_stride: vb.array_stride,
+                    step_mode: vb.step_mode,
+                    attributes: vb.attributes,
+                })
             })
             .collect();
-        let targets: Vec<ColorTargetDesc> = desc
+        let targets: Vec<Option<ColorTargetDesc>> = desc
             .fragment
             .as_ref()
             .map(|f| {
                 f.targets
                     .iter()
-                    .flatten()
-                    .map(|t| ColorTargetDesc {
-                        format: t.format,
-                        blend: t.blend,
-                        write_mask: t.write_mask,
+                    .map(|t_opt| {
+                        t_opt.as_ref().map(|t| ColorTargetDesc {
+                            format: t.format,
+                            blend: t.blend,
+                            write_mask: t.write_mask,
+                        })
                     })
                     .collect()
             })

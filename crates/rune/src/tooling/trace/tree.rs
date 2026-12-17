@@ -13,7 +13,7 @@ fn r3(v: f32) -> f64 {
 
 #[cfg(test)]
 #[inline(always)]
-pub(crate) fn tree_json<S>(rt: &Runtime<S>, real_t: f64) -> serde_json::Value {
+pub(crate) fn tree_json<S>(rt: &Runtime<S>, real_t: f64) -> Value {
     tree_json_core(rt.core(), real_t)
 }
 
@@ -28,12 +28,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
     })
 }
 
-/// Transitional B13 wrapper for PR-A7 until DEP-18 PR-final.
-pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> serde_json::Value {
-    serde_json::from_str(&tree_rune_json_core(rt, real_t).to_string()).unwrap_or_default()
-}
-
-pub(crate) fn tree_rune_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
+pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
     #[cfg(feature = "media")]
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
@@ -249,10 +244,8 @@ pub(crate) fn tree_rune_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64)
     if rt.help_tooltip_is_secure() {
         secure_a11y.insert(crate::a11y::tree::TOOLTIP.0);
     }
-    tree["accessibility"] = rune_json::parse_owned(
-        &crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y).to_string(),
-    )
-    .unwrap_or(Value::Null);
+    tree["accessibility"] =
+        crate::a11y::dump::json_redacted(&rt.accessibility_tree(), false, &secure_a11y);
     tree
 }
 

@@ -345,10 +345,10 @@ impl AffinePipelines {
     }
 }
 
-impl Renderer {
+impl LayersAffineFxExt for crate::Renderer {
     /// Ensures the lazy affine layer composite pipeline exists for every active target format when
     /// the current frame contains at least one visible non-rotation affine layer.
-    pub fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
+    fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         let mut modes: Vec<BlendMode> = Vec::new();
         let mut has_affine = false;
         for l in &self.layers.plan {
@@ -387,4 +387,9 @@ impl Renderer {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersAffineFxExt {
+    fn ensure_affine_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
 }

@@ -683,7 +683,7 @@ mod hosted_spec {
         fn fit_content_height(&self) -> bool;
         fn web_document(&self) -> bool;
         fn scene_names(&self) -> Vec<&'static str>;
-        fn take_story_manifest(&mut self) -> serde_json::Value;
+        fn take_story_manifest(&mut self) -> rune_json::Value;
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError>;
         fn build(
             self: Box<Self>,

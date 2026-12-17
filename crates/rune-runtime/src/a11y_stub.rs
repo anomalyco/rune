@@ -180,7 +180,7 @@ impl Announcement {
 
 #[doc(hidden)] pub mod dump {
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
-    #[inline(always)] #[doc(hidden)] pub fn json_redacted(_update: &super::TreeUpdate, _runs: bool, _secure: &crate::runtime::HashSet<u64>) -> serde_json::Value { serde_json::Value::Null }
+    #[inline(always)] #[doc(hidden)] pub fn json_redacted(_update: &super::TreeUpdate, _runs: bool, _secure: &crate::runtime::HashSet<u64>) -> rune_json::Value { rune_json::Value::Null }
 }
 
 #[doc(hidden)] pub mod node {

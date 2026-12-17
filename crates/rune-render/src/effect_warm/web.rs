@@ -291,12 +291,11 @@ impl WebEffectWarmContext {
     }
 }
 
-impl Renderer {
+impl EffectWarmWebFxExt for crate::Renderer {
     /// Extracts a lightweight [`WebEffectWarmContext`] from this renderer so detached post-handover
     /// WebGPU effect warming can populate `DevicePipelineCache` without constructing a second
     /// `Renderer`.
-    #[doc(hidden)]
-    pub fn web_effect_warm_context(&self) -> WebEffectWarmContext {
+    fn web_effect_warm_context(&self) -> WebEffectWarmContext {
         WebEffectWarmContext {
             format: self.format,
             layer_format: self.layer_format(),
@@ -309,10 +308,15 @@ impl Renderer {
     }
 
     /// Returns the optional effect pipelines to warm asynchronously on browser WebGPU.
-    #[doc(hidden)]
-    pub fn web_async_prewarm_effects(&self) -> PrewarmEffects {
+    fn web_async_prewarm_effects(&self) -> PrewarmEffects {
         resolve_web_prewarm_effects(self.effect_warm.wanted, false)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait EffectWarmWebFxExt {
+    fn web_effect_warm_context(&self) -> WebEffectWarmContext;
+    fn web_async_prewarm_effects(&self) -> PrewarmEffects;
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

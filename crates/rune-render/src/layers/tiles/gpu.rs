@@ -1,7 +1,7 @@
 //! GPU planning, target materialization, LRU trimming, drawing, and residency sync for tiled
 //! `El::cache` layers.
 
-mod draw;
+pub(crate) mod draw;
 #[cfg(test)]
 pub(super) use draw::{saturate_tile_scissor, tile_scissor};
 
@@ -17,6 +17,7 @@ use super::{
     TiledFramePlan, evaluate_tile_admission, pack_tile_coord, push_run_index, target_is_reusable,
     visit_dirty_tile_instances,
 };
+use crate::layers::LayersPrivFxExt as _;
 use crate::{Blend, Instance, LayerSpec, Renderer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,10 +263,10 @@ impl Layers {
     }
 }
 
-impl Renderer {
+impl LayersTilesGpuFxExt for crate::Renderer {
     /// Selects oversized `El::cache` layers eligible for tiled backing this frame.
     /// Zero allocations on the common path when no layer exceeds `max_dim`.
-    pub fn plan_tiled_layers(&self, isolate: bool, max_dim: u32, bpp: u64) -> TiledFramePlan {
+    fn plan_tiled_layers(&self, isolate: bool, max_dim: u32, bpp: u64) -> TiledFramePlan {
         let mut out = TiledFramePlan::default();
         if !isolate {
             return out;
@@ -391,7 +392,7 @@ impl Renderer {
 
     /// Materializes accepted tiled layers in two passes (claim all hits first, then evict LRU once
     /// and recycle/allocate exact-bucket targets) so one layer can never evict another's warm hit.
-    pub fn commit_tiled_layers(
+    fn commit_tiled_layers(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
@@ -663,7 +664,7 @@ impl Renderer {
     }
 
     /// Rebinds each active tile's composite bind group to its nearest materialized parent target.
-    pub fn rebind_tiled_composites(&mut self, device: &rune_gpu::Device) {
+    fn rebind_tiled_composites(&mut self, device: &rune_gpu::Device) {
         let slab_gen = self.layers.slabs.generation();
         for active_idx in 0..self.layers.tiled.active.len() {
             let layer_index = self.layers.tiled.active[active_idx].layer_index;
@@ -707,7 +708,7 @@ impl Renderer {
     /// Registers read dependencies on every active tiled cache target with a bound composite quad
     /// so later frames allocate a fresh target instead of recycling it while `encoder` remains
     /// unsubmitted.
-    pub(crate) fn record_tiled_layer_reads(&self, encoder: &mut rune_gpu::CommandEncoder) {
+    fn record_tiled_layer_reads(&self, encoder: &mut rune_gpu::CommandEncoder) {
         let count: usize = self.layers.tiled.active.iter().map(|al| al.tiles.len()).sum();
         if count == 0 {
             return;
@@ -724,17 +725,26 @@ impl Renderer {
     }
 
     /// Returns whether any active tiled `El::cache` target was scheduled for rendering this frame.
-    #[doc(hidden)]
     #[inline]
-    pub fn has_pending_tile_renders(&self) -> bool {
+    fn has_pending_tile_renders(&self) -> bool {
         self.layers.tiled.has_pending_renders()
     }
 
     /// Synchronizes per-tile GPU cache residency into `Atlas::resident_cache_tiles`, reusing
     /// existing and pooled `Vec<u64>` coordinate buffers across frames.
-    pub fn sync_resident_cache_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {
+    fn sync_resident_cache_tiles(&mut self, out: &mut HashMap<u64, ResidentTileEntry>) {
         self.layers.tiled.sync_resident_tiles(out);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersTilesGpuFxExt {
+    fn plan_tiled_layers(&self, p0: bool, p1: u32, p2: u64) -> TiledFramePlan;
+    fn commit_tiled_layers(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance], p3: TiledFramePlan, p4: u64);
+    fn rebind_tiled_composites(&mut self, p0: &rune_gpu::Device);
+    fn record_tiled_layer_reads(&self, p0: &mut rune_gpu::CommandEncoder);
+    fn has_pending_tile_renders(&self) -> bool;
+    fn sync_resident_cache_tiles(&mut self, p0: &mut HashMap<u64, ResidentTileEntry>);
 }
 
 fn drain_retained_matching(

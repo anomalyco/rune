@@ -14,8 +14,9 @@ pub mod mask;
 pub mod motion_blur;
 pub mod scroll_fade_blur;
 pub mod plan;
-pub mod policy;
-mod prepare;
+pub use crate::layers_core::policy;
+pub(crate) mod fx_ext;
+pub(crate) mod prepare;
 pub mod rest;
 pub mod scan;
 pub mod slab;
@@ -25,7 +26,7 @@ pub use hooks::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use hooks::{layer_effects_registered, layer_shader_effects_registered};
-pub use policy::*;
+pub use crate::layers_core::policy::*;
 use scan::PlanGuard;
 use bindings::PageBindings;
 use descriptor::DescriptorCommit;
@@ -103,7 +104,7 @@ pub struct Layers {
     /// True once a non-8-bit (HDR / 10-bit) secondary format was registered via `add_format`.
     pub secondary_hdr: bool,
     /// Prepared non-in-place layer hazards for spatial GPU partial-damage checks.
-    pub hazards: super::damaged::LayerHazards,
+    pub hazards: super::hash_bits::LayerHazards,
     /// Sorted, disjoint inclusive `(begin, end)` ranges of top-level (`parent.is_none()`) layer
     /// scopes from the last well-formed `prepare_layers` scan.
     pub top_scopes: Vec<(u32, u32)>,
@@ -486,6 +487,109 @@ impl Layers {
 
 }
 
+impl Layers {
+    #[inline]
+    pub(crate) fn has_spares(&self) -> bool {
+        !self.spare.is_empty()
+    }
+
+    #[cfg(feature = "media")]
+    #[inline]
+    pub(crate) fn has_materialized_targets(&self) -> bool {
+        self.targets.iter().any(Option::is_some)
+    }
+
+    #[inline]
+    pub(crate) fn target_image_bind(&self, index: usize, page: usize) -> &rune_gpu::BindGroup {
+        let t = self.targets[index].as_ref().unwrap();
+        t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+    }
+
+    #[inline]
+    pub(crate) fn target_glyph_bind(
+        &self,
+        index: usize,
+        page: usize,
+    ) -> (Option<&rune_gpu::BindGroup>, &rune_gpu::BindGroup) {
+        let t = self.targets[index].as_ref().unwrap();
+        (t.glyphs.get(page).and_then(Option::as_ref), &t.base)
+    }
+
+    #[inline]
+    pub(crate) fn blur_cohort(&self) -> &[rune_paint::BlurCohortSlot] {
+        &self.blur_atlas.cohort
+    }
+
+    #[inline]
+    pub(crate) fn set_blur_cohort(&mut self, cohort: &[rune_paint::BlurCohortSlot]) {
+        self.blur_atlas.cohort.clear();
+        self.blur_atlas.cohort.extend_from_slice(cohort);
+    }
+
+    #[inline]
+    pub(crate) fn clear_blend_and_affine(&mut self) {
+        self.blend_pipelines.clear();
+        self.affine = None;
+    }
+
+    #[cfg(feature = "media")]
+    pub(crate) fn invalidate_for_changed_surfaces(&mut self, changed: &[u32]) {
+        let mut invalidate_ba = false;
+        let mut invalidate_sfb = false;
+        let mut invalidate_ds = false;
+        for (idx, l) in self.plan.iter().enumerate() {
+            if changed.iter().any(|&b| b > l.begin && b <= l.end) {
+                if let Some(t) = self.targets.get_mut(idx).and_then(Option::as_mut) {
+                    t.invalidate_render_reuse();
+                }
+                invalidate_ba |= l.blur_atlas || l.blur > 0.0;
+                invalidate_sfb |= l.scroll_fade_blur.is_some();
+                invalidate_ds |= l.drop_shadow.is_some();
+            }
+        }
+        if invalidate_ba {
+            self.blur_atlas.invalidate_render_reuse();
+        }
+        if invalidate_sfb {
+            self.scroll_fade_blur.invalidate_render_reuse();
+        }
+        if invalidate_ds {
+            self.drop_shadow.invalidate_render_reuse();
+        }
+    }
+}
+
+impl crate::layers_core::LayersFxBackend for Layers {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    fn has_targets(&self) -> bool { Layers::has_targets(self) }
+    fn has_any_targets(&self) -> bool { Layers::has_any_targets(self) }
+    fn has_spares(&self) -> bool { !self.spare.is_empty() }
+    fn in_place(&self) -> bool { Layers::in_place(self) }
+    fn has_pending_cache_renders(&self) -> bool { Layers::has_pending_cache_renders(self) }
+    fn trim_spare(&mut self, limit: u64) { Layers::trim_spare(self, limit); }
+    fn drop_effect_shader_modules(&mut self) { Layers::drop_effect_shader_modules(self); }
+    fn tick_retained_age(&mut self) { Layers::tick_retained_age(self); }
+    fn invalidate_caches_for_image_page(&mut self, page: usize) { Layers::invalidate_caches_for_image_page(self, page); }
+    fn prune_stale_image_bindings(&mut self) { Layers::prune_stale_image_bindings(self); }
+    fn prune_stale_glyph_bindings(&mut self) { Layers::prune_stale_glyph_bindings(self); }
+    fn bump_image_page_content_targets(&mut self, page: usize) {
+        if let Some(h) = hooks::get() {
+            (h.bump_image_page_content_targets)(self, page);
+        }
+    }
+    fn clear_images_targets(&mut self) {
+        if let Some(h) = hooks::get() {
+            (h.clear_images_targets)(self);
+        }
+    }
+    fn layer_step_at(&self, begin: u32) -> Option<rune_paint::backdrop_math::LayerStep> {
+        Layers::layer_step_at(self, begin)
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+    fn clear_all(&mut self) { Layers::clear_all(self); }
+}
+
 impl Default for Layers {
     fn default() -> Self {
         Self {
@@ -535,7 +639,7 @@ impl Default for Layers {
             cache_render_pending: std::sync::atomic::AtomicBool::new(false),
             explicit_formats: Vec::new(),
             secondary_hdr: false,
-            hazards: super::damaged::LayerHazards::default(),
+            hazards: super::hash_bits::LayerHazards::default(),
             top_scopes: Vec::new(),
             plan_guard: None,
             descriptor_commit: DescriptorCommit::default(),
@@ -629,14 +733,7 @@ impl Describe for Target {
     }
 }
 
-/// Resource/pass counters for diagnostics. The ordinary path creates no layer resources.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LayerStats {
-    pub targets: usize,
-    pub bytes: u64,
-    pub extra_passes: usize,
-    pub allocations: u64,
-}
+pub use crate::layers_core::LayerStats;
 
 pub fn union(a: &mut [f32; 4], b: [f32; 4]) {
     if b[2] <= b[0] || b[3] <= b[1] { return; }
@@ -644,8 +741,8 @@ pub fn union(a: &mut [f32; 4], b: [f32; 4]) {
     a[2] = a[2].max(b[2]); a[3] = a[3].max(b[3]);
 }
 
-impl Renderer {
-    pub fn target_bytes(t: &Target) -> u64 {
+impl LayersFxExt for crate::Renderer {
+    fn target_bytes(t: &Target) -> u64 {
         let mut bytes = u64::from(t.texture.width()) * u64::from(t.texture.height())
             * u64::from(t.texture.format().block_copy_size(None).unwrap());
         if let Some(shader) = &t.shader {
@@ -656,6 +753,115 @@ impl Renderer {
         }
         bytes
     }
+
+    /// Whether layer `index` needs a target of its own to draw as asked, while planning.
+    fn isolates(&self, index: usize) -> bool {
+        let l = &self.layers.plan[index];
+        if l.inline_cutout != cutout::InlineCutout::None {
+            return false;
+        }
+        let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
+        let scopes_blend = self.layers.plan[index + 1..]
+            .iter()
+            .take_while(|c| c.begin < l.end)
+            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
+        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
+    }
+
+    #[inline]
+    fn add_layer_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
+        if let Some(h) = layers::hooks::get() {
+            (h.add_layer_format)(self, device, format);
+        }
+    }
+
+    fn add_layer_format_impl(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
+        if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
+        // With the standard `"vs"` vertex entry, the layer composite pipeline for `format` is
+        // identical to the renderer's own main or `extra` uber pipeline; clone instead of
+        // compiling a duplicate.
+        let pipeline = if self.vertex_entry == "vs" {
+            if format == self.format {
+                Some(self.pipeline.clone())
+            } else {
+                self.extra.iter().find(|(f, _)| *f == format).map(|(_, p)| p.clone())
+            }
+        } else {
+            None
+        };
+        let pipeline = pipeline.unwrap_or_else(|| {
+            self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
+        });
+        self.layers.pipelines.push((format, pipeline));
+        hooks::ensure_shader_layer_formats(self, device, format);
+        self.ensure_blend_modes_for_format(device, format);
+    }
+
+    /// Total Gaussian blur render passes encoded by the current frame's prepared layers
+    /// (individual `Disposition::Render` layer blurs plus batched `BlurAtlas` H/V passes).
+    fn blur_passes(&self) -> usize {
+        let mut passes = self.layers.blur_atlas.blur_passes();
+        for (index, t) in self.layers.targets.iter().enumerate() {
+            let Some(t) = t else { continue };
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. }))
+                && !t.skip_render
+                && let Some(blur) = t.blur.as_ref()
+            {
+                passes += blur.passes();
+            }
+        }
+        passes
+    }
+
+    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
+    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
+    /// child layers.
+    fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
+        while let Some(index) = layer {
+            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
+                return Some((t.identity, t.slab_slot.index()));
+            }
+            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
+                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
+            }
+            layer = self.layers.plan[index].parent;
+        }
+        None
+    }
+
+    fn layer_blend(&self, target: Option<usize>) -> Blend {
+        target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
+    }
+
+    #[cfg(feature = "media")]
+    fn position_layer_surfaces(&self, queue: &rune_gpu::Queue) {
+        let Some(s) = &self.surfaces else { return };
+        for index in 0..s.len() {
+            let before = s.before_instance(index);
+            let layer = self.layers.plan.iter().rposition(|l| before > l.begin && before <= l.end);
+            let bounds = self.layer_target(layer).map_or(
+                [0.0, 0.0, self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
+                |p| self.layers.planner.dispositions.get(p).map_or([0.0; 4], |d| d.rect()));
+            // prepare_surfaces may precede prepare on the first frame.
+            if bounds[2] > 0.0 && bounds[3] > 0.0 { s.target(queue, index, bounds); }
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersFxExt {
+    fn target_bytes(p0: &Target) -> u64;
+    fn isolates(&self, p0: usize) -> bool;
+    fn add_layer_format(&mut self, p0: &rune_gpu::Device, p1: rune_gpu::TextureFormat);
+    fn add_layer_format_impl(&mut self, p0: &rune_gpu::Device, p1: rune_gpu::TextureFormat);
+    fn blur_passes(&self) -> usize;
+    fn layer_parent_key(&self, p0: Option<usize>) -> Option<(u64, u32)>;
+    fn layer_blend(&self, p0: Option<usize>) -> Blend;
+    #[cfg(feature = "media")]
+    fn position_layer_surfaces(&self, p0: &rune_gpu::Queue);
+}
+
+impl LayersPrivFxExt for crate::Renderer {
 
     /// A target of `size`, backed by a slot in the shared projection and quad buffer slabs.
     fn make_target(&mut self, device: &rune_gpu::Device, size: [u32; 2]) -> Target {
@@ -687,65 +893,6 @@ impl Renderer {
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
     }
 
-    /// Whether layer `index` needs a target of its own to draw as asked, while planning.
-    pub fn isolates(&self, index: usize) -> bool {
-        let l = &self.layers.plan[index];
-        if l.inline_cutout != cutout::InlineCutout::None {
-            return false;
-        }
-        let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
-        let scopes_blend = self.layers.plan[index + 1..]
-            .iter()
-            .take_while(|c| c.begin < l.end)
-            .any(|c| c.parent == Some(index) && c.planned != Planned::Hidden && !c.blend_mode.is_normal());
-        l.isolated || scopes_blend || !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
-    }
-
-    #[inline]
-    pub fn add_layer_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
-        if let Some(h) = layers::hooks::get() {
-            (h.add_layer_format)(self, device, format);
-        }
-    }
-
-    pub(crate) fn add_layer_format_impl(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
-        if self.layers.pipelines.iter().any(|(f, _)| *f == format) { return; }
-        // With the standard `"vs"` vertex entry, the layer composite pipeline for `format` is
-        // identical to the renderer's own main or `extra` uber pipeline; clone instead of
-        // compiling a duplicate.
-        let pipeline = if self.vertex_entry == "vs" {
-            if format == self.format {
-                Some(self.pipeline.clone())
-            } else {
-                self.extra.iter().find(|(f, _)| *f == format).map(|(_, p)| p.clone())
-            }
-        } else {
-            None
-        };
-        let pipeline = pipeline.unwrap_or_else(|| {
-            self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
-        });
-        self.layers.pipelines.push((format, pipeline));
-        hooks::ensure_shader_layer_formats(self, device, format);
-        self.ensure_blend_modes_for_format(device, format);
-    }
-
-    /// Total Gaussian blur render passes encoded by the current frame's prepared layers
-    /// (individual `Disposition::Render` layer blurs plus batched `BlurAtlas` H/V passes).
-    pub fn blur_passes(&self) -> usize {
-        let mut passes = self.layers.blur_atlas.blur_passes();
-        for (index, t) in self.layers.targets.iter().enumerate() {
-            let Some(t) = t else { continue };
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. }))
-                && !t.skip_render
-                && let Some(blur) = t.blur.as_ref()
-            {
-                passes += blur.passes();
-            }
-        }
-        passes
-    }
-
     fn layer_target(&self, mut layer: Option<usize>) -> Option<usize> {
         while let Some(index) = layer {
             if self.layers.targets[index].is_some() { return Some(index); }
@@ -753,38 +900,10 @@ impl Renderer {
         }
         None
     }
+}
 
-    /// Nearest materialized offscreen parent composite key `(parent_identity, slab_slot)`,
-    /// matching either an enclosing `Target` or an enclosing `BlurAtlas` tile hosting non-plain
-    /// child layers.
-    pub(crate) fn layer_parent_key(&self, mut layer: Option<usize>) -> Option<(u64, u32)> {
-        while let Some(index) = layer {
-            if let Some(t) = self.layers.targets.get(index).and_then(Option::as_ref) {
-                return Some((t.identity, t.slab_slot.index()));
-            }
-            if let Some(slot) = self.layers.blur_atlas.tile_slab_slot_for(index) {
-                return Some((blur_atlas::ATLAS_PARENT_ID, slot));
-            }
-            layer = self.layers.plan[index].parent;
-        }
-        None
-    }
-
-    pub fn layer_blend(&self, target: Option<usize>) -> Blend {
-        target.map_or(Blend::SourceOver, |p| self.layers.plan[p].blend)
-    }
-
-    #[cfg(feature = "media")]
-    pub fn position_layer_surfaces(&self, queue: &rune_gpu::Queue) {
-        let Some(s) = &self.surfaces else { return };
-        for index in 0..s.len() {
-            let before = s.before_instance(index);
-            let layer = self.layers.plan.iter().rposition(|l| before > l.begin && before <= l.end);
-            let bounds = self.layer_target(layer).map_or(
-                [0.0, 0.0, self.layers.viewport.0 as f32, self.layers.viewport.1 as f32],
-                |p| self.layers.planner.dispositions.get(p).map_or([0.0; 4], |d| d.rect()));
-            // prepare_surfaces may precede prepare on the first frame.
-            if bounds[2] > 0.0 && bounds[3] > 0.0 { s.target(queue, index, bounds); }
-        }
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersPrivFxExt {
+    fn make_target(&mut self, p0: &rune_gpu::Device, p1: [u32; 2]) -> Target;
+    fn layer_target(&self, p0: Option<usize>) -> Option<usize>;
 }

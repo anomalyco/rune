@@ -12,7 +12,8 @@ use super::{
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
-use crate::{BlendMode, Instance, Kind, LayerSpec, Renderer};
+use crate::layers::LayersPrivFxExt as _;
+use crate::{BlendMode, Instance, Kind, LayerSpec};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,9 +281,9 @@ fn hash_exempt(exempt: &[ScrollFadeExemptRange]) -> u64 {
     h.finish()
 }
 
-impl Renderer {
+impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
     /// Ensures Pass 1 and Pass 2 pipelines exist for active scroll-fade-blur layers.
-    pub fn ensure_scroll_fade_blur_pipelines(
+    fn ensure_scroll_fade_blur_pipelines(
         &mut self,
         device: &rune_gpu::Device,
         plus_lighter: bool,
@@ -330,6 +331,276 @@ impl Renderer {
             }
         }
     }
+
+    /// Materializes strip targets for every `Disposition::ScrollFadeBlur` layer, reuses fitting
+    /// strips from the previous frame, and immediately drops any unused strips (e.g. when an edge
+    /// returns to strength `0`).
+    fn prepare_scroll_fade_blurs(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        instances: &[Instance],
+    ) {
+        let mut old_strips: Vec<StripTarget> = std::mem::take(&mut self.layers.scroll_fade_blur.active)
+            .into_iter()
+            .flat_map(|a| a.strips.into_iter().flatten())
+            .collect();
+        if self.layers.pending_scroll_fade_blurs.is_empty() || self.layers.scroll_fade_blur.pipelines.is_none() {
+            // Drop any old strips immediately when no scroll-fade blur is active.
+            return;
+        }
+        let layer_fmt = self.layer_format();
+        let max_dim = self.max_texture_dim;
+        let viewport_valid = self.layers.viewport.0 > 0 && self.layers.viewport.1 > 0 && max_dim > 0;
+        self.layers.encode_tracker.prune_finished();
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
+        let ctx = self.descriptor_ctx(staging);
+        let mut next_active = Vec::new();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut child_bind_creates = 0u64;
+        for index in 0..self.layers.plan.len() {
+            if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
+                continue;
+            }
+            if !viewport_valid {
+                self.layers.planner.dispositions[index] = Disposition::Inline;
+                continue;
+            }
+            let l = self.layers.plan[index];
+            let Some(sfb_idx) = l.scroll_fade_blur else { continue };
+            let Some(draw) = self.layers.pending_scroll_fade_blurs.get(sfb_idx).cloned() else { continue };
+            let layout = StripLayout::from_draw(&draw);
+            if layout.active_count() == 0 {
+                self.layers.planner.dispositions[index] = Disposition::Inline;
+                continue;
+            }
+            let mut buckets: [Option<([u32; 2], [u32; 2], [u32; 2])>; 4] = [None; 4];
+            let mut dims_fit = true;
+            for edge in 0..4 {
+                let Some(geom) = layout.strips[edge] else { continue };
+                match (strip_bucket(geom.cap_rect, max_dim), strip_bucket(geom.tmp_rect, max_dim)) {
+                    (Some((cb, ce)), Some((tb, _))) => buckets[edge] = Some((cb, ce, tb)),
+                    _ => { dims_fit = false; break; }
+                }
+            }
+            if !dims_fit {
+                self.layers.planner.dispositions[index] = Disposition::Inline;
+                continue;
+            }
+            let mut strips: [Option<StripTarget>; 4] = [None, None, None, None];
+            let mut all_fit = true;
+            for edge in 0..4 {
+                let Some(geom) = layout.strips[edge] else { continue };
+                let Some((cap_bucket, cap_ext, tmp_bucket)) = buckets[edge] else { continue };
+                let p1 = geom.pass1_uniforms(draw.clip_rect);
+                let sig = self.compute_strip_render_sig(index, &geom, p1.valid_bounds, &draw.exempt_ranges, instances);
+                let fits = |st: &StripTarget| {
+                    !st.src.encode_sync.has_unsubmitted()
+                        && !st.src.encode_sync.has_unsubmitted_readers()
+                        && strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
+                        && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
+                };
+                let reused = sig
+                    .and_then(|s| old_strips.iter().position(|st| fits(st) && st.rendered_sig == Some(s) && st.src.encode_sync.is_confirmed()))
+                    .or_else(|| old_strips.iter().position(|st| fits(st) && st.geom.edge == edge))
+                    .or_else(|| old_strips.iter().position(fits));
+                let mut st = match reused {
+                    Some(pos) => {
+                        let mut st = old_strips.swap_remove(pos);
+                        st.geom = geom;
+                        if st.src.binding != self.layers.bindings {
+                            st.forget_descriptors();
+                        }
+                        self.rebind_if_stale(device, &mut st.src);
+                        st
+                    }
+                    None => match self.make_strip_target(device, cap_bucket, tmp_bucket, geom) {
+                        Some(st) => st,
+                        None => { all_fit = false; break; }
+                    },
+                };
+                if let Some(sig) = sig
+                    && st.rendered_sig == Some(sig)
+                    && st.render_confirmed(ctx, &self.layers.slabs, unsubmitted_flush)
+                {
+                    st.skip_render = true;
+                } else {
+                    st.skip_render = false;
+                    st.rendered_sig = sig;
+                    st.src.encoded_lost_gen = ctx.lost_gen;
+                    st.src.encoded_error_gen = ctx.error_gen;
+                    st.src.encode_sync.invalidate();
+                    let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_ext[0] as f32, cap_ext[1] as f32];
+                    self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
+                    self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
+                }
+                let p2 = geom.pass2_uniforms(draw.clip_rect);
+                self.layers.descriptor_commit.write_pod(&mut st.pass2_cache, staging, &st.pass2_uniform, &p2, ctx);
+                let vis_rect = [
+                    geom.vis_rect[0],
+                    geom.vis_rect[1],
+                    geom.vis_rect[2] - geom.vis_rect[0],
+                    geom.vis_rect[3] - geom.vis_rect[1],
+                ];
+                let mut quad = Instance::begin_layer(
+                    vis_rect,
+                    l.clip,
+                    LayerSpec { opacity: l.opacity, blend: l.blend, ..Default::default() },
+                );
+                quad.fade = l.fade;
+                self.layers.descriptor_commit.write_pod(&mut st.quad_cache, staging, &st.quad, &quad, ctx);
+
+                // Reuse cached projection-rebound composites for direct materialized child layers
+                // overlapping this strip's capture rect, evicting unused or stale entries in place.
+                for entry in &mut st.child_composites { entry.used = false; }
+                let bindings = self.layers.bindings;
+                let slab_gen = self.layers.slabs.generation();
+                let src_slot = st.src.slab_slot.index();
+                let src_proj = self.layers.slabs.projection_binding(src_slot);
+                for child_idx in (index + 1)..self.layers.plan.len() {
+                    let c = self.layers.plan[child_idx];
+                    if c.begin >= l.end {
+                        break;
+                    }
+                    let disp = self.layers.planner.dispositions[child_idx];
+                    if !matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. }) {
+                        continue;
+                    }
+                    // Only bind direct materialized children (no materialized layer between `index` and `child_idx`).
+                    let mut p = c.parent;
+                    let mut direct = false;
+                    while let Some(pi) = p {
+                        if pi == index {
+                            direct = true;
+                            break;
+                        }
+                        if matches!(
+                            self.layers.planner.dispositions[pi],
+                            Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::ScrollFadeBlur { .. }
+                        ) {
+                            break;
+                        }
+                        p = self.layers.plan[pi].parent;
+                    }
+                    if !direct {
+                        continue;
+                    }
+                    let r = disp.rect();
+                    let (rx, ry) = (c.motion_blur_reach[0].max(0.0), c.motion_blur_reach[1].max(0.0));
+                    let [dsl, dst, dsr, dsb] = c.drop_shadow_reach.map(|v| v.max(0.0));
+                    let child_bounds = [
+                        r[0] - rx - dsl,
+                        r[1] - ry - dst,
+                        r[0] + r[2] + rx + dsr,
+                        r[1] + r[3] + ry + dsb,
+                    ];
+                    if !rect_overlaps(child_bounds, geom.cap_rect) {
+                        continue;
+                    }
+                    if let Some(tc) = self.layers.targets[child_idx].as_ref() {
+                        let spec = ChildCompositeSpec::for_target(
+                            tc, c.fade_stops, &self.globals, bindings, slab_gen, src_slot, src_proj,
+                            &self.image_sampler, &self.bind_layout,
+                        );
+                        if let Some(entry) = st.child_composites.iter_mut().find(|e| !e.used && e.key.matches(&spec)) {
+                            entry.child_idx = child_idx;
+                            entry.used = true;
+                        } else {
+                            let bind_group = slab::bind_group(
+                                device, &self.bind_layout, spec.globals, self.uber.outlines(),
+                                &self.atlas, &tc.texture, &self.image_sampler, src_proj,
+                            );
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            { child_bind_creates += 1; }
+                            st.child_composites.push(ChildComposite {
+                                child_idx, key: ChildCompositeKey::from_spec(&spec), bind_group, used: true,
+                            });
+                        }
+                    }
+                }
+                st.child_composites.retain(|e| e.used);
+                trim_child_composites(&mut st.child_composites);
+                strips[edge] = Some(st);
+            }
+            if !all_fit {
+                old_strips.extend(strips.into_iter().flatten());
+                self.layers.planner.dispositions[index] = Disposition::Inline;
+                continue;
+            }
+            next_active.push(ActiveScrollFadeBlur {
+                layer_index: index,
+                layout,
+                strips,
+                exempt_ranges: draw.exempt_ranges,
+            });
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
+        self.layers.scroll_fade_blur.active = next_active;
+        // Any remaining entries in `old_strips` drop right here, releasing VRAM immediately.
+    }
+
+    /// Rebinds each active strip's composite bind group to its nearest materialized parent layer.
+    fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
+        if self.layers.scroll_fade_blur.active.is_empty() {
+            return;
+        }
+        let bindings = self.layers.bindings;
+        let slab_gen = self.layers.slabs.generation();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut child_bind_creates = 0u64;
+        for i in 0..self.layers.scroll_fade_blur.active.len() {
+            let layer_index = self.layers.scroll_fade_blur.active[i].layer_index;
+            let parent_info = self.layer_target(self.layers.plan[layer_index].parent).and_then(|p| {
+                self.layers.targets[p].as_ref().map(|t| (t.identity, t.slab_slot.index()))
+            });
+            let outlines = self.uber.outlines();
+            let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
+            let layers = &mut self.layers;
+            let (plan, slabs, targets) = (&layers.plan, &layers.slabs, &layers.targets);
+            let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
+            for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
+                if st.composite_parent != parent_info
+                    || st.composite_binding != bindings
+                    || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
+                {
+                    st.composite = slab::bind_group(device, layout, main_globals, outlines, atlas, &st.tmp, sampler, parent_proj);
+                    st.composite_parent = parent_info;
+                    st.composite_binding = bindings;
+                    st.composite_slab_gen = slab_gen;
+                }
+                let src_slot = st.src.slab_slot.index();
+                let src_proj = slabs.projection_binding(src_slot);
+                st.child_composites.retain_mut(|entry| {
+                    let Some(tc) = targets.get(entry.child_idx).and_then(Option::as_ref) else { return false };
+                    let fade_stops = plan.get(entry.child_idx).and_then(|l| l.fade_stops);
+                    let spec = ChildCompositeSpec::for_target(
+                        tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, layout,
+                    );
+                    if !entry.key.matches(&spec) {
+                        entry.bind_group = slab::bind_group(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, src_proj);
+                        entry.key = ChildCompositeKey::from_spec(&spec);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        { child_bind_creates += 1; }
+                    }
+                    true
+                });
+                trim_child_composites(&mut st.child_composites);
+            }
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScrollFadeBlurGpuFxExt {
+    fn ensure_scroll_fade_blur_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn prepare_scroll_fade_blurs(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging, p2: &[Instance]);
+    fn rebind_scroll_fade_blur_composites(&mut self, p0: &rune_gpu::Device);
+}
+
+impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
 
     fn make_strip_target(
         &mut self,
@@ -508,265 +779,10 @@ impl Renderer {
             hash: (h1, h2),
         })
     }
+}
 
-    /// Materializes strip targets for every `Disposition::ScrollFadeBlur` layer, reuses fitting
-    /// strips from the previous frame, and immediately drops any unused strips (e.g. when an edge
-    /// returns to strength `0`).
-    pub fn prepare_scroll_fade_blurs(
-        &mut self,
-        device: &rune_gpu::Device,
-        staging: &rune_staging::Staging,
-        instances: &[Instance],
-    ) {
-        let mut old_strips: Vec<StripTarget> = std::mem::take(&mut self.layers.scroll_fade_blur.active)
-            .into_iter()
-            .flat_map(|a| a.strips.into_iter().flatten())
-            .collect();
-        if self.layers.pending_scroll_fade_blurs.is_empty() || self.layers.scroll_fade_blur.pipelines.is_none() {
-            // Drop any old strips immediately when no scroll-fade blur is active.
-            return;
-        }
-        let layer_fmt = self.layer_format();
-        let max_dim = self.max_texture_dim;
-        let viewport_valid = self.layers.viewport.0 > 0 && self.layers.viewport.1 > 0 && max_dim > 0;
-        self.layers.encode_tracker.prune_finished();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
-        let ctx = self.descriptor_ctx(staging);
-        let mut next_active = Vec::new();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let mut child_bind_creates = 0u64;
-        for index in 0..self.layers.plan.len() {
-            if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
-                continue;
-            }
-            if !viewport_valid {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
-                continue;
-            }
-            let l = self.layers.plan[index];
-            let Some(sfb_idx) = l.scroll_fade_blur else { continue };
-            let Some(draw) = self.layers.pending_scroll_fade_blurs.get(sfb_idx).cloned() else { continue };
-            let layout = draw.strip_layout();
-            if layout.active_count() == 0 {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
-                continue;
-            }
-            let mut buckets: [Option<([u32; 2], [u32; 2], [u32; 2])>; 4] = [None; 4];
-            let mut dims_fit = true;
-            for edge in 0..4 {
-                let Some(geom) = layout.strips[edge] else { continue };
-                match (strip_bucket(geom.cap_rect, max_dim), strip_bucket(geom.tmp_rect, max_dim)) {
-                    (Some((cb, ce)), Some((tb, _))) => buckets[edge] = Some((cb, ce, tb)),
-                    _ => { dims_fit = false; break; }
-                }
-            }
-            if !dims_fit {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
-                continue;
-            }
-            let mut strips: [Option<StripTarget>; 4] = [None, None, None, None];
-            let mut all_fit = true;
-            for edge in 0..4 {
-                let Some(geom) = layout.strips[edge] else { continue };
-                let Some((cap_bucket, cap_ext, tmp_bucket)) = buckets[edge] else { continue };
-                let p1 = geom.pass1_uniforms(draw.clip_rect);
-                let sig = self.compute_strip_render_sig(index, &geom, p1.valid_bounds, &draw.exempt_ranges, instances);
-                let fits = |st: &StripTarget| {
-                    !st.src.encode_sync.has_unsubmitted()
-                        && !st.src.encode_sync.has_unsubmitted_readers()
-                        && strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
-                        && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
-                };
-                let reused = sig
-                    .and_then(|s| old_strips.iter().position(|st| fits(st) && st.rendered_sig == Some(s) && st.src.encode_sync.is_confirmed()))
-                    .or_else(|| old_strips.iter().position(|st| fits(st) && st.geom.edge == edge))
-                    .or_else(|| old_strips.iter().position(fits));
-                let mut st = match reused {
-                    Some(pos) => {
-                        let mut st = old_strips.swap_remove(pos);
-                        st.geom = geom;
-                        if st.src.binding != self.layers.bindings {
-                            st.forget_descriptors();
-                        }
-                        self.rebind_if_stale(device, &mut st.src);
-                        st
-                    }
-                    None => match self.make_strip_target(device, cap_bucket, tmp_bucket, geom) {
-                        Some(st) => st,
-                        None => { all_fit = false; break; }
-                    },
-                };
-                if let Some(sig) = sig
-                    && st.rendered_sig == Some(sig)
-                    && st.render_confirmed(ctx, &self.layers.slabs, unsubmitted_flush)
-                {
-                    st.skip_render = true;
-                } else {
-                    st.skip_render = false;
-                    st.rendered_sig = sig;
-                    st.src.encoded_lost_gen = ctx.lost_gen;
-                    st.src.encoded_error_gen = ctx.error_gen;
-                    st.src.encode_sync.invalidate();
-                    let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_ext[0] as f32, cap_ext[1] as f32];
-                    self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
-                    self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
-                }
-                let p2 = geom.pass2_uniforms(draw.clip_rect);
-                self.layers.descriptor_commit.write_pod(&mut st.pass2_cache, staging, &st.pass2_uniform, &p2, ctx);
-                let vis_rect = [
-                    geom.vis_rect[0],
-                    geom.vis_rect[1],
-                    geom.vis_rect[2] - geom.vis_rect[0],
-                    geom.vis_rect[3] - geom.vis_rect[1],
-                ];
-                let mut quad = Instance::begin_layer(
-                    vis_rect,
-                    l.clip,
-                    LayerSpec { opacity: l.opacity, blend: l.blend, ..Default::default() },
-                );
-                quad.fade = l.fade;
-                self.layers.descriptor_commit.write_pod(&mut st.quad_cache, staging, &st.quad, &quad, ctx);
-
-                // Reuse cached projection-rebound composites for direct materialized child layers
-                // overlapping this strip's capture rect, evicting unused or stale entries in place.
-                for entry in &mut st.child_composites { entry.used = false; }
-                let bindings = self.layers.bindings;
-                let slab_gen = self.layers.slabs.generation();
-                let src_slot = st.src.slab_slot.index();
-                let src_proj = self.layers.slabs.projection_binding(src_slot);
-                for child_idx in (index + 1)..self.layers.plan.len() {
-                    let c = self.layers.plan[child_idx];
-                    if c.begin >= l.end {
-                        break;
-                    }
-                    let disp = self.layers.planner.dispositions[child_idx];
-                    if !matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. }) {
-                        continue;
-                    }
-                    // Only bind direct materialized children (no materialized layer between `index` and `child_idx`).
-                    let mut p = c.parent;
-                    let mut direct = false;
-                    while let Some(pi) = p {
-                        if pi == index {
-                            direct = true;
-                            break;
-                        }
-                        if matches!(
-                            self.layers.planner.dispositions[pi],
-                            Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::ScrollFadeBlur { .. }
-                        ) {
-                            break;
-                        }
-                        p = self.layers.plan[pi].parent;
-                    }
-                    if !direct {
-                        continue;
-                    }
-                    let r = disp.rect();
-                    let (rx, ry) = (c.motion_blur_reach[0].max(0.0), c.motion_blur_reach[1].max(0.0));
-                    let [dsl, dst, dsr, dsb] = c.drop_shadow_reach.map(|v| v.max(0.0));
-                    let child_bounds = [
-                        r[0] - rx - dsl,
-                        r[1] - ry - dst,
-                        r[0] + r[2] + rx + dsr,
-                        r[1] + r[3] + ry + dsb,
-                    ];
-                    if !rect_overlaps(child_bounds, geom.cap_rect) {
-                        continue;
-                    }
-                    if let Some(tc) = self.layers.targets[child_idx].as_ref() {
-                        let spec = ChildCompositeSpec::for_target(
-                            tc, c.fade_stops, &self.globals, bindings, slab_gen, src_slot, src_proj,
-                            &self.image_sampler, &self.bind_layout,
-                        );
-                        if let Some(entry) = st.child_composites.iter_mut().find(|e| !e.used && e.key.matches(&spec)) {
-                            entry.child_idx = child_idx;
-                            entry.used = true;
-                        } else {
-                            let bind_group = slab::bind_group(
-                                device, &self.bind_layout, spec.globals, self.uber.outlines(),
-                                &self.atlas, &tc.texture, &self.image_sampler, src_proj,
-                            );
-                            #[cfg(any(test, feature = "test-hooks"))]
-                            { child_bind_creates += 1; }
-                            st.child_composites.push(ChildComposite {
-                                child_idx, key: ChildCompositeKey::from_spec(&spec), bind_group, used: true,
-                            });
-                        }
-                    }
-                }
-                st.child_composites.retain(|e| e.used);
-                trim_child_composites(&mut st.child_composites);
-                strips[edge] = Some(st);
-            }
-            if !all_fit {
-                old_strips.extend(strips.into_iter().flatten());
-                self.layers.planner.dispositions[index] = Disposition::Inline;
-                continue;
-            }
-            next_active.push(ActiveScrollFadeBlur {
-                layer_index: index,
-                layout,
-                strips,
-                exempt_ranges: draw.exempt_ranges,
-            });
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
-        self.layers.scroll_fade_blur.active = next_active;
-        // Any remaining entries in `old_strips` drop right here, releasing VRAM immediately.
-    }
-
-    /// Rebinds each active strip's composite bind group to its nearest materialized parent layer.
-    pub fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
-        if self.layers.scroll_fade_blur.active.is_empty() {
-            return;
-        }
-        let bindings = self.layers.bindings;
-        let slab_gen = self.layers.slabs.generation();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let mut child_bind_creates = 0u64;
-        for i in 0..self.layers.scroll_fade_blur.active.len() {
-            let layer_index = self.layers.scroll_fade_blur.active[i].layer_index;
-            let parent_info = self.layer_target(self.layers.plan[layer_index].parent).and_then(|p| {
-                self.layers.targets[p].as_ref().map(|t| (t.identity, t.slab_slot.index()))
-            });
-            let outlines = self.uber.outlines();
-            let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
-            let layers = &mut self.layers;
-            let (plan, slabs, targets) = (&layers.plan, &layers.slabs, &layers.targets);
-            let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
-            for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
-                if st.composite_parent != parent_info
-                    || st.composite_binding != bindings
-                    || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
-                {
-                    st.composite = slab::bind_group(device, layout, main_globals, outlines, atlas, &st.tmp, sampler, parent_proj);
-                    st.composite_parent = parent_info;
-                    st.composite_binding = bindings;
-                    st.composite_slab_gen = slab_gen;
-                }
-                let src_slot = st.src.slab_slot.index();
-                let src_proj = slabs.projection_binding(src_slot);
-                st.child_composites.retain_mut(|entry| {
-                    let Some(tc) = targets.get(entry.child_idx).and_then(Option::as_ref) else { return false };
-                    let fade_stops = plan.get(entry.child_idx).and_then(|l| l.fade_stops);
-                    let spec = ChildCompositeSpec::for_target(
-                        tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, layout,
-                    );
-                    if !entry.key.matches(&spec) {
-                        entry.bind_group = slab::bind_group(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, src_proj);
-                        entry.key = ChildCompositeKey::from_spec(&spec);
-                        #[cfg(any(test, feature = "test-hooks"))]
-                        { child_bind_creates += 1; }
-                    }
-                    true
-                });
-                trim_child_composites(&mut st.child_composites);
-            }
-        }
-        #[cfg(any(test, feature = "test-hooks"))]
-        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
-    }
-
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScrollFadeBlurGpuPrivFxExt {
+    fn make_strip_target(&mut self, p0: &rune_gpu::Device, p1: [u32; 2], p2: [u32; 2], p3: StripGeometry) -> Option<StripTarget>;
+    fn compute_strip_render_sig(&self, p0: usize, p1: &StripGeometry, p2: [f32; 4], p3: &[ScrollFadeExemptRange], p4: &[Instance]) -> Option<StripRenderSig>;
 }

@@ -261,24 +261,8 @@ impl<S> ScaledPaint<S> {
     }
 }
 
-/// Isolated paint stream for a single keyed element subtree, translated so its top-left sits at
-/// `(0, 0)` in a `size` (device pixels) transparent target.
 #[doc(hidden)]
-pub struct SubtreeCapture<S = ()> {
-    pub instances: Vec<Instance>,
-    pub size: (u32, u32),
-    pub srgb_blend: bool,
-    pub fade_stops: [f32; 2],
-    pub font_smoothing: S,
-    pub has_surfaces: bool,
-    pub element_shaders: Vec<ElementShaderDraw>,
-    pub layer_masks: Vec<LayerMaskDraw>,
-    pub layer_motion_blurs: Vec<LayerMotionBlurDraw>,
-    pub layer_scroll_fade_blurs: Vec<LayerScrollFadeBlurDraw>,
-    pub layer_drop_shadows: Vec<LayerDropShadowDraw>,
-    pub backdrop_filters: Vec<BackdropFilterDraw>,
-    pub effect_backdrops: Vec<EffectBackdropDraw>,
-}
+pub use rune_paint::SubtreeCapture;
 
 impl Renderer {
     /// Uploads a [`ScaledPaint`]'s images, surfaces, element shaders, fade stops, glyph atlas

@@ -25,7 +25,7 @@
 #[cfg(feature = "cpu-boot")]
 use rune_image::pixels::ImageAtlas;
 #[cfg(feature = "cpu-boot")]
-use rune_paint::{Instance, Kind};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind};
 #[cfg(feature = "cpu-boot")]
 use rune_text::{Atlas, FontSmoothing};
 
@@ -203,13 +203,11 @@ pub struct Scene<'a> {
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`), matching `Globals::flags[2..4]`.
     fade_stops: [f32; 2],
     /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
-    // Kept on `super::BackdropFilterDraw` until `rune-render` re-exports `rune_paint::BackdropFilterDraw`.
-    backdrop_filters: &'a [super::BackdropFilterDraw],
+    backdrop_filters: &'a [BackdropFilterDraw],
     /// Instance-index offset added before looking up `backdrop_filters` (non-zero in `Scene::part`).
     backdrop_filter_offset: u32,
     /// Sparse bounded/coalesced `El::effect_backdrop` side-table (`Runtime::effect_backdrops`).
-    // Kept on `super::EffectBackdropDraw` until `rune-render` re-exports `rune_paint::EffectBackdropDraw`.
-    effect_backdrops: &'a [super::EffectBackdropDraw],
+    effect_backdrops: &'a [EffectBackdropDraw],
     /// Root window-space instance stream (unchanged in `Scene::part_at` so isolated effect hooks
     /// inspect root window-space `&Instance` and `index`).
     root_instances: &'a [Instance],
@@ -316,14 +314,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
-    pub fn backdrop_filters(mut self, filters: &'a [super::BackdropFilterDraw]) -> Self {
+    pub fn backdrop_filters(mut self, filters: &'a [BackdropFilterDraw]) -> Self {
         self.backdrop_filters = filters;
         self.backdrop_filter_offset = 0;
         self
     }
 
     /// Bounded and coalesced `El::effect_backdrop(true)` configurations (`Runtime::effect_backdrops`).
-    pub fn effect_backdrops(mut self, draws: &'a [super::EffectBackdropDraw]) -> Self {
+    pub fn effect_backdrops(mut self, draws: &'a [EffectBackdropDraw]) -> Self {
         self.effect_backdrops = draws;
         self
     }
@@ -336,7 +334,7 @@ impl<'a> Scene<'a> {
     }
 
     #[inline]
-    pub(super) fn effect_backdrop_at(&self, local_idx: u32) -> Option<rune_paint::EffectBackdropDraw> {
+    pub(super) fn effect_backdrop_at(&self, local_idx: u32) -> Option<EffectBackdropDraw> {
         if self.effect_backdrops.is_empty() {
             return None;
         }
@@ -346,7 +344,7 @@ impl<'a> Scene<'a> {
             .binary_search_by_key(&root_idx, |d| d.at)
             .ok()
             .or_else(|| self.effect_backdrops.iter().position(|d| d.at == root_idx))?;
-        self.effect_backdrops.get(idx).map(|d| rune_paint::EffectBackdropDraw { at: d.at, rect_px: d.rect_px, coalesce: d.coalesce })
+        self.effect_backdrops.get(idx).copied()
     }
 
     #[inline]

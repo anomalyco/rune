@@ -310,7 +310,7 @@ pub struct App<S: 'static> {
     /// `App::maximized`, `App::full_screen`: how the window's first open shows it.
     pub(crate) open_as: crate::windows::OpenAs,
     pub(crate) runtime: RuntimeConfig<S>,
-    pub(crate) playground: Option<tooling_hooks::Playground<S>>,
+    pub(crate) playground: Option<tooling_hooks::ErasedPlayground<S>>,
     /// `playground::attach`, set by `App::playground`: a window calls it through this, so an app
     /// without a playground doesn't link it.
     pub(crate) attach_playground: Option<tooling_hooks::AttachPlayground<S>>,
@@ -730,3 +730,5 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
 mod try_run_tests;
 pub(crate) mod shared_runtime;
+pub(crate) mod flags;
+pub(crate) mod headless_stepper;

@@ -597,7 +597,7 @@ fn upload_images_minimal(
             renderer.layers.invalidate_caches_for_image_page(index);
             renderer.layers.bump_image_page_content(index);
             if let Some(blur) = &mut renderer.backdrop_blur {
-                blur.prepared_prefix_sig = None;
+                blur.invalidate_prefix_sig();
             }
         }
     }
@@ -619,7 +619,7 @@ fn upload_images_minimal(
     if renderer.layers.page_bindings.image_mutation_gen() != img_gen_before
         && let Some(blur) = &mut renderer.backdrop_blur
     {
-        blur.prepared_prefix_sig = None;
+        blur.invalidate_prefix_sig();
     }
     if dropped_or_replaced {
         renderer.layers.prune_stale_image_bindings();
@@ -676,7 +676,7 @@ fn prune_images_minimal(renderer: &mut Renderer, images: &ImageAtlas, shrunk: bo
         renderer.layers.prune_stale_image_bindings();
         renderer.layers.bump_image_structural_gen();
         if let Some(blur) = &mut renderer.backdrop_blur {
-            blur.prepared_prefix_sig = None;
+            blur.invalidate_prefix_sig();
         }
     }
     #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]

@@ -275,7 +275,7 @@ mod headless {
         near(centre(&render(&gpu, &mut rt)), [0, 255, 0], "0.3 s");
         rt.frame(0.3);
         near(centre(&render(&gpu, &mut rt)), [0, 0, 255], "0.6 s");
-        let tree = crate::tooling::tree_rune_json(&rt, 0.6);
+        let tree = crate::tooling::tree_json(&rt, 0.6);
         let clip = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "clip").unwrap();
         assert_eq!(clip["video"]["state"], "playing");
         assert_eq!(clip["video"]["time"], 0.6);

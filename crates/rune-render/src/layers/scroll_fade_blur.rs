@@ -8,10 +8,7 @@
 //! the orthogonal 1D progressive Gaussian with `clip_alpha_stops` in the main composite pass so
 //! zero-alpha stop zones stay clear and translucent viewport backgrounds are never smeared.
 
-use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
-
-use super::*;
 
 pub mod encode;
 pub mod gpu;
@@ -25,188 +22,10 @@ pub use pipelines::{scroll_fade_blur_composite_abi_hash, scroll_fade_blur_pass1_
 pub(crate) use pipelines::{compile_composite_wgsl_now, compile_pass1_wgsl_now};
 pub use wgsl::{composite_source, pass1_source};
 
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying progressive
-/// scroll-fade blur (distinct from `0.0` plain, `1.0` `El::cache`, `2.0` `El::shader`,
-/// `3.0` affine, `4.0` linear alpha mask, `5.0` perspective, and `6.0` motion blur).
-pub const LAYER_SCROLL_FADE_BLUR_PARAM: f32 = 7.0;
-
-/// Minimum active edge blur standard deviation in device pixels below which strip blur is skipped.
-pub const MIN_SCROLL_FADE_BLUR_PX: f32 = 1e-3;
-
-/// Per-edge progressive blur parameters for one side (`0` left, `1` top, `2` right, `3` bottom)
-/// of a [`LayerScrollFadeBlurDraw`], in window device pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ScrollFadeBlurEdge {
-    /// Active strip width in device pixels (`0.0` when this edge is not blurred).
-    pub strip_width_px: f32,
-    /// Effective Gaussian standard deviation at the viewport edge (`sigma_pt * scale * strength`),
-    /// clamped to `0.0..=MAX_SIGMA`. `0.0` when inactive.
-    pub sigma_edge_px: f32,
-}
-
-impl ScrollFadeBlurEdge {
-    #[inline]
-    pub fn is_active(self) -> bool {
-        self.strip_width_px.is_finite()
-            && self.sigma_edge_px.is_finite()
-            && self.strip_width_px > 0.0
-            && self.sigma_edge_px > MIN_SCROLL_FADE_BLUR_PX
-    }
-}
-
-/// Exempt sticky-subtree instance range inside a [`LayerScrollFadeBlurDraw`] scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollFadeExemptRange {
-    /// Inclusive start instance index inside `layer_instance + 1 .. end`.
-    pub start: u32,
-    /// Exclusive end instance index inside `layer_instance + 1 .. end`.
-    pub end: u32,
-    /// Bitmask of edges (`1 << edge`, `0..4`) this sticky subtree is exempt from.
-    pub edge_mask: u8,
-}
-
-/// Per-viewport progressive scroll-fade blur record emitted beside `Runtime::instances`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerScrollFadeBlurDraw {
-    /// Index of the opening `Kind::Layer` marker in the frame's `Instance` stream.
-    pub layer_instance: u32,
-    /// Viewport clip rect `[x0, y0, x1, y1]` in window/local device pixels.
-    pub clip_rect: [f32; 4],
-    /// Per-edge blur parameters `[left, top, right, bottom]`.
-    pub edges: [ScrollFadeBlurEdge; 4],
-    /// Nested sticky subtrees inside `layer_instance..end` that stay sharp and paint after strips.
-    pub exempt_ranges: Vec<ScrollFadeExemptRange>,
-    /// Canonical bitwise hash packed into the opening `Kind::Layer` marker's `uv`.
-    pub state_hash: u64,
-}
-
-#[inline]
-fn clean_f32(v: f32) -> f32 {
-    if v.is_finite() {
-        if v == 0.0 { 0.0 } else { v }
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn canon_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
-}
-
-fn hash_state(
-    clip_rect: [f32; 4],
-    edges: [ScrollFadeBlurEdge; 4],
-    exempt_ranges: &[ScrollFadeExemptRange],
-) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    for v in clip_rect {
-        h.write_u32(canon_bits(v));
-    }
-    for e in edges {
-        h.write_u32(canon_bits(e.strip_width_px));
-        h.write_u32(canon_bits(e.sigma_edge_px));
-    }
-    h.write_usize(exempt_ranges.len());
-    for r in exempt_ranges {
-        h.write_u32(r.start);
-        h.write_u32(r.end);
-        h.write_u8(r.edge_mask);
-    }
-    h.finish()
-}
-
-impl LayerScrollFadeBlurDraw {
-    /// Builds a sanitized `LayerScrollFadeBlurDraw`, or returns `None` when no edge has active
-    /// progressive blur or `clip_rect` is empty.
-    pub fn new(
-        layer_instance: u32,
-        clip_rect: [f32; 4],
-        raw_edges: [ScrollFadeBlurEdge; 4],
-    ) -> Option<Self> {
-        let clip_rect = clip_rect.map(clean_f32);
-        if !(clip_rect[2] > clip_rect[0] && clip_rect[3] > clip_rect[1]) {
-            return None;
-        }
-        let mut edges = [ScrollFadeBlurEdge::default(); 4];
-        let mut any = false;
-        for (dst, src) in edges.iter_mut().zip(raw_edges) {
-            let w = clean_f32(src.strip_width_px).max(0.0);
-            let s = clean_f32(src.sigma_edge_px).clamp(0.0, layer_blur::MAX_SIGMA);
-            if w > 0.0 && s > MIN_SCROLL_FADE_BLUR_PX {
-                *dst = ScrollFadeBlurEdge { strip_width_px: w, sigma_edge_px: s };
-                any = true;
-            }
-        }
-        if !any {
-            return None;
-        }
-        let state_hash = hash_state(clip_rect, edges, &[]);
-        Some(Self { layer_instance, clip_rect, edges, exempt_ranges: Vec::new(), state_hash })
-    }
-
-    /// Recomputes `state_hash` after `exempt_ranges` are finalized on layer close.
-    pub fn refresh_hash(&mut self) {
-        self.state_hash = hash_state(self.clip_rect, self.edges, &self.exempt_ranges);
-    }
-
-    /// Translates `clip_rect` in device pixels (used by isolated subtree and scaled captures).
-    pub fn translate(&mut self, dx: f32, dy: f32) {
-        let dx = clean_f32(dx);
-        let dy = clean_f32(dy);
-        self.clip_rect[0] += dx;
-        self.clip_rect[1] += dy;
-        self.clip_rect[2] += dx;
-        self.clip_rect[3] += dy;
-        self.refresh_hash();
-    }
-
-    /// Shifts `layer_instance` and every half-open `[start, end)` exempt range by `delta` for
-    /// insertions at `at`, preserving exclusive-end semantics so insertions at `== r.end` do not
-    /// absorb a following sibling.
-    pub fn shift_instances_from(&mut self, at: u32, delta: u32) {
-        if self.layer_instance >= at {
-            self.layer_instance = self.layer_instance.saturating_add(delta);
-        }
-        for r in &mut self.exempt_ranges {
-            if r.start < r.end {
-                if r.start >= at {
-                    r.start = r.start.saturating_add(delta);
-                }
-                if r.end > at {
-                    r.end = r.end.saturating_add(delta);
-                }
-            } else if r.start >= at {
-                r.start = r.start.saturating_add(delta);
-                r.end = r.start;
-            }
-        }
-        self.refresh_hash();
-    }
-
-    /// Evaluates the quadratic edge blur standard deviation `sigma(d) = sigma_edge * d²` at
-    /// window device-pixel coordinate `pos` for `edge` (`0` left, `1` top, `2` right, `3` bottom).
-    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
-    pub fn eval_sigma(&self, edge: usize, pos: [f32; 2]) -> f32 {
-        let e = self.edges[edge];
-        if !e.is_active() {
-            return 0.0;
-        }
-        let dist_inward = match edge {
-            0 => pos[0] - self.clip_rect[0],
-            1 => pos[1] - self.clip_rect[1],
-            2 => self.clip_rect[2] - pos[0],
-            _ => self.clip_rect[3] - pos[1],
-        };
-        let d = (1.0 - dist_inward / e.strip_width_px).clamp(0.0, 1.0);
-        e.sigma_edge_px * d * d
-    }
-
-    /// Computes the disjoint integer-aligned strip + interior partition for this viewport.
-    pub fn strip_layout(&self) -> StripLayout {
-        compute_strip_layout(self.clip_rect, self.edges)
-    }
-}
+pub use rune_paint::effects_pod::{
+    LAYER_SCROLL_FADE_BLUR_PARAM, LayerScrollFadeBlurDraw, MIN_SCROLL_FADE_BLUR_PX,
+    ScrollFadeBlurEdge, ScrollFadeExemptRange,
+};
 
 /// Geometry for one active blurred strip in window device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -279,6 +98,12 @@ pub struct StripLayout {
 }
 
 impl StripLayout {
+    /// Computes the disjoint integer-aligned strip + interior partition for `draw`.
+    #[inline]
+    pub fn from_draw(draw: &LayerScrollFadeBlurDraw) -> Self {
+        compute_strip_layout(draw.clip_rect, draw.edges)
+    }
+
     /// Number of active blurred strips (`0..=4`; at most `2` for any 1D viewport).
     #[inline]
     pub fn active_count(&self) -> usize {

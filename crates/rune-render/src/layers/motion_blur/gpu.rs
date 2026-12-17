@@ -4,7 +4,7 @@
 use super::{LayerMotionBlurDraw, MotionBlurPipelines, MotionBlurUniforms, source};
 use crate::layers::{Planned, Target};
 use crate::pass::ActivePass;
-use crate::{Renderer, blend_mode_state, metallib, pipelines::cache};
+use crate::{blend_mode_state, metallib, pipelines::cache};
 use rune_core::BlendMode;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -296,7 +296,7 @@ impl MotionBlurPipelines {
             self.capacity = new_cap;
         }
         for (idx, draw) in blurs.iter().enumerate() {
-            let u = draw.to_uniforms();
+            let u = MotionBlurUniforms::from_draw(draw);
             let offset = u64::from(self.stride) * (idx as u64);
             staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
         }
@@ -320,10 +320,10 @@ impl MotionBlurPipelines {
     }
 }
 
-impl Renderer {
+impl LayersMotionBlurGpuFxExt for crate::Renderer {
     /// Ensures the lazy motion-blur composite pipeline exists for every active target format when
     /// the current frame contains at least one visible motion-blurred layer.
-    pub fn ensure_motion_blur_layer_pipelines(
+    fn ensure_motion_blur_layer_pipelines(
         &mut self,
         device: &rune_gpu::Device,
         plus_lighter: bool,
@@ -374,7 +374,7 @@ impl Renderer {
     }
 
     /// Uploads uniform blocks for this frame's pending motion-blur draws when the cache is active.
-    pub fn upload_layer_motion_blurs(
+    fn upload_layer_motion_blurs(
         &mut self,
         device: &rune_gpu::Device,
         staging: &rune_staging::Staging,
@@ -387,7 +387,7 @@ impl Renderer {
     }
 
     /// Composites a motion-blurred isolated layer into `pass` using `MotionBlurPipelines`.
-    pub fn draw_motion_blur_layer(
+    fn draw_motion_blur_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -398,7 +398,7 @@ impl Renderer {
         self.draw_motion_blur_pass(pass, format, blend, target, mb_idx);
     }
 
-    pub(crate) fn draw_motion_blur_pass(
+    fn draw_motion_blur_pass(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -423,4 +423,12 @@ impl Renderer {
         pass.set_vertex_buffer(0, quad);
         pass.draw(0..4, 0..1);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersMotionBlurGpuFxExt {
+    fn ensure_motion_blur_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn upload_layer_motion_blurs(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging);
+    fn draw_motion_blur_layer(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
+    fn draw_motion_blur_pass(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
 }

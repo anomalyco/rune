@@ -831,3 +831,121 @@ fn vulkan_exports_unrelated_submit_does_not_consume_active_surface() {
     let bad_sampler = super::resources::Sampler { raw: None };
     assert_eq!(bad_sampler, bad_sampler, "invalid Sampler Eq must be reflexive");
 }
+
+#[cfg(feature = "wgsl-compiler")]
+#[test]
+fn vulkan_exports_sparse_vertex_and_color_target_slots() {
+    use crate::types::{
+        Color, ColorTargetState, ColorWrites, LoadOp, MultisampleState, Operations,
+        PipelineCompilationOptions, PrimitiveState, ShaderSource, StoreOp, TextureViewDescriptor,
+        VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    };
+    crate::register_wgsl_compiler();
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default())) else { return };
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).expect("open vulkan device");
+    let wgsl = r#"
+@vertex fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(pos, 0.0, 1.0); }
+@fragment fn fs_main() -> @location(1) vec4<f32> { return vec4<f32>(0.0, 1.0, 0.0, 1.0); }
+"#;
+    let shader = device.create_shader_module(exports::ShaderModuleDescriptor {
+        label: Some("sparse_wgsl"), source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(wgsl)),
+    });
+    let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("sparse_pl"), bind_group_layouts: &[], immediate_size: 0,
+    });
+    let vb1_attrs = [VertexAttribute { format: VertexFormat::Float32x2, offset: 0, shader_location: 0 }];
+    let vb1 = VertexBufferLayout { array_stride: 8, step_mode: VertexStepMode::Vertex, attributes: &vb1_attrs };
+    let t1 = ColorTargetState { format: TextureFormat::Rgba8Unorm, blend: None, write_mask: ColorWrites::ALL };
+    let mk_pipe = |buffers: &[Option<VertexBufferLayout<'_>>], targets: &[Option<ColorTargetState>]| {
+        device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some("sparse_pipe"), layout: Some(&pl),
+            vertex: exports::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: PipelineCompilationOptions::default(), buffers },
+            primitive: PrimitiveState::default(), depth_stencil: None, multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: PipelineCompilationOptions::default(), targets }),
+            multiview_mask: None, cache: None,
+        })
+    };
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let pipeline = mk_pipe(&[None, Some(vb1)], &[None, Some(t1.clone())]);
+    assert!(rune_core::task::block_on(scope.pop()).is_none() && pipeline.0.raw.is_some(), "sparse pipeline must succeed");
+    let over_vb: Vec<Option<VertexBufferLayout<'_>>> = (0..=device.0.shared.limits.max_vertex_buffers).map(|_| None).collect();
+    let s_vb = device.push_error_scope(ErrorFilter::Validation);
+    assert!(mk_pipe(&over_vb, &[Some(t1)]).0.raw.is_none() && rune_core::task::block_on(s_vb.pop()).is_some());
+    let over_t: Vec<Option<ColorTargetState>> = (0..=device.0.shared.limits.max_color_attachments).map(|_| None).collect();
+    let s_t = device.push_error_scope(ErrorFilter::Validation);
+    assert!(mk_pipe(&[], &over_t).0.raw.is_none() && rune_core::task::block_on(s_t.pop()).is_some());
+
+    let verts: [[f32; 2]; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]];
+    let vb = device.create_buffer_init(&exports::util::BufferInitDescriptor { label: Some("vb1"), contents: bytemuck::cast_slice(&verts), usage: BufferUsages::VERTEX });
+    let ext = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let rt1 = device.create_texture(&exports::TextureDescriptor {
+        label: Some("rt1"), size: ext, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm, usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let view1 = rt1.create_view(&TextureViewDescriptor::default());
+    let rb = device.create_buffer(&BufferDescriptor { label: Some("rb1"), size: 64, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false });
+    let s_draw = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("sparse_pass"),
+            color_attachments: &[None, Some(exports::RenderPassColorAttachment {
+                view: &view1, depth_slice: None, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(&pipeline);
+        rp.set_vertex_buffer(1, vb.slice(..));
+        rp.draw(0..3, 0..1);
+    }
+    enc.copy_texture_to_buffer(rt1.as_image_copy(), TexelCopyBufferInfo { buffer: &rb, layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) } }, ext);
+    enc.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll sparse draw");
+    device.poll(PollType::Poll).expect("poll sparse map");
+    assert!(rune_core::task::block_on(s_draw.pop()).is_none());
+    let off = (2 * 4 + 2) * 4;
+    assert_eq!(&rb.slice(..).get_mapped_range().expect("rb1")[off..off + 4], &[0, 255, 0, 255], "expected green drawn into slot 1");
+    rb.unmap();
+}
+
+#[test]
+fn vulkan_exports_same_mip_3d_copy_disjoint_z_slices() {
+    use crate::types::{Origin3d, TexelCopyTextureInfo, TextureAspect};
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default())) else { return };
+    let (device, queue) = rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).expect("open vulkan device");
+    let vol = device.create_texture(&exports::TextureDescriptor {
+        label: Some("vol_copy"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 }, mip_level_count: 1, sample_count: 1,
+        dimension: TextureDimension::D3, format: TextureFormat::Rgba8Unorm, usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let one = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+    let slice = |z| TexelCopyTextureInfo { texture: &vol, mip_level: 0, origin: Origin3d { x: 0, y: 0, z }, aspect: TextureAspect::All };
+    let layout = |offset| TexelCopyBufferLayout { offset, bytes_per_row: Some(16), rows_per_image: Some(4) };
+    let (cyan, yellow) = ([0u8, 255, 255, 255].repeat(16), [255u8, 255, 0, 255].repeat(16));
+    queue.write_texture(slice(0), &cyan, layout(0), one);
+    queue.write_texture(slice(1), &yellow, layout(0), one);
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_texture_to_texture(slice(0), slice(2), one);
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll 3d copy");
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+    assert_eq!(vol.raw.as_ref().expect("vol").committed_layout(0, 0), super::super::vk_ffi::ImageLayout::GENERAL);
+    let rb = device.create_buffer(&BufferDescriptor { label: Some("vol_rb"), size: 128, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false });
+    let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc2.copy_texture_to_buffer(slice(1), TexelCopyBufferInfo { buffer: &rb, layout: layout(0) }, one);
+    enc2.copy_texture_to_buffer(slice(2), TexelCopyBufferInfo { buffer: &rb, layout: layout(64) }, one);
+    enc2.map_buffer_on_submit(&rb, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc2.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll 3d readback");
+    device.poll(PollType::Poll).expect("poll 3d map");
+    {
+        let bytes = rb.slice(..).get_mapped_range().expect("vol_rb");
+        assert_eq!(&bytes[0..64], yellow.as_slice());
+        assert_eq!(&bytes[64..128], cyan.as_slice());
+    }
+    rb.unmap();
+}

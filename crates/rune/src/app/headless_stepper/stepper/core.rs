@@ -9,16 +9,16 @@ use crate::frame::stage::{HostObservability, StageRegistration, new_host_observa
 use crate::render::surface_alpha::AlphaSurface;
 use crate::render::{Gpu, Offscreen, Renderer};
 use crate::runtime::RuntimeCore;
-use crate::tooling::FrameSink;
-use crate::tooling::headless::capture::clamped_dims_px;
-use crate::tooling::headless::gpu_sink::{GpuSinkDriver, make_headless_target_with_binding};
-use crate::tooling::headless::rgba::{
+use crate::app::FrameSink;
+use crate::app::headless_stepper::clamped_dims_px;
+use crate::app::headless_stepper::gpu_sink::{GpuSinkDriver, make_headless_target_with_binding};
+use crate::app::headless_stepper::rgba::{
     HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame, decode_raw_to_linear_f32,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::tooling::headless::timings::GpuTimer;
-use crate::tooling::headless::timings::{PassTimings, StageAccumulator};
-use crate::tooling::record::decode_readback_to_srgb_rgba8;
+use crate::app::headless_stepper::timings::GpuTimer;
+use crate::app::headless_stepper::timings::{PassTimings, StageAccumulator};
+use crate::app::tooling_hooks::decode_readback_to_srgb_rgba8;
 
 use super::{bad_resize, bad_viewport, resolve_stepper_capture_plan};
 
@@ -48,7 +48,7 @@ pub(super) struct InitStepperGpu {
 
 #[inline(never)]
 pub(super) fn take_gpu_sink_core(
-    sink: Option<Box<dyn crate::tooling::GpuFrameSink>>,
+    sink: Option<Box<dyn crate::app::GpuFrameSink>>,
 ) -> Result<Option<GpuSinkDriver>, String> {
     sink.map(|s| GpuSinkDriver::try_new(s, 1)).transpose()
 }
@@ -292,7 +292,7 @@ pub(super) fn init_gpu_stepper_core(
     let has_gpu_sink = gpu_sink.is_some();
     let shutter_active = config
         .shutter
-        .is_some_and(crate::tooling::headless::shutter::Shutter::is_active);
+        .is_some_and(crate::app::args::Shutter::is_active);
     let target = make_headless_target_with_binding(
         &gpu.device,
         args.wp,
@@ -401,7 +401,7 @@ pub(super) fn resize_stepper_core(
     gpu_sink: &mut Option<GpuSinkDriver>,
     has_frame_sink: bool,
     sink_failed: &mut bool,
-    shutter_accum: &mut crate::tooling::headless::shutter::ShutterAccumulator,
+    shutter_accum: &mut crate::app::headless_stepper::shutter::ShutterAccumulator,
     #[cfg(not(target_arch = "wasm32"))] target_has_readback_frame: &mut bool,
     #[cfg(not(target_arch = "wasm32"))] cached_raw_readback: &mut Option<Vec<u8>>,
     shutter_active: bool,

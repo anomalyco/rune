@@ -25,7 +25,7 @@ use crate::{EffectBackdropHook, Instance, Renderer};
 
 pub use crate::hash_bits::{
     EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits,
-    f32x4_bits, hash_instances, mix_words,
+    f32x4_bits, hash_instances, mix_words, padded_edges_to_i32,
 };
 
 pub mod hazards {
@@ -45,28 +45,6 @@ pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
     all(target_vendor = "apple", target_arch = "aarch64"),
     target_arch = "wasm32"
 ));
-
-/// Expands `[x0, y0, x1, y1]` by `pad` pixels, rounds outward, and clamps to `size` (`[x0, y0, x1, y1)`).
-pub fn padded_edges_to_i32(edges: [f32; 4], pad: f32, size: (u32, u32)) -> Option<[i32; 4]> {
-    if !edges.iter().all(|v| v.is_finite()) || !pad.is_finite() || pad < 0.0 {
-        return None;
-    }
-    if edges[2] <= edges[0] || edges[3] <= edges[1] {
-        return Some([0; 4]);
-    }
-    let (w, h) = (
-        size.0.min(i32::MAX as u32) as f32,
-        size.1.min(i32::MAX as u32) as f32,
-    );
-    let x0 = (edges[0] - pad).floor().clamp(0.0, w);
-    let y0 = (edges[1] - pad).floor().clamp(0.0, h);
-    let x1 = (edges[2] + pad).ceil().clamp(0.0, w);
-    let y1 = (edges[3] + pad).ceil().clamp(0.0, h);
-    if !(x1 > x0 && y1 > y0) {
-        return Some([0; 4]);
-    }
-    Some([x0 as i32, y0 as i32, x1 as i32, y1 as i32])
-}
 
 /// Fixed-capacity inline list of at most [`MAX_RECTS`] damage rectangles (`Copy`, zero allocs).
 #[derive(Clone, Copy, Debug)]
@@ -594,7 +572,7 @@ impl Renderer {
         let FocusState::UnfocusedSince(since) = focus else {
             return false;
         };
-        if self.layers.spare.is_empty() {
+        if !self.layers.has_spares() {
             return false;
         }
         let now = rune_core::time::now();
@@ -605,7 +583,7 @@ impl Renderer {
         if !self.is_damage_sustained_unfocused_at(now) {
             return false;
         }
-        let had_spares = !self.layers.spare.is_empty();
+        let had_spares = self.layers.has_spares();
         self.layers.trim_spare(0);
         self.trim_layer_slabs();
         self.sync_layers_and_staging_gauges();

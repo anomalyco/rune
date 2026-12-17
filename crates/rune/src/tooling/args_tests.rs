@@ -876,11 +876,11 @@ fn native_cli_parsing_remains_invariant_with_tooling() {
 
 #[test]
 fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
-    let flags_src = include_str!("flags.rs").replace("\r\n", "\n");
+    let flags_src = include_str!("../app/flags.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\nmacro_rules! define_flags",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\ndefine_flags! {",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn help_text() -> String",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(crate) fn help_text() -> String",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n    {\n        &[]\n    }",
     ] {
         assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");

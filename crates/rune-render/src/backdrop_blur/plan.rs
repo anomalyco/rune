@@ -7,10 +7,14 @@
 
 mod batches;
 
+#[cfg(test)]
 pub(crate) use self::batches::{gap_touches_region, summarize_gap};
 pub use self::batches::{plan_batches, rects_overlap};
-use super::{MAX_BACKDROP_BLURS, MIPS, SIGMAS, SLOT, SLOTS, STEP};
+use super::{MAX_BACKDROP_BLURS, SLOT, SLOTS, STEP};
 use crate::Instance;
+pub use rune_paint::backdrop_math::{
+    GapSummary, LayerStep, Plan, level_scissor, levels, plan_region,
+};
 
 /// Maximum records packed into one shared pyramid batch. Bounds shelf-packing work to O(1) per
 /// record while eliminating up to 96.9% of splits and pyramid passes on blur-heavy screens.
@@ -63,64 +67,6 @@ pub fn pack_area_limit(vw: u32, vh: u32, max_texture_dim: u32) -> (u32, u64) {
     let floor_area = u64::from(STEP) * u64::from(STEP) * 16;
     let dim_area = u64::from(aligned_max).saturating_mul(u64::from(aligned_max));
     (aligned_max, window_area.saturating_mul(2).max(floor_area).min(dim_area))
-}
-
-/// The up chain's start level `n` (1..=top) and the share of level `n` that gives `sigma`.
-pub fn levels(sigma: f32, top: usize) -> (usize, f32) {
-    let top = top.clamp(1, SIGMAS.len() - 1);
-    let sigma = sigma.clamp(SIGMAS[0], SIGMAS[top]);
-    let n = (1..=top).find(|&n| sigma <= SIGMAS[n]).unwrap_or(top);
-    let (a, b) = (SIGMAS[n - 1], SIGMAS[n]);
-    (n, ((sigma * sigma - a * a) / (b * b - a * a)).clamp(0.0, 1.0))
-}
-
-/// Planned pyramid geometry for one `KIND_BACKDROP_BLUR` record, shared with `cpu_boot::backdrop`.
-#[derive(Clone, Copy, Debug)]
-pub struct Plan {
-    /// The up chain starts at this level (at least 1), mixing `share` of it with the finer level.
-    pub levels: usize,
-    pub share: f32,
-    /// Window device pixels blurred: the rect plus the blur's reach, inside the viewport.
-    pub region: [f32; 4],
-    /// The pyramid's window origin, aligned to a texel of level `levels`.
-    pub origin: [f32; 2],
-    /// Minimum level-0 pyramid size in half-resolution texels (a positive multiple of `STEP`).
-    pub size: [u32; 2],
-}
-
-/// Plans one backdrop blur record's region, aligned origin, start level and minimum pyramid size,
-/// or returns `None` when its region is empty or non-finite.
-pub fn plan_region(i: &Instance, viewport: (u32, u32)) -> Option<Plan> {
-    let sigma = i.params[0];
-    if !sigma.is_finite() || !i.rect.iter().all(|v| v.is_finite()) { return None; }
-    let (n, share) = levels(sigma, MIPS as usize - 1);
-    let reach = sigma.max(0.0).min(SIGMAS[n]) * 3.0 + 2.0;
-    let v = [viewport.0 as f32, viewport.1 as f32];
-    let region = [
-        (i.rect[0] - reach).max(0.0),
-        (i.rect[1] - reach).max(0.0),
-        (i.rect[0] + i.rect[2] + reach).min(v[0]),
-        (i.rect[1] + i.rect[3] + reach).min(v[1]),
-    ];
-    if !(region[2] > region[0] && region[3] > region[1]) { return None; }
-    // On level n's texel grid, so the blur stays put while content scrolls under it.
-    let align = (2u32 << n) as f32;
-    let origin = [(region[0] / align).floor() * align, (region[1] / align).floor() * align];
-    let size = [0, 1].map(|k| ((((region[k + 2] - origin[k]) / 2.0).ceil() as u32).next_multiple_of(STEP)).max(STEP));
-    Some(Plan { levels: n, share, region, origin, size })
-}
-
-/// Inclusive-start, exclusive-end texel bounds `(x0, y0, x1, y1)` of pyramid level `m` covering
-/// `region` plus two texels on each side (the reach of its taps into the next level), clamped to
-/// the level's dimensions.
-pub fn level_scissor(region: [f32; 4], origin: [f32; 2], pyramid: [u32; 2], m: usize) -> (u32, u32, u32, u32) {
-    let k = (2u32 << m) as f32;
-    let (w, h) = ((pyramid[0] >> m).max(1), (pyramid[1] >> m).max(1));
-    let x = (((region[0] - origin[0]) / k).floor() as u32).saturating_sub(2).min(w - 1);
-    let y = (((region[1] - origin[1]) / k).floor() as u32).saturating_sub(2).min(h - 1);
-    let r = (((region[2] - origin[0]) / k).ceil() as u32 + 2).min(w);
-    let b = (((region[3] - origin[1]) / k).ceil() as u32 + 2).min(h);
-    (x, y, r.max(x + 1), b.max(y + 1))
 }
 
 /// Scissor `(x, y, width, height)` in pyramid level `m` for a record placed at `tile_origin`
@@ -218,19 +164,6 @@ pub struct BatchGroup {
     pub tiles: Vec<PackedTile>,
     /// Minimum level-0 pyramid dimensions required by this batch (multiples of `STEP`).
     pub total_size: [u32; 2],
-}
-
-/// How a `Kind::Layer` record encountered between two blurs executes inside their pass.
-#[derive(Clone, Copy, Debug)]
-pub enum LayerStep {
-    /// Hidden, empty, or missing target: draws nothing through `end` inclusive.
-    Skip { end: u32 },
-    /// Draws its children directly into the enclosing pass.
-    Inline,
-    /// Rendered earlier into its own offscreen target; composites only `bounds` into this pass.
-    Composite { end: u32, bounds: [f32; 4] },
-    /// Non-finite or unresolvable layer scope: conservatively breaks the batch.
-    Barrier,
 }
 
 /// Computes the shifted origin and padded `STEP`-aligned level-0 tile size for a record inside a
@@ -383,14 +316,6 @@ fn is_better_pack(cand: [u32; 2], best: [u32; 2], frame_need: [u32; 2]) -> bool 
         if b_ok && bc.saturating_mul(4) <= cc.saturating_mul(5) { return false; }
     }
     (cc, ca, cm) < (bc, ba, bm)
-}
-
-#[derive(Clone, Copy)]
-pub struct GapSummary {
-    pub start: u32,
-    pub end: u32,
-    pub barrier: bool,
-    pub bounds: Option<[f32; 4]>,
 }
 
 /// Exact geometry and batch-tile signature of one record encoded into `Pyramid::up[0]`.

@@ -385,14 +385,11 @@ impl Renderer {
                 BatchBind::Glyph(page) => (page + 1) as u32,
             };
             let bind = match (*bind_kind, target) {
-                (BatchBind::Image(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
-                }
+                (BatchBind::Image(page), Some(index)) => self.layers.target_image_bind(index, page),
                 (BatchBind::Image(page), None) => self.images.get(page).and_then(Option::as_ref).map_or(&self.bind_group, |(_, b)| b),
                 (BatchBind::Glyph(page), Some(index)) => {
-                    let t = self.layers.targets[index].as_ref().unwrap();
-                    let Some(b) = runs::resolve_glyph_bind(t.glyphs.get(page).and_then(Option::as_ref), &t.base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
+                    let (page_bind, base) = self.layers.target_glyph_bind(index, page);
+                    let Some(b) = runs::resolve_glyph_bind(page_bind, base, runs::span_has_glyph(&self.kinds, span.clone()), page) else { continue };
                     b
                 }
                 (BatchBind::Glyph(page), None) => {

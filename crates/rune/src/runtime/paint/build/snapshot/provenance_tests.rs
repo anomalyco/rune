@@ -95,7 +95,7 @@ fn element_info_disabled_distinguishes_disabled_controls_from_plain_containers_a
     assert!(find_el(&els, "docs").disabled, "inline link inside disabled text reports disabled=true");
     assert!(!find_el(&els, "mk").disabled, "non-interactive highlight mark reports disabled=false");
 
-    let tree = crate::tooling::tree_rune_json(&rt, 0.0);
+    let tree = crate::tooling::tree_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().expect("tree elements array");
     let json_by_key = |k: &str| {
         tree_els
@@ -116,7 +116,7 @@ fn element_info_disabled_distinguishes_disabled_controls_from_plain_containers_a
     assert!(!find_el(&els2, "btn-disabled").disabled);
     assert!(find_el(&els2, "btn-disabled").focusable);
     assert!(!find_el(&els2, "child-in-dis").disabled);
-    let tree2 = crate::tooling::tree_rune_json(&rt, 1.0 / 60.0);
+    let tree2 = crate::tooling::tree_json(&rt, 1.0 / 60.0);
     let btn2 = tree2["elements"]
         .as_array()
         .unwrap()

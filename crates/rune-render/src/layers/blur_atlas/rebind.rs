@@ -19,238 +19,13 @@ pub(super) fn scratch_size_fits(have: [u32; 2], need: [u32; 2]) -> bool {
     have[0] >= need[0] && have[1] >= need[1] && have_area <= need_area.saturating_mul(2)
 }
 
-impl Renderer {
-    pub(super) fn make_blur_scratch_tex(
-        device: &rune_gpu::Device,
-        label: &'static str,
-        size: [u32; 2],
-        format: rune_gpu::TextureFormat,
-    ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
-        let tex = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some(label),
-            size: rune_gpu::Extent3d {
-                width: size[0].max(1),
-                height: size[1].max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: rune_gpu::TextureDimension::D2,
-            format,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
-        let view = tex.create_view(&Default::default());
-        (tex, view)
-    }
-
-    pub(super) fn make_tile_capture_slot(&mut self, device: &rune_gpu::Device) -> TileCaptureSlot {
-        let slab_slot = self.layers.slabs.alloc_slot(device);
-        let slab_gen = self.layers.slabs.generation();
-        let proj = self.layers.slabs.projection_binding(slab_slot.index());
-        let base = slab::bind_group(
-            device,
-            &self.bind_layout,
-            &self.globals,
-            self.uber.outlines(),
-            &self.atlas,
-            &self.atlas,
-            &self.image_sampler,
-            proj,
-        );
-        TileCaptureSlot {
-            slab_slot,
-            slab_gen,
-            binding: self.layers.bindings,
-            base,
-            images: Vec::new(),
-            bound_images: Vec::new(),
-            needed_images: Vec::new(),
-        }
-    }
-
-    pub(super) fn make_atlas_page(
-        &mut self,
-        device: &rune_gpu::Device,
-        depth: u16,
-        tex_size: [u32; 2],
-        active_size: [u32; 2],
-        format: rune_gpu::TextureFormat,
-        tile_count: usize,
-    ) -> AtlasPage {
-        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
-            label: Some("blur atlas"),
-            size: rune_gpu::Extent3d {
-                width: tex_size[0],
-                height: tex_size[1],
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: rune_gpu::TextureDimension::D2,
-            format,
-            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }));
-        let view = texture.create_view(&Default::default());
-        let slab_slot = self.layers.slabs.alloc_slot(device);
-        let slab_gen = self.layers.slabs.generation();
-        let proj = self.layers.slabs.projection_binding(slab_slot.index());
-        let capture_base = slab::bind_group(
-            device,
-            &self.bind_layout,
-            &self.globals,
-            self.uber.outlines(),
-            &self.atlas,
-            &self.atlas,
-            &self.image_sampler,
-            proj,
-        );
-        let capture = AtlasCaptureSlot {
-            slab_slot,
-            slab_gen,
-            binding: self.layers.bindings,
-            base: capture_base,
-            images: Vec::new(),
-            glyphs: Vec::new(),
-            bound_images: Vec::new(),
-            bound_glyphs: Vec::new(),
-            needed_images: Vec::new(),
-            needed_glyphs: Vec::new(),
-        };
-        let pass_uniforms = std::array::from_fn(|_| {
-            rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-                label: Some("blur atlas pass uniform"),
-                size: size_of::<BlurPassUniform>() as u64,
-                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }))
-        });
-        let pipelines = self
-            .layers
-            .blur_atlas
-            .pipelines
-            .as_ref()
-            .expect("breaker-validated blur atlas pipelines");
-        let atlas_binds = [
-            pipelines.bind_blur_input(device, "blur atlas direct h", &view, &pass_uniforms[0]),
-            pipelines.bind_blur_input(device, "blur atlas red pre", &view, &pass_uniforms[1]),
-        ];
-        let quad_cap = tile_count.max(INITIAL_QUAD_CAP).next_power_of_two();
-        let inst_cap = (tile_count * 2).max(INITIAL_QUAD_CAP).next_power_of_two();
-        let capture_instances = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas capture instances"),
-            size: (inst_cap * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let nested_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas nested quads"),
-            size: (INITIAL_QUAD_CAP * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let direct_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas direct quads"),
-            size: (quad_cap * size_of::<BlurAtlasQuad>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let reduced_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas reduced quads"),
-            size: (quad_cap * 3 * size_of::<BlurAtlasQuad>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let composite_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas composite quads"),
-            size: (quad_cap * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let main_composite = Self::bind_group(
-            device,
-            &self.bind_layout,
-            &self.globals,
-            self.uber.outlines(),
-            &self.atlas,
-            &texture,
-            &self.image_sampler,
-            None,
-        );
-        self.layers.allocations += 1;
-        AtlasPage {
-            depth,
-            format,
-            texture,
-            view,
-            active_size,
-            pool_exclusive: true,
-            direct_scratch: None,
-            direct_scratch_gen: 0,
-            reduced_scratch: None,
-            reduced_scratch_bind: None,
-            reduced_scratch_gen: 0,
-            capture,
-            tile_slots: Vec::new(),
-            capture_instances,
-            capture_instances_cap: inst_cap,
-            nested_quads,
-            nested_quads_cap: INITIAL_QUAD_CAP,
-            capture_cmds: Vec::new(),
-            capture_mode: PageCaptureMode::Full,
-            skip_blur: false,
-            capture_valid: false,
-            occupied_tiles: Vec::new(),
-            cohort_layout: Vec::new(),
-            direct_extent: [0, 0],
-            direct_count: 0,
-            reduced_extent: [0, 0],
-            reduced_count: 0,
-            pass_uniforms,
-            atlas_binds,
-            primary_v_bind: None,
-            primary_gen: 0,
-            work_h_bind: None,
-            work_gen: 0,
-            direct_quads,
-            direct_quads_cap: quad_cap,
-            reduced_quads,
-            reduced_quads_cap: quad_cap * 3,
-            composite_quads,
-            composite_quads_cap: quad_cap,
-            main_composite,
-            parent_composites: Vec::new(),
-            direct_main_composite: None,
-            direct_parent_composites: Vec::new(),
-            direct_comp_gen: 0,
-            direct_comp_uses_pool: false,
-            reduced_main_composite: None,
-            reduced_parent_composites: Vec::new(),
-            reduced_comp_gen: 0,
-            reduced_comp_uses_pool: false,
-            composite_binding: self.layers.bindings,
-            composite_slab_gen: self.layers.slabs.generation(),
-            tiles: Vec::with_capacity(tile_count),
-            last_direct_quads: Vec::new(),
-            last_direct_extent: [0, 0],
-            last_reduced_quads: Vec::new(),
-            last_reduced_extent: [0, 0],
-            last_composite_quads: Vec::new(),
-            last_tier_mask: 0,
-            rendered_fade_stops: [0; 2],
-            rendered_image_mask: 0,
-            encoded_lost_gen: 0,
-            encoded_error_gen: 0,
-            encode_sync: Arc::new(super::super::encode::TargetEncodeSync::default()),
-        }
-    }
+impl LayersBlurAtlasRebindFxExt for crate::Renderer {
 
     /// Rebinds blur-atlas composite bind groups for the main pass, isolated parent `Target`s,
     /// and outer `BlurAtlas` parent capture slots — covering sharp `page.texture`, Direct output
     /// (`ScratchPool::primary` or `page.direct_scratch`), and Reduced output (`ScratchPool::work`
     /// or `page.reduced_scratch`).
-    pub fn rebind_blur_atlas_composites(&mut self, device: &rune_gpu::Device) {
+    fn rebind_blur_atlas_composites(&mut self, device: &rune_gpu::Device) {
         if !self.layers.blur_atlas.has_active() {
             return;
         }
@@ -529,4 +304,244 @@ impl Renderer {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasRebindFxExt {
+    fn rebind_blur_atlas_composites(&mut self, p0: &rune_gpu::Device);
+}
+
+impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
+    fn make_blur_scratch_tex(
+        device: &rune_gpu::Device,
+        label: &'static str,
+        size: [u32; 2],
+        format: rune_gpu::TextureFormat,
+    ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+        let tex = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some(label),
+            size: rune_gpu::Extent3d {
+                width: size[0].max(1),
+                height: size[1].max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    }
+
+    fn make_tile_capture_slot(&mut self, device: &rune_gpu::Device) -> TileCaptureSlot {
+        let slab_slot = self.layers.slabs.alloc_slot(device);
+        let slab_gen = self.layers.slabs.generation();
+        let proj = self.layers.slabs.projection_binding(slab_slot.index());
+        let base = slab::bind_group(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &self.atlas,
+            &self.image_sampler,
+            proj,
+        );
+        TileCaptureSlot {
+            slab_slot,
+            slab_gen,
+            binding: self.layers.bindings,
+            base,
+            images: Vec::new(),
+            bound_images: Vec::new(),
+            needed_images: Vec::new(),
+        }
+    }
+
+    fn make_atlas_page(
+        &mut self,
+        device: &rune_gpu::Device,
+        depth: u16,
+        tex_size: [u32; 2],
+        active_size: [u32; 2],
+        format: rune_gpu::TextureFormat,
+        tile_count: usize,
+    ) -> AtlasPage {
+        let texture = rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("blur atlas"),
+            size: rune_gpu::Extent3d {
+                width: tex_size[0],
+                height: tex_size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+        let view = texture.create_view(&Default::default());
+        let slab_slot = self.layers.slabs.alloc_slot(device);
+        let slab_gen = self.layers.slabs.generation();
+        let proj = self.layers.slabs.projection_binding(slab_slot.index());
+        let capture_base = slab::bind_group(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &self.atlas,
+            &self.image_sampler,
+            proj,
+        );
+        let capture = AtlasCaptureSlot {
+            slab_slot,
+            slab_gen,
+            binding: self.layers.bindings,
+            base: capture_base,
+            images: Vec::new(),
+            glyphs: Vec::new(),
+            bound_images: Vec::new(),
+            bound_glyphs: Vec::new(),
+            needed_images: Vec::new(),
+            needed_glyphs: Vec::new(),
+        };
+        let pass_uniforms = std::array::from_fn(|_| {
+            rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+                label: Some("blur atlas pass uniform"),
+                size: size_of::<BlurPassUniform>() as u64,
+                usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        });
+        let pipelines = self
+            .layers
+            .blur_atlas
+            .pipelines
+            .as_ref()
+            .expect("breaker-validated blur atlas pipelines");
+        let atlas_binds = [
+            pipelines.bind_blur_input(device, "blur atlas direct h", &view, &pass_uniforms[0]),
+            pipelines.bind_blur_input(device, "blur atlas red pre", &view, &pass_uniforms[1]),
+        ];
+        let quad_cap = tile_count.max(INITIAL_QUAD_CAP).next_power_of_two();
+        let inst_cap = (tile_count * 2).max(INITIAL_QUAD_CAP).next_power_of_two();
+        let capture_instances = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas capture instances"),
+            size: (inst_cap * size_of::<Instance>()) as u64,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let nested_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas nested quads"),
+            size: (INITIAL_QUAD_CAP * size_of::<Instance>()) as u64,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let direct_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas direct quads"),
+            size: (quad_cap * size_of::<BlurAtlasQuad>()) as u64,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let reduced_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas reduced quads"),
+            size: (quad_cap * 3 * size_of::<BlurAtlasQuad>()) as u64,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let composite_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("blur atlas composite quads"),
+            size: (quad_cap * size_of::<Instance>()) as u64,
+            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let main_composite = Self::bind_group(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &texture,
+            &self.image_sampler,
+            None,
+        );
+        self.layers.allocations += 1;
+        AtlasPage {
+            depth,
+            format,
+            texture,
+            view,
+            active_size,
+            pool_exclusive: true,
+            direct_scratch: None,
+            direct_scratch_gen: 0,
+            reduced_scratch: None,
+            reduced_scratch_bind: None,
+            reduced_scratch_gen: 0,
+            capture,
+            tile_slots: Vec::new(),
+            capture_instances,
+            capture_instances_cap: inst_cap,
+            nested_quads,
+            nested_quads_cap: INITIAL_QUAD_CAP,
+            capture_cmds: Vec::new(),
+            capture_mode: PageCaptureMode::Full,
+            skip_blur: false,
+            capture_valid: false,
+            occupied_tiles: Vec::new(),
+            cohort_layout: Vec::new(),
+            direct_extent: [0, 0],
+            direct_count: 0,
+            reduced_extent: [0, 0],
+            reduced_count: 0,
+            pass_uniforms,
+            atlas_binds,
+            primary_v_bind: None,
+            primary_gen: 0,
+            work_h_bind: None,
+            work_gen: 0,
+            direct_quads,
+            direct_quads_cap: quad_cap,
+            reduced_quads,
+            reduced_quads_cap: quad_cap * 3,
+            composite_quads,
+            composite_quads_cap: quad_cap,
+            main_composite,
+            parent_composites: Vec::new(),
+            direct_main_composite: None,
+            direct_parent_composites: Vec::new(),
+            direct_comp_gen: 0,
+            direct_comp_uses_pool: false,
+            reduced_main_composite: None,
+            reduced_parent_composites: Vec::new(),
+            reduced_comp_gen: 0,
+            reduced_comp_uses_pool: false,
+            composite_binding: self.layers.bindings,
+            composite_slab_gen: self.layers.slabs.generation(),
+            tiles: Vec::with_capacity(tile_count),
+            last_direct_quads: Vec::new(),
+            last_direct_extent: [0, 0],
+            last_reduced_quads: Vec::new(),
+            last_reduced_extent: [0, 0],
+            last_composite_quads: Vec::new(),
+            last_tier_mask: 0,
+            rendered_fade_stops: [0; 2],
+            rendered_image_mask: 0,
+            encoded_lost_gen: 0,
+            encoded_error_gen: 0,
+            encode_sync: Arc::new(super::super::encode::TargetEncodeSync::default()),
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersBlurAtlasRebindSuperFxExt {
+    fn make_blur_scratch_tex(p0: &rune_gpu::Device, p1: &'static str, p2: [u32; 2], p3: rune_gpu::TextureFormat) -> (rune_staging::OwnedTexture, rune_gpu::TextureView);
+    fn make_tile_capture_slot(&mut self, p0: &rune_gpu::Device) -> TileCaptureSlot;
+    fn make_atlas_page(&mut self, p0: &rune_gpu::Device, p1: u16, p2: [u32; 2], p3: [u32; 2], p4: rune_gpu::TextureFormat, p5: usize) -> AtlasPage;
 }

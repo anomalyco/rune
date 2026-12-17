@@ -4,13 +4,10 @@ use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
 pub use rune_paint::{
-    ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
+    ELEMENT_SHADER_PRELUDE_WGSL, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM,
+    MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
+    ShaderSpec, ShaderStatus,
 };
-
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker that carries a custom
-/// element shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
-pub const LAYER_SHADER_PARAM: f32 = 2.0;
 
 /// Maximum number of compiled element-shader pipelines retained in the per-device and
 /// per-renderer LRU caches.
@@ -71,187 +68,44 @@ crate::pod::impl_pod_zeroable!(UniformBlock {
     params: [[f32; 4]; 16], tex: [ShaderTexUniform; MAX_SHADER_TEXTURES],
 });
 
-/// Resolved per-frame auxiliary `Pixels` texture slot on [`ElementShaderDraw`].
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ElementShaderTexture {
-    /// Image atlas page index in `Renderer::images` (`None` when unbound or empty).
-    pub page: Option<u32>,
-    /// Atlas sub-rect in texels `[origin_x, origin_y, width, height]`.
-    pub atlas_uv: [f32; 4],
-    /// Placed rect in element-local device pixels `[offset_x, offset_y, width, height]`.
-    pub place_rect: [f32; 4],
-    /// Source image pixel dimensions `[width, height]`.
-    pub size: [f32; 2],
-    /// Sampling and color-space bitmask matching `KIND_IMAGE`.
-    pub flags: u32,
-    /// Content revision tag (`(pixels_id, generation_and_frame)`) hashed into `state_hash`.
-    pub content_tag: (u64, u64),
-}
+impl UniformBlock {
+    pub fn from_draw(draw: &ElementShaderDraw, layer_rect: [f32; 4], srgb_blend: bool) -> Self {
+        Self::from_draw_with_bound(draw, layer_rect, srgb_blend, (1u8 << MAX_SHADER_TEXTURES) - 1)
+    }
 
-/// Resolved per-frame draw descriptor emitted by `RuntimeCore` for one `El::shader` layer.
-#[derive(Clone, Debug)]
-pub struct ElementShaderDraw {
-    /// Index of the owning `Kind::Layer` instance in `RuntimeCore::instances`.
-    pub layer_instance: u32,
-    /// Content-addressed WGSL fragment shader specification.
-    pub spec: ShaderSpec,
-    /// Logical element size in points `[width, height]`.
-    pub logical_size: [f32; 2],
-    /// Element's own rect in window device pixels `[x, y, width, height]`.
-    pub element_rect: [f32; 4],
-    /// Effective device scale factor (device pixels per logical point).
-    pub scale: f32,
-    /// Elapsed runtime seconds when opt-in clock is enabled; `0.0` otherwise.
-    pub time: f32,
-    /// Resolved caller uniform scalars packed into 16 x `vec4<f32>`.
-    pub params: [[f32; 4]; 16],
-    /// Active `f32` scalar count (`0..=64`).
-    pub param_count: u32,
-    /// Pending-compile behavior while the pipeline compiles asynchronously.
-    pub pending: ShaderPending,
-    /// Resolved auxiliary `Pixels` texture slots (`t_tex0`..`t_tex3`).
-    pub textures: [ElementShaderTexture; MAX_SHADER_TEXTURES],
-    /// Bitwise hash of shader identity and all resolved uniform/texture inputs, packed into the
-    /// `Kind::Layer` marker's `uv` field so `Damage::plan` detects uniform/time/texture updates.
-    pub state_hash: u64,
-}
-
-impl ElementShaderDraw {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        layer_instance: u32,
-        spec: ShaderSpec,
-        logical_size: [f32; 2],
-        element_rect: [f32; 4],
-        scale: f32,
-        time: f32,
-        params: [[f32; 4]; 16],
-        param_count: u32,
+    pub fn from_draw_with_bound(
+        draw: &ElementShaderDraw,
+        layer_rect: [f32; 4],
+        srgb_blend: bool,
+        bound_mask: u8,
     ) -> Self {
-        let pending = ShaderPending::Unshaded;
-        let textures = [ElementShaderTexture::default(); MAX_SHADER_TEXTURES];
-        let state_hash = hash_draw_state(
-            spec.content_hash(),
-            logical_size,
-            element_rect,
-            scale,
-            time,
-            &params,
-            param_count,
-            pending,
-            &textures,
-        );
-        Self {
-            layer_instance,
-            spec,
-            logical_size,
-            element_rect,
-            scale,
-            time,
-            params,
-            param_count,
-            pending,
-            textures,
-            state_hash,
-        }
-    }
-
-    /// Sets how this layer behaves while its shader pipeline is compiling asynchronously,
-    /// updating `state_hash` so damage and frame-equality checks observe changes.
-    pub fn with_pending(mut self, pending: ShaderPending) -> Self {
-        self.pending = pending;
-        self.state_hash = hash_draw_state(
-            self.spec.content_hash(),
-            self.logical_size,
-            self.element_rect,
-            self.scale,
-            self.time,
-            &self.params,
-            self.param_count,
-            self.pending,
-            &self.textures,
-        );
-        self
-    }
-
-    /// Attaches resolved auxiliary `Pixels` texture slots and refreshes `state_hash`.
-    pub fn with_textures(mut self, textures: [ElementShaderTexture; MAX_SHADER_TEXTURES]) -> Self {
-        self.textures = textures;
-        self.state_hash = hash_draw_state(
-            self.spec.content_hash(),
-            self.logical_size,
-            self.element_rect,
-            self.scale,
-            self.time,
-            &self.params,
-            self.param_count,
-            self.pending,
-            &self.textures,
-        );
-        self
-    }
-
-    /// Translates the element rect in device pixels (used by isolated subtree captures and
-    /// origin-translated scaled paints) so `layer_offset` and `state_hash` stay aligned with
-    /// translated layer instances.
-    pub fn translate(&mut self, dx: f32, dy: f32) {
-        let mut changed = false;
-        if dx.is_finite() {
-            let next = self.element_rect[0] + dx;
-            if next.is_finite() {
-                self.element_rect[0] = next;
-                changed = true;
-            }
-        }
-        if dy.is_finite() {
-            let next = self.element_rect[1] + dy;
-            if next.is_finite() {
-                self.element_rect[1] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            return;
-        }
-        self.state_hash = hash_draw_state(
-            self.spec.content_hash(),
-            self.logical_size,
-            self.element_rect,
-            self.scale,
-            self.time,
-            &self.params,
-            self.param_count,
-            self.pending,
-            &self.textures,
-        );
-    }
-
-    pub fn uniform_block(&self, layer_rect: [f32; 4], srgb_blend: bool) -> UniformBlock {
-        self.uniform_block_with_bound(layer_rect, srgb_blend, (1u8 << MAX_SHADER_TEXTURES) - 1)
-    }
-
-    pub fn uniform_block_with_bound(&self, layer_rect: [f32; 4], srgb_blend: bool, bound_mask: u8) -> UniformBlock {
         let tex = std::array::from_fn(|i| {
-            let slot = self.textures[i];
+            let slot = draw.textures[i];
             if slot.page.is_some() && (bound_mask & (1u8 << i)) != 0 {
                 sanitize_tex_slot(slot)
             } else {
                 ShaderTexUniform::default()
             }
         });
-        UniformBlock {
-            size: [finite_or(self.logical_size[0], 0.0), finite_or(self.logical_size[1], 0.0)],
-            pixel_size: [finite_min_one(self.element_rect[2]), finite_min_one(self.element_rect[3])],
+        Self {
+            size: [
+                finite_or(draw.logical_size[0], 0.0),
+                finite_or(draw.logical_size[1], 0.0),
+            ],
+            pixel_size: [
+                finite_min_one(draw.element_rect[2]),
+                finite_min_one(draw.element_rect[3]),
+            ],
             layer_offset: [
-                finite_diff(layer_rect[0], self.element_rect[0]),
-                finite_diff(layer_rect[1], self.element_rect[1]),
+                finite_diff(layer_rect[0], draw.element_rect[0]),
+                finite_diff(layer_rect[1], draw.element_rect[1]),
             ],
             layer_size: [finite_min_one(layer_rect[2]), finite_min_one(layer_rect[3])],
-            scale: finite_or(self.scale, 1.0),
-            time: finite_or(self.time, 0.0),
-            param_count: self.param_count.min(MAX_SHADER_UNIFORM_FLOATS as u32),
+            scale: finite_or(draw.scale, 1.0),
+            time: finite_or(draw.time, 0.0),
+            param_count: draw.param_count.min(MAX_SHADER_UNIFORM_FLOATS as u32),
             srgb_blend: u32::from(srgb_blend),
-            params: self.params,
+            params: draw.params,
             tex,
         }
     }
@@ -291,57 +145,6 @@ fn sanitize_tex_slot(slot: ElementShaderTexture) -> ShaderTexUniform {
     } else {
         ShaderTexUniform::default()
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn hash_draw_state(
-    spec_hash: u64,
-    logical_size: [f32; 2],
-    element_rect: [f32; 4],
-    scale: f32,
-    time: f32,
-    params: &[[f32; 4]; 16],
-    param_count: u32,
-    pending: ShaderPending,
-    textures: &[ElementShaderTexture; MAX_SHADER_TEXTURES],
-) -> u64 {
-    use std::hash::Hasher;
-    let mut h = rune_motion::Fx::default();
-    h.write_u64(spec_hash);
-    for v in logical_size {
-        h.write_u32(v.to_bits());
-    }
-    for v in element_rect {
-        h.write_u32(v.to_bits());
-    }
-    h.write_u32(scale.to_bits());
-    h.write_u32(time.to_bits());
-    h.write_u32(param_count);
-    h.write_u8(pending as u8);
-    let active_vecs = (param_count as usize).div_ceil(4).min(16);
-    for v in &params[..active_vecs] {
-        for lane in v {
-            h.write_u32(lane.to_bits());
-        }
-    }
-    for t in textures {
-        h.write_u32(t.page.unwrap_or(u32::MAX));
-        if t.page.is_some() {
-            for v in t.atlas_uv {
-                h.write_u32(v.to_bits());
-            }
-            for v in t.place_rect {
-                h.write_u32(v.to_bits());
-            }
-            for v in t.size {
-                h.write_u32(v.to_bits());
-            }
-            h.write_u32(t.flags);
-            h.write_u64(t.content_tag.0);
-            h.write_u64(t.content_tag.1);
-        }
-    }
-    h.finish()
 }
 
 pub fn build_base(device: &rune_gpu::Device) -> super::super::pipelines::cache::ElementShaderBase {

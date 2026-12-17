@@ -375,9 +375,9 @@ impl Layers {
     /// and covered self-contained/pointwise updates while failing closed on any unsafe overlap,
     /// pending compile, or non-finite geometry.
     pub fn record_hazards(&mut self, instances: &[Instance], shader_waiting_isolation: bool) {
-        use crate::damaged::padded_edges_to_i32;
         use crate::hash_bits::{
             LayerContentSig, LayerHazard, LayerPartialMode, f32_bits, f32x4_bits, hash_instances,
+            padded_edges_to_i32,
         };
         self.hazards.clear();
         if shader_waiting_isolation

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
 
+use super::abi::UniformBlock;
 use super::scratch::clamp_viewport;
 use super::{
     ElementShaderDraw, ElementShaderTexture, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_FLOATS,
@@ -95,7 +96,7 @@ fn uniform_block_sanitizes_nan_inf_geometry_textures_and_clamps_param_count() {
     )
     .with_textures(textures);
 
-    let block = draw.uniform_block([f32::INFINITY, -f32::MAX, f32::INFINITY, 0.25], true);
+    let block = UniformBlock::from_draw(&draw, [f32::INFINITY, -f32::MAX, f32::INFINITY, 0.25], true);
     assert_eq!(block.size, [0.0, 0.0]);
     assert_eq!(block.pixel_size, [1.0, 1.0]);
     assert_eq!(block.layer_offset, [0.0, 0.0]);
@@ -120,7 +121,7 @@ fn uniform_block_sanitizes_nan_inf_geometry_textures_and_clamps_param_count() {
 
     // Zero atlas_uv extent also collapses to default.
     draw.textures[0].atlas_uv[2] = 0.0;
-    assert_eq!(draw.uniform_block([10.0, 20.0, 30.0, 40.0], false).tex[0], ShaderTexUniform::default());
+    assert_eq!(UniformBlock::from_draw(&draw, [10.0, 20.0, 30.0, 40.0], false).tex[0], ShaderTexUniform::default());
 
     // `translate` skips non-finite deltas (and overflow) while applying finite axes.
     draw.element_rect = [10.0, 20.0, 30.0, 40.0];

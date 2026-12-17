@@ -2,14 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use super::super::Renderer;
+use crate::Renderer;
 
 impl Renderer {
     /// Drops completed idle Metal `Store::spares` non-blockingly at rest using a
     /// zero-timeout `PollType::Wait { submission_index: None, timeout: Some(Duration::ZERO) }`.
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
-    pub(super) fn trim_metal_spares_at_rest(&self) {
+    pub(crate) fn trim_metal_spares_at_rest(&self) {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         if let Some(device) = self.live_device_for_trim() {
             rune_gpu::health::poll(
@@ -28,7 +28,7 @@ impl Renderer {
     /// `mark_damage_retained_volatile` elsewhere) to mark any surviving allocated retained damage
     /// texture `Volatile`.
     #[inline]
-    pub(super) fn trim_unused_volatile_at_rest(&mut self) {
+    pub(crate) fn trim_unused_volatile_at_rest(&mut self) {
         #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
         {
             let gpu_idle = self.live_device_for_trim().is_some_and(|device| {

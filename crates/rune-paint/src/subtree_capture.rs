@@ -228,7 +228,9 @@ pub struct TileGrid {
     pub origin: [f32; 2],
     pub layer_size: [u32; 2],
     pub tile_size: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub cols: u32,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub rows: u32,
     pub col_start: u32,
     pub col_end: u32,
@@ -306,7 +308,9 @@ impl TileGrid {
             origin: [snapped[0], snapped[1]],
             layer_size: [layer_w, layer_h],
             tile_size,
+            #[cfg(any(test, feature = "test-hooks"))]
             cols,
+            #[cfg(any(test, feature = "test-hooks"))]
             rows,
             col_start,
             col_end,

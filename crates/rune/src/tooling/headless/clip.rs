@@ -98,10 +98,10 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     }
     let rt = pool.windows[cap].app.rt();
     if let Some(path) = &state.args.tree {
-        let mut tree = crate::tooling::tree_rune_json_core(rt, k as f64 * state.dt);
+        let mut tree = crate::tooling::tree_json_core(rt, k as f64 * state.dt);
         if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
         if let Some(outcome) = state.settle_outcome { tree["settle"] = outcome.to_json(); }
-        crate::tooling::apply_rune_tree_hook(&mut tree);
+        crate::tooling::apply_tree_hook(&mut tree);
         crate::tooling::try_write_tree_file(path, &tree.to_string())?;
     }
     Ok(())

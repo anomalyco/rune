@@ -640,7 +640,7 @@ impl Renderer {
             b.origin = origin;
             let _ = b.retention.step(BackdropRetentionEvent::Used);
             if let Some(blur) = &mut self.backdrop_blur
-                && !blur.first.iter().any(|(f, _)| *f == format)
+                && !blur.has_backdrop_binding(format)
             {
                 super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &b.view);
             }

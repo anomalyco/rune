@@ -358,7 +358,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
 #[inline]
 pub(crate) fn register_tracked_encoder(
     table: &TrackedDescriptorTable,
-    key: super::super::encode::EncoderKey,
+    key: crate::layers_core::encode_tracker::EncoderKey,
 ) {
     let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
     reg.register(key);
@@ -367,7 +367,7 @@ pub(crate) fn register_tracked_encoder(
 #[inline]
 pub(crate) fn confirm_tracked_encoder(
     table: &TrackedDescriptorTable,
-    key: &super::super::encode::EncoderKey,
+    key: &crate::layers_core::encode_tracker::EncoderKey,
 ) {
     let mut guards = {
         let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,7 +383,7 @@ pub(crate) fn confirm_tracked_encoder(
 #[inline]
 pub(crate) fn drop_tracked_encoder(
     table: &TrackedDescriptorTable,
-    key: &super::super::encode::EncoderKey,
+    key: &crate::layers_core::encode_tracker::EncoderKey,
 ) {
     let mut guards = {
         let mut reg = table.lock().unwrap_or_else(|e| e.into_inner());

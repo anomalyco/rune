@@ -596,6 +596,8 @@ impl VulkanAdapter {
         limits.max_compute_workgroup_size_z = props.limits.max_compute_work_group_size[2];
         limits.max_compute_invocations_per_workgroup =
             props.limits.max_compute_work_group_invocations;
+        limits.max_color_attachments = limits.max_color_attachments.min(props.limits.max_color_attachments);
+        limits.max_vertex_buffers = limits.max_vertex_buffers.min(props.limits.max_vertex_input_bindings);
         limits.max_immediate_size = props.limits.max_push_constants_size;
 
         // SAFETY: `physical_device` is valid on `instance.raw`.

@@ -497,7 +497,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
 
     // 2. `tree` omits text, value, label, help, description, selection, caret, text metrics,
     //    open secure tooltips, and secure `tree["accessibility"]` text across the entire JSON.
-    let tree = rune_json::parse_owned(&tree_json_core(rt.core(), 0.0).to_string()).unwrap_or(rune_json::Value::Null);
+    let tree = tree_json_core(rt.core(), 0.0);
     assert!(tree.get("tooltip").is_none(), "open tooltip on secure descendant must be omitted");
     let tree_els = tree["elements"].as_array().expect("tree elements array");
     let find_tree_el = |key: &str| {

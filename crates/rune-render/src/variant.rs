@@ -47,7 +47,7 @@ pub fn windfoil_wgsl() -> &'static str {
 /// Windfoil's fragment entry, which the subpixel variant renames for its own entry to call.
 const FS_ENTRY: &str = shader_consts::FS_ENTRY_DECL;
 /// Mean subpixel coverage floor below which dual-source text emits zero (`DUAL_ENTRY`).
-pub const LCD_MEAN_EPSILON: f32 = 1.0e-5;
+pub use rune_paint::LCD_MEAN_EPSILON;
 pub const DUAL_ENTRY: &str = r#"
 struct DualOut {
     @location(0) @blend_src(0) color: vec4<f32>,
@@ -759,8 +759,7 @@ impl Renderer {
         }
         self.shader_changed(device);
         // Built on the old bind layout; made again at the next backdrop blur and subpixel frame.
-        self.layers.blend_pipelines.clear();
-        self.layers.affine = None;
+        self.layers.clear_blend_and_affine();
         self.backdrop_blur = None;
         self.reset_lcd();
         self.rebind_compact_glyphs_for_uber(device);

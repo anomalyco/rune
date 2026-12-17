@@ -176,11 +176,7 @@ pub enum Move {
     Drop(Kept),
 }
 
-/// Whether a layer's clip can be applied as a hardware scissor without isolating into an
-/// offscreen target: unclipped, or an integer-aligned square rectangle with no fade.
-pub fn is_scissor_clip(clip: [f32; 4], fade: [u32; 4]) -> bool {
-    clip == NO_CLIP || (fade == [0; 4] && clip.iter().all(|v| (v - v.round()).abs() < 1e-3))
-}
+pub use rune_paint::is_scissor_clip;
 
 /// Marks each surface draw in `draws` that sits inside a `Kind::Layer` scope in `instances`
 /// requiring an isolated target (matching [`Planner::decide`]): rotation (`El::rotate` /
