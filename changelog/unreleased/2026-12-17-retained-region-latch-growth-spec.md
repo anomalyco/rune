@@ -1,0 +1,1 @@
+- **Attach `GrowthSpec::default()` in `retained_region_latch` test (`rune`):** Import `GrowthSpec` from `rune` and call `.growth(GrowthSpec::default())` on the vertical `virtual_rows` column in `crates/rune/tests/public_api/retained_region_latch.rs` (added in #8956) so it satisfies the required growth-stack contract in `Measurement::window` (test-only; no production changes).

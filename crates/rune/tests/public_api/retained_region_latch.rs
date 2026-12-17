@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune::{Cx, El, Env, RetainedRegion, RetainedStats, Runtime, ScrollSpec, col, memo, text};
+use rune::{Cx, El, Env, GrowthSpec, RetainedRegion, RetainedStats, Runtime, ScrollSpec, col, memo, text};
 
 fn run_unlatched_then_late_latch_scenario() {
     assert!(
@@ -37,7 +37,7 @@ fn run_unlatched_then_late_latch_scenario() {
             .size(400.0, 240.0)
             .scroll(ScrollSpec { stick_bottom: false })
             .child(
-                col().key("rows").w_full().virtual_rows(
+                col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
                     s.rows,
                     24.0,
                     |_: &State, i| Cow::Owned(format!("r{i}")),
