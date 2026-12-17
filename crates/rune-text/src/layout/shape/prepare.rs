@@ -284,7 +284,9 @@ impl TextSystem {
         scratch: &mut ShapeScratch,
         mono_spans: &SpanMap<()>,
         sans: &[FontFamilyName<'static>],
+        sans_tail_len: usize,
         mono: &[FontFamilyName<'static>],
+        mono_tail_len: usize,
         preferred_emoji: &[String],
         selected_emoji_mono: &[String],
         selected_emoji_sans: &[String],
@@ -303,6 +305,7 @@ impl TextSystem {
         for s in &mut scratch.stacks {
             s.clear();
         }
+        scratch.stack_primary_lens = [0; 6];
         scratch.routed.clear();
         for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
@@ -313,7 +316,7 @@ impl TextSystem {
                     }
                     let stack = mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             scratch
                                 .resolved_styles
@@ -325,6 +328,7 @@ impl TextSystem {
                                 }))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -339,7 +343,7 @@ impl TextSystem {
                     }
                     let stack = 2 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             preferred_emoji
                                 .iter()
@@ -366,6 +370,7 @@ impl TextSystem {
                                 )
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }
@@ -375,13 +380,14 @@ impl TextSystem {
                     }
                     let stack = 4 + mono_span as usize;
                     if scratch.stacks[stack].is_empty() {
-                        let base = if mono_span { mono } else { sans };
+                        let (base, base_tail) = if mono_span { (mono, mono_tail_len) } else { (sans, sans_tail_len) };
                         scratch.stacks[stack].extend(
                             keyboard_families
                                 .iter()
                                 .map(|n| FontFamilyName::Named(std::borrow::Cow::Owned(n.clone())))
                                 .chain(base.iter().cloned()),
                         );
+                        scratch.stack_primary_lens[stack] = scratch.stacks[stack].len().saturating_sub(base_tail);
                     }
                     scratch.routed.push((range.clone(), stack));
                 }

@@ -701,3 +701,39 @@ fn plain_ascii_plan_cache_accounts_evicted_named_stacks_and_caps_element_feature
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 }
+
+#[test]
+fn captured_family_stack_primary_len_survives_later_symbol_registry_growth() {
+    use super::compose::resolve_family_stack_split;
+    use crate::Family;
+    use crate::fonts_tests::system_fonts::tests::{make_test_font, register_test_font};
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+
+    let mut ts = TextSystem::new_local(&[INTER], ("Inter", "ui-monospace"));
+    ts.font_state.symbol_families.clear();
+    register_test_font(&mut ts, make_test_font("Mock Sym Initial", &['？'], false));
+    register_test_font(&mut ts, make_test_font("Explicit Extra", &['A'], false));
+    ts.font_state.push_symbol_family_for_test("Mock Sym Initial", false);
+
+    let (sans_stack, _) = ts.resolve_base_family_stacks(Family::Sans, false);
+    let (named_stack, _) = ts.resolve_base_family_stacks(Family::Named("Explicit Extra"), false);
+    assert_eq!(sans_stack.primary_len(), 1);
+    assert_eq!(sans_stack.tail_len(), 1);
+    assert_eq!(named_stack.primary_len(), 2);
+    assert_eq!(named_stack.tail_len(), 1);
+
+    // Mutate the symbol registry after stack construction; previously captured split boundaries
+    // must remain fixed so explicit families are never reclassified as fallback entries.
+    for extra in ["Mock Sym Late A", "Mock Sym Late B", "Mock Sym Late C"] {
+        register_test_font(&mut ts, make_test_font(extra, &['？'], false));
+        ts.font_state.push_symbol_family_for_test(extra, false);
+    }
+    let resolved_sans = resolve_family_stack_split(
+        &ts.font_state.fonts, &ts.font_state.family_aliases, sans_stack.as_slice(), sans_stack.primary_len(),
+    );
+    let resolved_named = resolve_family_stack_split(
+        &ts.font_state.fonts, &ts.font_state.family_aliases, named_stack.as_slice(), named_stack.primary_len(),
+    );
+    assert_eq!(resolved_sans.explicit_len(), 1);
+    assert_eq!(resolved_named.explicit_len(), 2);
+}

@@ -378,12 +378,12 @@ impl TextSystem {
         };
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
-        let sans: Rc<[FontFamilyName<'static>]> = match sans_stack {
-            FamilyStack::Shared(rc) => rc,
-            FamilyStack::Owned(v) => Rc::from(v),
+        let (sans, primary_len): (Rc<[FontFamilyName<'static>]>, usize) = match sans_stack {
+            FamilyStack::Shared(rc, n) => (rc, n),
+            FamilyStack::Owned(v, n) => (Rc::from(v), n),
         };
         let resolved_families =
-            super::compose::resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, &sans);
+            super::compose::resolve_family_stack_split(&self.font_state.fonts, &self.font_state.family_aliases, &sans, primary_len);
         let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,

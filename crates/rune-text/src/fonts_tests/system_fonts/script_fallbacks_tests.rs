@@ -46,3 +46,32 @@ fn empty_script_fallback_never_permanently_latches_script_bit() {
         "successful script load should latch self.scripts"
     );
 }
+
+#[test]
+fn explicit_hani_script_fallback_covers_hanzi_and_fullwidth_punctuation_over_symbol_family() {
+    use super::tests::{glyph_signature, register_test_font};
+    use crate::TextStyle;
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+
+    let mut ts = TextSystem::new_local(&[INTER], ("Inter", "ui-monospace"));
+    ts.font_state.symbol_families.clear();
+    register_test_font(&mut ts, make_test_font("Mock Apple Symbols", &['？', '，', '！', '：', '；', '✦'], false));
+    ts.font_state.push_symbol_family_for_test("Mock Apple Symbols", false);
+    let sys_cjk = register_test_font(&mut ts, make_test_font("Mock Sys CJK", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；'], false));
+    ts.font_state.fallbacks.system_cjk.push(sys_cjk);
+    ts.font_state.register_cjk_fallbacks(&[sys_cjk]);
+    register_test_font(&mut ts, make_test_font("User Hani Override", &['测', '试', '文', '字', '？', '，', '。', '！', '：', '；'], false));
+    assert!(ts.set_script_fallback(*b"Hani", "User Hani Override"));
+
+    let sample = "测试文字？，。！：；✦";
+    ts.font_state.fallbacks.cjk.extend([None, Some("zh-CN".to_owned())]);
+    ts.font_state.fallbacks.asked.extend(sample.chars());
+
+    let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], TextStyle::new(16.0, 400.0));
+    assert_eq!(glyphs.len(), 11, "{glyphs:?}");
+    for (i, (fam, gid)) in glyphs.iter().enumerate() {
+        let want = if i == 10 { "Mock Apple Symbols" } else { "User Hani Override" };
+        assert_eq!(fam, want, "glyph[{i}] got {fam} (gid={gid})");
+        assert_ne!(*gid, 0);
+    }
+}

@@ -220,20 +220,7 @@ pub const fn is_cjk_script(script: UnicodeScript) -> bool {
 /// `U+3099..=U+309A`) stay attached to their base script.
 #[inline]
 pub const fn is_cjk_common_char(ch: char, script: UnicodeScript) -> bool {
-    matches!(script, UnicodeScript::Common)
-        && matches!(
-            ch as u32,
-            0x2E80..=0x2FDF
-                | 0x2FF0..=0x303F
-                | 0x30A0
-                | 0x30FB..=0x30FC
-                | 0x3190..=0x319F
-                | 0x31C0..=0x31EF
-                | 0x3200..=0x33FF
-                | 0xFE30..=0xFE4F
-                | 0xFF01..=0xFF65
-                | 0xFFE0..=0xFFEF
-        )
+    crate::fonts::script_fonts::is_cjk_common_char(ch, script)
 }
 
 /// Whether a character contributes to font coverage / shaping (matching `parley_engine`).

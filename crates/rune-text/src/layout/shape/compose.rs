@@ -53,19 +53,20 @@ pub(crate) fn resolve_family_stack(
     aliases: &FamilyAliases,
     stack: &[FontFamilyName<'_>],
 ) -> FamilyStack {
-    resolve_family_stack_with_tail(fonts, aliases, stack, 0)
+    resolve_family_stack_split(fonts, aliases, stack, stack.len())
 }
 
-/// Like [`resolve_family_stack`], marking IDs introduced by the trailing `tail_len` raw entries
-/// (appended symbol, math, on-demand, and platform fallback families) as non-explicit so CJK
-/// script fallbacks run ahead of them while deduplicated explicit families stay explicit.
-pub(crate) fn resolve_family_stack_with_tail(
+/// Like [`resolve_family_stack`], marking IDs introduced by the leading `primary_len` raw entries
+/// (captured when `stack` was constructed) as explicit and the remaining fallback tail as
+/// non-explicit so CJK script fallbacks run ahead of symbol/math tails while explicit duplicates
+/// stay explicit.
+pub(crate) fn resolve_family_stack_split(
     fonts: &FontCollection,
     aliases: &FamilyAliases,
     stack: &[FontFamilyName<'_>],
-    tail_len: usize,
+    primary_len: usize,
 ) -> FamilyStack {
-    let split = stack.len().saturating_sub(tail_len);
+    let split = primary_len.min(stack.len());
     let mut out = FamilyStack::new();
     for fam in &stack[..split] {
         push_resolved_family(fonts, aliases, fam, &mut out);
@@ -492,7 +493,6 @@ pub(super) fn push_span_props(
     base_spacing: f32,
     mono_style: bool,
     corrected: bool,
-    fallback_tail_len: usize,
     scratch: &ShapeScratch,
 ) {
     let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
@@ -547,8 +547,9 @@ pub(super) fn push_span_props(
         }
     }
 
-    for (range, stack) in &scratch.resolved_styles.families {
-        let fi = arena.intern_families(resolve_family_stack_with_tail(fonts, aliases, stack, fallback_tail_len));
+    for (i, (range, stack)) in scratch.resolved_styles.families.iter().enumerate() {
+        let primary_len = scratch.resolved_styles.family_primary_lens.get(i).copied().unwrap_or(stack.len());
+        let fi = arena.intern_families(resolve_family_stack_split(fonts, aliases, stack, primary_len));
         arena.push(range.clone(), Prop::Families(fi));
     }
     for (range, feats) in &scratch.resolved_styles.features {
