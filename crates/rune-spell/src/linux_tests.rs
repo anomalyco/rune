@@ -279,6 +279,7 @@ fn linux_platform_dispatches_off_thread() {
 #[cfg(all(target_os = "linux", not(feature = "hunspell")))]
 #[test]
 fn linux_no_default_features_falls_back_to_noop() {
+    let _lock = super::GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!super::platform::OFF_THREAD);
     assert!(super::available_languages().is_empty());
     assert!(super::languages().is_empty());

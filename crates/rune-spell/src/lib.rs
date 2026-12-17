@@ -11,10 +11,10 @@
 //! so, as Chromium's multilingual checking does. macOS picks each text's language itself.
 //! Apps normally reach this crate through `rune::spell`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::fx::FxHashMap;
@@ -33,6 +33,7 @@ pub mod pause;
 mod revision;
 mod sort;
 mod substitutions;
+mod worker;
 #[doc(hidden)]
 pub use revision::{TestOverrideGuard, revision, thread_learn_count, with_test_misspelled};
 pub use substitutions::{
@@ -91,11 +92,11 @@ pub type Ranges = Rc<[(usize, usize)]>;
 
 /// The dictionaries [`set_languages`] chose; empty follows the system languages.
 static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Bumped on each [`set_languages`], so each thread's checkers and checked texts start over.
+/// Bumped on each [`set_languages`] and [`learn`], so each thread's checkers and caches start over.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Rust-heap breakdown gauge tracking thread-local spellcheck caches (`CHECKED`, `WORDS`) and
-/// pending background worker results (`worker::DONE`).
+/// per-thread pending background worker inboxes.
 pub(crate) static SPELL_CACHES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.spell.caches");
 
 /// The most words [`WORDS`] keeps before it starts over.
@@ -167,9 +168,15 @@ thread_local! {
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
     /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
     static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::default());
+    /// Whether this thread has initialized [`WORDS`], so [`arrivals`] never allocates an inbox on
+    /// threads that have never run word-based spellchecking.
+    static WORDS_INIT: Cell<bool> = const { Cell::new(false) };
+    /// Monotonic count of marked worker batches observed on this thread, kept non-destructive so
+    /// [`pause::tick`] and [`revision`] never consume each other's notifications.
+    static THREAD_ARRIVALS: Cell<u64> = const { Cell::new(0) };
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
-    static WORDS: RefCell<Words> = RefCell::new(Words::default());
+    static WORDS: RefCell<Words> = RefCell::new(Words::init_thread());
 }
 
 /// The dictionaries a field's Spellcheck Languages menu offers, as language tags (`en-US`).
@@ -450,8 +457,9 @@ pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake
 /// lines it didn't change, not their words.
 fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> (Vec<(usize, usize)>, bool) {
     WORDS.with_borrow_mut(|w| {
-        if w.generation != self::generation() {
-            *w = Words { generation: self::generation(), ..Words::default() };
+        let current = self::generation();
+        if w.generation != current {
+            w.reset(current);
         }
         w.take_done();
         w.clear_lines_if_over();
@@ -473,7 +481,7 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
                 for &s in &fresh {
                     w.insert_asked(Box::<str>::from(s));
                 }
-                worker::ask(w.generation, fresh.iter().map(|&s| s.to_owned()).collect(), wake);
+                worker::ask(w.generation, fresh.iter().map(|&s| s.to_owned()).collect(), &w.inbox, wake);
             } else {
                 for (word, parts) in check_words(&fresh) {
                     w.insert_known(word, parts);
@@ -559,16 +567,42 @@ struct Words {
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
     asked_payload_bytes: usize,
+    /// Per-thread worker delivery inbox so sibling threads never steal each other's replies.
+    inbox: Arc<worker::Inbox>,
     gauge: procwatch::Lease,
 }
 
 impl Default for Words {
     fn default() -> Self {
-        Self { generation: 0, known: HashMap::default(), known_payload_bytes: 0, lines: FxHashMap::default(), lines_payload_bytes: 0, asked: std::collections::HashSet::default(), asked_payload_bytes: 0, gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE) }
+        Self::for_generation(0)
     }
 }
 
 impl Words {
+    fn init_thread() -> Self {
+        WORDS_INIT.try_with(|c| c.set(true)).ok();
+        Self::default()
+    }
+
+    fn for_generation(generation: u64) -> Self {
+        Self {
+            generation,
+            known: HashMap::default(),
+            known_payload_bytes: 0,
+            lines: FxHashMap::default(),
+            lines_payload_bytes: 0,
+            asked: std::collections::HashSet::default(),
+            asked_payload_bytes: 0,
+            inbox: worker::Inbox::new(),
+            gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE),
+        }
+    }
+
+    fn reset(&mut self, generation: u64) {
+        self.inbox.take_all();
+        *self = Self::for_generation(generation);
+    }
+
     fn backing_bytes(&self) -> usize {
         table_bytes::<(Box<str>, Parts)>(self.known.capacity())
             .saturating_add(self.known_payload_bytes)
@@ -637,121 +671,54 @@ impl Words {
 
     /// Takes in what the checker thread brought back for this generation.
     fn take_done(&mut self) {
-        let done = worker::DONE.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+        let current = generation();
+        if self.generation != current {
+            self.reset(current);
+            return;
+        }
+        let done = self.inbox.take_all();
         if done.is_empty() { return; }
-        for (generation, word, parts) in done {
-            self.remove_asked(&word);
-            if generation == self.generation { self.insert_known(word, parts); }
+        let current = generation();
+        if self.generation != current {
+            self.reset(current);
+            return;
+        }
+        for (item_gen, word, parts) in done {
+            if item_gen == self.generation {
+                self.remove_asked(&word);
+                self.insert_known(word, parts);
+            }
         }
         self.shrink_asked();
         self.sync_gauge();
     }
 }
 
-/// How many times the checker thread (or native async spell checker) has brought results back.
-pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
+#[cfg(any(test, target_os = "macos", target_os = "android"))]
+static ASYNC_ARRIVED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times the checker thread delivered marked words to this thread (plus native async
+/// spell checker arrivals on macOS and Android).
+pub(crate) fn arrivals() -> u64 {
+    let mut local = THREAD_ARRIVALS.try_with(Cell::get).unwrap_or(0);
+    if WORDS_INIT.try_with(Cell::get).unwrap_or(false)
+        && WORDS
+            .try_with(|cell| cell.try_borrow().is_ok_and(|w| w.inbox.take_arrived()))
+            .unwrap_or(false)
+    {
+        local = local.wrapping_add(1);
+        THREAD_ARRIVALS.try_with(|c| c.set(local)).ok();
+    }
+    #[cfg(any(test, target_os = "macos", target_os = "android"))]
+    {
+        local = local.wrapping_add(ASYNC_ARRIVED.load(Ordering::Acquire));
+    }
+    local
+}
 
 #[cfg(any(test, target_os = "macos", target_os = "android"))]
 pub(crate) fn note_async_arrival() {
-    worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
-}
-
-/// The checker thread, where the platform's checker is slow to call.
-mod worker {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
-
-    /// Words to check: the generation they're for, and the window to wake.
-    pub(super) struct Job {
-        generation: u64,
-        words: Vec<String>,
-        wake: Option<Weak<rune_core::live::Wake>>,
-    }
-
-    /// Pending worker results paired with their `rune.spell.caches` lease so background arrivals
-    /// and UI-thread drains stay balanced under the same lock.
-    pub(super) struct DoneQueue {
-        items: Vec<(u64, Box<str>, super::Parts)>,
-        payload_bytes: usize,
-        pub(super) gauge: procwatch::Lease,
-    }
-
-    impl DoneQueue {
-        pub(super) const fn new() -> Self {
-            Self { items: Vec::new(), payload_bytes: 0, gauge: procwatch::Lease::empty(&super::SPELL_CACHES_GAUGE) }
-        }
-
-        pub(super) fn backing_bytes(&self) -> usize {
-            self.items.capacity().saturating_mul(std::mem::size_of::<(u64, Box<str>, super::Parts)>()).saturating_add(self.payload_bytes)
-        }
-
-        #[inline]
-        fn sync_gauge(&mut self) {
-            if procwatch::gauges_enabled() { self.gauge.set(self.backing_bytes()); }
-        }
-
-        pub(super) fn push_batch(&mut self, generation: u64, found: Vec<(Box<str>, super::Parts)>) {
-            for (word, parts) in found {
-                if procwatch::gauges_enabled() {
-                    self.payload_bytes = self.payload_bytes.saturating_add(word.len()).saturating_add(super::parts_bytes(&parts));
-                }
-                self.items.push((generation, word, parts));
-            }
-            self.sync_gauge();
-        }
-
-        pub(super) fn take_all(&mut self) -> Vec<(u64, Box<str>, super::Parts)> {
-            let taken = std::mem::take(&mut self.items);
-            self.payload_bytes = 0;
-            self.sync_gauge();
-            taken
-        }
-    }
-
-    /// Words checked and not taken in yet: generation, word, its misspelled parts.
-    pub(super) static DONE: Mutex<DoneQueue> = Mutex::new(DoneQueue::new());
-    pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
-    static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
-
-    #[cfg(all(test, target_os = "windows"))]
-    pub(super) fn is_started() -> bool { JOBS.get().is_some() }
-
-    pub(super) fn ask(generation: u64, words: Vec<String>, wake: Option<&Arc<rune_core::live::Wake>>) {
-        if words.is_empty() { return; }
-        let jobs = JOBS.get_or_init(|| {
-            let (send, take) = mpsc::channel::<Job>();
-            std::thread::Builder::new().name("rune-spell".into()).spawn(move || run(take)).ok().map(|_| send)
-        });
-        if let Some(send) = jobs {
-            send.send(Job { generation, words, wake: wake.map(Arc::downgrade) }).ok();
-        }
-    }
-
-    fn run(take: mpsc::Receiver<Job>) {
-        while let Ok(first) = take.recv() {
-            // A burst of keys asks for each word they made: check what's waiting in one call.
-            let mut jobs = vec![first];
-            jobs.extend(take.try_iter());
-            let generation = super::generation();
-            jobs.retain(|j| j.generation == generation);
-            let words: Vec<&str> = jobs.iter().flat_map(|j| j.words.iter().map(String::as_str)).collect();
-            // A word still out draws unmarked, as a correct one does: only an answer that marks
-            // one changes what a window shows, so only that draws it again. The others are
-            // taken when the window next builds (`take_done`).
-            let mut marks = false;
-            if !words.is_empty() {
-                let found = super::check_words(&words);
-                marks = found.iter().any(|(_, parts)| !parts.is_empty());
-                DONE.lock().unwrap_or_else(|e| e.into_inner()).push_batch(generation, found);
-                // The count a window's next frame compares to draw again (`pause::tick`): only
-                // what marks a word counts.
-                if marks { ARRIVED.fetch_add(1, Ordering::AcqRel); }
-            }
-            if marks {
-                for wake in jobs.iter().filter_map(|j| j.wake.as_ref()?.upgrade()) { wake.notify(); }
-            }
-        }
-    }
+    ASYNC_ARRIVED.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The misspelled word of `text` at UTF-8 byte offset `at` (inside the word or at its end),
@@ -787,16 +754,23 @@ pub fn suggest(word: &str) -> Vec<String> {
 }
 
 /// Adds `word` to the user's dictionary so the platform spell checker no longer marks it as
-/// misspelled and clears Rune's thread-local spellcheck cache.
+/// misspelled and invalidates cached spellcheck results across threads.
 pub fn learn(word: &str) {
-    if word.trim().is_empty() {
+    let word = word.trim();
+    if word.is_empty() {
         return;
     }
     if !revision::has_test_override() { platform::learn(word); }
-    CHECKED.with_borrow_mut(|checked| checked.reset(checked.generation));
-    WORDS.with_borrow_mut(|w| *w = Words::default());
+    let next = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    CHECKED.with_borrow_mut(|checked| checked.reset(next));
+    WORDS.with_borrow_mut(|w| w.reset(next));
     revision::note_learned();
 }
+
+/// Serializes unit tests that mutate process-global spellcheck state (`GENERATION`,
+/// `ASYNC_ARRIVED`, or Android session globals).
+#[cfg(test)]
+pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod android_tests;
