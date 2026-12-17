@@ -134,13 +134,25 @@ pub(crate) fn should_clear_pointer_surface(
     current.is_some_and(|id| id == leaving || !current_still_open)
 }
 
-fn wayland_button_to_mouse(button: u32) -> MouseButton {
+/// Maps a Linux `input-event-codes.h` pointer button code to [`MouseButton`], mapping both the
+/// standard thumb-button codes (`BTN_SIDE` / `BTN_EXTRA`) and dedicated navigation codes
+/// (`BTN_BACK` / `BTN_FORWARD`) to `Back` / `Forward`.
+#[inline]
+pub(crate) const fn wayland_button_to_mouse(button: u32) -> MouseButton {
+    const BTN_LEFT: u32 = 0x110;
+    const BTN_RIGHT: u32 = 0x111;
+    const BTN_MIDDLE: u32 = 0x112;
+    const BTN_SIDE: u32 = 0x113;
+    const BTN_EXTRA: u32 = 0x114;
+    const BTN_FORWARD: u32 = 0x115;
+    const BTN_BACK: u32 = 0x116;
+
     match button {
-        0x110 => MouseButton::Left,
-        0x111 => MouseButton::Right,
-        0x112 => MouseButton::Middle,
-        0x115 => MouseButton::Forward,
-        0x116 => MouseButton::Back,
+        BTN_LEFT => MouseButton::Left,
+        BTN_RIGHT => MouseButton::Right,
+        BTN_MIDDLE => MouseButton::Middle,
+        BTN_SIDE | BTN_BACK => MouseButton::Back,
+        BTN_EXTRA | BTN_FORWARD => MouseButton::Forward,
         other => MouseButton::Other(other as u16),
     }
 }
