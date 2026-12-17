@@ -154,7 +154,7 @@ impl Host {
         }
         let horizon = now.checked_add(NEAR_FRAME_HORIZON);
         let soon = |at: Instant| horizon.is_none_or(|limit| at <= limit);
-        if matches!(w.redraw.get(), Redraw::Asked { .. } | Redraw::Painting)
+        if matches!(w.redraw.get(), Redraw::Asked { .. })
             || (matches!(w.redraw.get(), Redraw::Wants | Redraw::PaintingAgain)
                 && w.native.frame_cap.get().next_allowed_at(now).is_none_or(soon))
         {
