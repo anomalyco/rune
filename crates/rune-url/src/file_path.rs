@@ -207,9 +207,14 @@ fn push_normalized_windows_tail(segments: &mut Vec<String>, tail: &str) -> Resul
     Ok(())
 }
 
+fn is_dot_only(host: &str) -> bool {
+    !host.is_empty() && host.bytes().all(|b| b == b'.')
+}
+
 fn from_windows_unc(unc_body: &str) -> Result<Url, ()> {
     let (raw_host, rest) = unc_body.split_once(['\\', '/']).ok_or(())?;
-    if matches!(raw_host, "" | "." | "?")
+    if matches!(raw_host, "" | "?")
+        || is_dot_only(raw_host)
         || raw_host.contains('%')
         || rest.is_empty()
         || rest.starts_with(['\\', '/'])
@@ -262,7 +267,7 @@ pub(crate) fn to_windows_string(url: &Url) -> Result<String, ()> {
     match url.host {
         HostInternal::Domain | HostInternal::Ipv4(_) => {
             let host = url.host_str().filter(|h| !h.is_empty()).ok_or(())?;
-            if host.bytes().all(|b| b == b'.') {
+            if is_dot_only(host) {
                 return Err(());
             }
             let share = segs.next().ok_or(())?;

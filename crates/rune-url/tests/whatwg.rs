@@ -899,6 +899,9 @@ fn windows_file_path_rejects_dot_hosts_and_accepts_mixed_case_verbatim_unc() {
         r"\\?\Unc\",
         r"\\?\Unc\localhost\share\a.txt",
         r"\\?\Unc\.\PhysicalDrive0",
+        r"\\?\Unc\..\share\a",
+        r"\\..\share\a",
+        r"\\...\share\a",
         r"\\?\é",
     ] {
         assert_eq!(Url::from_windows_file_path(bad), Err(()), "bad={bad}");
