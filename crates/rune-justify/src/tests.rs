@@ -728,6 +728,26 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
     let r = solve(&sum_cap, &[1e308, 100.0], &o).unwrap();
     assert_all_finite(&sum_cap, &r, "sum_cap");
 
+    // Non-associative rounding gap in finish(): linear ULP stepping would take 2^51 steps from
+    // U = 2^971 down to 0.75 * U, whereas bit-level bisection resolves it in <= 63 iterations.
+    let u = 2f64.powi(971);
+    let mut bisect_case = Paragraph::new(4.0);
+    bisect_case.push_word(2f64.powi(1022) - u * 0.5, 1.0, 1);
+    bisect_case.push_gap(0.0, 0);
+    bisect_case.push_word(0.0, 1.0, 0);
+    let o = Options {
+        mode: Mode::Balanced,
+        stretch: 0.0,
+        tracking: 1.5 * 2f64.powi(1023) - u,
+        lines: Some(LineCount::Exactly(2)),
+        ..Options::default()
+    };
+    let r = solve(&bisect_case, &[f64::MAX, 100.0], &o).unwrap();
+    assert_all_finite(&bisect_case, &r, "bisect_ulp_gap");
+    assert_eq!(r.lines[0].word_spacing, 0.75 * u);
+    assert_eq!(r.lines[0].residual, 0.25 * u);
+    assert_eq!(r.lines[0].set_width(&bisect_case), f64::MAX);
+
     // Emergency stretch and Ending::Fit preserve exact scaled ratios past f64::MAX.
     let mut emerg = Paragraph::new(half_max);
     emerg.push_word(-0.5 * half_max, 1.0, 2);

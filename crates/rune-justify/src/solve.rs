@@ -170,28 +170,43 @@ fn scaled_capacity(gaps: f64, space: f64, flex: f64, chars: f64, tracking: f64) 
     sp.plus(tr)
 }
 
+/// Returns the finite value closest to `candidate` between `0.0` and `candidate` (inclusive)
+/// satisfying a downward-monotone predicate `fits`, in at most 63 steps via IEEE-754 `u64`
+/// bit-level binary search. Returns `0.0` immediately when `candidate == 0.0` or `!fits(0.0)`.
+fn bisect_toward_zero(candidate: f64, fits: impl Fn(f64) -> bool) -> f64 {
+    debug_assert!(candidate.is_finite());
+    if candidate == 0.0 {
+        return 0.0;
+    }
+    if fits(candidate) {
+        return candidate;
+    }
+    if !fits(0.0) {
+        return 0.0;
+    }
+    let dir = candidate.signum();
+    let mut lo = 0u64;
+    let mut hi = candidate.abs().to_bits();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(dir * f64::from_bits(mid)) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 { 0.0 } else { dir * f64::from_bits(lo) }
+}
+
 /// Shrinks `val` toward zero until both `val * count` and `base + val * count` are finite.
 fn cap_scaled_term(val: f64, count: f64, base: f64) -> f64 {
     if count <= 0.0 || val == 0.0 {
         return val;
     }
-    let prod = val * count;
-    if prod.is_finite() && (base + prod).is_finite() {
-        return val;
-    }
-    let limit = if val > 0.0 {
-        if base > 0.0 { f64::MAX - base } else { f64::MAX }
-    } else if base < 0.0 {
-        -f64::MAX - base
-    } else {
-        -f64::MAX
-    };
-    let raw = clamp_finite(limit / count);
-    let mut v = if val > 0.0 { raw.min(val) } else { raw.max(val) };
-    while v != 0.0 && (!(v * count).is_finite() || !(base + v * count).is_finite()) {
-        v = if v > 0.0 { v.next_down() } else { v.next_up() };
-    }
-    v
+    bisect_toward_zero(val, |v| {
+        let prod = v * count;
+        prod.is_finite() && (base + prod).is_finite()
+    })
 }
 
 fn span_bounds(s: &[f64]) -> (f64, f64) {
@@ -441,20 +456,23 @@ fn finish(line: &mut Line, p: &Paragraph, o: &Options) {
     } else {
         min_spacing
     };
+    let natural = line.natural;
     let tr_term = line.tracking * p.characters(line.start, line.end);
-    let mut spacing = cap_scaled_term(spacing, gaps, line.natural);
-    if !(line.natural + spacing * gaps + tr_term).is_finite() {
-        let combined = line.natural + tr_term;
-        if combined.is_finite() {
-            spacing = cap_scaled_term(spacing, gaps, combined);
-            while spacing != 0.0 && !(line.natural + spacing * gaps + tr_term).is_finite() {
-                spacing = if spacing > 0.0 { spacing.next_down() } else { spacing.next_up() };
-            }
+    let set_fits = |v: f64| {
+        let prod = v * gaps;
+        if !prod.is_finite() {
+            return false;
         }
-        if !(line.natural + spacing * gaps + tr_term).is_finite() {
-            spacing = line.word_spacing;
-        }
-    }
+        let mid = natural + prod;
+        mid.is_finite() && (mid + tr_term).is_finite()
+    };
+    let spacing = if set_fits(spacing) {
+        spacing
+    } else if set_fits(0.0) {
+        bisect_toward_zero(spacing, set_fits)
+    } else {
+        line.word_spacing
+    };
     let adjustment = spacing - line.word_spacing;
     line.relaxed = adjustment.abs() > 1e-9;
     let consumed = adjustment * gaps;
