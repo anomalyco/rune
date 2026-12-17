@@ -262,7 +262,7 @@ fn undo_redo_and_history_json_preserve_color() {
     // Invalid hex in persisted history JSON is rejected cleanly.
     let mut bad = saved.clone();
     let step = bad["undo"].as_array_mut().unwrap().last_mut().unwrap();
-    step["a"]["m"] = serde_json::json!([[0, 5, ["fg", "not-a-hex"]]]);
+    step["a"]["m"] = rune_json::json!([[0, 5, ["fg", "not-a-hex"]]]);
     let mut clean = TextEdit::from_parts(e.text.clone(), e.marks().to_vec(), e.blocks().to_vec());
     assert!(!clean.restore_history_json(&bad));
 }

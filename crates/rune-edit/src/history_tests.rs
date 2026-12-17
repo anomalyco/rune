@@ -44,8 +44,9 @@ fn a_stored_soft_break_past_u32_is_rejected_not_wrapped() {
     e.set_caret(2);
     e.insert("c");
     let mut v = e.history_json(8, 1 << 20).expect("history json");
-    let after = v["undo"].as_array_mut().unwrap().last_mut().unwrap()["a"].as_object_mut().unwrap();
-    after.insert("s".into(), serde_json::json!([u64::from(u32::MAX) + 2]));
+    let after = &mut v["undo"].as_array_mut().unwrap().last_mut().unwrap()["a"];
+    assert!(after.is_object());
+    after["s"] = rune_json::json!([u64::from(u32::MAX) + 2]);
 
     // A document one keystroke ahead of the stored one, so the history would be taken.
     let mut target = TextEdit::new("a\ncb");
@@ -64,9 +65,10 @@ fn a_stored_step_at_the_end_of_memory_is_rejected_not_overflowed() {
     e.set_caret(1);
     e.insert("b");
     let mut v = e.history_json(8, 1 << 20).expect("history json");
-    let step = v["undo"].as_array_mut().unwrap().last_mut().unwrap().as_object_mut().unwrap();
-    step.insert("at".into(), serde_json::json!(u64::MAX));
-    step.insert("i".into(), serde_json::json!("x"));
+    let step = v["undo"].as_array_mut().unwrap().last_mut().unwrap();
+    assert!(step.is_object());
+    step["at"] = rune_json::json!(u64::MAX);
+    step["i"] = rune_json::json!("x");
 
     let mut target = TextEdit::new("ab");
     target.set_caret(2);
@@ -561,8 +563,8 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
     plain.key(&key_text("!"), None);
     let json = plain.history_json(16, 1 << 20).expect("history json");
     let step = &json["undo"][0];
-    assert_eq!(step["b"]["k"], serde_json::json!([]));
-    assert_eq!(step["a"]["k"], serde_json::json!([]));
+    assert_eq!(step["b"]["k"], rune_json::json!([]));
+    assert_eq!(step["a"]["k"], rune_json::json!([]));
 
     let mut restored = TextEdit::new("a\nb\nc\nd!");
     assert!(restored.restore_history_json(&json));
@@ -572,8 +574,8 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
 
     // Legacy v2 JSON with explicit dense `["p", "p", "p", "p"]` restores cleanly and canonicalizes.
     let mut legacy = json.clone();
-    legacy["undo"][0]["b"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
-    legacy["undo"][0]["a"]["k"] = serde_json::json!(["p", "p", "p", "p"]);
+    legacy["undo"][0]["b"]["k"] = rune_json::json!(["p", "p", "p", "p"]);
+    legacy["undo"][0]["a"]["k"] = rune_json::json!(["p", "p", "p", "p"]);
     let mut from_legacy = TextEdit::new("a\nb\nc\nd!");
     assert!(from_legacy.restore_history_json(&legacy));
     assert!(from_legacy.history.undo[0].before.blocks.is_empty());
@@ -581,7 +583,7 @@ fn history_json_emits_compact_plain_blocks_and_accepts_legacy_dense_paragraphs()
 
     // Legacy v2 JSON with wrong non-empty block array length is rejected.
     let mut bad = json;
-    bad["undo"][0]["a"]["k"] = serde_json::json!(["p", "p"]);
+    bad["undo"][0]["a"]["k"] = rune_json::json!(["p", "p"]);
     let mut target = TextEdit::new("a\nb\nc\nd!");
     assert!(!target.restore_history_json(&bad));
 
@@ -680,7 +682,7 @@ fn history_json_bounds_dense_block_output_on_10k_styled_doc() {
     let bounded = styled.history_json(128, 65_536).expect("styled history json");
     let undo_steps = bounded["undo"].as_array().unwrap().len();
     assert_eq!(undo_steps, 1, "10k styled doc must not dump all 80 dense steps past 64 KiB");
-    let serialized_len = serde_json::to_string(&bounded).unwrap().len();
+    let serialized_len = rune_json::to_string(&bounded).unwrap().len();
     assert!(
         serialized_len < 200_000,
         "serialized JSON must stay bounded, got {serialized_len} bytes"

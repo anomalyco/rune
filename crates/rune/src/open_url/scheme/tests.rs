@@ -244,8 +244,12 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
 
         #[cfg(feature = "json")]
         {
-            let json = serde_json::to_string(&token).expect("serialize token");
-            let from_json: UrlSchemeRestoreToken = serde_json::from_str(&json).expect("deserialize");
+            let json = rune_json::to_string(&rune_json::Value::from(token.as_str()))
+                .expect("serialize token");
+            let value = rune_json::parse_owned(&json).expect("parse token json");
+            let from_json =
+                UrlSchemeRestoreToken::from_str(value.as_str().expect("token json string"))
+                    .expect("deserialize");
             assert_eq!(from_json, token);
         }
     }
@@ -306,7 +310,8 @@ fn restore_token_round_trips_all_platforms_and_rejects_malformed() {
 
     #[cfg(feature = "json")]
     {
-        let err = serde_json::from_str::<UrlSchemeRestoreToken>("\"garbage\"");
+        let value = rune_json::parse_owned("\"garbage\"").expect("parse json string");
+        let err = UrlSchemeRestoreToken::from_str(value.as_str().expect("json string"));
         assert!(err.is_err());
     }
 }
