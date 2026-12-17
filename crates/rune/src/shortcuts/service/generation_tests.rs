@@ -231,10 +231,11 @@ fn an_outgoing_close_leaves_a_newer_hosts_engine_and_handlers_alone() {
                     AReleasesEngine => { place.run(a_releases_engine); expect.a_released = true; }
                     AEnds => { place.run(a_ends); expect.a_ended = true; }
                     BInstalls => {
-                        attaching = Some(Guard::install(&app.shared, Arc::new(|| {}), false, false, connect::<1>));
+                        let (hub, queue_update) = queue_from_shared(&app.shared);
+                        attaching = Some(Guard::install(&hub, queue_update, Arc::new(|| {}), false, false, connect::<1>));
                         expect.b_installed = true;
                     }
-                    BRoutes => { b = Some(attaching.take().unwrap().route(&app.shared)); expect.routed = Some('B'); expect.b_routed = true; }
+                    BRoutes => { let (hub, _) = queue_from_shared(&app.shared); b = Some(attaching.take().unwrap().route(&hub)); expect.routed = Some('B'); expect.b_routed = true; }
                     BRegisters => {
                         let answer = handle.register_shortcut(chord(B_CHORD), |state, _| *state += 10);
                         expect.b_registered = expect.routed == Some('B');
@@ -347,7 +348,8 @@ fn a_replaced_engines_presses_are_discarded_not_kept() {
         })
     };
     // A's engine's sink, as `install` builds it.
-    let delivery = Arc::new(Delivery { shared: Arc::downgrade(&app.shared), generation, wake: Arc::new(|| {}), live, pressed: Mutex::default(), held: Mutex::default() });
+    let (hub, queue_update) = queue_from_shared(&app.shared);
+    let delivery = Arc::new(Delivery { hub: Arc::downgrade(&hub), queue_update, generation, wake: Arc::new(|| {}), live, pressed: Mutex::default(), held: Mutex::default() });
     let press = sink(delivery.clone());
     let mut b = Host { guard: Some(Guard::attach(&app.shared, Arc::new(|| {}), true, false)), ..Host::default() };
     for n in 0..50 {
@@ -416,11 +418,11 @@ fn a_host_that_installed_first_but_routed_last_runs_its_calls_and_activations() 
         let send = place.sender();
         let wake: Waker = Arc::new(move || { send.send(Box::new(|host: &mut Host| if let Some(guard) = &host.guard { guard.drain() })).ok(); });
         let shared = app.shared.clone();
-        place.run(move |host| host.attaching = Some(Guard::install(&shared, wake, false, false, connect)));
+        place.run(move |host| { let (hub, queue_update) = queue_from_shared(&shared); host.attaching = Some(Guard::install(&hub, queue_update, wake, false, false, connect)); });
     }
     for place in [&mut b, &mut a] {
         let shared = app.shared.clone();
-        place.run(move |host| host.guard = Some(host.attaching.take().unwrap().route(&shared)));
+        place.run(move |host| { let (hub, _) = queue_from_shared(&shared); host.guard = Some(host.attaching.take().unwrap().route(&hub)); });
     }
     let shortcut = chord("ctrl+alt+super+f8");
     let (answer, answered) = mpsc::channel();

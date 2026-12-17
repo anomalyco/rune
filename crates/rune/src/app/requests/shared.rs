@@ -17,7 +17,7 @@ impl<S: 'static> Default for SharedWindowQueue<S> {
 
 pub(crate) struct Shared<S: 'static> {
     pub(crate) core: Arc<SharedCore>,
-    pub(crate) menus: crate::native_menu::Hub<S>,
+    pub(crate) menus: crate::app::shell_hooks::MenusHub<S>,
     pub(crate) shortcuts: crate::app::shell_hooks::ShortcutsHub<S>,
     updates: Mutex<Vec<Update<S>>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -32,7 +32,7 @@ impl<S: 'static> Default for Shared<S> {
     fn default() -> Self {
         Shared {
             core: Arc::default(),
-            menus: crate::native_menu::Hub::default(),
+            menus: crate::app::shell_hooks::MenusHub::default(),
             shortcuts: crate::app::shell_hooks::ShortcutsHub::default(),
             updates: Mutex::default(),
             shared_windows: Mutex::default(),
@@ -49,6 +49,11 @@ impl<S: 'static> std::ops::Deref for Shared<S> {
 }
 
 impl<S: 'static> Shared<S> {
+    #[cfg(not(feature = "desktop-shell"))]
+    pub(crate) fn with_menus(menus: crate::app::shell_hooks::MenusHub<S>) -> Self {
+        Self { menus, ..Self::default() }
+    }
+
     #[cfg(test)]
     pub fn take(&self) -> Requests<S> {
         let updates = self.take_updates();
@@ -106,7 +111,7 @@ impl<S: 'static> Shared<S> {
         on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
-        on_share: Option<&crate::share::incoming::OnShare<S>>,
+        on_share: Option<&crate::app::shell_hooks::OnShare<S>>,
         mut after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -157,7 +162,7 @@ impl<S: 'static> Shared<S> {
     pub(crate) fn drain_window_with_share(
         &self,
         rt: &mut impl DrainRuntime<S>,
-        on_share: Option<&crate::share::incoming::OnShare<S>>,
+        on_share: Option<&crate::app::shell_hooks::OnShare<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {

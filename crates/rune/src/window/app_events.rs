@@ -97,8 +97,8 @@ pub(super) fn install_quit(hosts: &[Option<Box<dyn AnyHost>>], proxy: &EventLoop
 /// registration order.
 pub(super) fn power_hosts<H: ?Sized>(
     hosts: &mut [Option<Box<H>>],
-    event: crate::PowerEvent,
-    mut deliver: impl FnMut(&mut H, crate::PowerEvent),
+    event: crate::app::shell_hooks::PowerEvent,
+    mut deliver: impl FnMut(&mut H, crate::app::shell_hooks::PowerEvent),
     mut is_finished: impl FnMut(&H) -> bool,
 ) {
     for host in hosts.iter_mut().flatten() {
@@ -328,7 +328,7 @@ impl Windows {
 
     /// Delivers a system sleep, wake, or screen-lock transition to every live host's
     /// `App::on_power` hook.
-    pub(super) fn power(&mut self, event_loop: &ActiveEventLoop, event: crate::PowerEvent) {
+    pub(super) fn power(&mut self, event_loop: &ActiveEventLoop, event: crate::app::shell_hooks::PowerEvent) {
         power_hosts(
             &mut self.hosts,
             event,

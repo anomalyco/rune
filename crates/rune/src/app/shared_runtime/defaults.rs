@@ -56,7 +56,7 @@ impl Default for SharedWindowDefaults {
             trackpad_momentum: None,
             in_window_popup_menus: false,
             tab_visits_controls: false,
-            max_native_materials: crate::MAX_NATIVE_MATERIALS,
+            max_native_materials: rune_el::system_material::MAX_NATIVE_MATERIALS,
             reveal_fps: 0.0,
             ambient_period: None,
             unfocused_period: None,

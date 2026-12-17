@@ -432,11 +432,11 @@ pub(in crate::overlay) struct OverlayCore {
     #[cfg(target_os = "windows")]
     backdrop_tracker: crate::platform::win32::backdrop::BackdropTracker,
     shared: Arc<SharedCore>,
-    clipboard: crate::clipboard::Client,
+    clipboard: runtime_hooks::shell_presenters::ClipboardSlot,
     frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::overlay) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
-    popup: crate::popup_menu::Presenter,
-    pub(in crate::overlay) file_dialog: crate::file_dialog::Presenter,
+    popup: runtime_hooks::shell_presenters::PopupMenuSlot,
+    pub(in crate::overlay) file_dialog: runtime_hooks::shell_presenters::FileDialogSlot,
     /// `OverlaySpec::suspend_during_file_dialog` or the last `set_suspend_during_file_dialog`.
     pub(in crate::overlay) suspend_during_file_dialog: bool,
     /// Whether this overlay is currently temporarily hidden while a file dialog is open.

@@ -204,7 +204,7 @@ impl<S: 'static> App<S> {
         ///         s.menu = Some(req);
         ///     });
         /// ```
-        on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut Tx)) => runtime.on_field_menu; crate::runtime::hooks::register_edit;
+        on_field_menu(f: fn(&mut S, FieldMenuRequest, &mut Tx)) => runtime.on_field_menu; crate::runtime::hooks::register_edit;
     }
     app_setters! { @opt_hook
         /// Intercepts a user-initiated window-close request (the native close button, Alt+F4, the
@@ -330,7 +330,7 @@ impl<S: 'static> App<S> {
         ///     }
         /// });
         /// ```
-        on_power(f: fn(&mut S, crate::PowerEvent, &mut Tx)) => on_power;
+        on_power(f: fn(&mut S, PowerEvent, &mut Tx)) => on_power;
         /// Runs on the UI thread when the system time zone, wall clock, or sleep/wake boundary
         /// changes ([`ClockChangeKind`](crate::ClockChangeKind)).
         ///
@@ -359,7 +359,7 @@ impl<S: 'static> App<S> {
     /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
     /// `NSPasteboard.changeCount` poll, Linux Wayland/X11, iOS, Android; no-op on web).
     /// Headless scripts deliver it with `{"clipboard_change": true}`.
-    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] crate::clipboard::watch::register_clipboard_watch(); self.on_clipboard_change = Some(f); self }
+    pub fn on_clipboard_change(mut self, f: fn(&mut S, &mut Tx)) -> Self { #[cfg(not(target_arch = "wasm32"))] super::shell_hooks::clipboard_watch_register(); self.on_clipboard_change = Some(f); self }
     app_setters! { @opt /// macOS: runs on the main thread with each link the system opens with this app
         /// (`myapp://...`, from `open`, a browser or another app), including the one that launched
         /// it, which runs before the window's first frame. Each runs in arrival order as an
@@ -528,7 +528,7 @@ impl<S: 'static> App<S> {
         ///     seen.push(launch);
         /// });
         /// ```
-        on_open_args(f: impl Fn(&mut S, crate::LaunchArgs, &mut Tx) + 'static) => on_open_args;
+        on_open_args(f: impl Fn(&mut S, LaunchArgs, &mut Tx) + 'static) => on_open_args;
         /// macOS: runs on the UI thread with the unique identifier of each CoreSpotlight item the
         /// person opens from Spotlight (indexed with [`crate::spotlight_index`]).
         ///
@@ -571,7 +571,7 @@ impl<S: 'static> App<S> {
         ///     received.push(content);
         /// });
         /// ```
-        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut Tx) + 'static) => on_share;
+        on_share(f: impl Fn(&mut S, SharedContent, &mut Tx) + 'static) => on_share;
         /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
         /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///
@@ -738,3 +738,6 @@ impl<S: 'static> App<S> {
     #[inline]
     pub fn turn_scope_with_key(mut self, enter: fn(&mut S, Option<&str>), leave: fn(&mut S, Option<&str>)) -> Self { self.runtime.turn_scope = Some(TurnScope::WithKey { enter, leave }); self }
 }
+
+use rune_el::popup_menu::FieldMenuRequest;
+use super::shell_hooks::{LaunchArgs, SharedContent};

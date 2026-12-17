@@ -2,8 +2,9 @@ use super::{NativeBackend, ShortcutError, Sink};
 #[cfg(test)]
 use super::{Backend, Shortcut, ShortcutId, ShortcutPhase, Trigger};
 #[cfg(test)]
-use crate::Tx;
-use crate::{app::Shared, runtime::Waker};
+use crate::{Tx, app::Shared};
+use crate::app::shell_hooks::{ErasedShellCore, QueueStateUpdate, ShortcutsGuard, ShortcutsGuardHost, ShortcutsReceiving};
+use crate::runtime::Waker;
 use delivery::{Delivery, sink};
 use engine::Engine;
 #[cfg(test)]
@@ -63,7 +64,7 @@ pub(crate) fn register_shortcuts() {
 #[inline(never)]
 fn register_shortcuts_cold() {
     crate::ensure_el_hooks();
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     SHORTCUTS_HOOK.register(ShortcutsHooks {
         connect: super::backend,
         system_owner: super::system_owner,
@@ -257,7 +258,7 @@ impl Control {
 }
 
 /// Owned by the host, not AppHandle: closing/dropping the app releases native registrations.
-pub(crate) struct Guard {
+pub(super) struct Guard {
     control: Arc<Control>,
     /// The generation this host's engine was installed with.
     generation: u64,
@@ -283,15 +284,57 @@ struct Attaching {
     _thread: std::marker::PhantomData<Rc<()>>,
 }
 
-/// While held, this thread delivers updates for the host that made it.
-pub(crate) struct Receiving(Option<Option<u64>>);
+fn restore_receiving(prev: Option<u64>) {
+    RECEIVING.with(|receiving| receiving.set(prev));
+}
 
-impl Drop for Receiving {
-    fn drop(&mut self) {
-        if let Some(prev) = self.0 {
-            RECEIVING.with(|receiving| receiving.set(prev));
-        }
+impl ShortcutsGuardHost for Guard {
+    #[inline]
+    fn drain(&self) {
+        Self::drain(self);
     }
+
+    #[inline]
+    fn receiving(&self) -> ShortcutsReceiving {
+        if SHORTCUTS_HOOK.get().is_none() {
+            return ShortcutsReceiving::none();
+        }
+        let prev = RECEIVING.with(|receiving| receiving.replace(Some(self.generation)));
+        ShortcutsReceiving::new(prev, restore_receiving)
+    }
+}
+
+pub(crate) fn core_new() -> Arc<HubCore> {
+    hub::HubCoreInner::new_erased()
+}
+
+pub(crate) fn hub_new(core: Arc<HubCore>) -> ErasedShellCore {
+    Arc::new(Hub::from_core(core))
+}
+
+pub(crate) fn guard_attach(
+    hub: &ErasedShellCore,
+    queue_update: QueueStateUpdate,
+    wake: Waker,
+    headless: bool,
+    wayland: bool,
+) -> ShortcutsGuard {
+    let hub = Arc::clone(hub).downcast::<Hub>().expect("ShortcutsHub backing type");
+    ShortcutsGuard::from_host(Box::new(Guard::attach_hub(&hub, queue_update, wake, headless, wayland)))
+}
+
+#[cfg(test)]
+fn queue_from_shared<S: 'static>(shared: &Arc<Shared<S>>) -> (Arc<Hub>, QueueStateUpdate) {
+    let hub = Arc::clone(shared.shortcuts.get_or_init_hub_arc(hub::HubCoreInner::new_erased, |core| Arc::new(Hub::from_core(core))))
+        .downcast::<Hub>()
+        .expect("ShortcutsHub backing type");
+    let weak = Arc::downgrade(shared);
+    let queue_update: QueueStateUpdate = Arc::new(move |f| {
+        if let Some(shared) = weak.upgrade() {
+            shared.queue_update(Box::new(move |state: &mut S, tx| f(state, tx)));
+        }
+    });
+    (hub, queue_update)
 }
 
 /// A close part-way through.
@@ -303,28 +346,37 @@ struct Closing {
 }
 
 impl Guard {
-    pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool) -> Self {
-        let attaching = Self::install(shared, wake, headless, wayland, connect_via_hook);
+    fn attach_hub(hub: &Arc<Hub>, queue_update: QueueStateUpdate, wake: Waker, headless: bool, wayland: bool) -> Self {
+        let attaching = Self::install(hub, queue_update, wake, headless, wayland, connect_via_hook);
         #[cfg(target_os = "linux")]
         if !headless && wayland {
-            return attaching.route_deferred(shared);
+            return attaching.route_deferred(hub);
         }
-        attaching.route(shared)
+        attaching.route(hub)
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool) -> Self {
+        let (hub, queue_update) = queue_from_shared(shared);
+        Self::attach_hub(&hub, queue_update, wake, headless, wayland)
     }
 
     #[cfg(test)]
     fn attach_with<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Self {
         register_shortcuts();
-        Self::install(shared, wake, headless, wayland, connect).route(shared)
+        let (hub, queue_update) = queue_from_shared(shared);
+        Self::install(&hub, queue_update, wake, headless, wayland, connect).route(&hub)
     }
 
     /// The first half of an attach: a new engine, with the next generation, replaces the one this
     /// thread (or, on Linux, the App) had.
-    fn install<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Attaching {
-        let active_delivery = shared.shortcuts.active_delivery.clone();
-        Self::install_core(&shared.shortcuts.core, wake, headless, wayland, connect, &mut |generation, wake, live| {
+    fn install(hub: &Arc<Hub>, queue_update: QueueStateUpdate, wake: Waker, headless: bool, wayland: bool, connect: Connect) -> Attaching {
+        let active_delivery = hub.active_delivery.clone();
+        let weak_hub = Arc::downgrade(hub);
+        Self::install_core(&hub.core, wake, headless, wayland, connect, &mut |generation, wake, live| {
             let delivery = Arc::new(Delivery {
-                shared: Arc::downgrade(shared),
+                hub: weak_hub.clone(),
+                queue_update: queue_update.clone(),
                 generation,
                 wake,
                 live,
@@ -337,7 +389,7 @@ impl Guard {
     }
 
     fn install_core(
-        core: &HubCore,
+        core: &hub::HubCoreInner,
         wake: Waker,
         headless: bool,
         wayland: bool,
@@ -374,12 +426,10 @@ impl Guard {
     }
 
     /// Names this host as the one delivering updates on this thread until the result drops.
+    #[cfg(test)]
     #[inline]
-    pub(crate) fn receiving(&self) -> Receiving {
-        if SHORTCUTS_HOOK.get().is_none() {
-            return Receiving(None);
-        }
-        Receiving(Some(RECEIVING.with(|receiving| receiving.replace(Some(self.generation)))))
+    pub(super) fn receiving(&self) -> ShortcutsReceiving {
+        <Self as ShortcutsGuardHost>::receiving(self)
     }
 
     #[inline]
@@ -454,13 +504,13 @@ impl Guard {
 
 impl Attaching {
     /// The second half of an attach: this host takes routing, then registers what waited for it.
-    fn route<S: 'static>(self, shared: &Arc<Shared<S>>) -> Guard {
-        let handlers = shared.shortcuts.handlers.clone();
+    fn route(self, hub: &Arc<Hub>) -> Guard {
+        let handlers = hub.handlers.clone();
         // A host that attached after the close took routing keeps its handlers.
         let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
         let guard = self.route_core(cleanup);
         if SHORTCUTS_HOOK.get().is_some() {
-            shared.shortcuts.register_pending();
+            hub.register_pending();
         }
         guard
     }
@@ -468,15 +518,15 @@ impl Attaching {
     /// Defers startup registration onto a short-lived worker thread on Linux Wayland so the
     /// `GlobalShortcuts` portal consent dialog never stalls the event-loop thread.
     #[cfg(target_os = "linux")]
-    fn route_deferred<S: 'static>(self, shared: &Arc<Shared<S>>) -> Guard {
-        let handlers = shared.shortcuts.handlers.clone();
+    fn route_deferred(self, hub: &Arc<Hub>) -> Guard {
+        let handlers = hub.handlers.clone();
         let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
         let guard = self.route_core(cleanup);
-        if SHORTCUTS_HOOK.get().is_some() && shared.shortcuts.has_pending() {
-            let shared = Arc::clone(shared);
+        if SHORTCUTS_HOOK.get().is_some() && hub.has_pending() {
+            let hub = Arc::clone(hub);
             std::thread::Builder::new()
                 .name("rune-shortcuts-init".into())
-                .spawn(move || shared.shortcuts.register_pending())
+                .spawn(move || hub.register_pending())
                 .ok();
         }
         guard

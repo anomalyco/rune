@@ -39,7 +39,7 @@ use std::cell::OnceCell;
     all(unix, not(any(target_os = "ios", target_os = "android")))
 ))]
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(any(
@@ -65,17 +65,9 @@ use winit::event_loop::EventLoopProxy;
 ))]
 use winit::event_loop::OwnedDisplayHandle;
 
-// Temporary type-preserving bridge re-exports while two generic constructors still cross outside
-// this slice's file fence:
-// - `open_url::incoming::listen<S>` bundles `share::incoming::listen<S>` (whose inbox and glue are
-//   private to `crate::share::incoming`, handled in the Tier-B share hook slice);
-// - `shortcuts::Guard::attach<S>` reads private `Shared<S>::shortcuts` fields, and
-//   `window/tests.rs` / `window/placement_tests.rs` pass `&crate::shortcuts::Guard` directly into
-//   `startup_updates` and `TypedWindowApp::drain_window`.
-pub(crate) use crate::open_url::incoming::{
-    Listeners as IncomingListeners, listen as incoming_listen,
+pub(crate) use crate::app::shell_hooks::{
+    HandleState, MaterialFrame, OnOpenArgs, SessionLockEvent, ShortcutsGuard,
 };
-pub(crate) use crate::shortcuts::Guard as ShortcutsGuard;
 
 #[cfg(target_os = "windows")]
 use crate::platform::win32::dcomp_handover::Handover;
@@ -84,40 +76,32 @@ use crate::runtime::RuntimeCore;
 use crate::window::taskbar_types::Taskbar;
 use crate::window::{AnyHost, WakeEvent};
 
-/// `App::on_open_args`'s hook signature.
-pub(crate) type OnOpenArgs<S> = Box<dyn Fn(&mut S, crate::LaunchArgs, &mut crate::el::Tx)>;
-
 /// Callback registered by [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials).
-pub(crate) type OnMaterials = Box<dyn FnMut(crate::MaterialFrame<'_>)>;
+pub(crate) type OnMaterials = Box<dyn FnMut(MaterialFrame<'_>)>;
 
-/// Shared lock-state cell backing [`crate::SessionLockHandle`] on desktop targets.
+/// Type-erased guard keeping a window's incoming shell-delivery subscriptions alive.
+pub(crate) trait IncomingListenersHost {}
+
+/// Non-generic sinks and opt-in flags handed from [`incoming_listen`] to `open_url::incoming`.
+pub(crate) struct IncomingSinks {
+    pub(crate) shared_core: Arc<crate::app::SharedCore>,
+    pub(crate) urls: Option<crate::app::service::Sink<String>>,
+    pub(crate) files: Option<crate::app::service::Sink<Vec<PathBuf>>>,
+    pub(crate) args: bool,
+    pub(crate) spotlight: bool,
+    pub(crate) shares: bool,
+}
+
+/// A window's place among incoming link, file, launch-arg, Spotlight, share, and service
+/// listeners; dropping it stops deliveries in the same order as `open_url::incoming::Listeners`.
 #[derive(Default)]
-pub(crate) struct HandleState {
-    locked: AtomicBool,
+pub(crate) struct IncomingListeners {
+    _shell: Option<Box<dyn IncomingListenersHost>>,
+    _services: Option<crate::app::service::ServiceListening>,
 }
 
-impl HandleState {
-    #[cfg_attr(
-        not(any(
-            test,
-            all(
-                unix,
-                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-            )
-        )),
-        allow(dead_code)
-    )]
-    pub(crate) fn set_locked(&self, locked: bool) {
-        self.locked.store(locked, Ordering::Release);
-    }
-
-    pub(crate) fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
-    }
-}
-
-/// Callback delivered [`crate::SessionLockEvent`] transitions from the desktop session-lock loop.
-pub(crate) type OnSessionLockEvent = Box<dyn FnMut(crate::SessionLockEvent) + Send + 'static>;
+/// Callback delivered [`SessionLockEvent`] transitions from the desktop session-lock loop.
+pub(crate) type OnSessionLockEvent = Box<dyn FnMut(SessionLockEvent) + Send + 'static>;
 
 /// Command queued from `crate::session_lock` to the desktop event-loop session-lock controller.
 pub(crate) enum HubCommand {
@@ -685,8 +669,11 @@ pub(crate) struct WindowShellHooks {
     pub(crate) instance_token_waiting: fn() -> bool,
     #[cfg(target_os = "windows")]
     pub(crate) instance_raise_front: fn(),
+    #[cfg(target_os = "windows")]
+    pub(crate) instance_released: fn(u32) -> bool,
     pub(crate) instance_handed_token: fn(Option<String>) -> Option<String>,
     pub(crate) incoming_prepare: fn(),
+    pub(crate) incoming_listen: fn(IncomingSinks) -> Box<dyn IncomingListenersHost>,
     pub(crate) incoming_settle: fn(),
     pub(crate) session_lock_connect: fn(Arc<dyn Fn() + Send + Sync>),
     pub(crate) session_lock_set_supported: fn(bool),
@@ -877,6 +864,12 @@ pub(crate) fn instance_raise_front() {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn instance_released(pid: u32) -> bool {
+    get().is_none_or(|hooks| (hooks.instance_released)(pid))
+}
+
 #[inline]
 pub(crate) fn instance_handed_token(own: Option<String>) -> Option<String> {
     if let Some(hooks) = get() {
@@ -890,6 +883,54 @@ pub(crate) fn incoming_prepare() {
     if let Some(hooks) = get() {
         (hooks.incoming_prepare)();
     }
+}
+
+pub(crate) fn incoming_listen<S: 'static>(app: &crate::app::App<S>) -> IncomingListeners {
+    let urls = app.on_open_url.map(|hook| -> crate::app::service::Sink<String> {
+        let handle = app.handle();
+        Arc::new(move |url: String| {
+            handle.update(move |s, tx| {
+                #[cfg(feature = "hot")]
+                crate::app::tooling_hooks::patched_or_original!(
+                    "on_open_url",
+                    hook,
+                    s,
+                    url.as_str(),
+                    tx
+                );
+                #[cfg(not(feature = "hot"))]
+                hook(s, &url, tx);
+            });
+        })
+    });
+    let files = app.on_open_files.map(|hook| -> crate::app::service::Sink<Vec<PathBuf>> {
+        let handle = app.handle();
+        Arc::new(move |paths: Vec<PathBuf>| {
+            handle.update(move |s, tx| {
+                #[cfg(feature = "hot")]
+                crate::app::tooling_hooks::patched_or_original!(
+                    "on_open_files",
+                    hook,
+                    s,
+                    paths.as_slice(),
+                    tx
+                );
+                #[cfg(not(feature = "hot"))]
+                hook(s, &paths, tx);
+            });
+        })
+    });
+    let sinks = IncomingSinks {
+        shared_core: app.shared.core.clone(),
+        urls,
+        files,
+        args: app.on_open_args.is_some(),
+        spotlight: app.on_spotlight_open.is_some(),
+        shares: app.on_share.is_some(),
+    };
+    let _shell = get().map(|hooks| (hooks.incoming_listen)(sinks));
+    let _services = crate::app::service::listen(app);
+    IncomingListeners { _shell, _services }
 }
 
 #[inline]

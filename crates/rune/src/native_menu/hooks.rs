@@ -10,11 +10,8 @@
 //! from menu-free binaries while keeping `winit`'s built-in macOS default menu (`⌘Q`, `⌘H`,
 //! About, Services) intact.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
 use std::sync::Arc;
-
-#[cfg(not(target_arch = "wasm32"))]
-use crate::app::Shared;
 
 use super::guard::MenuGuard;
 use super::hub::HubCore;
@@ -139,14 +136,6 @@ pub(crate) fn native_menu_hook_registered() -> bool {
 #[inline]
 pub(super) fn is_registered() -> bool {
     NATIVE_MENU_HOOK.get().is_some()
-}
-
-/// Attaches a [`MenuGuard`] to `shared`, dispatching startup validation and initial native sync
-/// through `NATIVE_MENU_HOOK` only when menus are registered in this process.
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, headless: bool) -> MenuGuard {
-    MenuGuard::attach(shared, headless)
 }
 
 #[inline]

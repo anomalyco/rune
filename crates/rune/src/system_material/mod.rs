@@ -48,29 +48,11 @@ pub(crate) use rune_el::system_material::MAX_NATIVE_MATERIALS_CAP;
 
 pub use rune_el::runtime_pods::system_material::MaterialDraw;
 pub(crate) use rune_el::runtime_pods::system_material::{
-    WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur, clamp_max_native_materials, clamp_radius,
+    WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur, clamp_radius,
     fallback_fill, fallback_notice,
 };
 
-/// One presented frame's [`MaterialDraw`]s and the window scale they are measured at, as
-/// [`OverlaySpec::on_materials`](crate::OverlaySpec::on_materials) hears it.
-#[derive(Clone, Copy, Debug)]
-pub struct MaterialFrame<'a> {
-    draws: &'a [MaterialDraw],
-    scale: f32,
-}
-
-impl<'a> MaterialFrame<'a> {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn new(draws: &'a [MaterialDraw], scale: f32) -> Self { Self { draws, scale } }
-
-    /// The frame's material elements in paint order, in physical pixels; empty when none are
-    /// visible.
-    pub fn draws(&self) -> &'a [MaterialDraw] { self.draws }
-
-    /// Physical pixels per window point (the window's scale, before the view's zoom).
-    pub fn scale(&self) -> f32 { self.scale }
-}
+pub use crate::app::shell_hooks::MaterialFrame;
 
 /// The native material draws and window backing scale to hand to the platform material host.
 /// `MaterialDraw` rects and radii are in physical device pixels, while native material views

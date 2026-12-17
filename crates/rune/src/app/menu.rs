@@ -1,9 +1,9 @@
 //! Native menu builders on [`App`](super::App) and runtime menu controls on
 //! [`AppHandle`](super::AppHandle).
 
-use crate::{ErasedMenuItem, MenuError, MenuItem};
+use crate::{ErasedMenuItem, MenuItem};
 
-use super::{App, AppHandle};
+use super::{App, AppHandle, shell_hooks::MenuError};
 
 impl<S: 'static> App<S> {
     /// Add a custom native item at startup. Deferred failures (including Unsupported on
@@ -15,7 +15,7 @@ impl<S: 'static> App<S> {
     /// `com.canonical.dbusmenu` to the desktop's global menu host (for example KDE Plasma) on all
     /// toplevel windows.
     pub fn menu_item(self, item: MenuItem<S>) -> Self {
-        super::shell_hooks::menu_app_item(&self.shared, item);
+        crate::native_menu::app_menu_item(&self.shared, item);
         self
     }
 
@@ -54,7 +54,7 @@ impl<S: 'static> AppHandle<S> {
     /// (except inside a headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
-        super::shell_hooks::menu_set(&self.shared, items)?;
+        crate::native_menu::handle_set_menu(&self.shared, items)?;
         self.shared.core.wake();
         Ok(())
     }

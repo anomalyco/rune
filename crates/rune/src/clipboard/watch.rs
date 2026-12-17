@@ -13,7 +13,7 @@ pub(crate) use rune_transfer::clipboard::watch::{
 };
 
 /// [`App::on_clipboard_change`](crate::App::on_clipboard_change)'s UI-thread hook signature.
-pub(crate) type OnClipboardChange<S> = fn(&mut S, &mut crate::Tx);
+pub(crate) use crate::app::shell_hooks::OnClipboardChange;
 
 #[cfg(not(target_arch = "wasm32"))]
 type WatchSubscribeFn = fn(Box<dyn Fn() + Send + Sync>) -> Box<dyn std::any::Any + Send>;

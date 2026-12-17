@@ -13,20 +13,22 @@ use super::{Control, Stamp};
 use crate::shortcuts::ShortcutModifier;
 use crate::shortcuts::{Shortcut, ShortcutDetails, ShortcutError, ShortcutId, ShortcutPhase, Trigger};
 
-type Pending<S> = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler<S>);
+pub(crate) use crate::app::shell_hooks::ShortcutsCore as HubCore;
+
+type Pending = (Result<Trigger, ShortcutError>, ShortcutDetails, Handler);
 
 #[cfg(not(target_os = "linux"))]
 static NEXT_OWNER: AtomicUsize = AtomicUsize::new(1);
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-pub(crate) struct HubCore {
+pub(crate) struct HubCoreInner {
     pub(super) control: Arc<Control>,
     errors: Mutex<Vec<ShortcutError>>,
     pub(super) title: OnceLock<&'static str>,
     unmodified: AtomicBool,
 }
 
-impl Default for HubCore {
+impl Default for HubCoreInner {
     fn default() -> Self {
         Self {
             control: Arc::new(Control {
@@ -45,18 +47,34 @@ impl Default for HubCore {
     }
 }
 
-pub(crate) struct Hub<S: 'static> {
-    pub(crate) core: Arc<HubCore>,
-    pending: Mutex<Vec<Pending<S>>>,
-    #[allow(clippy::type_complexity)]
-    pub(super) handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler<S>)>>>,
-    pub(super) active_delivery: Arc<Mutex<Option<Weak<Delivery<S>>>>>,
+impl crate::app::shell_hooks::ShortcutsCoreHost for HubCoreInner {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> { Self::fire(self, shortcut) }
+    fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_phase(self, shortcut, phase) }
+    #[cfg(test)]
+    fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_double_press(self, modifier, phase) }
+    fn named(&self, title: &'static str) { Self::named(self, title); }
 }
 
-impl<S: 'static> Default for Hub<S> {
-    fn default() -> Self {
+impl std::ops::Deref for HubCore {
+    type Target = HubCoreInner;
+    fn deref(&self) -> &HubCoreInner {
+        self.as_any().downcast_ref::<HubCoreInner>().expect("ShortcutsCore backing type")
+    }
+}
+
+pub(crate) struct Hub {
+    pub(crate) core: Arc<HubCore>,
+    pending: Mutex<Vec<Pending>>,
+    #[allow(clippy::type_complexity)]
+    pub(super) handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler)>>>,
+    pub(super) active_delivery: Arc<Mutex<Option<Weak<Delivery>>>>,
+}
+
+impl Hub {
+    pub(super) fn from_core(core: Arc<HubCore>) -> Self {
         Self {
-            core: Arc::default(),
+            core,
             pending: Mutex::default(),
             handlers: Arc::default(),
             active_delivery: Arc::default(),
@@ -64,12 +82,22 @@ impl<S: 'static> Default for Hub<S> {
     }
 }
 
-impl<S> std::ops::Deref for Hub<S> {
-    type Target = HubCore;
-    fn deref(&self) -> &HubCore { &self.core }
+impl std::ops::Deref for Hub {
+    type Target = HubCoreInner;
+    fn deref(&self) -> &HubCoreInner { &self.core }
 }
 
-impl HubCore {
+impl<S: 'static> std::ops::Deref for crate::app::shell_hooks::ShortcutsHub<S> {
+    type Target = Hub;
+    fn deref(&self) -> &Hub {
+        self.get_or_init_hub(HubCoreInner::new_erased, Hub::from_core)
+    }
+}
+
+impl HubCoreInner {
+    pub(super) fn new_erased() -> Arc<HubCore> {
+        Arc::new(HubCore::from_host(Box::new(Self::default())))
+    }
     fn prepare_register(&self, trigger: &Trigger) -> Result<(ShortcutId, Stamp), ShortcutError> {
         match trigger {
             Trigger::Chord(shortcut) => {
@@ -148,13 +176,13 @@ impl HubCore {
     }
 }
 
-impl<S: 'static> Hub<S> {
-    pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler<S>) {
+impl Hub {
+    pub(in crate::shortcuts) fn pending(&self, trigger: Result<Trigger, ShortcutError>, details: ShortcutDetails, handler: Handler) {
         super::register_shortcuts();
         self.pending.lock().unwrap().push((trigger, details, handler));
     }
 
-    pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler<S>) -> Result<ShortcutId, ShortcutError> {
+    pub(in crate::shortcuts) fn register(&self, trigger: Trigger, details: ShortcutDetails, handler: Handler) -> Result<ShortcutId, ShortcutError> {
         super::register_shortcuts();
         let (id, stamp) = self.core.prepare_register(&trigger)?;
         self.handlers.lock().unwrap().insert(id, (stamp.clone(), handler));

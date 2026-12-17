@@ -607,8 +607,11 @@ pub(crate) fn ensure_window_shell_hooks() {
         instance_token_waiting: token_waiting,
         #[cfg(target_os = "windows")]
         instance_raise_front: raise_front,
+        #[cfg(target_os = "windows")]
+        instance_released: released,
         instance_handed_token: handed_token,
         incoming_prepare: super::incoming::prepare,
+        incoming_listen: super::incoming::listen_erased,
         incoming_settle: super::incoming::settle,
         session_lock_connect: |wake| crate::session_lock::hub().connect(wake),
         session_lock_set_supported: |supported| crate::session_lock::hub().set_supported(supported),

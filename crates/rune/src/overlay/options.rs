@@ -4,7 +4,7 @@
 use crate::window::shell_hooks::OnMaterials;
 use crate::{Align, Cx, El, ScreenEdge};
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-type OnMaterials = Box<dyn FnMut(crate::MaterialFrame<'_>)>;
+type OnMaterials = Box<dyn FnMut(crate::app::shell_hooks::MaterialFrame<'_>)>;
 
 #[path = "configured.rs"]
 mod configured;

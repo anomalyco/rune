@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rune_transfer::drag_out::{DragOperation, DragOperations};
+
 /// A file drag from another app over the window. winit reports one event per file; the host
 /// gathers them and hands the runtime one drag and one drop (`Host::flush_files`).
 #[derive(Default)]
@@ -25,8 +27,8 @@ pub(crate) enum FileStep {
         paths: Vec<PathBuf>,
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     Move((f32, f32)),
@@ -34,40 +36,40 @@ pub(crate) enum FileStep {
     MoveWith {
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     Drop(Vec<PathBuf>, Option<(f32, f32)>),
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     EnterTextWith {
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     EnterFilesAndTextWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     #[cfg_attr(not(any(test, target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     DropWith {
         paths: Vec<PathBuf>,
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     #[cfg_attr(not(any(test, target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     DropTextWith {
         text: String,
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     DropFilesAndTextWith {
@@ -75,8 +77,8 @@ pub(crate) enum FileStep {
         text: String,
         at: (f32, f32),
         mods: crate::Mods,
-        allowed: crate::DragOperations,
-        operation: Option<crate::DragOperation>,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
     },
     Leave,
 }

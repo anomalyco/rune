@@ -289,7 +289,7 @@ fn wait(pid: u32, claim: bool) {
             // From the claim, looks for the release every 2 ms; else one wait for the exit.
             let slice = if claim { left.min(std::time::Duration::from_millis(2)) } else { left };
             if WaitForSingleObject(handle, slice.as_millis() as u32) != WAIT_TIMEOUT
-                || (claim && crate::open_url::instance::released(pid))
+                || (claim && crate::window::shell_hooks::instance_released(pid))
                 || crate::time::now() >= until
             {
                 break;

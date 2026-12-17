@@ -123,7 +123,7 @@ impl<S: 'static> App<S> {
     /// default those fail with `InvalidAccelerator`; F1–F24 and Print Screen are always allowed
     /// alone.
     pub fn allow_unmodified_shortcuts(self) -> Self {
-        super::shell_hooks::shortcut_allow_unmodified(&self.shared.shortcuts.core);
+        super::shell_hooks::shortcut_allow_unmodified(&self.shared.shortcuts);
         self
     }
 }

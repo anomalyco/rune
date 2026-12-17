@@ -43,11 +43,15 @@ pub(super) struct CoreState {
     pub(super) presence: Presence,
     pub(super) errors: Vec<MenuError>,
     dispatch: Option<Dispatch>,
+    #[cfg(any(feature = "devtools", test))]
+    stateless_actions: rune_core::fx::FxHashMap<String, crate::app::shell_hooks::StatelessMenuFire>,
 }
 
 impl CoreState {
     pub(super) fn clear(&mut self) {
         self.descriptions.clear();
+        #[cfg(any(feature = "devtools", test))]
+        self.stateless_actions.clear();
         self.clear_gen += 1;
     }
 
@@ -78,6 +82,8 @@ impl Default for HubCore {
                 presence: Presence::Absent,
                 errors: Vec::new(),
                 dispatch: None,
+                #[cfg(any(feature = "devtools", test))]
+                stateless_actions: rune_core::fx::FxHashMap::default(),
             }),
             app_menu_title_gen: AtomicU64::new(0),
         }
@@ -119,16 +125,41 @@ pub(crate) struct Hub<S> {
     pub(super) actions: Mutex<(u64, Vec<MenuAction<S>>)>,
 }
 
-impl<S> Default for Hub<S> {
-    fn default() -> Self {
-        Self { core: Arc::default(), actions: Mutex::new((0, Vec::new())) }
+impl HubCore {
+    #[cfg(any(feature = "devtools", test))]
+    pub(super) fn push_stateless(
+        &self,
+        description: Description,
+        fire: crate::app::shell_hooks::StatelessMenuFire,
+    ) {
+        let prev = {
+            let mut state = crate::sync::lock_unpoisoned(&self.state);
+            let id = description.meta.id.clone();
+            state.descriptions.push(description);
+            let prev = state.stateless_actions.insert(id, fire);
+            state.revision.next();
+            prev
+        };
+        drop(prev);
+    }
+}
+
+impl<S: 'static> std::ops::Deref for crate::app::shell_hooks::MenusHub<S> {
+    type Target = Hub<S>;
+    fn deref(&self) -> &Hub<S> {
+        self.get_or_init_hub(
+            || Arc::new(HubCore::default()),
+            |core| Hub {
+                core: Arc::clone(core)
+                    .downcast::<HubCore>()
+                    .expect("MenusHub core must be native_menu::hub::HubCore"),
+                actions: Mutex::new((0, Vec::new())),
+            },
+        )
     }
 }
 
 impl<S: 'static> Hub<S> {
-    pub(crate) fn sync_app_menu_title(&self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
-        self.core.sync_app_menu_title(runtime_core)
-    }
 
     fn make_dispatch(shared: &Arc<Shared<S>>) -> Dispatch {
         let weak = Arc::downgrade(shared);
@@ -168,7 +199,7 @@ impl<S: 'static> Hub<S> {
         descriptions: Vec<Description>,
         new_actions: Vec<MenuAction<S>>,
     ) -> Result<(), MenuError> {
-        let (old_descriptions, old_actions) = {
+        let old = {
             let mut state = crate::sync::lock_unpoisoned(&self.core.state);
             state.check_set(&descriptions)?;
             if state.dispatch.is_none() {
@@ -177,10 +208,14 @@ impl<S: 'static> Hub<S> {
             let mut actions = crate::sync::lock_unpoisoned(&self.actions);
             let old_descriptions = std::mem::replace(&mut state.descriptions, descriptions);
             let old_actions = std::mem::replace(&mut *actions, (state.clear_gen, new_actions)).1;
+            #[cfg(any(feature = "devtools", test))]
+            let old_stateless = std::mem::take(&mut state.stateless_actions);
+            #[cfg(not(any(feature = "devtools", test)))]
+            let old_stateless = ();
             state.revision.next();
-            (old_descriptions, old_actions)
+            (old_descriptions, old_actions, old_stateless)
         };
-        drop((old_descriptions, old_actions));
+        drop(old);
         Ok(())
     }
 }
@@ -276,8 +311,13 @@ fn walk_leaves<'a>(
         match &d.kind {
             EntryKind::Separator => {}
             EntryKind::Action => {
-                let index = *next_index;
-                *next_index += 1;
+                let index = if d.meta.stateless {
+                    usize::MAX
+                } else {
+                    let index = *next_index;
+                    *next_index += 1;
+                    index
+                };
                 visit(index, d, ancestors_enabled && d.meta.enabled);
             }
             EntryKind::Submenu(children) => {
@@ -324,7 +364,7 @@ type Dispatch = Arc<dyn Fn(Attempt, String) + Send + Sync>;
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) fn enqueue_core(
-    core: &HubCore,
+    core: &Arc<HubCore>,
     selector: &str,
     expected: Option<Attempt>,
 ) -> Result<(), MenuError> {
@@ -333,9 +373,27 @@ pub(super) fn enqueue_core(
     if expected.is_some_and(|r| r != revision) {
         return Ok(());
     }
-    let (_, id) = lookup(&state, selector)?;
+    let (index, id) = lookup(&state, selector)?;
+    #[cfg(any(feature = "devtools", test))]
+    let stateless = (index == usize::MAX)
+        .then(|| state.stateless_actions.get(&id).cloned())
+        .flatten();
+    #[cfg(not(any(feature = "devtools", test)))]
+    let _ = index;
     let dispatch = state.dispatch.clone();
     drop(state);
+    #[cfg(any(feature = "devtools", test))]
+    if let Some(fire) = stateless {
+        let weak = Arc::downgrade(core);
+        fire(Box::new(move || {
+            let Some(core) = weak.upgrade() else {
+                return false;
+            };
+            let state = crate::sync::lock_unpoisoned(&core.state);
+            state.presence.running() && state.revision.current() == revision
+        }));
+        return Ok(());
+    }
     if let Some(dispatch) = dispatch {
         dispatch(revision, id);
     }

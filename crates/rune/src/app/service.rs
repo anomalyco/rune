@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use crate::app::App;
 use crate::el::Tx;
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-use crate::open_url::incoming::{ColdLaunchGuard, ColdLaunchInbox, Sink};
+// `ColdLaunchInbox`, `ColdLaunchGuard`, and `Sink` live in `cold_launch` at EOF so
+// `app::service` has no upward dependency on `open_url::incoming` (which re-exports them).
 
 /// Maximum byte length of an `NSServices` `NSMessage` selector segment.
 pub(crate) const MAX_SERVICE_MESSAGE_LEN: usize = 256;
@@ -409,3 +409,266 @@ pub(crate) fn shutdown() {
 pub(crate) fn receive(req: ServiceRequest) -> bool {
     SERVICE_INBOX.try_receive(req)
 }
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod cold_launch {
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
+
+    struct ListenerEntry<T, F> {
+        id: u64,
+        filter: F,
+        sink: Sink<T>,
+    }
+
+    /// Shared four-state cold-launch funnel used by incoming URLs/files/args/shares, macOS
+    /// `NSServices`, and iOS remote notifications.
+    enum Funnel<T, F> {
+        /// Before `prepare`: deliveries are buffered for the first matching listener.
+        Unprepared { kept: Vec<T> },
+        /// The platform handler is installed; deliveries wait for the first matching listener.
+        Launch { kept: Vec<T> },
+        /// One or more hosts listen: deliveries route to the first matching listener in registration
+        /// order; unmatched items may stay buffered while `launching` is true until `settle`.
+        Listening {
+            listeners: Vec<ListenerEntry<T, F>>,
+            kept: Vec<T>,
+            launching: bool,
+        },
+        /// Launch settled with no active listener; deliveries are dropped outside the lock.
+        Closed,
+    }
+
+    struct FunnelState<T, F> {
+        funnel: Funnel<T, F>,
+        next: u64,
+    }
+
+    /// Generic cold-launch delivery funnel with ordered buffering, optional per-listener filtering,
+    /// multi-window failover, and lock-free delivery/drop semantics.
+    pub(crate) struct ColdLaunchInbox<T: Send + 'static, F: Send + 'static = ()> {
+        state: Mutex<FunnelState<T, F>>,
+    }
+
+    impl<T: Send + 'static, F: Send + 'static> ColdLaunchInbox<T, F> {
+        pub(crate) const fn new() -> Self {
+            Self {
+                state: Mutex::new(FunnelState {
+                    funnel: Funnel::Unprepared { kept: Vec::new() },
+                    next: 0,
+                }),
+            }
+        }
+
+        pub(crate) fn prepare_with(
+            &self,
+            reinstall_when_active: bool,
+            handled_elsewhere: impl FnOnce() -> bool,
+            mut install: impl FnMut() -> bool,
+        ) {
+            let mut state = crate::sync::lock_unpoisoned(&self.state);
+            state.funnel = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
+                Funnel::Unprepared { kept } if !handled_elsewhere() && install() => {
+                    Funnel::Launch { kept }
+                }
+                Funnel::Launch { kept } => {
+                    if reinstall_when_active {
+                        let _ = install();
+                    }
+                    Funnel::Launch { kept }
+                }
+                Funnel::Listening { listeners, kept, launching } => {
+                    if reinstall_when_active {
+                        let _ = install();
+                    }
+                    Funnel::Listening { listeners, kept, launching }
+                }
+                funnel => funnel,
+            };
+        }
+
+        pub(crate) fn listen_with(
+            &'static self,
+            always_install: bool,
+            keep_unmatched_during_launch: bool,
+            filter: F,
+            mut install: impl FnMut() -> bool,
+            matches: impl Fn(&F, &T) -> bool,
+            sink: Sink<T>,
+        ) -> Option<ColdLaunchGuard<T, F>> {
+            let mut state = crate::sync::lock_unpoisoned(&self.state);
+            let (mut listeners, mut kept, launching) =
+                match std::mem::replace(&mut state.funnel, Funnel::Closed) {
+                    Funnel::Listening { listeners, kept, launching } => {
+                        if always_install && !install() {
+                            state.funnel = Funnel::Listening { listeners, kept, launching };
+                            return None;
+                        }
+                        (listeners, kept, launching)
+                    }
+                    Funnel::Launch { kept } => {
+                        if always_install && !install() {
+                            state.funnel = Funnel::Launch { kept };
+                            return None;
+                        }
+                        (Vec::new(), kept, keep_unmatched_during_launch)
+                    }
+                    Funnel::Unprepared { kept } => {
+                        if !install() {
+                            state.funnel = Funnel::Unprepared { kept };
+                            return None;
+                        }
+                        (Vec::new(), kept, keep_unmatched_during_launch)
+                    }
+                    Funnel::Closed => {
+                        if !install() {
+                            state.funnel = Funnel::Closed;
+                            return None;
+                        }
+                        (Vec::new(), Vec::new(), false)
+                    }
+                };
+            let matched: Vec<T> = if keep_unmatched_during_launch {
+                let drained = kept.extract_if(.., |item| matches(&filter, item)).collect();
+                if kept.is_empty() {
+                    kept.shrink_to(0);
+                }
+                drained
+            } else {
+                std::mem::take(&mut kept)
+            };
+            let id = state.next;
+            state.next = state.next.wrapping_add(1);
+            listeners.push(ListenerEntry {
+                id,
+                filter,
+                sink: Arc::clone(&sink),
+            });
+            state.funnel = Funnel::Listening { listeners, kept, launching };
+            drop(state);
+            for item in matched {
+                sink(item);
+            }
+            Some(ColdLaunchGuard { inbox: self, id })
+        }
+
+        pub(crate) fn settle_with(&self, remove: impl FnOnce()) {
+            let (should_remove, dropped) = {
+                let mut state = crate::sync::lock_unpoisoned(&self.state);
+                match std::mem::replace(&mut state.funnel, Funnel::Closed) {
+                    Funnel::Listening { listeners, kept, .. } if !listeners.is_empty() => {
+                        state.funnel = Funnel::Listening {
+                            listeners,
+                            kept: Vec::new(),
+                            launching: false,
+                        };
+                        (false, kept)
+                    }
+                    Funnel::Launch { kept } | Funnel::Listening { kept, .. } => (true, kept),
+                    Funnel::Unprepared { kept } => (false, kept),
+                    Funnel::Closed => (false, Vec::new()),
+                }
+            };
+            drop(dropped);
+            if should_remove {
+                remove();
+            }
+        }
+
+        pub(crate) fn shutdown_with(&self, remove: impl FnOnce()) {
+            let (should_remove, dropped) = {
+                let mut state = crate::sync::lock_unpoisoned(&self.state);
+                match std::mem::replace(
+                    &mut state.funnel,
+                    Funnel::Unprepared { kept: Vec::new() },
+                ) {
+                    Funnel::Launch { kept } | Funnel::Listening { kept, .. } => (true, kept),
+                    Funnel::Unprepared { kept } => (false, kept),
+                    Funnel::Closed => (false, Vec::new()),
+                }
+            };
+            drop(dropped);
+            if should_remove {
+                remove();
+            }
+        }
+
+        pub(crate) fn try_receive_with(
+            &self,
+            item: T,
+            max_buffered: Option<usize>,
+            matches: impl Fn(&F, &T) -> bool,
+        ) -> bool {
+            let sink = {
+                let mut state = crate::sync::lock_unpoisoned(&self.state);
+                match &mut state.funnel {
+                    Funnel::Unprepared { kept } | Funnel::Launch { kept } => {
+                        if max_buffered.is_none_or(|cap| kept.len() < cap) {
+                            kept.push(item);
+                            return true;
+                        }
+                        drop(state);
+                        drop(item);
+                        return false;
+                    }
+                    Funnel::Listening { listeners, kept, launching } => {
+                        if let Some(listener) = listeners.iter().find(|l| matches(&l.filter, &item)) {
+                            Arc::clone(&listener.sink)
+                        } else if *launching && max_buffered.is_none_or(|cap| kept.len() < cap) {
+                            kept.push(item);
+                            return true;
+                        } else {
+                            drop(state);
+                            drop(item);
+                            return false;
+                        }
+                    }
+                    Funnel::Closed => {
+                        drop(state);
+                        drop(item);
+                        return false;
+                    }
+                }
+            };
+            sink(item);
+            true
+        }
+
+        #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+        pub(crate) fn prepend_launched(&self, items: Vec<T>) {
+            if items.is_empty() {
+                return;
+            }
+            let mut state = crate::sync::lock_unpoisoned(&self.state);
+            if let Funnel::Unprepared { kept } | Funnel::Launch { kept } = &mut state.funnel {
+                kept.splice(0..0, items);
+            }
+        }
+    }
+
+    /// Subscription guard removing a listener from its [`ColdLaunchInbox`] on drop (outside the lock).
+    pub(crate) struct ColdLaunchGuard<T: Send + 'static, F: Send + 'static = ()> {
+        inbox: &'static ColdLaunchInbox<T, F>,
+        id: u64,
+    }
+
+    impl<T: Send + 'static, F: Send + 'static> Drop for ColdLaunchGuard<T, F> {
+        fn drop(&mut self) {
+            let removed = {
+                let mut state = crate::sync::lock_unpoisoned(&self.inbox.state);
+                if let Funnel::Listening { listeners, .. } = &mut state.funnel
+                    && let Some(pos) = listeners.iter().position(|l| l.id == self.id)
+                {
+                    Some(listeners.remove(pos))
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) use cold_launch::{ColdLaunchGuard, ColdLaunchInbox, Sink};

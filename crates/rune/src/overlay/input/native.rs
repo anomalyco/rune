@@ -117,14 +117,14 @@ impl OverlayCore {
                 img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
             }
             let (sink, path) = (rt.drag_end_sink(), start.path.clone());
-            let done: Box<dyn FnOnce(crate::DragOutcome)> = Box::new(move |outcome| {
+            let done: Box<dyn FnOnce(rune_transfer::drag_out::DragOutcome)> = Box::new(move |outcome| {
                 sink.borrow_mut().push((path, outcome));
                 if let Some(wake) = &wake { wake(); }
             });
             if let Some(Live { backing: Backing::Layer(layer), scale, .. }) = self.surface.live_mut() {
                 layer.begin_drag(start, image, *scale, done);
             } else {
-                done(crate::DragOutcome::Cancelled);
+                done(rune_transfer::drag_out::DragOutcome::Cancelled);
             }
             let _ = self.pointer_owner.step(pointer_inject::OwnershipEvent::Up {
                 source: pointer_inject::InputSource::Native,
@@ -135,7 +135,7 @@ impl OverlayCore {
             return;
         }
         let Some(window) = self.live_window().cloned() else {
-            rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
+            rt.drag_end_sink().borrow_mut().push((start.path.clone(), rune_transfer::drag_out::DragOutcome::Cancelled));
             return;
         };
         crate::overlay::runtime_hooks::shell_presenters::drag_out_begin_from(&window, rt, start, source, move || {
