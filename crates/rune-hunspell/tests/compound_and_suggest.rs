@@ -1,0 +1,400 @@
+//! Conformance and adversarial tests for `COMPOUNDRULE` matching, extended Stage-1 suggestion
+//! edits, and bounded n-gram suggestion fallback.
+
+use rune_hunspell::Dictionary;
+use rune_hunspell::HunspellError;
+use rune_hunspell::MAX_SUGGESTIONS;
+
+fn suggest(dict: &Dictionary, word: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    dict.suggest(word, &mut out);
+    out
+}
+
+#[test]
+fn compoundrule_ordinals_onlyincompound_forbidden_and_nosuggest() {
+    let aff = "\
+SET UTF-8
+COMPOUNDMIN 1
+ONLYINCOMPOUND c
+COMPOUNDRULE 2
+COMPOUNDRULE n*1t
+COMPOUNDRULE n*mp
+";
+    let dic = "7\n0/nm\n0th/pt\n1/n1\n1st/p\n1th/tc\n2/nm\n2nd/p\n";
+    let dict = Dictionary::new(aff, dic).expect("parse ordinal dict");
+
+    for valid in [
+        "1st", "2nd", "10th", "11th", "20th", "21st", "22nd", "100th", "111th", "201st", "1000th",
+        "21ST",
+    ] {
+        assert!(dict.check(valid), "expected valid ordinal: {valid}");
+    }
+    for invalid in ["1th", "11st", "21th", "2th", "12nd", "22st", "0st", "10st", "211st"] {
+        assert!(!dict.check(invalid), "expected invalid ordinal: {invalid}");
+    }
+
+    // `n*t` must require at least two parts so standalone `ONLYINCOMPOUND` `1th/tc` stays rejected.
+    let star_only = Dictionary::new(
+        "COMPOUNDMIN 1\nONLYINCOMPOUND c\nCOMPOUNDRULE 1\nCOMPOUNDRULE n*t\n",
+        "2\n1/n\n1th/tc\n",
+    )
+    .expect("parse n*t dict");
+    assert!(!star_only.check("1th"));
+    assert!(star_only.check("11th"));
+    assert!(star_only.check("111th"));
+
+    // `FORBIDDENWORD` on the whole compound overrides `COMPOUNDRULE`; runtime `add` overrides back.
+    let fb_aff = format!("{aff}FORBIDDENWORD !\n");
+    let fb_dic = "8\n0/nm\n0th/pt\n1/n1\n1st/p\n1th/tc\n2/nm\n2nd/p\n21st/!\n";
+    let mut fb = Dictionary::new(&fb_aff, fb_dic).expect("parse forbidden compound dict");
+    assert!(!fb.check("21st"));
+    assert!(fb.check("22nd"));
+    fb.add("21st").expect("override forbidden compound");
+    assert!(fb.check("21st"));
+
+    // `NOSUGGEST` on a compound part still passes `check` but is filtered out of `suggest`.
+    let ns_aff = format!("{aff}NOSUGGEST N\nMAXNGRAMSUGS 0\n");
+    let ns_dic = "7\n0/nm\n0th/pt\n1/n1\n1st/p\n1th/tc\n2/Nnm\n2nd/p\n";
+    let ns = Dictionary::new(&ns_aff, ns_dic).expect("parse nosuggest compound dict");
+    assert!(ns.check("21st"));
+    assert!(!suggest(&ns, "21stx").iter().any(|s| s == "21st"));
+    assert!(suggest(&dict, "21stx").iter().any(|s| s == "21st"));
+}
+
+#[test]
+fn compoundrule_flag_modes_quantifiers_and_affixes() {
+    // Pure-digit `Short` patterns must not be mistaken for a reopened table header count.
+    let digit_aff = "COMPOUNDMIN 1\nCOMPOUNDRULE 2\nCOMPOUNDRULE 12\nCOMPOUNDRULE 34\n";
+    let digit_dic = "4\nfoo/1\nbar/2\nbaz/3\nqux/4\n";
+    let digit = Dictionary::new(digit_aff, digit_dic).expect("parse digit-flag compoundrule");
+    assert!(digit.check("foobar"));
+    assert!(digit.check("bazqux"));
+    assert!(!digit.check("barfoo"));
+    assert!(!digit.check("fooqux"));
+
+    // Parenthesized literal metacharacter flags in `Short` mode.
+    let meta = Dictionary::new(
+        "COMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE (*)(?)\n",
+        "2\nfoo/*\nbar/?\n",
+    )
+    .expect("parse parenthesized metachar flags");
+    assert!(meta.check("foobar"));
+    assert!(!meta.check("barfoo"));
+
+    // `FlagMode::Long` unparenthesized and parenthesized atoms.
+    let long_aff = "\
+FLAG long
+COMPOUNDMIN 1
+COMPOUNDRULE 2
+COMPOUNDRULE AA*BB?CC
+COMPOUNDRULE (DD)(EE)
+";
+    let long_dic = "5\na/AA\nb/BB\nc/CC\nd/DD\ne/EE\n";
+    let long = Dictionary::new(long_aff, long_dic).expect("parse long compoundrule");
+    for ok in ["bc", "ac", "abc", "aabc", "de"] {
+        assert!(long.check(ok), "expected valid long compound: {ok}");
+    }
+    for bad in ["abbc", "ed", "cc", "ab"] {
+        assert!(!long.check(bad), "expected invalid long compound: {bad}");
+    }
+
+    // `FlagMode::Num` parenthesized atoms.
+    let num = Dictionary::new(
+        "FLAG num\nCOMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE (100)*(200)?(300)\n",
+        "3\nx/100\ny/200\nz/300\n",
+    )
+    .expect("parse num compoundrule");
+    assert!(num.check("xz"));
+    assert!(num.check("yz"));
+    assert!(num.check("xyz"));
+    assert!(num.check("xxz"));
+    assert!(!num.check("xyyz"));
+    assert!(!num.check("zx"));
+
+    // `FlagMode::Utf8` non-ASCII flags and multi-byte UTF-8 pieces.
+    let utf8 = Dictionary::new(
+        "SET UTF-8\nFLAG UTF-8\nCOMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE é*λ\n",
+        "2\ncafé/é\nbar/λ\n",
+    )
+    .expect("parse utf8 compoundrule");
+    assert!(utf8.check("cafébar"));
+    assert!(utf8.check("cafécafébar"));
+    assert!(!utf8.check("barcafé"));
+
+    // Trailing optional atoms (`ab?c?`) and single-atom Kleene star (`a*`).
+    let opt = Dictionary::new(
+        "COMPOUNDMIN 1\nONLYINCOMPOUND z\nCOMPOUNDRULE 1\nCOMPOUNDRULE ab?c?\n",
+        "3\nfoo/az\nbar/bz\nbaz/cz\n",
+    )
+    .expect("parse trailing optional compoundrule");
+    assert!(!opt.check("foo"));
+    assert!(opt.check("foobar"));
+    assert!(opt.check("foobaz"));
+    assert!(opt.check("foobarbaz"));
+    assert!(!opt.check("foobarbazbaz"));
+
+    let star = Dictionary::new(
+        "COMPOUNDMIN 1\nONLYINCOMPOUND z\nCOMPOUNDRULE 1\nCOMPOUNDRULE a*\n",
+        "1\nfoo/az\n",
+    )
+    .expect("parse a* compoundrule");
+    assert!(!star.check("foo"));
+    assert!(star.check("foofoo"));
+    assert!(star.check("foofoofoo"));
+
+    // Affix continuation flag supplying a `COMPOUNDRULE` flag.
+    let cont = Dictionary::new(
+        "COMPOUNDMIN 1\nSFX S Y 1\nSFX S 0 s/a .\nCOMPOUNDRULE 1\nCOMPOUNDRULE ab\n",
+        "2\ncat/S\ndog/b\n",
+    )
+    .expect("parse continuation compoundrule");
+    assert!(cont.check("catsdog"));
+    assert!(!cont.check("catdog"));
+
+    // `KEEPCASE` blocks case-folded `COMPOUNDRULE` matches.
+    let kc = Dictionary::new(
+        "COMPOUNDMIN 1\nKEEPCASE K\nCOMPOUNDRULE 1\nCOMPOUNDRULE ab\n",
+        "2\nfoo/aK\nbar/b\n",
+    )
+    .expect("parse keepcase compoundrule");
+    assert!(kc.check("foobar"));
+    assert!(!kc.check("Foobar"));
+    assert!(!kc.check("FOOBAR"));
+
+    // Default `COMPOUNDMIN` (3) rejects 2-char parts.
+    let min3 = Dictionary::new(
+        "COMPOUNDRULE 1\nCOMPOUNDRULE ab\n",
+        "3\nab/a\nabc/a\ncde/b\n",
+    )
+    .expect("parse default compoundmin");
+    assert!(!min3.check("abcde"));
+    assert!(min3.check("abccde"));
+
+    // Empty `COMPOUNDRULE 0` table parses cleanly.
+    let empty = Dictionary::new("COMPOUNDRULE 0\n", "1\nhello\n").expect("parse empty rules");
+    assert!(empty.check("hello"));
+}
+
+#[test]
+fn compoundrule_malformed_patterns_and_bounds() {
+    for pat in ["(a", "a)", ")", "*a", "?a", "a**", "a*?", "a??"] {
+        let aff = format!("COMPOUNDRULE 1\nCOMPOUNDRULE {pat}\n");
+        assert!(
+            matches!(Dictionary::new(&aff, "0\n"), Err(HunspellError::InvalidDirective { line: 2 })),
+            "expected InvalidDirective for pattern {pat:?}"
+        );
+    }
+    assert!(matches!(
+        Dictionary::new("COMPOUNDRULE 1\nCOMPOUNDRULE ()\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("COMPOUNDRULE 1\nCOMPOUNDRULE\n", "0\n"),
+        Err(HunspellError::InvalidDirective { line: 2 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG long\nCOMPOUNDRULE 1\nCOMPOUNDRULE ABC\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 3 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG long\nCOMPOUNDRULE 1\nCOMPOUNDRULE a*\n", "0\n"),
+        Err(HunspellError::InvalidDirective { line: 3 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG num\nCOMPOUNDRULE 1\nCOMPOUNDRULE 100\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 3 })
+    ));
+    assert!(matches!(
+        Dictionary::new("FLAG num\nCOMPOUNDRULE 1\nCOMPOUNDRULE (100,200)\n", "0\n"),
+        Err(HunspellError::InvalidFlag { line: 3 })
+    ));
+
+    // Per-rule atom limit (256 allowed, 257 rejected).
+    let ok_256 = format!("COMPOUNDRULE 1\nCOMPOUNDRULE {}\n", "a".repeat(256));
+    assert!(Dictionary::new(&ok_256, "0\n").is_ok());
+    let bad_257 = format!("COMPOUNDRULE 1\nCOMPOUNDRULE {}\n", "a".repeat(257));
+    assert_eq!(Dictionary::new(&bad_257, "0\n").unwrap_err(), HunspellError::LimitExceeded);
+
+    // Total rule limit (4,096 allowed, 4,097 rejected).
+    let mut rules_ok = String::from("COMPOUNDRULE 4096\n");
+    for _ in 0..4_096 {
+        rules_ok.push_str("COMPOUNDRULE a\n");
+    }
+    assert!(Dictionary::new(&rules_ok, "0\n").is_ok());
+    let mut rules_bad = String::from("COMPOUNDRULE 4097\n");
+    for _ in 0..4_097 {
+        rules_bad.push_str("COMPOUNDRULE a\n");
+    }
+    assert_eq!(Dictionary::new(&rules_bad, "0\n").unwrap_err(), HunspellError::LimitExceeded);
+
+    // Total atom limit (257 * 256 = 65,792 > 65,536 rejected).
+    let mut atoms_bad = String::from("COMPOUNDRULE 257\n");
+    let row = "a".repeat(256);
+    for _ in 0..257 {
+        atoms_bad.push_str("COMPOUNDRULE ");
+        atoms_bad.push_str(&row);
+        atoms_bad.push('\n');
+    }
+    assert_eq!(Dictionary::new(&atoms_bad, "0\n").unwrap_err(), HunspellError::LimitExceeded);
+
+    // Length bound and adversarial NFA backtracking finish cleanly without hanging.
+    let adv_aff = format!("COMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE {}\n", "a*".repeat(64));
+    let adv = Dictionary::new(&adv_aff, "1\na/a\n").expect("parse adversarial compoundrule");
+    assert!(adv.check(&"a".repeat(60)));
+    assert!(!adv.check(&"a".repeat(65)));
+    assert!(!adv.check(&format!("{}b", "a".repeat(63))));
+}
+
+#[test]
+fn stage1_extended_edits_and_nosplitsugs() {
+    let dic = "10\ncaper\nworld\nspark\noparsl\nrestaurant\nabcude\nremember\nbanana\nabcdef\nabécd\n";
+    let dict = Dictionary::new("SET UTF-8\nMAXNGRAMSUGS 0\n", dic).expect("parse stage1 dict");
+
+    // Long transpose (`2 <= j - i <= 4`) and rejection at distance 5.
+    assert!(suggest(&dict, "pacer").iter().any(|s| s == "caper"));
+    assert!(suggest(&dict, "lorwd").iter().any(|s| s == "world"));
+    assert!(suggest(&dict, "kpars").iter().any(|s| s == "spark"));
+    assert!(suggest(&dict, "lparso").is_empty());
+
+    // Character move left/right by `2..=4` scalars (including multi-byte UTF-8).
+    assert!(suggest(&dict, "restaraunt").iter().any(|s| s == "restaurant"));
+    assert!(suggest(&dict, "uabcde").iter().any(|s| s == "abcude"));
+    assert!(suggest(&dict, "éabcd").iter().any(|s| s == "abécd"));
+
+    // Doubled 2- and 3-char sequence collapse.
+    assert!(suggest(&dict, "rememember").iter().any(|s| s == "remember"));
+    assert!(suggest(&dict, "bananana").iter().any(|s| s == "banana"));
+    assert!(suggest(&dict, "abcabcdef").iter().any(|s| s == "abcdef"));
+
+    // `NOSPLITSUGS` suppresses two-word space splits.
+    let split_dic = "2\nhello\nworld\n";
+    let with_split = Dictionary::new("MAXNGRAMSUGS 0\n", split_dic).expect("split dict");
+    let no_split = Dictionary::new("MAXNGRAMSUGS 0\nNOSPLITSUGS\n", split_dic).expect("nosplit");
+    assert!(suggest(&with_split, "helloworld").iter().any(|s| s == "hello world"));
+    assert!(!suggest(&no_split, "helloworld").iter().any(|s| s == "hello world"));
+
+    // A two-word split must not suppress the n-gram fallback when no single word matched.
+    let both = Dictionary::new("SET UTF-8\n", "3\ntom\nmorow\ntomorrow\n").expect("split+ngram");
+    let out = suggest(&both, "tommorow");
+    assert!(out.iter().any(|s| s == "tom morow"), "expected split in {out:?}");
+    assert!(out.iter().any(|s| s == "tomorrow"), "expected n-gram fallback in {out:?}");
+}
+
+#[test]
+fn ngram_suggest_issue_8885_and_case_adaptation() {
+    let aff = "SET UTF-8\nTRY esianrtolcdugmphbyfvkwzESIANRTOLCDUGMPHBYFVKWZ'\n";
+    let dic = "7\ntomorrow\ndisappoint\nrestaurant\nrhythm\nbridge\nWednesday\nbizarre\n";
+    let dict = Dictionary::new(aff, dic).expect("parse issue 8885 dict");
+
+    assert_eq!(suggest(&dict, "tommorow").first().map(String::as_str), Some("tomorrow"));
+    assert_eq!(suggest(&dict, "dissapoint").first().map(String::as_str), Some("disappoint"));
+    assert!(suggest(&dict, "restaraunt").iter().any(|s| s == "restaurant"));
+    assert_eq!(suggest(&dict, "rythym").first().map(String::as_str), Some("rhythm"));
+    assert!(suggest(&dict, "brigde").iter().any(|s| s == "bridge"));
+    assert!(suggest(&dict, "wednsday").iter().any(|s| s == "Wednesday"));
+
+    // Case adaptation for `InitCap` and `AllCap`.
+    assert_eq!(suggest(&dict, "Tommorow").first().map(String::as_str), Some("Tomorrow"));
+    assert_eq!(suggest(&dict, "TOMMOROW").first().map(String::as_str), Some("TOMORROW"));
+
+    // Unrelated repeated-character garbage yields no suggestions even with `bizarre` present.
+    assert!(suggest(&dict, "zzzzzz").is_empty());
+
+    // `KEEPCASE` blocks uppercased adaptation and falls back to exact stored casing.
+    let kc = Dictionary::new("KEEPCASE K\n", "1\ntomorrow/K\n").expect("keepcase ngram");
+    assert_eq!(suggest(&kc, "TOMMOROW").first().map(String::as_str), Some("tomorrow"));
+}
+
+#[test]
+fn ngram_suggest_directives_affixes_filters_and_bounds() {
+    let dic = "2\ntomorrow\ntomorrows\n";
+
+    // `MAXNGRAMSUGS 0` disables fallback; `MAXNGRAMSUGS 1` caps emissions.
+    let off = Dictionary::new("MAXNGRAMSUGS 0\n", dic).expect("maxngramsugs 0");
+    assert!(suggest(&off, "tommorow").is_empty());
+    let one = Dictionary::new("MAXNGRAMSUGS 1\n", dic).expect("maxngramsugs 1");
+    assert_eq!(suggest(&one, "tommorow"), vec!["tomorrow"]);
+
+    // `MAXDIFF` and `ONLYMAXDIFF` filtering (plus clamping values > 10 and rejecting non-digits).
+    let strict = Dictionary::new("MAXDIFF 0\nONLYMAXDIFF\n", dic).expect("strict maxdiff");
+    assert!(suggest(&strict, "tommorow").is_empty());
+    let fallback = Dictionary::new("MAXDIFF 0\n", dic).expect("fallback maxdiff");
+    assert_eq!(suggest(&fallback, "tommorow"), vec!["tomorrow"]);
+    assert!(Dictionary::new("MAXDIFF 99\n", dic).is_ok());
+    assert!(matches!(
+        Dictionary::new("MAXDIFF abc\n", dic),
+        Err(HunspellError::InvalidNumber { line: 1 })
+    ));
+    assert!(matches!(
+        Dictionary::new("MAXDIFF -1\n", dic),
+        Err(HunspellError::InvalidNumber { line: 1 })
+    ));
+    assert!(matches!(
+        Dictionary::new("MAXNGRAMSUGS abc\n", dic),
+        Err(HunspellError::InvalidNumber { line: 1 })
+    ));
+
+    // `FORBIDDENWORD`, `NOSUGGEST`, `ONLYINCOMPOUND`, and runtime `add` overrides.
+    let filter_aff = "FORBIDDENWORD !\nNOSUGGEST N\nONLYINCOMPOUND c\n";
+    let filter_dic = "3\ntomorrow/!\ndisappoint/N\nrhythm/c\n";
+    let mut filtered = Dictionary::new(filter_aff, filter_dic).expect("filtered dict");
+    assert!(suggest(&filtered, "tommorow").is_empty());
+    assert!(suggest(&filtered, "dissapoint").is_empty());
+    assert!(suggest(&filtered, "rythym").is_empty());
+    filtered.add("tomorrow").expect("override forbidden tomorrow");
+    assert_eq!(suggest(&filtered, "tommorow"), vec!["tomorrow"]);
+    filtered.add("tomorrow/!").expect("re-forbid tomorrow");
+    assert!(suggest(&filtered, "tommorow").is_empty());
+
+    let mut base_fb = Dictionary::new("FORBIDDENWORD !\n", "1\ntomorrow\n").expect("base dict");
+    base_fb.add("tomorrow/!").expect("forbid base word");
+    assert!(suggest(&base_fb, "tommorow").is_empty());
+
+    // 1-fold `SFX`, `NEEDAFFIX` + cross-product `PFX+SFX`, and paired `CIRCUMFIX`.
+    let affix_aff = "\
+SET UTF-8
+CIRCUMFIX X
+NEEDAFFIX !
+PFX U Y 1
+PFX U 0 un .
+PFX L Y 1
+PFX L 0 leg/X .
+SFX D Y 1
+SFX D 0 ed .
+SFX A Y 1
+SFX A 0 able/! .
+SFX B Y 1
+SFX B 0 bb/LX .
+";
+    let affix_dic = "3\ndisappoint/D\ndo/UA\nnagy/B!\n";
+    let affix = Dictionary::new(affix_aff, affix_dic).expect("affix ngram dict");
+    assert!(suggest(&affix, "dissapointed").iter().any(|s| s == "disappointed"));
+    let undo = suggest(&affix, "unndoabll");
+    assert!(undo.iter().any(|s| s == "undoable"), "expected undoable in {undo:?}");
+    assert!(!undo.iter().any(|s| s == "doable" || s == "do"));
+    let circ = suggest(&affix, "lengnagyb");
+    assert!(circ.iter().any(|s| s == "legnagybb"), "expected legnagybb in {circ:?}");
+    assert!(!circ.iter().any(|s| s == "nagy" || s == "legnagy" || s == "nagybb"));
+
+    // `OCONV` is applied to emitted n-gram suggestions.
+    let oconv = Dictionary::new("SET UTF-8\nOCONV 1\nOCONV o ø\n", "1\ntomorrow\n")
+        .expect("oconv dict");
+    assert_eq!(suggest(&oconv, "tommorow"), vec!["tømørrøw"]);
+
+    // Inputs longer than 64 scalars (and multi-scalar lowercase expansions) exit cleanly.
+    assert!(suggest(&affix, &"a".repeat(65)).is_empty());
+    assert!(suggest(&affix, &"\u{0130}".repeat(64)).is_empty());
+
+    // Bounded expansion under many candidate stems and suffixes.
+    let mut big_aff = String::from("SFX S Y 50\n");
+    for i in 0..50 {
+        big_aff.push_str(&format!("SFX S 0 s{i} .\n"));
+    }
+    let mut big_dic = String::from("100\n");
+    for i in 0..100 {
+        big_dic.push_str(&format!("alpha{i}/S\n"));
+    }
+    let big = Dictionary::new(&big_aff, &big_dic).expect("big ngram dict");
+    assert!(suggest(&big, "alhpa99xx").len() <= MAX_SUGGESTIONS);
+}

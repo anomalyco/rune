@@ -171,6 +171,22 @@ impl WordList {
         }
     }
 
+    /// Calls `visit` with `(stem, flags)` for every runtime-added entry followed by every base
+    /// `.dic` entry without allocating, stopping early if `visit` returns `true`.
+    #[inline]
+    pub(crate) fn for_each_entry<'a>(&'a self, mut visit: impl FnMut(&'a str, &'a [Flag]) -> bool) {
+        for &entry in &self.added_entries {
+            if visit(stem_of(&self.added_arena, entry), self.flags.get(entry.flag_idx)) {
+                return;
+            }
+        }
+        for &entry in self.entries.iter() {
+            if visit(stem_of(&self.arena, entry), self.flags.get(entry.flag_idx)) {
+                return;
+            }
+        }
+    }
+
     /// Parses a single `.dic` line (supporting `\/` and `\\` escapes and optional `/flags`) and
     /// inserts it into the runtime side arena.
     pub(crate) fn add_line(
