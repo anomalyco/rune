@@ -315,13 +315,12 @@ pub(in crate::paragraphs) fn advance_waiting_y(mut y: f64, lines: u32, line_h: f
 /// `f64` height so materialized paragraphs agree with [`advance_waiting_y`] to 0 ULP at fractional
 /// scales instead of accumulating per-paragraph `f32` rounding. Preserves `f64::from(p.height)`
 /// when `p.height` differs from `p.layout.height` (blank `max(line)` floors or interior widget
-/// gaps), and skips the `Rc` deref when both `p.height` and `waiting_line_h` are exact integers.
+/// gaps), independent of `waiting_line_h` so styled multi-line paragraphs whose `f64` height
+/// rounds to an integer `f32` never drift across `Some(int)` vs `None` callers.
 #[inline]
 pub(crate) fn advance_paragraph_y(y: f64, p: &Paragraph, waiting_line_h: Option<f32>) -> f64 {
     if p.is_shaped() {
-        if p.height.fract() == 0.0 && waiting_line_h.is_some_and(|lh| lh.fract() == 0.0) {
-            y + f64::from(p.height)
-        } else if p.height.to_bits() == p.layout.height.to_bits() {
+        if p.height.to_bits() == p.layout.height.to_bits() {
             y + p.layout.exact_height()
         } else {
             y + f64::from(p.height)

@@ -647,5 +647,6 @@ fn advance_paragraph_y_keeps_f64_height_when_f32_rounds_to_integer() {
         0, 1, 0.0, 0.0, bp.height, [10.0, 10.0], 1, None, Rc::new(bp), 0, Flow::Ltr, true,
     );
     assert_eq!(super::advance_paragraph_y(0.0, &para, Some(lh)).to_bits(), exact.to_bits());
+    assert_eq!(super::advance_paragraph_y(0.0, &para, Some(20.0)).to_bits(), exact.to_bits());
     assert_eq!(super::advance_paragraph_y(0.0, &para, None).to_bits(), exact.to_bits());
 }
