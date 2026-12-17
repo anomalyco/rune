@@ -436,7 +436,7 @@ impl PlatformRange {
             let mut ids = Vec::new();
             for child in enclosing.filtered_children(&filter) {
                 let cid = child.id();
-                if cid == root_id || cid == enclosing_id {
+                if cid == root_id || cid == enclosing_id || child.role() == Role::TextRun {
                     continue;
                 }
                 let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
