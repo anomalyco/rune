@@ -2,7 +2,9 @@
 //!
 //! Used on Windows when neither `dav1d.dll` nor `heif.dll` (with AV1) is available. Succeeds
 //! when the Microsoft Store AV1 Video Extension is installed; otherwise `CreateDecoderFromStream`
-//! returns `WINCODEC_ERR_COMPONENTNOTFOUND` / `WINCODEC_ERR_UNKNOWNIMAGEFORMAT`, mapped to
+//! returns `WINCODEC_ERR_COMPONENTNOTFOUND`, `WINCODEC_ERR_UNKNOWNIMAGEFORMAT`, or (from
+//! Windows' built-in WIC AVIF stub when the extension is absent)
+//! `WINCODEC_ERR_COMPONENTINITIALIZEFAILURE` (`0x88982F8B`), mapped to
 //! [`BackendError::Unavailable`].
 #![allow(unsafe_code)]
 
@@ -43,6 +45,7 @@ const WIC_BITMAP_PALETTE_TYPE_MEDIAN_CUT: u32 = 1;
 
 const WINCODEC_ERR_UNKNOWNIMAGEFORMAT: i32 = 0x8898_2F07_u32 as i32;
 const WINCODEC_ERR_COMPONENTNOTFOUND: i32 = 0x8898_2F50_u32 as i32;
+const WINCODEC_ERR_COMPONENTINITIALIZEFAILURE: i32 = 0x8898_2F8B_u32 as i32;
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -184,15 +187,27 @@ fn ensure_com_mta() -> Result<(), String> {
     .clone()
 }
 
+fn wic_unavailable(step: &str, hr: HResult) -> BackendError {
+    BackendError::Unavailable(format!(
+        "WIC AV1 codec not installed ({step}: {hr}; install Microsoft AV1 Video Extension)"
+    ))
+}
+
 fn map_wic_err(step: &str, hr: HResult) -> BackendError {
     if hr.0 == HResult::E_OUTOFMEMORY.0 {
         BackendError::Fatal(too_large())
     } else if hr.0 == WINCODEC_ERR_COMPONENTNOTFOUND || hr.0 == WINCODEC_ERR_UNKNOWNIMAGEFORMAT {
-        BackendError::Unavailable(format!(
-            "WIC AV1 codec not installed ({step}: {hr}; install Microsoft AV1 Video Extension)"
-        ))
+        wic_unavailable(step, hr)
     } else {
         BackendError::Fatal(invalid(&format!("WIC {step} failed: {hr}")))
+    }
+}
+
+fn map_wic_create_decoder_err(hr: HResult) -> BackendError {
+    if hr.0 == WINCODEC_ERR_COMPONENTINITIALIZEFAILURE {
+        wic_unavailable("CreateDecoderFromStream", hr)
+    } else {
+        map_wic_err("CreateDecoderFromStream", hr)
     }
 }
 
@@ -231,7 +246,7 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
         )
     };
     if hr.is_err() {
-        return Err(map_wic_err("CreateDecoderFromStream", hr));
+        return Err(map_wic_create_decoder_err(hr));
     }
     // SAFETY: `CreateDecoderFromStream` succeeded and transferred one owned reference.
     let decoder = unsafe { ComPtr::<WicBitmapDecoder>::from_raw(decoder_raw) }
@@ -325,4 +340,75 @@ pub(super) fn decode_avif(bytes: &[u8], limits: ImageLimits) -> Result<DecodedAv
         icc_applied: false,
         orientation_applied: false,
     })
+}
+
+#[cfg(test)]
+#[deny(unsafe_code)]
+mod tests {
+    use super::*;
+
+    const POST_CREATE_STEPS: [&str; 6] = [
+        "GetFrameCount",
+        "GetFrame",
+        "GetSize",
+        "CreateFormatConverter",
+        "IWICFormatConverter::Initialize",
+        "CopyPixels",
+    ];
+
+    #[test]
+    fn create_decoder_maps_missing_codec_and_init_failure_to_unavailable() {
+        for code in [
+            WINCODEC_ERR_COMPONENTNOTFOUND,
+            WINCODEC_ERR_UNKNOWNIMAGEFORMAT,
+            WINCODEC_ERR_COMPONENTINITIALIZEFAILURE,
+        ] {
+            match map_wic_create_decoder_err(HResult(code)) {
+                BackendError::Unavailable(msg) => {
+                    assert!(msg.contains("CreateDecoderFromStream"), "missing step in {msg}");
+                    assert!(
+                        crate::avif::is_codec_unavailable(&super::super::codec_unavailable(&msg)),
+                        "expected codec_unavailable match for {code:#010x}: {msg}"
+                    );
+                }
+                BackendError::Fatal(err) => {
+                    panic!("expected Unavailable for {code:#010x}, got Fatal({err:?})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn post_creation_steps_treat_init_failure_as_fatal() {
+        for step in POST_CREATE_STEPS {
+            assert!(
+                matches!(
+                    map_wic_err(step, HResult(WINCODEC_ERR_COMPONENTINITIALIZEFAILURE)),
+                    BackendError::Fatal(_)
+                ),
+                "expected Fatal for {step} on WINCODEC_ERR_COMPONENTINITIALIZEFAILURE"
+            );
+        }
+    }
+
+    #[test]
+    fn oom_and_bad_header_remain_fatal() {
+        match map_wic_create_decoder_err(HResult::E_OUTOFMEMORY) {
+            BackendError::Fatal(err) => assert_eq!(err, too_large()),
+            BackendError::Unavailable(msg) => panic!("expected Fatal(too_large), got {msg}"),
+        }
+        for step in POST_CREATE_STEPS {
+            match map_wic_err(step, HResult::E_OUTOFMEMORY) {
+                BackendError::Fatal(err) => assert_eq!(err, too_large(), "{step}"),
+                BackendError::Unavailable(msg) => {
+                    panic!("{step}: expected Fatal(too_large), got {msg}");
+                }
+            }
+        }
+        const WINCODEC_ERR_BADHEADER: i32 = 0x8898_2F61_u32 as i32;
+        assert!(matches!(
+            map_wic_create_decoder_err(HResult(WINCODEC_ERR_BADHEADER)),
+            BackendError::Fatal(_)
+        ));
+    }
 }
