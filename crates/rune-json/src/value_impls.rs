@@ -135,18 +135,10 @@ fn eq_u64(value: &Value, other: u64) -> bool {
 }
 
 #[inline]
-fn eq_f32(value: &Value, other: f32) -> bool {
-    match *value {
-        Value::Int(v) => v as f32 == other,
-        Value::Uint(v) => v as f32 == other,
-        Value::Float(v) => v as f32 == other,
-        _ => false,
-    }
-}
-
-#[inline]
 fn eq_f64(value: &Value, other: f64) -> bool {
-    value.as_f64() == Some(other)
+    // Match `Value::eq` in `value.rs`: never equate `Int`/`Uint` with `Float`
+    // or apply lossy casts (preserving `PartialEq` transitivity).
+    matches!(*value, Value::Float(v) if v == other)
 }
 
 #[inline]
@@ -231,7 +223,7 @@ impl_partial_eq_scalar! {
     u32 => |v| u64::from(v), eq_u64;
     u64 => |v| v, eq_u64;
     usize => |v| v as u64, eq_u64;
-    f32 => |v| v, eq_f32;
+    f32 => |v| f64::from(v), eq_f64;
     f64 => |v| v, eq_f64;
 }
 
