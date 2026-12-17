@@ -98,10 +98,24 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             Some((pd, lsd)) => (pd, lsd, !can_use_prev || pd != cache.cur.positioned_digest || lsd != cache.cur.live_spatial_digest),
             None => (0, 0, true),
         };
+        let store = self.scene.store();
+        let cur_touch_seq = store.touch_seq();
         let scroll_prop = rune_motion::prop::SCROLL.id;
-        let has_active_non_scroll_track = !self.scene.is_all_resting()
-            && self.scene.store().active().chain(self.scene.store().touched())
-                .any(|(_, p)| p != scroll_prop && is_spatial_prop(p));
+        let (deferred_touches, deferred_overflow) = if can_use_prev && cache.last_touch_seq != cur_touch_seq {
+            match store.touches_since(cache.last_touch_seq) {
+                Some(slices) => (slices, false),
+                None => ((&[][..], &[][..]), true),
+            }
+        } else {
+            ((&[][..], &[][..]), false)
+        };
+        let has_deferred_non_scroll_track = deferred_overflow
+            || deferred_touches.0.iter().chain(deferred_touches.1)
+                .any(|&(_, p)| p != scroll_prop && is_spatial_prop(p));
+        let has_active_non_scroll_track = has_deferred_non_scroll_track
+            || (!self.scene.is_all_resting()
+                && store.active().chain(store.touched())
+                    .any(|(_, p)| p != scroll_prop && is_spatial_prop(p)));
         let non_scroll_spatial = self.animating && {
             let s = self.motion.anim_sources();
             (s & (AnimSource::GROWTH | AnimSource::SCALE_SETTLE | AnimSource::TEXT_FLIGHT)) != 0
@@ -133,6 +147,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 live_layout_gen, text_fill_gen, caret_sel_rev, retained_count, false, false,
                 false, root_pose, focused_idx, lsd, pd,
             );
+            cache.last_touch_seq = cur_touch_seq;
             #[cfg(any(test, feature = "test-helpers"))] { cache.last_stats = stats; }
             return;
         }
@@ -156,10 +171,17 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             && (!can_use_prev || (!cache.cur.has_exiting && !cache.cur.has_non_contig))
             && self.scene.len() == n_nodes;
         cache.spatial_dirty.clear();
-        if can_use_prev && !self.scene.is_all_resting() {
-            for (id, prop) in self.scene.store().active().chain(self.scene.store().touched()) {
+        if can_use_prev && !deferred_overflow {
+            for &(id, prop) in deferred_touches.0.iter().chain(deferred_touches.1) {
                 if is_spatial_prop(prop) && let Some(&idx) = self.tree.node_index.get(&id) && idx < n_nodes {
                     cache.spatial_dirty.push(idx);
+                }
+            }
+            if !self.scene.is_all_resting() {
+                for (id, prop) in store.active().chain(store.touched()) {
+                    if is_spatial_prop(prop) && let Some(&idx) = self.tree.node_index.get(&id) && idx < n_nodes {
+                        cache.spatial_dirty.push(idx);
+                    }
                 }
             }
         }
@@ -210,7 +232,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         };
         let skip_ctx = SkipCtx {
             same_topology, tree_changed, layout_changed, text_fill_changed, rels_dirty, caret_dirty,
-            has_virtuals, has_growth, has_scale, all_spatial_dirty: self.paint.drawn_rect_wrote,
+            has_virtuals, has_growth, has_scale, all_spatial_dirty: self.paint.drawn_rect_wrote || deferred_overflow,
             strict_preorder, root_lang,
         };
         let skip_allowed = can_use_prev && is_preorder && !has_exiting && !cache.cur.has_exiting
@@ -507,6 +529,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             live_layout_gen, text_fill_gen, caret_sel_rev, retained_count, modal_active,
             has_exiting, has_non_contig, root_pose, focused_idx, lsd, pd,
         );
+        cache.last_touch_seq = cur_touch_seq;
         cache.unchanged = unchanged;
         cache.update_has_dup_keys(can_use_prev, unchanged);
         if !unchanged || cache.content_id == 0 { cache.content_id = cache.content_id.wrapping_add(1).max(1); }

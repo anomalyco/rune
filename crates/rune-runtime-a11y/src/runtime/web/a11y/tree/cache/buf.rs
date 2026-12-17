@@ -315,6 +315,7 @@ impl CachedWebNode {
     #[doc(hidden)] pub stage: StageBuf,
     #[doc(hidden)] pub node_spans: Vec<A11yReusedSpan>,
     #[doc(hidden)] pub spatial_dirty: Vec<usize>,
+    #[doc(hidden)] pub last_touch_seq: u64,
     #[doc(hidden)] pub ends: Vec<usize>,
     #[doc(hidden)] pub selects: Vec<bool>,
     #[doc(hidden)] pub child_inh: Vec<WebInh>,

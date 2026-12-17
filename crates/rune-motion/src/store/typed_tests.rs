@@ -592,3 +592,52 @@ fn release_flushes_due_sanitizes_bounds_sets_logical_end_and_clears_scene_owned(
     assert_eq!(rtid, stid);
     assert!(!scene.store().is_scene_owned(rtid));
 }
+
+#[test]
+fn touch_log_preserves_settled_and_set_touches_across_ticks_and_overflows_cleanly() {
+    let mut store = AnimationStore::new();
+    let n1 = NodeId(41);
+    let n2 = NodeId(42);
+    assert_eq!(store.touch_seq(), 0);
+    assert_eq!(store.touches_since(0), Some((&[][..], &[][..])));
+    assert_eq!(store.touches_since(5), None);
+
+    // Direct `set` is logged on `tick` and survives later idle ticks that clear `touched`.
+    store.set(n1, TEST_X, 5.0);
+    store.tick();
+    let s1 = store.touch_seq();
+    assert_eq!(s1, 1);
+    store.tick();
+    assert_eq!(store.touched().count(), 0);
+    assert_eq!(store.touches_since(0), Some((&[(n1, TEST_X.id)][..], &[][..])));
+
+    // Running animation does not spam the ring mid-flight, then logs once on settle.
+    store.set(n2, TEST_X, 0.0);
+    store.tick();
+    let s2 = store.touch_seq();
+    store.animate(n2, TEST_X, 10.0, Curve::linear(1.0));
+    store.tick_at(0.5);
+    assert_eq!(store.touch_seq(), s2, "mid-flight tick must not log a retirement");
+    store.tick_at(1.5);
+    let s3 = store.touch_seq();
+    assert_eq!(s3, s2 + 1);
+    store.tick_at(2.0);
+    assert_eq!(store.touched().count(), 0);
+    assert_eq!(store.touches_since(s2), Some((&[(n2, TEST_X.id)][..], &[][..])));
+
+    // Exceeding ring capacity wraps cleanly: stale cursor overflows, wrap-spanning cursor stays exact.
+    for k in 0..257u64 {
+        store.set(NodeId(100 + k), TEST_X, k as f32);
+        store.tick();
+    }
+    assert_eq!(store.touches_since(s3), None);
+    let cur = store.touch_seq();
+    let (a, b) = store.touches_since(cur - 6).expect("recent cursor within ring");
+    assert!(!a.is_empty() && !b.is_empty(), "expected wrap-spanning slices: {a:?} / {b:?}");
+    let got: Vec<_> = a.iter().chain(b).copied().collect();
+    assert_eq!(
+        got,
+        (251..257u64).map(|k| (NodeId(100 + k), TEST_X.id)).collect::<Vec<_>>()
+    );
+    assert_eq!(store.touches_since(cur + 1), None);
+}
