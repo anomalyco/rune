@@ -394,7 +394,6 @@ fn build_inner(
             &gsub,
             &active_tags,
             language.is_some(),
-            has_nonzero_coords,
             &is_mark,
             &mut reachable,
             &mut st,

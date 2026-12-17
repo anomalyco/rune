@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use rune_font::{F2Dot14, GlyphInfo, GlyphPosition};
+use rune_font::{F2Dot14, GlyphInfo, GlyphPosition, is_default_ignorable};
 use rune_unicode::{Decomposed, compose_canonical, decompose_canonical_one};
 
 use crate::fonts::collection::{Charmap, FaceInfo, FamilyId};
@@ -293,7 +293,16 @@ fn emit_shaped_slice(
     run_multi_span: &mut bool,
 ) {
     let total_glyphs = glyph_infos.len();
-    let mut emit_group = |c_start: usize, c_end: usize, lg_start: usize, lg_end: usize, raw_adv: f32| {
+    let next_grapheme = |s: usize, end: usize| -> usize {
+        let mut ge = s + 1;
+        while ge < end && !infos[char_start_abs + ge].is_grapheme_start() { ge += 1; }
+        ge
+    };
+    let is_ignorable_span = |s: usize, e: usize| -> bool {
+        let (b0, b1) = (char_byte(s) as usize, char_byte(e) as usize);
+        b0 < b1 && text[b0..b1].chars().all(|c| is_default_ignorable(c) || is_zero_width_format_control(c))
+    };
+    let mut emit_raw_group = |c_start: usize, c_end: usize, lg_start: usize, lg_end: usize, raw_adv: f32| {
         let mut grapheme_count = 1_usize;
         for c in (c_start + 1)..c_end {
             if infos[char_start_abs + c].is_grapheme_start() {
@@ -309,7 +318,10 @@ fn emit_shaped_slice(
             0.0
         } else {
             let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !is_zero_width_format_control(first_ch) {
+            if style.letter_spacing != 0.0
+                && !is_zero_width_format_control(first_ch)
+                && !(lg_start == lg_end && is_default_ignorable(first_ch))
+            {
                 extra += style.letter_spacing;
             }
             if style.word_spacing != 0.0 && first_info.whitespace.is_space_or_nbsp() {
@@ -354,17 +366,26 @@ fn emit_shaped_slice(
             }
         }
 
-        let per_grapheme = if grapheme_count > 1 { atom_adv / (grapheme_count as f32) } else { atom_adv };
+        let mut visible_graphemes = 0_usize;
+        if grapheme_count > 1 {
+            let mut gs = c_start;
+            while gs < c_end {
+                let ge = next_grapheme(gs, c_end);
+                visible_graphemes += usize::from(!is_ignorable_span(gs, ge));
+                gs = ge;
+            }
+        }
+        let has_interior_ignorable =
+            grapheme_count > 1 && visible_graphemes > 0 && visible_graphemes < grapheme_count;
+        let denom = if has_interior_ignorable { visible_graphemes } else { grapheme_count };
+        let per_grapheme = if grapheme_count > 1 { atom_adv / (denom as f32) } else { atom_adv };
         if grapheme_count > 1 {
             builder.ligature_advances.push((builder.clusters.len() as u32, atom_adv));
         }
 
         let mut gs_c = c_start;
         for gi in 0..grapheme_count {
-            let mut ge_c = gs_c + 1;
-            while ge_c < c_end && !infos[char_start_abs + ge_c].is_grapheme_start() {
-                ge_c += 1;
-            }
+            let ge_c = next_grapheme(gs_c, c_end);
             let b_start = char_byte(gs_c);
             let full_b_len = char_byte(ge_c) - b_start;
             let cluster_idx = builder.clusters.len() as u32;
@@ -394,10 +415,11 @@ fn emit_shaped_slice(
             } else {
                 (out_g_start as u32, 0, false)
             };
+            let cluster_adv = if has_interior_ignorable && is_ignorable_span(gs_c, ge_c) { 0.0 } else { per_grapheme };
             builder.clusters.push(ShapedCluster::new(
                 b_start,
                 b_len,
-                per_grapheme,
+                cluster_adv,
                 glyph_data,
                 glyph_len,
                 is_inline,
@@ -412,9 +434,50 @@ fn emit_shaped_slice(
         }
     };
 
-    if total_glyphs == 0 {
-        emit_group(0, char_len, 0, 0, 0.0);
-        return;
+    // Split trailing deleted default-ignorable / zero-width control graphemes (omitted by
+    // `rune-font` when unmapped) into standalone zero-glyph, zero-advance, non-ligature clusters
+    // so they neither divide the preceding glyph's advance nor record spurious `LIGATURE_CONT`.
+    let mut emit_group = |cs: usize, ce: usize, ls: usize, le: usize, adv: f32| {
+        if ce - cs <= 1 {
+            emit_raw_group(cs, ce, ls, le, adv);
+            return;
+        }
+        let mut core_end = ce;
+        while core_end > cs {
+            let mut gs = core_end - 1;
+            while gs > cs && !infos[char_start_abs + gs].is_grapheme_start() { gs -= 1; }
+            if !is_ignorable_span(gs, core_end) { break; }
+            if gs == cs {
+                if ls == le { core_end = gs; }
+                break;
+            }
+            core_end = gs;
+        }
+        if core_end > cs { emit_raw_group(cs, core_end, ls, le, adv); }
+        let mut s = core_end;
+        while s < ce {
+            let ge = next_grapheme(s, ce);
+            emit_raw_group(s, ge, le, le, 0.0);
+            s = ge;
+        }
+    };
+
+    if total_glyphs == 0 { emit_group(0, char_len, 0, 0, 0.0); return; }
+
+    let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
+    let mut cur_char_start = 0_usize;
+    let first_id = (cur_id as usize).min(char_len);
+    if first_id > 0 && (first_id == char_len || infos[char_start_abs + first_id].is_grapheme_start()) {
+        let mut lead_end = 0_usize;
+        while lead_end < first_id {
+            let ge = next_grapheme(lead_end, first_id);
+            if !is_ignorable_span(lead_end, ge) { break; }
+            lead_end = ge;
+        }
+        if lead_end > 0 {
+            emit_group(0, lead_end, 0, 0, 0.0);
+            cur_char_start = lead_end;
+        }
     }
 
     let mut pending: Option<(usize, usize, usize, usize, f32)> = None;
@@ -434,9 +497,6 @@ fn emit_shaped_slice(
             pending = Some((rc_start, rc_end, rg_start, rg_end, rc_adv));
         }
     };
-
-    let mut cur_id = if is_rtl { glyph_infos[total_glyphs - 1].cluster } else { glyph_infos[0].cluster };
-    let mut cur_char_start = 0_usize;
     let mut cur_g_start = 0_usize;
     let mut cur_adv = 0.0_f32;
     for idx in 0..total_glyphs {

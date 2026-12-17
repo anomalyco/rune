@@ -191,8 +191,13 @@ impl Shaper {
         let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
         let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
         let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
-        let unicode_buffer_bytes = self.peak_buffer_chars
-            * (std::mem::size_of::<GlyphInfo>() + std::mem::size_of::<GlyphPosition>());
+        // `UnicodeBuffer::capacity` reports the input `(char, u32)` buffer; `peak_buffer_chars`
+        // estimates `infos`/`positions`. Internal `ShapeBuffer` scratch capacity is exposed in a
+        // follow-up `rune-font` change.
+        let unicode_buffer_bytes = self.buffer.as_ref().map_or(0, UnicodeBuffer::capacity)
+            * std::mem::size_of::<(char, u32)>()
+            + self.peak_buffer_chars
+                * (std::mem::size_of::<GlyphInfo>() + std::mem::size_of::<GlyphPosition>());
         self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
             + self.plan_cache.entries.len() * EST_SHAPE_PLAN_BYTES
             + self.instance_cache.entries.len() * 128

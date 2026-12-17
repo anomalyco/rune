@@ -427,12 +427,11 @@ pub(super) fn audit_gsub(
     gsub: &Gsub<'_>,
     active_tags: &[Tag],
     has_language: bool,
-    has_nonzero_coords: bool,
     is_mark: &impl Fn(GlyphId) -> bool,
     reachable: &mut [Vec<GlyphId>],
     st: &mut AuditState,
 ) -> Option<()> {
-    if has_nonzero_coords && gsub.has_feature_variations() { return None; }
+    if gsub.has_feature_variations() { return None; }
     let Some(script) = select_latin(&gsub.script_list().ok()?)? else { return Some(()) };
     let (fl, lookups) = (gsub.feature_list().ok()?, gsub.lookup_list().ok()?);
     let mut active = Vec::new();
@@ -560,7 +559,7 @@ pub(super) fn audit_gpos(
     slot_gid: &[GlyphId; TOTAL_SLOTS],
     st: &mut AuditState,
 ) -> Option<(bool, bool)> {
-    if has_nonzero_coords && gpos.has_feature_variations() { return None; }
+    if gpos.has_feature_variations() { return None; }
     let Some(script) = select_latin(&gpos.script_list().ok()?)? else { return Some((false, false)) };
     let (fl, lookups) = (gpos.feature_list().ok()?, gpos.lookup_list().ok()?);
     let dflt = match select_default_lang_sys(&script)? {
