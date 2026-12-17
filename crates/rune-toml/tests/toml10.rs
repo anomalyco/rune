@@ -883,3 +883,114 @@ rune = {
         Some(1)
     );
 }
+
+#[test]
+fn document_mut_multiline_inline_table_preserves_comments() {
+    let mut trailing: DocumentMut = "\
+t = {
+    a = \"x # y\", # keep — first, ok
+    b = 2, # drop second
+}
+"
+    .parse()
+    .unwrap();
+    assert!(trailing.set(&["t", "c"], Value::from(3)).unwrap());
+    assert_eq!(
+        trailing.as_str(),
+        "\
+t = {
+    a = \"x # y\", # keep — first, ok
+    b = 2, # drop second
+    c = 3,
+}
+"
+    );
+    assert_eq!(trailing.remove(&["t", "c"]).unwrap(), Some(Value::from(3)));
+    assert_eq!(trailing.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(
+        trailing.as_str(),
+        "t = {\n    a = \"x # y\", # keep — first, ok\n}\n"
+    );
+    assert_eq!(parse(trailing.as_str()).unwrap().get_path(&["t", "a"]), Some(&Value::from("x # y")));
+
+    let mut plain: DocumentMut = "t = {\n    a = 1 # keep, no comma\n}\n".parse().unwrap();
+    assert!(plain.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(plain.as_str(), "t = {\n    a = 1, # keep, no comma\n    b = 2\n}\n");
+    assert_eq!(plain.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(plain.as_str(), "t = {\n    a = 1, # keep, no comma\n}\n");
+
+    let mut single: DocumentMut = "t = { a = 1, }\n".parse().unwrap();
+    assert!(single.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(single.as_str(), "t = { a = 1, b = 2, }\n");
+    assert_eq!(single.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(single.as_str(), "t = { a = 1, }\n");
+
+    let mut same_brace: DocumentMut = "t = {\n    a = 1, # keep\n    b = 2 }\n".parse().unwrap();
+    assert_eq!(same_brace.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(same_brace.as_str(), "t = {\n    a = 1, # keep\n}\n");
+
+    let mut lead: DocumentMut = "t = {\n    a = 1 # x, y\n    , b = 2 # drop\n}\n".parse().unwrap();
+    assert_eq!(lead.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(lead.as_str(), "t = {\n    a = 1 # x, y\n}\n");
+
+    let mut own_comma: DocumentMut = "t = {\n    a = 1,\n    b = 2\n    # mid\n    ,\n}\n".parse().unwrap();
+    assert_eq!(own_comma.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(own_comma.as_str(), "t = {\n    a = 1,\n    # mid\n}\n");
+
+    let mut sole: DocumentMut = "t = {\n    # keep\n    a = 1 # drop\n    ,\n}\n".parse().unwrap();
+    assert_eq!(sole.remove(&["t", "a"]).unwrap(), Some(Value::from(1)));
+    assert_eq!(sole.as_str(), "t = {\n    # keep\n}\n");
+    assert!(sole.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(sole.as_str(), "t = {\n    # keep\n    b = 2\n}\n");
+
+    let mut open_c: DocumentMut = "t = { # keep\n}\n".parse().unwrap();
+    assert!(open_c.set(&["t", "a"], Value::from(1)).unwrap());
+    assert_eq!(open_c.as_str(), "t = { # keep\n    a = 1\n}\n");
+
+    let mut crlf: DocumentMut = "t = {\r\n\ta = 1, # keep\r\n}\r\n".parse().unwrap();
+    assert!(crlf.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(crlf.as_str(), "t = {\r\n\ta = 1, # keep\r\n\tb = 2,\r\n}\r\n");
+    assert_eq!(crlf.remove(&["t", "b"]).unwrap(), Some(Value::from(2)));
+    assert_eq!(crlf.as_str(), "t = {\r\n\ta = 1, # keep\r\n}\r\n");
+
+    let mut inline_open: DocumentMut = "t = { a = 1\n}\n".parse().unwrap();
+    assert!(inline_open.set(&["t", "b"], Value::from(2)).unwrap());
+    assert_eq!(inline_open.as_str(), "t = { a = 1,\n    b = 2\n}\n");
+}
+
+#[test]
+fn document_mut_root_insert_preserves_header_comments() {
+    let mut single: DocumentMut = "# header\n[package]\nname = \"a\"\n".parse().unwrap();
+    assert!(single.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(single.as_str(), "# header\ntitle = \"demo\"\n[package]\nname = \"a\"\n");
+
+    let mut split: DocumentMut = "# h1\n# h2\n\n# pkg comment\n[package]\nname = \"a\"\n"
+        .parse()
+        .unwrap();
+    assert!(split.set(&["title"], Value::from("demo")).unwrap());
+    assert!(split.set(&["edition"], Value::from("2024")).unwrap());
+    assert_eq!(
+        split.as_str(),
+        "# h1\n# h2\n\ntitle = \"demo\"\nedition = \"2024\"\n\n# pkg comment\n[package]\nname = \"a\"\n"
+    );
+
+    let mut hdr_only: DocumentMut = "# license\n".parse().unwrap();
+    assert!(hdr_only.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(hdr_only.as_str(), "# license\ntitle = \"demo\"\n");
+
+    let mut hdr_no_nl: DocumentMut = "# license".parse().unwrap();
+    assert!(hdr_no_nl.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(hdr_no_nl.as_str(), "# license\ntitle = \"demo\"\n");
+
+    let mut hdr_blank: DocumentMut = "# license\n\n".parse().unwrap();
+    assert!(hdr_blank.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(hdr_blank.as_str(), "# license\n\ntitle = \"demo\"\n");
+
+    let mut crlf: DocumentMut = "# hdr\r\n\r\n# pkg\r\n[package]\r\n".parse().unwrap();
+    assert!(crlf.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(crlf.as_str(), "# hdr\r\n\r\ntitle = \"demo\"\r\n\r\n# pkg\r\n[package]\r\n");
+
+    let mut no_hdr: DocumentMut = "\n[package]\nname = \"a\"\n".parse().unwrap();
+    assert!(no_hdr.set(&["title"], Value::from("demo")).unwrap());
+    assert_eq!(no_hdr.as_str(), "title = \"demo\"\n\n[package]\nname = \"a\"\n");
+}
