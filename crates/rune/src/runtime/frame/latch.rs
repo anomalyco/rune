@@ -508,7 +508,7 @@ impl RuntimeCore {
         if let Some(keep_awake) = tx.take_cold(|cold| &mut cold.keep_awake) { self.host.keep_awake = keep_awake; self.host.window_keep_awake = Some(keep_awake); }
         if let Some(inhibit) = tx.take_cold(|cold| &mut cold.inhibit_shortcuts) { self.host.inhibit_shortcuts = inhibit; self.host.window_inhibit_shortcuts = Some(inhibit); }
 
-        if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
+        if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(rune_el::runtime_pods::window::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
         if let Some(confirm) = tx.take_cold(|cold| &mut cold.confirm_leave) { self.host.confirm_leave.set(confirm); }
         if let Some(chrome) = tx.take_cold(|cold| &mut cold.system_chrome) {
@@ -536,7 +536,7 @@ impl RuntimeCore {
             self.host.window_frame = Some(self.host.window_frame.unwrap_or_default().merge(request));
         }
         if let Some(opacity) = tx.take_cold(|cold| &mut cold.window_opacity) {
-            let spring = crate::window::opacity::resolve_tx_opacity_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring), tx.color_motion);
+            let spring = rune_el::runtime_pods::window::resolve_tx_opacity_spring(tx.commit.snaps(), self.reduced_motion, tx.motion.map(MotionSource::spring), tx.color_motion);
             self.host.window_opacity = Some(crate::window::opacity::OpacityRequest::new(opacity, spring));
         }
         crate::runtime::host_hooks::clipboard_flush_memory(self);

@@ -162,7 +162,7 @@ impl ScrollTables {
 
     #[inline]
     pub(in crate::runtime) fn set_wheel_line(&mut self, points: Option<f32>) {
-        self.wheel_line = points.and_then(crate::app::normalize_wheel_line);
+        self.wheel_line = points.and_then(rune_el::runtime_pods::app::normalize_wheel_line);
     }
 
     #[inline]

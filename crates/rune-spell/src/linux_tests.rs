@@ -350,7 +350,9 @@ fn manifest_gates_rune_hunspell_behind_hunspell_feature() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        rune_manifest.contains("spellcheck = [\"dep:rune-spell\"]"),
+        rune_manifest
+            .lines()
+            .any(|line| line.starts_with("spellcheck = [") && line.contains("\"dep:rune-spell\"")),
         "rune must define spellcheck feature enabling dep:rune-spell"
     );
     assert!(
