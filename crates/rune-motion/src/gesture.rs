@@ -14,8 +14,18 @@ pub mod deceleration {
 /// Where a fling released at `x` with velocity `v` (units/s) comes to rest under UIKit's
 /// per-millisecond deceleration `rate` (WWDC18 "Designing Fluid Interfaces"):
 /// `x + (v / 1000) · rate / (1 − rate)`.
+///
+/// Returns `0.0` when `x` is non-finite, and returns `x` when `v` is non-finite, `rate` is
+/// outside `(0, 1)` (or non-finite), or the projected offset overflows `f32`.
 pub fn project(x: f32, v: f32, rate: f32) -> f32 {
-    x + (v / 1000.0) * rate / (1.0 - rate)
+    if !x.is_finite() {
+        return 0.0;
+    }
+    if !v.is_finite() || !rate.is_finite() || rate <= 0.0 || rate >= 1.0 {
+        return x;
+    }
+    let projected = x + (v / 1000.0) * rate / (1.0 - rate);
+    if projected.is_finite() { projected } else { x }
 }
 
 /// iOS rubber-band: how far content moves when dragged `overshoot` points past its edge, in a
@@ -25,12 +35,25 @@ pub fn rubber_band(overshoot: f32, dimension: f32) -> f32 {
 }
 
 /// [`rubber_band`] with an explicit constant `c`. Odd in `overshoot`, so it works both ways.
+/// Returns `0.0` for invalid (non-finite or non-positive) `dimension`/`c` and `NaN` `overshoot`;
+/// returns `±dimension` for `±inf` `overshoot`.
 pub fn rubber_band_with(overshoot: f32, dimension: f32, c: f32) -> f32 {
-    if dimension <= 0.0 {
+    if !dimension.is_finite() || dimension <= 0.0 || !c.is_finite() || c <= 0.0 || overshoot.is_nan() {
         return 0.0;
     }
+    if overshoot.is_infinite() {
+        return dimension.copysign(overshoot);
+    }
     let x = overshoot.abs();
-    let y = (1.0 - 1.0 / (x * c / dimension + 1.0)) * dimension;
+    let xc = x * c;
+    let denom = xc / dimension + 1.0;
+    let y = if xc.is_finite() && denom.is_finite() {
+        (1.0 - 1.0 / denom) * dimension
+    } else {
+        let d = f64::from(dimension);
+        let ratio = (f64::from(x) * f64::from(c)) / d;
+        ((1.0 - 1.0 / (ratio + 1.0)) * d) as f32
+    };
     y.copysign(overshoot)
 }
 

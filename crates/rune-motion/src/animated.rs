@@ -122,7 +122,11 @@ impl<T: Animatable> Animated<T> {
     }
 
     /// Moves the animation onto a clock reading `delta` more, at the same place.
+    /// Non-finite offsets are ignored.
     pub(crate) fn shift(&mut self, delta: f64) {
+        if !delta.is_finite() {
+            return;
+        }
         for l in &mut self.layers {
             l.t0 += delta;
             l.end += delta;
