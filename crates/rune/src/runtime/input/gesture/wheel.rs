@@ -35,8 +35,8 @@ enum WheelOutcome {
     Drop,
 }
 
-/// Tracks merged `changed` / `live_only` / `local_only` across multiple `on_wheel` handlers
-/// invoked for one event (e.g. an owning handler that mutates state, calls
+/// Tracks merged `changed` / `live_only` / `local_only` / `retained_only` across multiple
+/// `on_wheel` handlers invoked for one event (e.g. an owning handler that mutates state, calls
 /// [`Tx::release_wheel_owner`], and hands off to another handler that uses [`Tx::live_only`]).
 #[derive(Default)]
 struct WheelCommit(u8);
@@ -48,8 +48,9 @@ impl WheelCommit {
     const CHANGED: u8 = 1 << 0;
     const ALL_LIVE_ONLY: u8 = 1 << 1;
     const ALL_LOCAL_ONLY: u8 = 1 << 2;
+    const ALL_RETAINED_ONLY: u8 = 1 << 3;
 
-    fn note(&mut self, changed: bool, live_only: bool, local_only: bool) {
+    fn note(&mut self, changed: bool, live_only: bool, local_only: bool, retained_only: bool) {
         if !changed {
             return;
         }
@@ -61,6 +62,9 @@ impl WheelCommit {
             if local_only {
                 bits |= Self::ALL_LOCAL_ONLY;
             }
+            if retained_only {
+                bits |= Self::ALL_RETAINED_ONLY;
+            }
             self.0 = bits;
         } else {
             if !live_only {
@@ -69,6 +73,9 @@ impl WheelCommit {
             if !local_only {
                 self.0 &= !Self::ALL_LOCAL_ONLY;
             }
+            if !retained_only {
+                self.0 &= !Self::ALL_RETAINED_ONLY;
+            }
         }
     }
 
@@ -76,6 +83,11 @@ impl WheelCommit {
         let changed = self.0 & Self::CHANGED != 0;
         tx.live_only = changed && (self.0 & Self::ALL_LIVE_ONLY != 0);
         tx.local_only = changed && (self.0 & Self::ALL_LOCAL_ONLY != 0);
+        if changed && !tx.live_only && (self.0 & Self::ALL_RETAINED_ONLY != 0) {
+            tx.cold_mut().retained_only = true;
+        } else if let Some(cold) = tx.cold.as_deref_mut() {
+            cold.retained_only = false;
+        }
         changed
     }
 }
@@ -560,16 +572,21 @@ impl RuntimeCore {
         };
         tx.live_only = false;
         tx.local_only = false;
+        let _ = tx.take_cold(|cold| &mut cold.retained_only);
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        let changed = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
+        let changed = crate::runtime::input::took_tx(
+            f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx),
+            tx,
+        );
         finish_gesture_motion(tx, changed, wheel_snaps(ev), prev);
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
         }
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
-        commit.note(changed, tx.live_only, tx.local_only);
+        let retained_only = !tx.live_only && tx.cold().is_some_and(|cold| cold.retained_only);
+        commit.note(changed, tx.live_only, tx.local_only, retained_only);
         match route {
             Some(WheelRoute::ForwardTo(key)) => WheelCall::Forward { from: i, key },
             Some(WheelRoute::Release) => WheelCall::Release,
@@ -594,7 +611,7 @@ impl RuntimeCore {
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
-        let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
+        let took = crate::runtime::input::took_tx(raw && !matches!(route, Some(WheelRoute::Release)), tx);
         finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {
             tx.local_only = true;

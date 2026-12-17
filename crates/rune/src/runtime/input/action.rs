@@ -411,7 +411,7 @@ impl RuntimeCore {
         let live_only = std::mem::take(&mut one.live_only);
         let retained_only = one.take_cold(|cold| &mut cold.retained_only);
         let local_only = std::mem::take(&mut one.local_only) || element_local;
-        if ran && retained_only {
+        if ran && !live_only && retained_only {
             let tokens = one
                 .cold()
                 .map_or(&[][..], |c| c.retained_invalidations.as_slice());

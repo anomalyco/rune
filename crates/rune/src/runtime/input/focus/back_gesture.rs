@@ -141,7 +141,7 @@ impl RuntimeCore {
         let (mut one, stall) = self.begin_update(app);
         let mut handled = false;
         for (idx, _, _, handler) in candidates {
-            if Tx::took(handler(app.states(), ev, &mut one), &mut one) {
+            if crate::runtime::input::took_tx(handler(app.states(), ev, &mut one), &mut one) {
                 log_event!(self, "back_gesture {}", self.tree.nodes[idx].path);
                 if self.is_node_local_only(idx) {
                     one.local_only = true;
@@ -150,7 +150,7 @@ impl RuntimeCore {
                 break;
             }
         }
-        if !handled && has_app && Tx::took(app.on_back_gesture(ev, &mut one), &mut one) {
+        if !handled && has_app && crate::runtime::input::took_tx(app.on_back_gesture(ev, &mut one), &mut one) {
             log_event!(self, "back_gesture app");
             handled = true;
         }

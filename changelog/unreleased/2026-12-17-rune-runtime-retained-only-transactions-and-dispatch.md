@@ -1,0 +1,1 @@
+- Fix `Tx::retained_only` propagation, folding, precedence, and retraction across `rune` runtime update latching, action dispatch, `bind_path` handler merging, app IME, wheel/touch-wheel routing, and focus/touch/gesture input handlers.

@@ -90,3 +90,15 @@ impl KeyOutcome {
         matches!(self, Self::Handled | Self::FocusExited)
     }
 }
+
+/// Like [`Tx::took`], also clearing a speculative `Tx::retained_only` flag when a handler declines
+/// its event (`taken == false`) so it cannot leak into a subsequent handler sharing `tx`.
+#[inline]
+pub(in crate::runtime::input) fn took_tx(taken: bool, tx: &mut Tx) -> bool {
+    if !Tx::took(taken, tx)
+        && let Some(cold) = tx.cold.as_deref_mut()
+    {
+        cold.retained_only = false;
+    }
+    taken
+}

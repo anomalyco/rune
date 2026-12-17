@@ -771,3 +771,189 @@ fn release_wheel_owner_skips_visited_same_frame_modal_and_touch_wheel() {
     assert_eq!(tw.state.calls, 2, "release_wheel_owner drops touch-wheel owner lock");
     assert_eq!(offset_y(&tw, "root/transcript"), 0.0);
 }
+
+#[test]
+fn wheel_and_touch_wheel_fold_and_retract_retained_only() {
+    use crate::{RetainedRegion, text};
+
+    // 1. Non-touch wheel handoff via `release_wheel_owner`: `WheelCommit` meets `retained_only`
+    //    across all handlers that changed state and ignores declined handlers.
+    struct WheelState {
+        region: RetainedRegion,
+        builds: Rc<Cell<usize>>,
+        count: u32,
+        rail_calls: usize,
+        popover_calls: usize,
+        rail_retained: bool,
+        rail_live: bool,
+        rail_take: bool,
+        pop_retained: bool,
+    }
+    fn wheel_view(s: &WheelState, _: &mut crate::Cx<WheelState>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        el().key("root")
+            .size(300.0, 240.0)
+            .child(el().key("rail").size(60.0, 200.0).on_wheel(|st: &mut WheelState, ev, tx| {
+                st.rail_calls += 1;
+                if ev.x < 60.0 {
+                    return true;
+                }
+                st.count += 1;
+                tx.release_wheel_owner();
+                if st.rail_live {
+                    tx.live_only();
+                }
+                if st.rail_retained {
+                    tx.retained_only(st.region.token());
+                }
+                st.rail_take
+            }))
+            .child(
+                el().key("popover")
+                    .absolute(100.0, 20.0)
+                    .size(160.0, 160.0)
+                    .raise()
+                    .on_wheel(|st: &mut WheelState, _, tx| {
+                        st.popover_calls += 1;
+                        st.count += 1;
+                        if st.pop_retained {
+                            tx.retained_only(st.region.token());
+                        }
+                        true
+                    }),
+            )
+            .child(
+                s.region
+                    .view("r", |st: &WheelState, _| {
+                        text(format!("c={}", st.count)).size(80.0, 20.0)
+                    })
+                    .absolute(0.0, 210.0)
+                    .size(80.0, 20.0),
+            )
+    }
+
+    for (rail_ret, rail_live, rail_take, pop_ret, want_rebuild) in [
+        (false, false, true, true, true),
+        (true, false, true, false, true),
+        (true, false, true, true, false),
+        (true, false, false, false, true),
+        (true, true, true, true, true),
+    ] {
+        let builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            WheelState {
+                region: RetainedRegion::new(),
+                builds: Rc::clone(&builds),
+                count: 0,
+                rail_calls: 0,
+                popover_calls: 0,
+                rail_retained: rail_ret,
+                rail_live,
+                rail_take,
+                pop_retained: pop_ret,
+            },
+            wheel_view,
+            (300.0, 240.0),
+            Env::default(),
+        );
+        rt.set_trackpad_momentum(false);
+        rt.check_live_only(false);
+        rt.frame(0.0);
+        rt.wheel_event(
+            WheelEvent::new(0.0, -10.0)
+                .at(30.0, 100.0)
+                .phase(GesturePhase::Began)
+                .precise(true),
+        );
+        rt.frame(DT);
+        let builds0 = builds.get();
+        let splices0 = rt.retained_stats().splices;
+        rt.wheel_event(
+            WheelEvent::new(0.0, -20.0)
+                .at(150.0, 100.0)
+                .phase(GesturePhase::Moved)
+                .precise(true),
+        );
+        rt.frame(DT);
+        assert_eq!((rt.state.rail_calls, rt.state.popover_calls), (2, 1));
+        assert_eq!(
+            builds.get() > builds0,
+            want_rebuild,
+            "wheel case ({rail_ret}, {rail_live}, {rail_take}, {pop_ret})"
+        );
+        if !want_rebuild {
+            assert_eq!(rt.retained_stats().splices, splices0 + 1);
+        }
+    }
+
+    // 2. Touch-wheel (`touch == true`): declined or released inner handler retracts `retained_only`.
+    struct TouchWheelState {
+        region: RetainedRegion,
+        builds: Rc<Cell<usize>>,
+        inner_calls: usize,
+        outer_calls: usize,
+        release_inner: bool,
+    }
+    fn touch_wheel_view(s: &TouchWheelState, _: &mut crate::Cx<TouchWheelState>) -> El {
+        s.builds.set(s.builds.get() + 1);
+        col()
+            .size(120.0, 140.0)
+            .child(
+                el().key("outer")
+                    .size(100.0, 100.0)
+                    .on_wheel(|st: &mut TouchWheelState, _, _| {
+                        st.outer_calls += 1;
+                        true
+                    })
+                    .child(el().key("inner").size(100.0, 100.0).on_wheel(
+                        |st: &mut TouchWheelState, _, tx| {
+                            st.inner_calls += 1;
+                            tx.retained_only(st.region.token());
+                            if st.release_inner {
+                                tx.release_wheel_owner();
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    )),
+            )
+            .child(
+                s.region
+                    .view("r", |_: &TouchWheelState, _| text("r").size(80.0, 20.0))
+                    .size(80.0, 20.0),
+            )
+    }
+
+    for release_inner in [false, true] {
+        let builds = Rc::new(Cell::new(0));
+        let mut rt = Runtime::new(
+            TouchWheelState {
+                region: RetainedRegion::new(),
+                builds: Rc::clone(&builds),
+                inner_calls: 0,
+                outer_calls: 0,
+                release_inner,
+            },
+            touch_wheel_view,
+            (120.0, 140.0),
+            Env::default(),
+        );
+        rt.frame(0.0);
+        let builds0 = builds.get();
+        rt.wheel_event(
+            WheelEvent::new(0.0, -20.0)
+                .at(30.0, 50.0)
+                .phase(GesturePhase::Began)
+                .precise(true)
+                .touch(true),
+        );
+        rt.frame(DT);
+        assert_eq!((rt.state.inner_calls, rt.state.outer_calls), (1, 1));
+        assert_eq!(
+            builds.get(),
+            builds0 + 1,
+            "touch-wheel (release={release_inner}) must not leak retained_only to outer handler"
+        );
+    }
+}

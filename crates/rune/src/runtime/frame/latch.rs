@@ -58,6 +58,15 @@ impl RuntimeCore {
         if live_only {
             one.strip_live_only_motion();
         }
+        let asked_retained = !live_only && one.take_cold(|cold| &mut cold.retained_only);
+        let tokens_owned = asked_retained
+            && one.cold().is_some_and(|cold| {
+                !cold.retained_invalidations.is_empty()
+                    && cold
+                        .retained_invalidations
+                        .iter()
+                        .all(|t| self.commit.retained.owns_token(t))
+            });
         let had_cold = one.cold.is_some();
         let pending_picks_before = if had_cold {
             self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len())
@@ -109,7 +118,9 @@ impl RuntimeCore {
             || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
         self.latch_after_picks(app, &mut one);
         let retained_pending = self.commit.retained.has_pending_live();
-        stale |= (!dirty_before && self.commit.dirty) || self.frame.queue.len() > queued_before || retained_pending;
+        let latch_dirtied = !dirty_before && self.commit.dirty;
+        let retained_only = tokens_owned && !picks_dirtied && !latch_dirtied;
+        stale |= latch_dirtied || self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             stale |= self.arm_recheck_held_drags(rechecks);
@@ -122,7 +133,7 @@ impl RuntimeCore {
         }
         self.cancel_timer_frame();
         merge(&mut self.frame.pending, one);
-        let dirty_changed = changed && !live_only;
+        let dirty_changed = changed && !live_only && !retained_only;
         self.commit.dirty |= dirty_changed;
         if (dirty_changed || retained_pending) && !local_only {
             app.notify_state_changed();

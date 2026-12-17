@@ -259,7 +259,7 @@ impl RuntimeCore {
             return false;
         };
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
-        let took = Tx::took(f(app.states(), ev, tx), tx);
+        let took = crate::runtime::input::took_tx(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {
             tx.local_only = true;
@@ -306,7 +306,7 @@ impl RuntimeCore {
             return false;
         };
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
-        let took = Tx::took(f(app.states(), ev, tx), tx);
+        let took = crate::runtime::input::took_tx(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(idx) {
             tx.local_only = true;

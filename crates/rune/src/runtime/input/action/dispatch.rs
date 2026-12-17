@@ -433,7 +433,11 @@ impl RuntimeCore {
                 else {
                     return moved_text;
                 };
-                f(app.states(), outcome, one);
+                if moved_text {
+                    one.chain_step(|one| f(app.states(), outcome, one));
+                } else {
+                    f(app.states(), outcome, one);
+                }
                 true
             }
             Action::Files(event) => self.run_files(app, event, one),

@@ -149,12 +149,9 @@ pub(super) fn merge_path_handlers(
         h.on_pointer_move = Some(match h.on_pointer_move.take() {
             Some(prev) => Rc::new(move |st, p, tx| {
                 prev(st, p, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
+                let flags = crate::el::take_chain_flags(tx);
                 next(p, tx);
-                let next_local = tx.stays_local();
-                tx.live_only &= prev_live;
-                tx.local_only = !tx.live_only && prev_local && next_local;
+                crate::el::merge_chain_flags(tx, flags);
             }),
             None => Rc::new(move |_, p, tx| next(p, tx)),
         });
@@ -168,12 +165,9 @@ pub(super) fn merge_path_handlers(
         h.on_hover_change = Some(match h.on_hover_change.take() {
             Some(prev) => Rc::new(move |st, inside, tx| {
                 prev(st, inside, tx);
-                let prev_live = std::mem::take(&mut tx.live_only);
-                let prev_local = prev_live || std::mem::take(&mut tx.local_only);
+                let flags = crate::el::take_chain_flags(tx);
                 next(inside, tx);
-                let next_local = tx.stays_local();
-                tx.live_only &= prev_live;
-                tx.local_only = !tx.live_only && prev_local && next_local;
+                crate::el::merge_chain_flags(tx, flags);
             }),
             None => Rc::new(move |_, inside, tx| next(inside, tx)),
         });

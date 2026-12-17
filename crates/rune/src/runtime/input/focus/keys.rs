@@ -95,7 +95,7 @@ impl RuntimeCore {
         let mut took = false;
         for (j, f) in handlers {
             tx.key_on_focused = can_target && j == i;
-            if Tx::took(f(app.states(), ev, tx), tx) {
+            if crate::runtime::input::took_tx(f(app.states(), ev, tx), tx) {
                 if self.is_node_local_only(j) { tx.local_only = true; }
                 took = true;
                 break;
@@ -115,7 +115,7 @@ impl RuntimeCore {
                 && self.focused_input().is_none()
                 && self.edit.focused_link_id(&self.tree.nodes[layer]).is_none(),
         );
-        let took = Tx::took(f(app.states(), ev, tx), tx);
+        let took = crate::runtime::input::took_tx(f(app.states(), ev, tx), tx);
         tx.key_on_focused = prev_on_focused;
         tx.key_rtl = rtl;
         if took && self.is_node_local_only(layer) { tx.local_only = true; }
@@ -126,7 +126,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn take_key_layer_up(&mut self, app: &mut dyn AppDriver, layer: usize, ev: &KeyEvent, tx: &mut Tx, secure: bool) -> bool {
         let Some(f) = self.tree.nodes[layer].handlers.get().and_then(|h| h.key_layer_up.clone()) else { return false };
         let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[layer].flow() == crate::el::Flow::Rtl);
-        let took = Tx::took(f(app.states(), ev, tx), tx);
+        let took = crate::runtime::input::took_tx(f(app.states(), ev, tx), tx);
         tx.key_rtl = rtl;
         if took {
             if self.is_node_local_only(layer) { tx.local_only = true; }
