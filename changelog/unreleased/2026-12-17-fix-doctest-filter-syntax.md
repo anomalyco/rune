@@ -1,0 +1,1 @@
+- Fix missing closing parenthesis in the `Run doc tests` Python package filter in `.github/workflows/linux-windows-tests.yml` and `.github/workflows/macos-tests.yml`, and replace `< <(...)` with `set -euo pipefail`, a checked `pkgs=$(...)` assignment, and bash 3.2-compatible non-empty checks so filter failures cannot run `cargo test --doc` unfiltered.

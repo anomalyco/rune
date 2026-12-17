@@ -200,14 +200,27 @@ jobs:
           cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
           cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
       - name: Run doc tests
+        shell: bash
         run: |
+          set -euo pipefail
           # Cargo's explicit `--doc` overrides `[lib] doctest = false` in `crates/rune-{el,runtime}/Cargo.toml`.
           # Their moved `rune` doc examples reference the top-level `rune` facade crate (which
           # cannot be added as a dependency without a cycle); exclude it until a follow-up converts them.
+          pkgs=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] not in ("rune-el", "rune-runtime"))))')
+          if [ -z "$pkgs" ]; then
+            echo "error: doc-test package filter returned no packages" >&2
+            exit 1
+          fi
           args=()
           while IFS= read -r pkg; do
-            args+=(-p "$pkg")
-          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] not in ("rune-el", "rune-runtime")))')
+            if [ -n "$pkg" ]; then
+              args+=(-p "$pkg")
+            fi
+          done <<< "$pkgs"
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "error: doc-test package filter produced no -p arguments" >&2
+            exit 1
+          fi
           cargo test --doc --no-fail-fast "${args[@]}"
       - name: Feature-matrix check and Clippy loops (moved off PRs)
         run: |
