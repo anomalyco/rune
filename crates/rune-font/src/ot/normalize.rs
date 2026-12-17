@@ -1,13 +1,19 @@
 use alloc::vec::Vec;
 
-use crate::be::{GlyphId, Tag, tags};
-use crate::cmap::Cmap;
-use crate::ot::gpos::Gpos;
-use crate::ot::gsub::Gsub;
-use crate::ot::layout::GlyphInfo;
-use crate::ot::shape::Direction;
+use rune_unicode::Decomposed;
 
 use crate::be::tags::{MYM2, MYMR};
+use crate::be::{GlyphId, Tag, tags, try_reserve};
+use crate::cmap::Cmap;
+use crate::error::FontError;
+use crate::ot::complex::{
+    ComplexShaper, hebrew_combining_class, is_hangul_syllable, sort_marks_by_class,
+    thai_combining_class, tibetan_combining_class,
+};
+use crate::ot::gpos::Gpos;
+use crate::ot::gsub::{Gsub, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR};
+use crate::ot::layout::GlyphInfo;
+use crate::ot::shape::Direction;
 
 /// Returns the next lower OpenType script-version tag (`v3 -> v2`, `v2 -> v1`), if one exists.
 #[inline]
@@ -105,13 +111,228 @@ pub const fn is_default_ignorable(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn mapped_glyph(cmap: &Cmap<'_>, ch: char) -> Option<GlyphId> {
+    cmap.map(ch).filter(|&id| id != GlyphId::NOTDEF)
+}
+
+/// Computes the shortest mapped canonical decomposition of `ch` (matching HarfRust
+/// `normalize::decompose` with `shortest = true`), writing logical-order `(char, GlyphId)` pairs
+/// into `out` and returning the count written (`0` when no fully mapped decomposition exists).
+///
+/// Unicode canonical decompositions `ab -> a b` always leave `b` in NFD and expand to at most 4
+/// scalars, so walking `a` iteratively finds the shortest mapped prefix without recursion.
+fn decompose_shortest_mapped(cmap: &Cmap<'_>, ch: char, out: &mut [(char, GlyphId); 8]) -> usize {
+    if (ch as u32) < 0x00C0 {
+        return 0;
+    }
+    let mut cur = ch;
+    let mut rev = [('\0', GlyphId::NOTDEF); 8];
+    let mut rev_len = 0usize;
+    let mut found = false;
+    for _ in 0..8 {
+        match rune_unicode::decompose_canonical_one(cur) {
+            Decomposed::Singleton(m) if m == cur => return 0,
+            Decomposed::Singleton(m) => {
+                if let Some(mg) = mapped_glyph(cmap, m) {
+                    rev[rev_len] = (m, mg);
+                    rev_len += 1;
+                    found = true;
+                    break;
+                }
+                cur = m;
+            }
+            Decomposed::Expansion(a, b) => {
+                let Some(bg) = mapped_glyph(cmap, b) else {
+                    return 0;
+                };
+                rev[rev_len] = (b, bg);
+                rev_len += 1;
+                if rev_len >= rev.len() {
+                    return 0;
+                }
+                if let Some(ag) = mapped_glyph(cmap, a) {
+                    rev[rev_len] = (a, ag);
+                    rev_len += 1;
+                    found = true;
+                    break;
+                }
+                cur = a;
+            }
+        }
+    }
+    if !found {
+        return 0;
+    }
+    for i in 0..rev_len {
+        out[i] = rev[rev_len - 1 - i];
+    }
+    rev_len
+}
+
+fn decompose_missing_glyphs(
+    cmap: &Cmap<'_>,
+    skip_hangul: bool,
+    glyphs: &mut Vec<GlyphInfo>,
+    scratch: &mut Vec<GlyphInfo>,
+    max_len: usize,
+) -> Result<bool, FontError> {
+    let mut pieces = [('\0', GlyphId::NOTDEF); 8];
+    let mut any_decomposed = false;
+    let mut extra = 0usize;
+    for g in glyphs.iter() {
+        if g.gid == GlyphId::NOTDEF
+            && (g.codepoint as u32) >= 0x00C0
+            && !(skip_hangul && is_hangul_syllable(g.codepoint))
+        {
+            let count = decompose_shortest_mapped(cmap, g.codepoint, &mut pieces);
+            if count > 0 {
+                any_decomposed = true;
+                extra = extra
+                    .checked_add(count - 1)
+                    .ok_or(FontError::ExpansionLimitExceeded)?;
+            }
+        }
+    }
+    if !any_decomposed {
+        return Ok(false);
+    }
+    let out_len = glyphs
+        .len()
+        .checked_add(extra)
+        .ok_or(FontError::ExpansionLimitExceeded)?;
+    if out_len > max_len {
+        return Err(FontError::ExpansionLimitExceeded);
+    }
+    scratch.clear();
+    try_reserve(scratch, out_len)?;
+    for &g in glyphs.iter() {
+        if g.gid == GlyphId::NOTDEF
+            && (g.codepoint as u32) >= 0x00C0
+            && !(skip_hangul && is_hangul_syllable(g.codepoint))
+        {
+            let count = decompose_shortest_mapped(cmap, g.codepoint, &mut pieces);
+            if count > 0 {
+                for &(codepoint, gid) in &pieces[..count] {
+                    scratch.push(GlyphInfo {
+                        gid,
+                        codepoint,
+                        ..g
+                    });
+                }
+                continue;
+            }
+        }
+        scratch.push(g);
+    }
+    core::mem::swap(glyphs, scratch);
+    scratch.clear();
+    Ok(true)
+}
+
+/// Normalizes missing precomposed glyphs and missing combining marks in-place.
+///
+/// Unmapped (`.notdef`) glyphs expand to their shortest fully mapped UAX #15 canonical
+/// decomposition (keeping every piece on the source cluster), skipping precomposed Hangul
+/// syllables when `complex == ComplexShaper::Hangul` so `complex::hangul::preprocess` owns them.
+/// Whenever any glyph decomposes, contiguous combining marks are stably reordered by combining
+/// class (matching HarfRust `normalize` rounds 1–2) before unmapped-mark composition runs.
+pub(crate) fn normalize_missing_glyphs(
+    cmap: &Cmap<'_>,
+    complex: ComplexShaper,
+    glyphs: &mut Vec<GlyphInfo>,
+    scratch: &mut Vec<GlyphInfo>,
+) -> Result<(), FontError> {
+    let max_len = glyphs
+        .len()
+        .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
+        .saturating_add(MAX_GSUB_EXPANSION_BASE);
+    if decompose_missing_glyphs(
+        cmap,
+        complex == ComplexShaper::Hangul,
+        glyphs,
+        scratch,
+        max_len,
+    )? {
+        let class_of: fn(char) -> u8 = match complex {
+            ComplexShaper::Hebrew => hebrew_combining_class,
+            ComplexShaper::ThaiLao { .. } => thai_combining_class,
+            ComplexShaper::Tibetan => tibetan_combining_class,
+            _ => rune_unicode::canonical_combining_class,
+        };
+        sort_marks_by_class(glyphs, scratch, class_of)?;
+    }
+    compose_missing_marks(cmap, glyphs);
+    Ok(())
+}
+
+#[inline]
+fn is_unsubstituted_default_ignorable(g: &GlyphInfo, cmap: &Cmap<'_>) -> bool {
+    if !is_default_ignorable(g.codepoint) || g.substituted || (g.lig_id != 0 && g.lig_comp == 0) {
+        return false;
+    }
+    g.gid == cmap.map(g.codepoint).unwrap_or(GlyphId::NOTDEF)
+}
+
+/// Hides unsubstituted default-ignorable glyphs after substitution, matching HarfRust
+/// `hide_default_ignorables` when the font maps `U+0020` to a non-`.notdef` space glyph.
+///
+/// With a mapped space glyph, both mapped (e.g. fonts whose `ZWNJ`/`ZWJ` glyphs have visible
+/// outlines) and unmapped default-ignorables are replaced with `space_gid` and tagged for
+/// [`zero_width_default_ignorables`]. Without a mapped space glyph, unmapped (`.notdef`)
+/// default-ignorables are dropped while mapped ones remain tagged for zero advance/offset to
+/// preserve existing behavior on minimal space-less fonts.
+pub(crate) fn hide_default_ignorables(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>) -> bool {
+    if !glyphs
+        .iter()
+        .any(|g| is_unsubstituted_default_ignorable(g, cmap))
+    {
+        return false;
+    }
+    if let Some(space_gid) = mapped_glyph(cmap, ' ') {
+        for g in glyphs.iter_mut() {
+            if is_unsubstituted_default_ignorable(g, cmap) {
+                g.gid = space_gid;
+                g.hidden_ignorable = true;
+            }
+        }
+        return true;
+    }
+    let mut kept_hidden = false;
+    glyphs.retain_mut(|g| {
+        if !is_unsubstituted_default_ignorable(g, cmap) {
+            return true;
+        }
+        if g.gid == GlyphId::NOTDEF {
+            return false;
+        }
+        g.hidden_ignorable = true;
+        kept_hidden = true;
+        true
+    });
+    kept_hidden
+}
+
+/// Zeroes advances and offsets on default-ignorable glyphs tagged by [`hide_default_ignorables`],
+/// matching HarfRust `zero_width_default_ignorables` after positioning.
+pub(crate) fn zero_width_default_ignorables(glyphs: &mut [GlyphInfo]) {
+    for g in glyphs {
+        if g.hidden_ignorable {
+            g.x_advance = 0.0;
+            g.y_advance = 0.0;
+            g.x_offset = 0.0;
+            g.y_offset = 0.0;
+        }
+    }
+}
+
 /// Performs in-place font-aware UAX #15 canonical composition (D117) for unblocked combining marks
 /// when the starter or mark is unmapped (`.notdef`) and `cmap` provides the composed glyph.
 ///
 /// Leaving pairs whose starter and mark are both mapped preserves font-driven `ccmp` / `GPOS`
 /// mark positioning (including when callers explicitly disable `ccmp`). Checking `ccc != 0` skips
 /// Hangul Jamo, which `complex::hangul::preprocess` handles separately.
-pub(crate) fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>) {
+fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>) {
     if glyphs.len() < 2 {
         return;
     }

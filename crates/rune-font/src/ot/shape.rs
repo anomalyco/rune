@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, Tag, round_f32_to_i32, tags, try_reserve};
+use crate::be::{F2Dot14, Tag, round_f32_to_i32, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
@@ -9,7 +9,7 @@ use crate::ot::aat::feat::has_ranged_aat_feature;
 use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, step_budget};
 use crate::ot::buffer::{
     BufferClusterLevel, DecodedContext, enforce_monotone_clusters, is_non_decreasing_clusters,
-    merge_grapheme_clusters, populate_glyphs,
+    merge_grapheme_clusters, populate_glyphs, vec_bytes,
 };
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
 use crate::ot::context::{BufEdit, OuterContext};
@@ -22,7 +22,10 @@ use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
 use crate::ot::lang::{LangTags, Language};
 use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
-use crate::ot::normalize::{compose_missing_marks, is_default_ignorable, resolve_script_tag};
+use crate::ot::normalize::{
+    hide_default_ignorables, normalize_missing_glyphs, resolve_script_tag,
+    zero_width_default_ignorables,
+};
 use crate::ot::shaper::{Shaper, ShaperData, ShaperInstance, TableView};
 use crate::ot::value::resolve_attachments;
 use crate::sfnt::FontRef;
@@ -197,6 +200,33 @@ impl ShapeBuffer {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.output.capacity()
+    }
+
+    /// Returns the retained heap capacity in bytes across this buffer's shaping, output, and
+    /// accessible `glyf_scratch` vectors (excluding `GlyphScratch`'s private sub-buffers and
+    /// inline `size_of::<Self>()`).
+    ///
+    /// Returns `0` for a freshly constructed [`Self::new`] buffer and remains unchanged across
+    /// [`Self::clear`].
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        let gs = &self.glyf_scratch;
+        vec_bytes(&self.glyphs)
+            .saturating_add(vec_bytes(&self.complex_scratch))
+            .saturating_add(vec_bytes(&self.gsub_edits))
+            .saturating_add(vec_bytes(&self.prev_non_mark))
+            .saturating_add(vec_bytes(&self.adv_prefix))
+            .saturating_add(vec_bytes(&self.attach_stack))
+            .saturating_add(vec_bytes(&self.output))
+            .saturating_add(vec_bytes(&self.masks))
+            .saturating_add(vec_bytes(&gs.points))
+            .saturating_add(vec_bytes(&gs.contour_ends))
+            .saturating_add(vec_bytes(&gs.local_contour_ends))
+            .saturating_add(vec_bytes(&gs.flags))
+            .saturating_add(vec_bytes(&gs.gvar.total_dx))
+            .saturating_add(vec_bytes(&gs.gvar.total_dy))
+            .saturating_add(vec_bytes(&gs.cff.stack))
+            .saturating_add(vec_bytes(&gs.cff.scalars))
     }
 
     #[inline]
@@ -575,7 +605,7 @@ impl ShapePlan {
         if cluster_level == BufferClusterLevel::MonotoneGraphemes {
             merge_grapheme_clusters(&mut buf.glyphs, &mut buf.attach_stack)?;
         }
-        compose_missing_marks(cmap, &mut buf.glyphs);
+        normalize_missing_glyphs(cmap, self.complex, &mut buf.glyphs, &mut buf.complex_scratch)?;
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);
 
         let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, is_rtl);
@@ -618,9 +648,7 @@ impl ShapePlan {
             )?;
         }
 
-        // Hide unmapped default-ignorables (.notdef) after GSUB so shaping saw them without boxes.
-        buf.glyphs
-            .retain(|g| !(is_default_ignorable(g.codepoint) && g.gid == GlyphId::NOTDEF));
+        let has_hidden_ignorables = hide_default_ignorables(cmap, &mut buf.glyphs);
         if input_monotone {
             enforce_monotone_clusters(&mut buf.glyphs);
         }
@@ -632,17 +660,6 @@ impl ShapePlan {
         }
         if varied && hvar.is_none() && tv.has_gvar_outlines() {
             apply_gvar_glyph_advances(&tv.font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
-        }
-        for g in &mut buf.glyphs {
-            if is_default_ignorable(g.codepoint)
-                && g.lig_id == 0
-                && cmap.map(g.codepoint) == Some(g.gid)
-            {
-                g.x_advance = 0.0;
-                g.y_advance = 0.0;
-                g.x_offset = 0.0;
-                g.y_offset = 0.0;
-            }
         }
 
         let has_gpos_table = tv.has_gpos();
@@ -736,6 +753,10 @@ impl ShapePlan {
             trak.apply_horizontal(
                 pt, |cl| is_trak_enabled_at(self.trak_default, features, cl), &mut buf.glyphs,
             );
+        }
+
+        if has_hidden_ignorables {
+            zero_width_default_ignorables(&mut buf.glyphs);
         }
 
         if is_rtl {

@@ -178,6 +178,20 @@ impl UnicodeBuffer {
         self.chars.capacity()
     }
 
+    /// Returns the retained heap capacity in bytes across input characters, output slices, and
+    /// internal shaping scratch (excluding inline `size_of::<Self>()` and private `GlyphScratch`
+    /// sub-buffers inside [`ShapeBuffer`]).
+    ///
+    /// Returns `0` for a freshly constructed [`Self::new`] buffer and remains unchanged across
+    /// [`Self::clear`].
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        vec_bytes(&self.chars)
+            .saturating_add(vec_bytes(&self.infos))
+            .saturating_add(vec_bytes(&self.positions))
+            .saturating_add(self.scratch.allocated_bytes())
+    }
+
     /// Sets the cluster-merging level used during shaping.
     #[inline]
     pub fn set_cluster_level(&mut self, level: BufferClusterLevel) {
@@ -318,6 +332,13 @@ impl GlyphBuffer {
         self.inner.positions.capacity()
     }
 
+    /// Returns the total retained heap capacity in bytes of the backing [`UnicodeBuffer`] (input,
+    /// output, and internal shaping scratch, matching [`UnicodeBuffer::allocated_bytes`]).
+    #[inline]
+    pub fn allocated_bytes(&self) -> usize {
+        self.inner.allocated_bytes()
+    }
+
     /// Clears output data while retaining all heap allocations and converts back into a reusable
     /// [`UnicodeBuffer`].
     #[inline]
@@ -325,6 +346,11 @@ impl GlyphBuffer {
         self.inner.clear();
         self.inner
     }
+}
+
+#[inline]
+pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(core::mem::size_of::<T>())
 }
 
 /// Merges Unicode combining marks (`Mn`/`Me`/`Mc`) into their preceding base cluster for
