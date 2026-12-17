@@ -3,7 +3,7 @@
 //! copy/barrier retention (P0-3), frame-bound swapchain transitions (P1-3), compressed texel
 //! pitch & copy bounds validation (P1-8), and attachment extent validation (P2-2).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
@@ -145,6 +145,7 @@ pub(crate) struct SubresourceTransition {
     pub(crate) layer: u32,
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
+    pub(crate) first_use_barrier: bool,
 }
 
 /// Resources touched by a recorded command buffer; kept alive until `submit()` finishes stamping
@@ -224,7 +225,7 @@ pub struct VulkanCommandEncoder {
     pub(crate) recording: bool,
     pub(crate) uses: EncoderUses,
     /// Local per-`(tex_ptr, mip, layer)` tracker so abandoned encoders never touch global state (P1-1).
-    pub(crate) local_images: HashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState)>,
+    pub(crate) local_images: HashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState, bool)>,
     /// Local per-`query_set` written tracker committed ONLY on successful `Queue::submit` (P1-2).
     local_queries: HashMap<usize, Vec<bool>>,
     /// Subresources written by the active pass that must transition to shader-read layout on pass end.
@@ -428,10 +429,10 @@ impl VulkanCommandEncoder {
         let aspect = super::texture_aspect_flags(tex.format(), TextureAspect::All);
         for mip in base_mip..base_mip.saturating_add(mip_count) {
             for layer in base_layer..base_layer.saturating_add(layer_count) {
-                let entry = self.local_images.entry((tex_key, mip, layer)).or_insert_with(|| {
-                    let snap = tex.inner.snapshot_subresource(mip, layer);
-                    (tex.clone(), snap, snap)
-                });
+                let (is_first, entry) = match self.local_images.entry((tex_key, mip, layer)) {
+                    Entry::Occupied(e) => (false, e.into_mut()),
+                    Entry::Vacant(e) => { let snap = tex.inner.snapshot_subresource(mip, layer); (true, e.insert((tex.clone(), snap, snap, false))) }
+                };
                 let prev = entry.2;
                 // P1-2: emit barrier whenever layout changes OR prior access included a write!
                 if prev.layout == target.layout && !prev.has_write_access() {
@@ -441,6 +442,7 @@ impl VulkanCommandEncoder {
                 let barrier = vk::ImageMemoryBarrier { src_access_mask: prev.access, dst_access_mask: target.access, old_layout: prev.layout, new_layout: target.layout, src_queue_family_index: vk::QUEUE_FAMILY_IGNORED, dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED, image: tex.raw(), subresource_range: vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: mip, level_count: 1, base_array_layer: layer, layer_count: 1 }, ..Default::default() };
                 // SAFETY: `self.active` is recording and `tex` is retained in `self.uses`.
                 unsafe { self.shared.raw.cmd_pipeline_barrier(self.active, prev.stage, target.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
+                if is_first { entry.3 = true; }
                 entry.2 = target;
                 self.record_cmd(1);
             }
@@ -600,8 +602,8 @@ impl VulkanCommandEncoder {
         let mut pool = self.pool.take();
         if let Some(p) = pool.as_mut() { p.submitted.push(self.active); }
         let mut uses = core::mem::take(&mut self.uses);
-        for ((_, mip, layer), (texture, assumed_initial, final_state)) in self.local_images.drain() {
-            uses.image_transitions.push(SubresourceTransition { texture, mip, layer, assumed_initial, final_state });
+        for ((_, mip, layer), (texture, assumed_initial, final_state, first_use_barrier)) in self.local_images.drain() {
+            uses.image_transitions.push(SubresourceTransition { texture, mip, layer, assumed_initial, final_state, first_use_barrier });
         }
         Ok(VulkanCommandBuffer { shared: Arc::clone(&self.shared), raw: self.active, pool, uses })
     }
