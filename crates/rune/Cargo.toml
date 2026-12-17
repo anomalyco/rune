@@ -84,7 +84,7 @@ webgl = []
 # Agent tooling in release builds: `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`,
 # `--html`, `--desktop`, `--native --trace` and the other dev flags `run` takes from the command line
 # (README, "Agent tooling"), plus auto-enabling interaction timing from a loopback
-# `OTEL_EXPORTER_OTLP_ENDPOINT`. Debug builds include it when the default `json` feature is on. Off, a release app links only its
+# `OTEL_EXPORTER_OTLP_ENDPOINT`. Debug builds include it when the default `devtools` feature is on. Off, a release app links only its
 # window (examples/hello: 3,480,576 B less), parses no Rune flags from the process command line
 # (every argument goes to `extra_args`), and ignores `OTEL_EXPORTER_OTLP_ENDPOINT` unless
 # `RUNE_PERF=1` is set; an explicit `App::args` headless run still fails saying so, and
@@ -94,8 +94,10 @@ webgl = []
 # Enabled by `default` and implied by `tooling` and `hot`. Lean release apps opt out with
 # `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) to drop
 # `rune-preview` from the dependency graph and compile out `playground`, `rewind`, `motion_gate`,
-# `tooling::inspect_socket`, and `tooling::preview`; debug builds with the default `json` feature
-# and test builds always compile `playground`, `rewind`, and `motion_gate`.
+# `tooling::inspect_socket`, and `tooling::preview`; builds with the default `devtools` feature
+# and test builds compile `playground`, `rewind`, and `motion_gate` (debug builds with `json`
+# alone still compile `rewind` and `tooling::inspect_socket`, using stubs for `playground` and
+# `motion_gate`).
 # Pre-rasterization semantic frame snapshots (`Runtime::frame_snapshot`, `Runtime::step_headless`,
 # `runtime::paint::build::snapshot`) and static HTML/CSS export (`runtime::web::export`,
 # `Runtime::snapshot_static_html`). Enabled by `default` and implied by `devtools` and `tooling`.

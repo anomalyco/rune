@@ -160,7 +160,7 @@ pub fn try_run_windows_with_args_report<I: IntoIterator<Item: Into<crate::AnyWin
 
 /// What `run` says to a build without agent tooling asked for a headless run.
 #[doc(hidden)] pub const WITHOUT_TOOLING: &str = "this build has no agent tooling (--snap, --tree, --script, --trace, --strip, --video, ...): \
-    enable Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds include it when the default `json` feature is enabled";
+    enable Rune's `tooling` feature (rune = { ..., features = [\"tooling\"] }); debug builds include it when the default `devtools` feature is enabled";
 
 /// Distinguishes window startup errors (CLI exit 1), CLI/scene/headless tooling errors (CLI exit
 /// 2), failed post-run checks (CLI exit 3), and `--help` (CLI exit 0) so fallible `try_run*` paths
