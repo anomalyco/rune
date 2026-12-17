@@ -4,7 +4,7 @@
 
 use std::arch::x86_64::*;
 
-use crate::render::variant::LCD_MEAN_EPSILON;
+use rune_paint::LCD_MEAN_EPSILON;
 
 use super::MAGIC;
 use super::super::raster::LCD_MEAN_ENTRIES;

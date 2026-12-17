@@ -4,8 +4,7 @@
 //! then the image page count and each page's width, height and RGBA bytes.
 
 use super::{Image, Scene};
-use crate::render::Instance;
-use crate::text::ATLAS_SIZE;
+use rune_paint::{ATLAS_SIZE, Instance};
 
 #[cfg(test)]
 #[path = "record_tests.rs"]

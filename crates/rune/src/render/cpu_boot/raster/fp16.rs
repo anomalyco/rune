@@ -93,7 +93,7 @@ pub(in super::super) fn f16_bits_to_f32x4(h: [u16; 4]) -> [f32; 4] {
         // SAFETY: the CPU has F16C (checked).
         return unsafe { f16_bits_to_f32x4_f16c(h) };
     }
-    h.map(crate::render::f16_bits_to_f32)
+    h.map(rune_paint::f16_bits_to_f32)
 }
 
 /// `f16` on four values at once: F16C's conversion where the CPU has it.

@@ -11,7 +11,7 @@
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::render::variant::LCD_MEAN_EPSILON;
+use rune_paint::LCD_MEAN_EPSILON;
 
 use super::super::raster::{LCD_MEAN_ENTRIES, f16x4, sanitize_layer_rgba, unit_opacity};
 use super::{Src, opaque, q, steps};

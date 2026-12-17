@@ -5,13 +5,13 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune_render::backdrop_blur::LayerStep;
-use rune_render::effect_backdrop::{EffectBackdropInput, plan_effect_backdrop_batches, slot_scissor};
+use rune_paint::{
+    EffectBackdropInput, Kind, LayerStep, plan_effect_backdrop_batches, slot_scissor,
+};
 
 use super::super::effect::{EffectMember, rect_tiles};
 use super::super::{Scene, backdrop, raster};
 use super::{Layer, Show, TOP, covers_any_full_tile, non_scope_bounds, region_tiles};
-use crate::render::Kind;
 
 /// Minimum total visible non-scope instances across all runs before `pixel_bounds` fans out
 /// across pool workers.
@@ -129,7 +129,7 @@ pub(super) fn effect_slot_bounds(
     };
     let (_, root_inst) = scene.root_instance(local_idx);
     let draw = scene.effect_backdrop_at(local_idx);
-    match slot_scissor(root_inst, draw, scene.origin, [size.0, size.1], outer, None) {
+    match slot_scissor(root_inst, draw.as_ref(), scene.origin, [size.0, size.1], outer, None) {
         Some(([sx, sy, sw, sh], _)) => [sx as i32, sy as i32, (sx + sw) as i32, (sy + sh) as i32],
         None => [0; 4],
     }
@@ -549,7 +549,7 @@ fn plan_barriers(
             let (_, root_inst) = scene.root_instance(local_idx);
             let draw = scene.effect_backdrop_at(local_idx);
             let Some((scissor, copy_px)) =
-                slot_scissor(root_inst, draw, scene.origin, [w, h], outer, None)
+                slot_scissor(root_inst, draw.as_ref(), scene.origin, [w, h], outer, None)
             else {
                 continue;
             };

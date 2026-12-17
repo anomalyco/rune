@@ -17,8 +17,7 @@ use super::Scene;
 use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
 use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
-use crate::render::instance::shader_consts;
-use crate::render::{INSTANCE_WORDS, Instance, Kind, corner_extent, word};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, corner_extent, shader_consts, word};
 
 /// What the last frame drew, kept for the next frame's comparison.
 pub(super) struct Prev {

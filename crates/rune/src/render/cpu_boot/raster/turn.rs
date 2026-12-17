@@ -9,7 +9,7 @@ use super::super::effect::{CpuEffectHook, CpuEffectScratch};
 use super::super::shade::Clip;
 use super::super::{Scene, Target};
 use super::{Exec, Painter, RunScratch, hole_alpha};
-use crate::render::Instance;
+use rune_paint::Instance;
 
 /// A turned layer's contents, painted upright: premultiplied B, G, R, A bytes, a row of
 /// `target`'s width after another. They're 8-bit, not half floats like the GPU's `Rgba16Float`

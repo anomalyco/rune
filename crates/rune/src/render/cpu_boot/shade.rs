@@ -19,8 +19,8 @@ pub(super) use shadow::{SHADOW_INSIDE, inset_shadow_row, shadow_cov_dithered, sh
 
 use rune_paint::dither::{dither_alpha, dither_gradient};
 
-use crate::render::instance::shader_consts;
-use crate::render::{CONTINUOUS_K, Instance, Kind};
+use rune_paint::shader_consts::{self, CONTINUOUS_K};
+use rune_paint::{Instance, Kind};
 
 fn clamp01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)

@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::text::{Atlas, QueuedFill, outline};
+use rune_text::{Atlas, QueuedFill, outline};
 
 /// Tells the text system its masks will be filled in batch by [`fill_masks`]
 /// (`Support::MasksOnly`), so glyphs queue fills instead of filling one by one on the layout
@@ -196,7 +196,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     if pages.is_empty() {
         return FillReport { threads: exec(1).threads(), ..FillReport::default() };
     }
-    let started = crate::time::now();
+    let started = rune_core::time::now();
     scratch.used_since_trim = true;
     let total_fills: usize = pages.iter().map(|(_, f)| f.len()).sum();
     scratch.fills.clear();
@@ -258,7 +258,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
     if !scratch.fills.is_empty() {
         exec.run(&worker);
     }
-    let covered = crate::time::now();
+    let covered = rune_core::time::now();
     for (group, slot) in scratch.groups.iter().zip(scratch.done.iter_mut()) {
         let buf = slot.get_mut().unwrap_or_else(|e| e.into_inner());
         if buf.state != GroupState::Ready {
@@ -269,7 +269,7 @@ pub(super) fn fill_with_scratch<E: super::raster::Exec>(
             atlas.write_cpu_fill(*page, q.rect, mask);
         }
     }
-    let end = crate::time::now();
+    let end = rune_core::time::now();
     FillReport {
         threads,
         masks: scratch.fills.len(),

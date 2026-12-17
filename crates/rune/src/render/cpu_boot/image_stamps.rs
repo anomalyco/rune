@@ -1,4 +1,4 @@
-//! CPU-side observation of [`ImagePage`](crate::pixels::ImagePage) content epochs and bounded
+//! CPU-side observation of [`ImagePage`](rune_image::pixels::ImagePage) content epochs and bounded
 //! exact crop-digest caching for [`CpuPainter`](super::CpuPainter), [`damage`](super::damage),
 //! and [`LayerCache`](super::cache::LayerCache).
 //!
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_core::fx::FxHashMap;
 
 use super::{Image, Scene};
-use crate::render::Instance;
+use rune_paint::Instance;
 
 /// Maximum cached exact crop digests retained by one [`CpuPainter`](super::CpuPainter).
 pub(super) const MAX_CACHED_CROPS: usize = 512;

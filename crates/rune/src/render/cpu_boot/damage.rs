@@ -13,8 +13,7 @@ use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, interior};
 use super::image_stamps::{CropKey, ImageStamps};
 use super::raster::Exec;
 use super::shade::{Clip, is_slanted};
-use crate::render::instance::shader_consts;
-use crate::render::{INSTANCE_WORDS, Instance, Kind};
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, shader_consts};
 
 /// Minimum instance count before per-instance damage hashing splits across pool workers.
 const PARALLEL_HASH_MIN: usize = 2048;
@@ -230,7 +229,7 @@ fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
                 }
             }
         }
-        Some(Kind::BackdropBlur) if i.params[2] == crate::render::BACKDROP_FILTER_PARAM => {
+        Some(Kind::BackdropBlur) if i.params[2] == rune_paint::BACKDROP_FILTER_PARAM => {
             if let Some(m) = scene.backdrop_filter_at(n as u32) {
                 h = mix(h, 1);
                 for pair in m.as_slice().chunks_exact(2) {
@@ -280,7 +279,7 @@ pub(super) struct Flat {
     sure: [f32; 4],
 }
 
-fn flat(i: &crate::render::Instance) -> Option<Flat> {
+fn flat(i: &Instance) -> Option<Flat> {
     if i.kind() != Some(Kind::Rect) || i.rect[2] < TILE_W as f32 || i.rect[3] < TILE_H as f32 { return None; }
     let solid = interior(i)?;
     let clip = Clip::of(i);

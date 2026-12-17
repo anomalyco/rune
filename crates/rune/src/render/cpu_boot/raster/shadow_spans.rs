@@ -10,8 +10,7 @@ use super::Painter;
 use super::segments::{centres, row_segments};
 use super::super::bin::{Solid, TILE_W, intersect};
 use super::super::shade::{self, Clip};
-use crate::render::instance::shader_consts;
-use crate::render::{Instance, corner_extent};
+use rune_paint::{Instance, corner_extent, shader_consts};
 
 /// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
 /// AA ring into a skipped or fast-filled interior span.

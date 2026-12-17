@@ -8,7 +8,7 @@ use super::super::blend;
 use super::super::shade::{
     Clip, ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
 };
-use crate::render::Instance;
+use rune_paint::Instance;
 
 impl Painter<'_, '_> {
     /// A `KIND_IMAGE` from its image page.
