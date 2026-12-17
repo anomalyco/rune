@@ -331,12 +331,14 @@ pub fn validate_module(
             )?,
             None => None,
         };
-        let ty = declared_ty.unwrap_or_else(|| match eval_res {
-            Some((v, f)) => eval::const_value_type(v, f),
-            None => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
+        let default = eval_res
+            .map(|(v, _)| if declared_ty.is_none() { eval::materialize_abstract(v, o.span) } else { Ok(v) })
+            .transpose()?;
+        let ty = declared_ty.unwrap_or_else(|| match (default, eval_res) {
+            (Some(v), Some((_, f))) => eval::const_value_type(v, f),
+            _ => o.init.as_ref().map_or(Type::Scalar(Scalar::F32), |e| ctx.infer_const_type(e)),
         });
-        let default = eval_res.map(|(v, _)| v);
-        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.as_str()); }
+        if eval_res.is_some_and(|(_, f)| f) { f16_names.insert(o.name.clone()); }
         if let Some(v) = default { override_consts.entry(o.name.clone()).or_insert(v); }
         else { override_names.insert(o.name.clone()); }
         ctx.overrides.insert(o.name.clone(), (ty, default));

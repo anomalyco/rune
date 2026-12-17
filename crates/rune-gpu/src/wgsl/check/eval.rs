@@ -50,9 +50,20 @@ pub(super) fn eval_const_in(
     eval_const_typed(consts, None, expr, hint, span, depth).map(|(v, _)| v)
 }
 
+pub(super) fn eval_const_in_f16(
+    consts: &BTreeMap<String, ConstValue>,
+    f16_names: &HashSet<String>,
+    expr: &Expr,
+    hint: Option<&TypeExpr>,
+    span: Span,
+    depth: u32,
+) -> Result<ConstValue, WgslError> {
+    eval_const_typed(consts, Some(f16_names), expr, hint, span, depth).map(|(v, _)| v)
+}
+
 fn eval_const_typed(
     consts: &BTreeMap<String, ConstValue>,
-    f16_names: Option<&HashSet<&str>>,
+    f16_names: Option<&HashSet<String>>,
     expr: &Expr,
     hint: Option<&TypeExpr>,
     span: Span,
@@ -124,7 +135,7 @@ impl ConstEnv<'_> {
         &self,
         expr: &Expr,
         hint: Option<&TypeExpr>,
-        f16_names: Option<&HashSet<&str>>,
+        f16_names: Option<&HashSet<String>>,
         depth: u32,
     ) -> Result<Option<(ConstValue, bool)>, WgslError> {
         if depth > MAX_CHECK_DEPTH {
@@ -264,26 +275,12 @@ impl ConstEnv<'_> {
     }
 }
 
-pub(super) fn validate_const_expr(
-    consts: &BTreeMap<String, ConstValue>,
-    composite_consts: &HashSet<String>,
-    structs: &BTreeMap<String, StructLayout>,
-    aliases: &HashMap<String, Type>,
-    expr: &Expr,
-    hint: Option<&TypeExpr>,
-    span: Span,
-    depth: u32,
-) -> Result<Option<ConstValue>, WgslError> {
-    ConstEnv { consts, composite_consts, overrides: None, structs, aliases, span }
-        .check(expr, hint, depth)
-}
-
 pub(super) fn validate_const_expr_f16(
     consts: &BTreeMap<String, ConstValue>,
     composite_consts: &HashSet<String>,
     structs: &BTreeMap<String, StructLayout>,
     aliases: &HashMap<String, Type>,
-    f16_names: &HashSet<&str>,
+    f16_names: &HashSet<String>,
     expr: &Expr,
     hint: Option<&TypeExpr>,
     span: Span,
@@ -293,10 +290,10 @@ pub(super) fn validate_const_expr_f16(
         .check_with_f16(expr, hint, Some(f16_names), depth)
 }
 
-pub(super) fn collect_f16_consts<'a>(
-    consts: &'a [ConstDecl],
+pub(super) fn collect_f16_consts(
+    consts: &[ConstDecl],
     ctx: &CheckCtx,
-) -> Result<HashSet<&'a str>, WgslError> {
+) -> Result<HashSet<String>, WgslError> {
     let mut f16_names = HashSet::new();
     for c in consts {
         let hint = c
@@ -316,10 +313,20 @@ pub(super) fn collect_f16_consts<'a>(
         if res.is_some_and(|(_, is_f16)| is_f16)
             || matches!(&hint, Some(TypeExpr::Named(n)) if n == "f16")
         {
-            f16_names.insert(c.name.as_str());
+            f16_names.insert(c.name.clone());
         }
     }
     Ok(f16_names)
+}
+
+pub(super) fn materialize_abstract(v: ConstValue, span: Span) -> Result<ConstValue, WgslError> {
+    match v {
+        ConstValue::AbstractInt(x) => i32::try_from(x)
+            .map(ConstValue::I32)
+            .map_err(|_| WgslError::at(span, format!("override value {x} out of i32 range"))),
+        ConstValue::AbstractFloat(x) => checked_const_float(x, "f32", span),
+        other => Ok(other),
+    }
 }
 
 pub(super) fn const_value_type(v: ConstValue, is_f16: bool) -> Type {

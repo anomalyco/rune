@@ -873,10 +873,13 @@ const H_EQ = f16(65504) == f16(65504); const H_REF: f16 = 65504.0; const H_F = f
 const U_NI = u32(-1i); const I_HU = i32(2147483648u); const U_F = u32(7.9); const U_F32 = u32(7.9f);
 const I_F = i32(-7.9); const U_B = u32(true); const I_B = i32(true); const ABS_BIG = 1e39;
 const I_MIN: i32 = -2147483648; const U_MAX: u32 = 4294967295; alias ArrCast = array<f32, u32(3.9)>;
-override N = 1u + 2u; override N2 = N + 1u; @compute @workgroup_size(1) fn main() {}";
+override N = 1u + 2u; override N2 = N + 1u; override O_I = -2147483648; override O_F = 1.5;
+fn shadow_ok() { const H = f16(65504); { const H: f32 = 65504.0; const _OK = H * 2.0; } }
+@compute @workgroup_size(1) fn main() {}";
     let m = parse_and_validate(ok).expect("valid const scalar casts and hints must pass");
     assert_eq!((m.const_f32("U_RAW"), m.const_f32("I_RAW")), (Some(42.0), Some(-7.0)));
     assert_eq!((m.override_default("N"), m.override_default("N2")), (Some(ConstValue::U32(3)), Some(ConstValue::U32(4))));
+    assert_eq!((m.override_default("O_I"), m.override_default("O_F")), (Some(ConstValue::I32(i32::MIN)), Some(ConstValue::F32(1.5))));
     for (name, want) in [
         ("F_U", ConstValue::F32(42.0)), ("F_I", ConstValue::F32(-7.0)), ("F_B", ConstValue::F32(1.0)), ("F_AI", ConstValue::F32(12.0)),
         ("H_U", ConstValue::F32(65504.0)), ("H_AI", ConstValue::F32(-65504.0)), ("H_OK", ConstValue::F32(65504.0)),
@@ -896,6 +899,8 @@ override N = 1u + 2u; override N2 = N + 1u; @compute @workgroup_size(1) fn main(
         "enable f16; const C = 65504.0h + 1.0h;", "enable f16; const H: f16 = 65504.0; const C = H * 2.0;",
         "enable f16; const H = 65504.0h; override O = H * 2.0;", "enable f16; override H = f16(65504); override O = H * f16(2);",
         "enable f16; const H: f16 = 65504.0; var<private> p = H * 2.0;", "enable f16; fn g() { const L = f16(65504) * f16(2); }",
+        "enable f16; fn g() { const H = f16(65504); const C = H * 2.0; }", "enable f16; const H: f16 = 65504.0; fn g() { const C = H * 2.0; }",
+        "override N = 2147483648;", "override N = -2147483649;", "override F = 1e39;",
     ] { assert_invalid(decl, &format!("{decl}\n@compute @workgroup_size(1) fn main() {{}}")); }
     let ovf = parse_and_validate("const C = 1e20f * 1e20f; @compute @workgroup_size(1) fn f() {}").expect_err("f32 overflow");
     assert!(ovf.message.contains("floating-point const arithmetic overflow or NaN"), "{ovf}");
