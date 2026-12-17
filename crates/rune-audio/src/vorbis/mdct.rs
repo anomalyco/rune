@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::f64::consts::{FRAC_PI_2, TAU};
+use core::mem::size_of;
 
 use super::VorbisError;
 use super::bits::{alloc_zeroed, reserve_exact};
@@ -80,6 +81,16 @@ pub struct Imdct {
 }
 
 impl Imdct {
+    /// Returns the fixed heap bytes allocated by [`Self::new`] for block size `n`.
+    #[inline]
+    pub(super) const fn heap_bytes(n: usize) -> usize {
+        let n4 = n / 4;
+        let half_n4 = n4 / 2;
+        (4 * n4 + 2 * half_n4)
+            .saturating_mul(size_of::<f64>())
+            .saturating_add(n4.saturating_mul(size_of::<u16>()))
+    }
+
     /// Creates an inverse MDCT plan for block size `n` (a power of two in `64..=8192`).
     pub fn new(n: usize) -> Result<Self, VorbisError> {
         if !(64..=8192).contains(&n) || !n.is_power_of_two() {

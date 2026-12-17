@@ -165,8 +165,11 @@ fn decode_aac_adts(
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let first = probe_aac_info(bytes)?;
     limits.validate_stream(first.sample_rate, first.channels)?;
+    let aac_scratch = AacDecoder::scratch_bytes(first.channels as u8);
+    limits.check_bytes(aac_scratch)?;
     let ch = usize::from(first.channels);
     let max_samples = max_samples_for(limits, first.channels);
+    let initial_out_cap = out.capacity();
     out.clear();
 
     let mut dec = AacDecoder::new_adts();
@@ -210,7 +213,26 @@ fn decode_aac_adts(
         let add_samples = (expected as usize)
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
-        reserve_audio_samples(out, add_samples, 0, limits, max_samples)?;
+        let temp_bytes = AacDecoder::multi_block_temp_bytes(frame_ch, header.raw_data_blocks)
+            .ok_or_else(|| overflow_err(limits))?;
+        let overhead_bytes = aac_scratch
+            .checked_add(temp_bytes)
+            .ok_or_else(|| overflow_err(limits))?;
+        if temp_bytes > 0 {
+            let needed_len = out
+                .len()
+                .checked_add(add_samples)
+                .ok_or_else(|| overflow_err(limits))?;
+            let capped =
+                max_samples.min(limits.max_bytes.saturating_sub(overhead_bytes) / size_of::<f32>());
+            if needed_len <= capped {
+                let target_cap = capped.max(initial_out_cap);
+                if out.capacity() > target_cap {
+                    out.shrink_to(target_cap);
+                }
+            }
+        }
+        reserve_audio_samples(out, add_samples, overhead_bytes, limits, max_samples)?;
         match dec.decode_frame(&bytes[offset..end], out) {
             Ok(_n) => decoded_frames = next_frames,
             Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
@@ -241,7 +263,7 @@ fn decode_mp4(
     let probed = mp4::probe_mp4(bytes).map_err(|e| map_mp4_err(e, limits))?;
     let (probed_sr, probed_ch, _, _) = inspect_mp4_codec(probed.codec)?;
     limits.validate_stream(probed_sr, probed_ch)?;
-    if matches!(probed.codec, Mp4Codec::Aac { .. }) {
+    let codec_scratch = if matches!(probed.codec, Mp4Codec::Aac { .. }) {
         let expected = u64::from(probed.sample_count)
             .checked_mul(aac::SAMPLES_PER_FRAME as u64)
             .ok_or(AudioError::FramesExceeded {
@@ -249,6 +271,9 @@ fn decode_mp4(
                 max: limits.max_frames,
             })?;
         let _total = limits.checked_sample_count(expected, probed_ch)?;
+        let aac_scratch = AacDecoder::scratch_bytes(probed_ch as u8);
+        limits.check_bytes(aac_scratch)?;
+        aac_scratch
     } else if u64::from(probed.sample_count) > limits.max_frames {
         return Err(AudioError::FramesExceeded {
             frames: u64::from(probed.sample_count),
@@ -256,10 +281,18 @@ fn decode_mp4(
         });
     } else if let Mp4Codec::Opus { dops } = probed.codec {
         let head = parse_dops(dops)?;
-        limits.check_bytes(OpusDecoder::scratch_bytes(head.channels))?;
-    }
+        let opus_scratch = OpusDecoder::scratch_bytes(head.channels);
+        limits.check_bytes(opus_scratch)?;
+        opus_scratch
+    } else {
+        0
+    };
 
-    let mut reader = Mp4AudioReader::new(bytes).map_err(|e| map_mp4_err(e, limits))?;
+    let (mut reader, table_bytes) = Mp4AudioReader::new_with_max_bytes(bytes, limits.max_bytes)?;
+    let overhead_bytes = codec_scratch
+        .checked_add(table_bytes)
+        .ok_or_else(|| overflow_err(limits))?;
+    limits.check_bytes(overhead_bytes)?;
     let mp4_info = *reader.info();
     out.clear();
 
@@ -270,7 +303,13 @@ fn decode_mp4(
             let ch = usize::from(ch_u16);
             let max_samples = max_samples_for(limits, ch_u16);
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
-                reserve_audio_samples(out, aac::SAMPLES_PER_FRAME * ch, 0, limits, max_samples)?;
+                reserve_audio_samples(
+                    out,
+                    aac::SAMPLES_PER_FRAME * ch,
+                    overhead_bytes,
+                    limits,
+                    max_samples,
+                )?;
                 match dec.decode_frame(sample.data, out) {
                     Ok(_n) => {}
                     Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
@@ -281,7 +320,6 @@ fn decode_mp4(
         }
         Mp4Codec::Opus { dops } => {
             let head = parse_dops(dops)?;
-            let scratch_bytes = OpusDecoder::scratch_bytes(head.channels);
             let mut dec = OpusDecoder::from_head(head)?;
             let ch_u16 = u16::from(dec.channels());
             let ch = usize::from(ch_u16);
@@ -297,7 +335,7 @@ fn decode_mp4(
                 let add = pkt_frames
                     .checked_mul(ch)
                     .ok_or_else(|| overflow_err(limits))?;
-                reserve_audio_samples(out, add, scratch_bytes, limits, max_samples)?;
+                reserve_audio_samples(out, add, overhead_bytes, limits, max_samples)?;
                 match dec.decode_packet(sample.data, out) {
                     Ok(_n) => decoded_frames = next_frames,
                     Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
@@ -308,9 +346,19 @@ fn decode_mp4(
         }
         Mp4Codec::Flac { dfla } => {
             let (flac_info, _) = flac::parse_metadata_blocks(dfla)?;
+            let flac_limits = DecodeLimits {
+                max_bytes: limits.max_bytes.saturating_sub(table_bytes),
+                ..*limits
+            };
             let mut scratch = Vec::new();
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
-                match flac::decode_flac_frame(sample.data, &flac_info, limits, &mut scratch, out) {
+                match flac::decode_flac_frame(
+                    sample.data,
+                    &flac_info,
+                    &flac_limits,
+                    &mut scratch,
+                    out,
+                ) {
                     Ok(_n) => {}
                     Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
                     Err(e) => return Err(e),

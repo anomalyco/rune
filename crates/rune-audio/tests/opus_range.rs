@@ -835,3 +835,60 @@ fn range_laplace_grid_and_tight_shared_byte_packing() {
     assert_eq!(carry_dec.dec_bits(25), 0x01AB_CD05);
     assert_eq!(carry_dec.dec_bits(32), 0xA55A_3C91);
 }
+
+#[test]
+fn range_decoder_guards_invalid_frequencies_shifts_and_degenerate_icdfs() {
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    assert_eq!(d.decode(0), 0);
+    assert!(d.error());
+    assert!(d.range() >= 1);
+
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    let sym = d.decode(u32::MAX);
+    assert!(sym < u32::MAX);
+    assert!(d.error());
+    assert!(d.range() >= 1);
+
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    assert_eq!(d.decode_bin(0), 0);
+    assert!(!d.error());
+    assert!(d.range() >= 1);
+
+    for bits in [32u32, u32::MAX] {
+        let mut d = RangeDecoder::new(&[0xFF; 8]);
+        assert_eq!(d.decode_bin(bits), 0);
+        assert!(d.error());
+    }
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    let _ = d.dec_bit_logp(1);
+    assert_eq!(d.range(), 1u32 << 30);
+    assert!(!d.error());
+    let sym = d.decode_bin(31);
+    assert!(sym < (1u32 << 31));
+    assert!(d.error());
+    assert!(d.range() >= 1);
+
+    for logp in [0u32, 32, u32::MAX] {
+        let mut d = RangeDecoder::new(&[0xFF; 8]);
+        assert_eq!(d.dec_bit_logp(logp), 0);
+        assert!(d.error());
+        assert!(d.range() >= 1);
+    }
+
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    assert_eq!(d.dec_icdf(&[], 8), 0);
+    assert!(d.error());
+    assert!(d.range() >= 1);
+
+    let mut d = RangeDecoder::new(&[0xFF; 8]);
+    assert_eq!(d.dec_icdf(&[0], 32), 0);
+    assert!(d.error());
+    assert!(d.range() >= 1);
+
+    for bad in [&[100u8, 100][..], &[10u8, 20][..]] {
+        let mut d = RangeDecoder::new(&[0xFF; 8]);
+        let _ = d.dec_icdf(bad, 8);
+        assert!(d.error());
+        assert!(d.range() >= 1);
+    }
+}

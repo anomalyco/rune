@@ -221,13 +221,14 @@ impl Floor1 {
     /// `spectrum` (Vorbis I §7.2.4, §4.3.6).
     pub fn synthesize_and_mul(&self, y_raw: &[u32; MAX_FLOOR1_VALUES], spectrum: &mut [f32]) {
         let range = i64::from(FLOOR1_RANGES[usize::from(self.multiplier - 1)]);
+        let max_y = (range - 1).max(0);
         let mult = i64::from(self.multiplier);
         let mut step2 = [false; MAX_FLOOR1_VALUES];
         let mut final_y = [0i64; MAX_FLOOR1_VALUES];
         step2[0] = true;
         step2[1] = true;
-        final_y[0] = i64::from(y_raw[0]);
-        final_y[1] = i64::from(y_raw[1]);
+        final_y[0] = i64::from(y_raw[0]).clamp(0, max_y);
+        final_y[1] = i64::from(y_raw[1]).clamp(0, max_y);
 
         for i in 2..self.values {
             let lo = usize::from(self.low_neighbor[i]);
@@ -264,6 +265,7 @@ impl Floor1 {
                 step2[i] = false;
                 final_y[i] = predicted;
             }
+            final_y[i] = final_y[i].clamp(0, max_y);
         }
 
         let mut hx = 0usize;
@@ -290,14 +292,31 @@ impl Floor1 {
 /// (Vorbis I §9.2.6).
 #[inline]
 pub const fn render_point(x0: i64, y0: i64, x1: i64, y1: i64, x: i64) -> i64 {
-    let dy = y1 - y0;
-    let adx = x1 - x0;
+    let dy = (y1 as i128) - (y0 as i128);
+    let adx = (x1 as i128) - (x0 as i128);
     if adx == 0 {
         return y0;
     }
-    let ady = if dy < 0 { -dy } else { dy };
-    let off = (ady * (x - x0)) / adx;
-    if dy < 0 { y0 - off } else { y0 + off }
+    let dx = (x as i128) - (x0 as i128);
+    let mag = (dy.unsigned_abs() * dx.unsigned_abs()) / adx.unsigned_abs();
+    let step = if mag > i128::MAX as u128 {
+        i128::MAX
+    } else {
+        mag as i128
+    };
+    let neg = (dx < 0) ^ (adx < 0) ^ (dy < 0);
+    let res = if neg {
+        (y0 as i128).saturating_sub(step)
+    } else {
+        (y0 as i128).saturating_add(step)
+    };
+    if res < i64::MIN as i128 {
+        i64::MIN
+    } else if res > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        res as i64
+    }
 }
 
 /// Renders a Floor 1 Bresenham-style line segment into `out[x0..x1.min(out.len())]` using
@@ -321,13 +340,13 @@ fn render_line_with(
     if x1 <= x0 {
         return;
     }
-    let dy = y1 - y0;
-    let adx = (x1 - x0) as i64;
+    let dy = i128::from(y1) - i128::from(y0);
+    let adx = (x1 - x0) as i128;
     let base = dy / adx;
     let sy = if dy < 0 { base - 1 } else { base + 1 };
     let ady = dy.abs() - base.abs() * adx;
-    let mut y = y0;
-    let mut err = 0i64;
+    let mut y = i128::from(y0);
+    let mut err = 0i128;
     let limit = x1.min(out.len());
     if x0 < limit {
         apply(
@@ -335,7 +354,7 @@ fn render_line_with(
             FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize],
         );
     }
-    for slot in &mut out[(x0 + 1).min(limit)..limit] {
+    for slot in &mut out[x0.saturating_add(1).min(limit)..limit] {
         err += ady;
         if err >= adx {
             err -= adx;

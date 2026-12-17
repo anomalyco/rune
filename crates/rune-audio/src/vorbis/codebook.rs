@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use super::bits::{BitReader, alloc_zeroed, float32_unpack, ilog, lookup1_values, reserve_exact};
-use super::{MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, VorbisError};
+use super::{ByteBudget, MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, VorbisError};
 
 const CODEBOOK_SYNC: u32 = 0x564342;
 const MAX_CODE_LEN: usize = 32;
@@ -44,7 +44,16 @@ impl HuffmanTree {
     /// an unused entry; `1..=32` gives the codeword bit length).
     ///
     /// Rejects oversubscribed, undersubscribed, and invalid single-entry (`length != 1`) trees.
+    #[allow(dead_code)] // Used by #[path] integration tests.
     pub fn from_lengths(lengths: &[u8]) -> Result<Self, VorbisError> {
+        let mut budget = ByteBudget::new(usize::MAX);
+        Self::from_lengths_with_budget(lengths, &mut budget)
+    }
+
+    pub(super) fn from_lengths_with_budget(
+        lengths: &[u8],
+        budget: &mut ByteBudget,
+    ) -> Result<Self, VorbisError> {
         if lengths.len() > MAX_CODEBOOK_ENTRIES {
             return Err(VorbisError::LimitExceeded);
         }
@@ -78,7 +87,9 @@ impl HuffmanTree {
         let mut nodes = Vec::new();
         // A full binary tree with `used >= 2` leaves has `used - 1` internal nodes; a single-entry
         // tree holds only the root node.
-        reserve_exact(&mut nodes, used.saturating_sub(1).max(1))?;
+        let node_count = used.saturating_sub(1).max(1);
+        budget.charge_count::<[i32; 2]>(node_count)?;
+        reserve_exact(&mut nodes, node_count)?;
         nodes.push([0, 0]);
 
         let mut marker = [0u64; MAX_CODE_LEN + 1];
@@ -202,11 +213,13 @@ pub struct Codebook {
 }
 
 impl Codebook {
-    /// Parses one codebook from the Vorbis setup header while enforcing global DoS budgets.
-    pub fn parse(
+    /// Parses one codebook from the Vorbis setup header while enforcing global DoS and byte
+    /// budgets.
+    pub(super) fn parse(
         reader: &mut BitReader<'_>,
         remaining_entries: &mut usize,
         remaining_multiplicands: &mut usize,
+        budget: &mut ByteBudget,
     ) -> Result<Self, VorbisError> {
         if reader.read_bits(24)? != CODEBOOK_SYNC {
             return Err(VorbisError::InvalidCodebook);
@@ -220,6 +233,7 @@ impl Codebook {
             .checked_sub(entries)
             .ok_or(VorbisError::LimitExceeded)?;
 
+        budget.charge(entries)?;
         let mut lengths = alloc_zeroed(entries, 0u8)?;
         let ordered = reader.read_bit()?;
         if ordered {
@@ -248,7 +262,9 @@ impl Codebook {
             }
         }
 
-        let tree = HuffmanTree::from_lengths(&lengths)?;
+        let tree = HuffmanTree::from_lengths_with_budget(&lengths, budget)?;
+        drop(lengths);
+        budget.release(entries);
         let lookup_type = reader.read_bits(4)?;
         let vq = match lookup_type {
             0 => VqLookup::None,
@@ -278,6 +294,7 @@ impl Codebook {
                     .checked_sub(lookup_values)
                     .ok_or(VorbisError::LimitExceeded)?;
 
+                budget.charge_count::<u16>(lookup_values)?;
                 let mut multiplicands = Vec::new();
                 reserve_exact(&mut multiplicands, lookup_values)?;
                 for _ in 0..lookup_values {

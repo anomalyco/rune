@@ -576,20 +576,17 @@ fn read_main_data(
     let n_ch = header.channel_count();
 
     for gr in 0..n_gr {
-        if skipped < underflow_bits {
-            for ch in 0..n_ch {
-                samples[gr][ch].fill(0.0);
-                frame.granules[gr].channels[ch].rzero = 0;
-                skipped += usize::from(frame.granules[gr].channels[ch].part2_3_length);
-            }
-            if skipped > underflow_bits {
-                part2_3_begin = skipped - underflow_bits;
-            }
-            continue;
-        }
-
         for ch in 0..n_ch {
             let p23 = usize::from(frame.granules[gr].channels[ch].part2_3_length);
+            if skipped < underflow_bits {
+                samples[gr][ch].fill(0.0);
+                frame.granules[gr].channels[ch].rzero = 0;
+                skipped = skipped.saturating_add(p23);
+                if skipped > underflow_bits {
+                    part2_3_begin = skipped.saturating_sub(underflow_bits);
+                }
+                continue;
+            }
             let p23_end = part2_3_begin
                 .checked_add(p23)
                 .ok_or(Mp3Error::InvalidData)?;

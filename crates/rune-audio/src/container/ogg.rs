@@ -7,8 +7,10 @@ use crate::AudioInfo;
 use crate::error::{AudioError, DecodeLimits, map_vorbis_err};
 use crate::flac;
 use crate::ogg::{
-    self, OggCodec, OggPacketReader, parse_ogg_flac_head, parse_opus_head, parse_vorbis_head,
+    self, OggCodec, OggPacketReader, OggPageIter, parse_ogg_flac_head, parse_opus_head,
+    parse_vorbis_head,
 };
+
 use crate::opus::{self, OpusDecoder};
 use crate::probe::AudioFormat;
 use crate::vorbis::VorbisDecoder;
@@ -18,6 +20,8 @@ use super::{
     is_skippable_vorbis_err, max_samples_for, opus_packet_frames, overflow_err,
     reserve_audio_samples, reserve_temp_samples,
 };
+
+const EMPTY_VORBIS_COMMENT: &[u8; 16] = b"\x03vorbis\0\0\0\0\0\0\0\0\x01";
 
 pub(super) fn decode_ogg(
     bytes: &[u8],
@@ -52,9 +56,10 @@ pub(super) fn decode_ogg(
             out,
         ),
         OggCodec::Vorbis => decode_ogg_vorbis(
+            bytes,
             &mut reader,
             bos.serial,
-            &bos.data,
+            bos.data,
             bos.is_eos,
             limits,
             apply_trim,
@@ -184,16 +189,21 @@ fn decode_ogg_opus(
 }
 
 fn decode_ogg_vorbis(
+    bytes: &[u8],
     reader: &mut OggPacketReader<'_>,
     serial: u32,
-    ident: &[u8],
+    ident: Vec<u8>,
     bos_is_eos: bool,
     limits: &DecodeLimits,
     apply_trim: bool,
     skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
-    let head = parse_vorbis_head(ident)?;
+    let head = parse_vorbis_head(&ident)?;
+    let mut ident_buf = [0u8; 30];
+    ident_buf.copy_from_slice(&ident);
+    let ident_len = ident.len();
+    drop(ident);
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(head.sample_rate, ch_u16)?;
@@ -210,29 +220,52 @@ fn decode_ogg_vorbis(
         return Err(AudioError::MissingData);
     }
 
-    let mut comment: Option<Vec<u8>> = None;
+    // Verify cumulative header and buffered Ogg bytes without allocating before reading comment
+    // and setup; ident is on the stack and comment is dropped right after validation so the reader
+    // never allocates against bytes still retained on the heap.
+    let trailing_buffered = check_vorbis_header_budget(bytes, serial, limits)?;
+    let mut saw_comment = false;
+    let mut comment_err: Option<AudioError> = None;
     let mut setup: Option<Vec<u8>> = None;
     let mut headers_ended = false;
+    let mut header_bytes = ident_len;
+    limits.check_bytes(header_bytes)?;
     while let Some(pkt) = reader.next_packet()? {
         if pkt.serial != serial {
             continue;
         }
-        if comment.is_none() {
-            comment = Some(pkt.data);
+        header_bytes = header_bytes
+            .checked_add(pkt.data.len())
+            .ok_or_else(|| overflow_err(limits))?;
+        limits.check_bytes(header_bytes)?;
+        if !saw_comment {
+            saw_comment = true;
             if pkt.is_eos {
                 return Err(AudioError::MissingData);
             }
+            comment_err = validate_vorbis_comment(&pkt.data).err();
+            drop(pkt);
         } else {
             headers_ended = pkt.is_eos;
             setup = Some(pkt.data);
             break;
         }
     }
-    let (Some(comment), Some(setup)) = (comment, setup) else {
+    let Some(setup) = setup else {
         return Err(AudioError::MissingData);
     };
-    let mut dec = VorbisDecoder::from_headers(ident, &comment, &setup)
-        .map_err(|e| map_vorbis_err(e, limits))?;
+    if let Some(err) = comment_err {
+        return Err(err);
+    }
+    let held_setup = setup.capacity().saturating_add(trailing_buffered);
+    let dec_budget = limits.max_bytes.saturating_sub(held_setup);
+    let mut dec = VorbisDecoder::from_headers_with_limit(
+        &ident_buf,
+        EMPTY_VORBIS_COMMENT,
+        &setup,
+        dec_budget,
+    )?;
+    drop(setup);
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
     let mut decoded_frames = 0u64;
@@ -246,17 +279,31 @@ fn decode_ogg_vorbis(
             }
             if primed {
                 let _min = checked_add_frames(decoded_frames, min_pkt_frames as u64, limits)?;
-                reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), 0, limits)?;
+                let scratch_bytes = dec.scratch_bytes();
+                reserve_temp_samples(
+                    &mut pkt_buf,
+                    max_pkt_samples,
+                    out.capacity(),
+                    scratch_bytes,
+                    limits,
+                )?;
             } else {
                 pkt_buf.clear();
             }
+            let buf_bytes = out
+                .capacity()
+                .checked_add(pkt_buf.capacity())
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .ok_or_else(|| overflow_err(limits))?;
+            dec.set_max_bytes(limits.max_bytes.saturating_sub(buf_bytes));
             match dec.decode_packet(&pkt.data, &mut pkt_buf) {
                 Ok(frames) => {
                     primed = true;
                     decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
                     if !pkt_buf.is_empty() {
                         let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
-                        reserve_audio_samples(out, pkt_buf.len(), temp_bytes, limits, max_samples)?;
+                        let overhead = dec.scratch_bytes().saturating_add(temp_bytes);
+                        reserve_audio_samples(out, pkt_buf.len(), overhead, limits, max_samples)?;
                         out.extend_from_slice(&pkt_buf);
                     }
                 }
@@ -369,4 +416,143 @@ fn validate_ogg_flac_meta(packet: &[u8]) -> Result<bool, AudioError> {
         return Err(AudioError::InvalidHeader);
     }
     Ok((head & 0x80) != 0)
+}
+
+fn check_vorbis_header_budget(
+    bytes: &[u8],
+    serial: u32,
+    limits: &DecodeLimits,
+) -> Result<usize, AudioError> {
+    let mut held = 0usize;
+    let mut buffered = 0usize;
+    let mut seen_target = 0u8;
+    let mut streams = [(0u32, 0u32, 0usize); 64];
+    let mut n_streams = 0usize;
+
+    for page_res in OggPageIter::new(bytes) {
+        let Ok(page) = page_res else {
+            return Ok(0);
+        };
+        if page.is_continued() && page.is_bos() {
+            return Ok(0);
+        }
+        let slot = match streams[..n_streams]
+            .iter()
+            .position(|&(s, _, _)| s == page.serial)
+        {
+            Some(i) => {
+                if page.is_bos() || streams[i].1 != page.sequence_number {
+                    return Ok(0);
+                }
+                streams[i].1 = streams[i].1.wrapping_add(1);
+                i
+            }
+            None => {
+                if !page.is_bos() || page.sequence_number != 0 || n_streams >= streams.len() {
+                    return Ok(0);
+                }
+                let i = n_streams;
+                streams[i] = (page.serial, 1, 0);
+                n_streams += 1;
+                i
+            }
+        };
+        if page.is_continued() != (streams[slot].2 > 0) {
+            return Ok(0);
+        }
+
+        let mut page_pkts = [0usize; 255];
+        let mut n_pkts = 0usize;
+        let mut seg_idx = 0usize;
+        while seg_idx < page.segment_table.len() {
+            let mut chunk_len = 0usize;
+            let mut terminated = false;
+            while let Some(&lacing) = page.segment_table.get(seg_idx) {
+                seg_idx += 1;
+                chunk_len += usize::from(lacing);
+                if lacing < 255 {
+                    terminated = true;
+                    break;
+                }
+            }
+            buffered = buffered
+                .checked_add(chunk_len)
+                .ok_or_else(|| overflow_err(limits))?;
+            let total = held
+                .checked_add(buffered)
+                .ok_or_else(|| overflow_err(limits))?;
+            limits.check_bytes(total)?;
+            streams[slot].2 += chunk_len;
+            if terminated {
+                page_pkts[n_pkts] = streams[slot].2;
+                n_pkts += 1;
+                streams[slot].2 = 0;
+            }
+        }
+        if page.is_eos() {
+            if streams[slot].2 != 0 {
+                return Ok(0);
+            }
+            n_streams -= 1;
+            streams[slot] = streams[n_streams];
+        }
+
+        let is_target = page.serial == serial;
+        for &pkt_len in &page_pkts[..n_pkts] {
+            buffered -= pkt_len;
+            if is_target {
+                seen_target += 1;
+                held = held
+                    .checked_add(pkt_len)
+                    .ok_or_else(|| overflow_err(limits))?;
+                if seen_target == 3 {
+                    return Ok(buffered);
+                }
+            }
+        }
+        if is_target && page.is_eos() {
+            return Ok(0);
+        }
+    }
+    Ok(0)
+}
+
+fn validate_vorbis_comment(comment: &[u8]) -> Result<(), AudioError> {
+    if comment.len() < 7 {
+        return Err(AudioError::UnexpectedEof);
+    }
+    if !comment.starts_with(b"\x03vorbis") {
+        return Err(AudioError::InvalidSignature);
+    }
+    let read_len = |pos: &mut usize| -> Result<usize, AudioError> {
+        let end = pos.checked_add(4).ok_or(AudioError::UnexpectedEof)?;
+        let raw = comment.get(*pos..end).ok_or(AudioError::UnexpectedEof)?;
+        *pos = end;
+        let n = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        usize::try_from(n).map_err(|_| AudioError::UnexpectedEof)
+    };
+    let skip = |pos: usize, len: usize| -> Result<usize, AudioError> {
+        let next = pos.checked_add(len).ok_or(AudioError::UnexpectedEof)?;
+        if next > comment.len() {
+            Err(AudioError::UnexpectedEof)
+        } else {
+            Ok(next)
+        }
+    };
+    let mut pos = 7usize;
+    let vendor_len = read_len(&mut pos)?;
+    pos = skip(pos, vendor_len)?;
+    let user_count = read_len(&mut pos)?;
+    if user_count > (comment.len() - pos) / 4 {
+        return Err(AudioError::UnexpectedEof);
+    }
+    for _ in 0..user_count {
+        let len = read_len(&mut pos)?;
+        pos = skip(pos, len)?;
+    }
+    let framing = *comment.get(pos).ok_or(AudioError::UnexpectedEof)?;
+    if (framing & 1) == 0 {
+        return Err(AudioError::InvalidHeader);
+    }
+    Ok(())
 }

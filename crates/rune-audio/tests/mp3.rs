@@ -766,3 +766,57 @@ fn strict_big_values_and_reserved_tables() {
     let _info = assert_ok(decode_mp3_into(&stuff, &limits, &mut out));
     assert_eq!(out.len(), 1152);
 }
+
+#[test]
+fn stereo_reservoir_underflow_only_silences_missing_channel_and_preserves_scfsi() {
+    let build = |mdb: u32, p23_00: u32, gr0_bv1: u32, gr1_bv1: u32, sfc: u32, sf: u32| {
+        let mut f = make_frame([0xFF, 0xFB, 0x90, 0x00], 417);
+        let mut w = MsbWriter::default();
+        w.push_pairs(&[mdb, 9, 0, 3, 0, 4, 0b1111, 4]);
+        let p23_01 = if sfc == 5 { 21 } else { 0 } + if gr0_bv1 != 0 { 3 } else { 0 };
+        let p23_11 = if gr1_bv1 != 0 { 3 } else { 0 };
+        w.push_pairs(&[p23_00, 12, 0, 32, 0, 15]);
+        w.push_pairs(&[
+            p23_01, 12, gr0_bv1, 9, 190, 8, sfc, 4, 0, 1, 1, 5, 0, 10, 7, 4, 0, 6,
+        ]);
+        w.push_pairs(&[0, 32, 0, 27]);
+        w.push_pairs(&[
+            p23_11, 12, gr1_bv1, 9, 190, 8, sfc, 4, 0, 1, 1, 5, 0, 10, 7, 4, 0, 6,
+        ]);
+        let skip_pad = p23_00.saturating_sub(mdb * 8);
+        if skip_pad > 0 {
+            w.push(0, skip_pad);
+        }
+        if sfc == 5 {
+            for _ in 0..21 {
+                w.push(sf, 1);
+            }
+        }
+        if gr0_bv1 != 0 {
+            w.push(0b010, 3);
+        }
+        if gr1_bv1 != 0 {
+            w.push(0b010, 3);
+        }
+        w.write_into(&mut f[4..]);
+        f
+    };
+
+    let limits = Mp3Limits::default();
+    let (mut exact_out, mut partial_out) = (Vec::new(), Vec::new());
+    let _ = assert_ok(decode_mp3_into(&build(2, 16, 1, 0, 0, 0), &limits, &mut exact_out));
+    let _ = assert_ok(decode_mp3_into(&build(1, 12, 1, 0, 0, 0), &limits, &mut partial_out));
+    assert_eq!(exact_out.len(), 1152 * 2);
+    assert_eq!(exact_out, partial_out);
+    assert_eq!(ch_peak(&exact_out, 0), 0.0);
+    assert!(ch_peak(&exact_out, 1) > 1e-4);
+
+    let (mut sf0_out, mut sf1_out) = (Vec::new(), Vec::new());
+    let _ = assert_ok(decode_mp3_into(&build(2, 16, 0, 1, 5, 0), &limits, &mut sf0_out));
+    let _ = assert_ok(decode_mp3_into(&build(2, 16, 0, 1, 5, 1), &limits, &mut sf1_out));
+    assert_eq!(ch_peak(&sf0_out, 0), 0.0);
+    assert_eq!(ch_peak(&sf1_out, 0), 0.0);
+    let (p0, p1) = (ch_peak(&sf0_out, 1), ch_peak(&sf1_out, 1));
+    assert!(p0 > 1e-4 && p1 > 1e-4);
+    assert!((p0 / p1 - core::f32::consts::SQRT_2).abs() < 1e-3);
+}

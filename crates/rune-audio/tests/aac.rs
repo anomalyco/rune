@@ -749,3 +749,66 @@ fn roundtrips_all_12_huffman_codebooks_and_verifies_dsp_math() {
     }
     assert_eq!(Imdct::build(12).err(), Some(AacError::InvalidData));
 }
+
+#[test]
+fn rejects_out_of_range_or_special_band_pulses_and_reports_scratch_bytes() {
+    let mono = AacDecoder::scratch_bytes(1);
+    assert!(mono > 80_000);
+    assert!(AacDecoder::scratch_bytes(2) > mono);
+    assert!(AacDecoder::scratch_bytes(u8::MAX) >= AacDecoder::scratch_bytes(MAX_CHANNELS));
+
+    let make_pulse = |sections: &[(u32, u32)], start_sfb: u32, offsets: &[u32]| -> Vec<u8> {
+        let max_sfb: u32 = sections.iter().map(|&(_, len)| len).sum();
+        let mut w = MsbWriter::default();
+        w.write_all(&[
+            (0, 3),
+            (0, 4),
+            (160, 8),
+            (0, 1),
+            (0, 2),
+            (0, 1),
+            (max_sfb, 6),
+            (0, 1),
+        ]);
+        for &(hcb, len) in sections {
+            w.write_all(&[(hcb, 4), (len, 5)]);
+        }
+        let mut noise_pcm = true;
+        for &(hcb, len) in sections {
+            if hcb == 0 {
+                continue;
+            }
+            for _ in 0..len {
+                if hcb == 13 && noise_pcm {
+                    noise_pcm = false;
+                    w.write(256, 9);
+                } else {
+                    w.write(0, 1);
+                }
+            }
+        }
+        w.write_all(&[(1, 1), ((offsets.len() - 1) as u32, 2), (start_sfb, 6)]);
+        for &off in offsets {
+            w.write_all(&[(off, 5), (1, 4)]);
+        }
+        w.write_all(&[(0, 1), (0, 1), (7, 3)]);
+        w.finish()
+    };
+
+    let cases = [
+        make_pulse(&[], 0, &[0]),              // max_sfb == 0
+        make_pulse(&[(1, 1)], 1, &[0]),        // start_sfb == max_sfb
+        make_pulse(&[(1, 1)], 0, &[4]),        // pos == bands[1] (4 at 44.1 kHz)
+        make_pulse(&[(1, 1)], 0, &[2, 2]),     // cumulative pos == bands[1]
+        make_pulse(&[(13, 1)], 0, &[0]),       // NOISE_HCB
+        make_pulse(&[(1, 1), (13, 1)], 0, &[4]), // crosses into NOISE_HCB band
+        make_pulse(&[(14, 1)], 0, &[0]),       // INTENSITY_HCB2
+        make_pulse(&[(15, 1)], 0, &[0]),       // INTENSITY_HCB
+    ];
+    let mut dec = must_ok(AacDecoder::from_asc(&ASC_44K_MONO), "aac");
+    let mut out = Vec::new();
+    for pkt in &cases {
+        assert_eq!(dec.decode_frame(pkt, &mut out), Err(AacError::InvalidData));
+        assert!(out.is_empty());
+    }
+}

@@ -117,16 +117,36 @@ impl<'a> RangeDecoder<'a> {
     /// Computes cumulative frequency for total `ft` (`ec_decode`); follow with [`Self::update`].
     #[inline]
     pub fn decode(&mut self, ft: u32) -> u32 {
-        debug_assert!(ft > 0 && ft <= self.rng);
+        if ft == 0 {
+            self.ext = 1;
+            self.error = true;
+            return 0;
+        }
         self.ext = self.rng / ft;
+        if self.ext == 0 {
+            self.ext = 1;
+            self.error = true;
+        }
         ft - (self.val / self.ext).saturating_add(1).min(ft)
     }
 
     /// Computes cumulative frequency for total `1 << bits` (`ec_decode_bin`).
     #[inline]
     pub fn decode_bin(&mut self, bits: u32) -> u32 {
-        debug_assert!(bits <= EC_CODE_SHIFT);
+        if bits == 0 {
+            self.ext = self.rng.max(1);
+            return 0;
+        }
+        if bits >= u32::BITS {
+            self.ext = 1;
+            self.error = true;
+            return 0;
+        }
         self.ext = self.rng >> bits;
+        if self.ext == 0 {
+            self.ext = 1;
+            self.error = true;
+        }
         let ft = 1u32 << bits;
         ft - (self.val / self.ext).saturating_add(1).min(ft)
     }
@@ -148,14 +168,23 @@ impl<'a> RangeDecoder<'a> {
     /// Decodes a single bit with `P(1) = 2^(-logp)` (`ec_dec_bit_logp`).
     #[inline]
     pub fn dec_bit_logp(&mut self, logp: u32) -> u32 {
-        debug_assert!(logp >= 1 && logp <= EC_CODE_SHIFT);
+        if logp == 0 || logp >= u32::BITS {
+            self.error = true;
+            return 0;
+        }
         let (r, d) = (self.rng, self.val);
         let s = r >> logp;
         let ret = d < s;
         if !ret {
-            self.val = d - s;
+            self.val = d.wrapping_sub(s);
         }
-        self.rng = if ret { s } else { r - s };
+        let next_rng = if ret { s } else { r.wrapping_sub(s) };
+        if next_rng == 0 {
+            self.rng = 1;
+            self.error = true;
+        } else {
+            self.rng = next_rng;
+        }
         self.normalize();
         u32::from(ret)
     }
@@ -163,7 +192,10 @@ impl<'a> RangeDecoder<'a> {
     /// Decodes a symbol index using an inverse CDF (`icdf[k] = (1 << ftb) - fh[k]`, ending in `0`).
     #[inline]
     pub fn dec_icdf(&mut self, icdf: &[u8], ftb: u32) -> usize {
-        debug_assert!(!icdf.is_empty() && icdf.last().copied() == Some(0) && ftb <= EC_CODE_SHIFT);
+        if icdf.is_empty() || ftb >= u32::BITS {
+            self.error = true;
+            return 0;
+        }
         let (mut s, d) = (self.rng, self.val);
         let r = s >> ftb;
         let (mut t, mut ret) = (s, 0usize);
@@ -175,8 +207,15 @@ impl<'a> RangeDecoder<'a> {
                 break;
             }
         }
+        if t <= s {
+            self.val = 0;
+            self.rng = self.rng.max(1);
+            self.error = true;
+            self.normalize();
+            return ret;
+        }
         self.val = d.wrapping_sub(s);
-        self.rng = t.wrapping_sub(s);
+        self.rng = t - s;
         self.normalize();
         ret
     }

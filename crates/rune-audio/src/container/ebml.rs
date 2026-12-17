@@ -261,8 +261,12 @@ fn decode_ebml_vorbis(
             .checked_mul(size_of::<f32>())
             .ok_or_else(|| overflow_err(limits))?,
     )?;
-    let mut dec = VorbisDecoder::from_headers(headers[0], headers[1], headers[2])
-        .map_err(|e| map_vorbis_err(e, limits))?;
+    let mut dec = VorbisDecoder::from_headers_with_limit(
+        headers[0],
+        headers[1],
+        headers[2],
+        limits.max_bytes,
+    )?;
     out.clear();
 
     let leading_skip = if apply_trim && track.codec_delay > 0 {
@@ -284,10 +288,23 @@ fn decode_ebml_vorbis(
         let block_id = reader.current_block_id();
         if primed {
             let _min = checked_add_frames(raw_frames, min_pkt_frames as u64, limits)?;
-            reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), 0, limits)?;
+            let scratch_bytes = dec.scratch_bytes();
+            reserve_temp_samples(
+                &mut pkt_buf,
+                max_pkt_samples,
+                out.capacity(),
+                scratch_bytes,
+                limits,
+            )?;
         } else {
             pkt_buf.clear();
         }
+        let buf_bytes = out
+            .capacity()
+            .checked_add(pkt_buf.capacity())
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| overflow_err(limits))?;
+        dec.set_max_bytes(limits.max_bytes.saturating_sub(buf_bytes));
         let n = match dec.decode_packet(pkt.data, &mut pkt_buf) {
             Ok(n) => n,
             Err(e) if skip_corrupt && is_skippable_vorbis_err(e) => {
@@ -306,7 +323,7 @@ fn decode_ebml_vorbis(
             ch,
             head.sample_rate,
             pkt.discard_padding,
-            0,
+            dec.scratch_bytes(),
             limits,
             max_samples,
             out,
