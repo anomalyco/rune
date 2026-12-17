@@ -26,7 +26,11 @@ pub(crate) type XIMStyle = c_ulong;
 
 pub(crate) const XIMPreeditCallbacks: XIMStyle = 0x0002;
 pub(crate) const XIMPreeditNothing: XIMStyle = 0x0008;
+pub(crate) const XIMPreeditNone: XIMStyle = 0x0010;
 pub(crate) const XIMStatusNothing: XIMStyle = 0x0400;
+pub(crate) const XIMStatusNone: XIMStyle = 0x0800;
+
+pub(crate) const QUEUED_ALREADY: c_int = 0;
 
 pub(crate) const XLookupChars: Status = 2;
 pub(crate) const XLookupBoth: Status = 4;
@@ -127,9 +131,11 @@ pub(crate) struct XlibFfi {
     pub(crate) XCloseDisplay: unsafe extern "C" fn(*mut Display) -> c_int,
     pub(crate) XConnectionNumber: unsafe extern "C" fn(*mut Display) -> c_int,
     pub(crate) XPending: unsafe extern "C" fn(*mut Display) -> c_int,
+    pub(crate) XEventsQueued: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
     pub(crate) XNextEvent: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
     pub(crate) XFlush: unsafe extern "C" fn(*mut Display) -> c_int,
     pub(crate) XFree: unsafe extern "C" fn(*mut c_void) -> c_int,
+    pub(crate) XSupportsLocale: unsafe extern "C" fn() -> Bool,
     pub(crate) XSetLocaleModifiers: unsafe extern "C" fn(*const c_char) -> *mut c_char,
     pub(crate) XOpenIM:
         unsafe extern "C" fn(*mut Display, *mut c_void, *mut c_char, *mut c_char) -> XIM,
@@ -197,9 +203,11 @@ impl XlibFfi {
             XCloseDisplay: sym!(c"XCloseDisplay"),
             XConnectionNumber: sym!(c"XConnectionNumber"),
             XPending: sym!(c"XPending"),
+            XEventsQueued: sym!(c"XEventsQueued"),
             XNextEvent: sym!(c"XNextEvent"),
             XFlush: sym!(c"XFlush"),
             XFree: sym!(c"XFree"),
+            XSupportsLocale: sym!(c"XSupportsLocale"),
             XSetLocaleModifiers: sym!(c"XSetLocaleModifiers"),
             XOpenIM: sym!(c"XOpenIM"),
             XCloseIM: sym!(c"XCloseIM"),

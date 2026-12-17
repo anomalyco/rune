@@ -5,9 +5,10 @@
 
 pub(crate) mod context;
 pub(crate) mod ffi;
+pub(crate) mod method;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, c_int, c_short, c_void};
+use std::ffi::{CStr, CString, c_int, c_short, c_void};
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
@@ -18,8 +19,11 @@ use rune_x11::xproto::KeyPressEvent;
 
 use self::context::ImeContext;
 use self::ffi::{
-    Display, XEvent, XIM, XIMCallback, XIMPreeditCallbacks, XIMPreeditNothing, XIMStatusNothing,
-    XIMStyle, XIMStyles, XKeyEvent, XPointer, XlibFfi,
+    Display, XEvent, XIM, XIMCallback, XIMPreeditCallbacks, XIMPreeditNone, XIMPreeditNothing,
+    XIMStatusNone, XIMStatusNothing, XIMStyle, XIMStyles, XKeyEvent, XPointer, XlibFfi,
+};
+use self::method::{
+    ModifierCandidate, env_candidates, instantiate_modifier, should_reconnect_on_instantiate,
 };
 
 /// IME lifecycle / composition event emitted from XIM callbacks.
@@ -54,11 +58,22 @@ struct XimCallbackState {
     im_instantiate_requested: AtomicBool,
 }
 
+struct OpenedIm {
+    im: XIM,
+    preedit_style: XIMStyle,
+    none_style: XIMStyle,
+    is_fallback: bool,
+}
+
 struct XimInner {
     xlib: XlibFfi,
     display: *mut Display,
     im: Option<XIM>,
     preedit_style: XIMStyle,
+    none_style: XIMStyle,
+    is_fallback: bool,
+    primary_modifier: Option<CString>,
+    instantiate_registered: bool,
     contexts: HashMap<u32, Option<ImeContext>>,
     focused_windows: HashSet<u32>,
     allowed_windows: HashSet<u32>,
@@ -107,35 +122,100 @@ impl XimInner {
         (&*self.cb_state as *const XimCallbackState as *mut XimCallbackState).cast()
     }
 
-    fn open_im(&self) -> Option<(XIM, XIMStyle)> {
-        let mut candidates = Vec::new();
-        if let Some(xmod) = rune_core::env::var("XMODIFIERS") {
-            if !xmod.is_empty() {
-                candidates.push(xmod);
-            }
+    fn register_instantiate_cb(&mut self) {
+        if self.instantiate_registered {
+            return;
         }
-        candidates.push(String::new());
-        candidates.push(String::from("@im=none"));
+        let Some(ref modifier) = self.primary_modifier else {
+            return;
+        };
+        let cb_ptr = self.cb_state_ptr();
+        // SAFETY: `modifier` is NUL-terminated, `self.display` is live, and `cb_state` is
+        // heap-pinned for the lifetime of `XimManager` and unregistered before drop.
+        let ok = unsafe {
+            (self.xlib.XSetLocaleModifiers)(modifier.as_ptr());
+            (self.xlib.XRegisterIMInstantiateCallback)(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                Some(im_instantiate_cb),
+                cb_ptr,
+            )
+        };
+        if ok != 0 {
+            self.instantiate_registered = true;
+        }
+    }
 
-        for modifier in candidates {
-            let Ok(cmod) = CString::new(modifier) else {
-                continue;
-            };
-            // SAFETY: `cmod` is a valid C string and `self.display` is a live `Display*`.
-            unsafe { (self.xlib.XSetLocaleModifiers)(cmod.as_ptr()) };
-            // SAFETY: `self.display` is live.
-            let im = unsafe {
-                (self.xlib.XOpenIM)(self.display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut())
-            };
-            if !im.is_null() {
-                let style = self.pick_style(im);
-                return Some((im, style));
+    fn unregister_instantiate_cb(&mut self) {
+        if !self.instantiate_registered {
+            return;
+        }
+        let cb_ptr = self.cb_state_ptr();
+        // SAFETY: Restore the same locale modifier used during registration (if present) so Xlib
+        // unregisters the matching callback while `self.display` and `cb_state` remain live.
+        unsafe {
+            if let Some(ref modifier) = self.primary_modifier {
+                (self.xlib.XSetLocaleModifiers)(modifier.as_ptr());
+            }
+            (self.xlib.XUnregisterIMInstantiateCallback)(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                Some(im_instantiate_cb),
+                cb_ptr,
+            );
+        }
+        self.instantiate_registered = false;
+    }
+
+    fn try_open_modifier(&self, modifier: &str) -> Option<XIM> {
+        let cmod = CString::new(modifier).ok()?;
+        // SAFETY: `cmod` is a valid NUL-terminated C string and `self.display` is live.
+        unsafe {
+            (self.xlib.XSetLocaleModifiers)(cmod.as_ptr());
+            let im = (self.xlib.XOpenIM)(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            (!im.is_null()).then_some(im)
+        }
+    }
+
+    fn open_im(&mut self, candidates: &[ModifierCandidate], primary_only: bool) -> Option<OpenedIm> {
+        for candidate in candidates.iter().filter(|c| !c.is_fallback) {
+            if let Some(im) = self.try_open_modifier(&candidate.modifier) {
+                let (preedit_style, none_style) = self.pick_styles(im);
+                return Some(OpenedIm { im, preedit_style, none_style, is_fallback: false });
             }
         }
+        // Register the instantiate callback against the primary modifier BEFORE switching locale
+        // modifiers to a fallback IM (`@im=local` / `@im=none`), because Xlib binds the callback
+        // to the modifiers active at registration time.
+        self.register_instantiate_cb();
+        if primary_only {
+            return None;
+        }
+        for candidate in candidates.iter().filter(|c| c.is_fallback) {
+            if let Some(im) = self.try_open_modifier(&candidate.modifier) {
+                let (preedit_style, none_style) = self.pick_styles(im);
+                crate::diag_log!(
+                    warn,
+                    "X11 XIM fell back to {:?} (preferred modifier unavailable)",
+                    candidate.modifier
+                );
+                return Some(OpenedIm { im, preedit_style, none_style, is_fallback: true });
+            }
+        }
+        crate::diag_log!(warn, "X11 XIM failed to open any input method");
         None
     }
 
-    fn pick_style(&self, im: XIM) -> XIMStyle {
+    fn pick_styles(&self, im: XIM) -> (XIMStyle, XIMStyle) {
         let mut styles_ptr: *mut XIMStyles = ptr::null_mut();
         // SAFETY: Querying supported input styles from live `im`.
         let err = unsafe {
@@ -146,7 +226,9 @@ impl XimInner {
                 ptr::null::<c_void>(),
             )
         };
-        let mut chosen = XIMPreeditNothing | XIMStatusNothing;
+        let nothing = XIMPreeditNothing | XIMStatusNothing;
+        let mut preedit = nothing;
+        let mut none = nothing;
         if err.is_null() && !styles_ptr.is_null() {
             // SAFETY: `styles_ptr` was returned by `XGetIMValues` with `count_styles` entries.
             let styles = unsafe { &*styles_ptr };
@@ -162,13 +244,19 @@ impl XimInner {
                     .iter()
                     .find(|&&s| (s & XIMPreeditCallbacks) != 0 && (s & XIMStatusNothing) != 0)
                 {
-                    chosen = s;
+                    preedit = s;
+                }
+                if let Some(&s) = slice
+                    .iter()
+                    .find(|&&s| (s & XIMPreeditNone) != 0 && (s & XIMStatusNone) != 0)
+                {
+                    none = s;
                 }
             }
             // SAFETY: `styles_ptr` was allocated by Xlib and freed via `XFree`.
             unsafe { (self.xlib.XFree)(styles_ptr.cast()) };
         }
-        chosen
+        (preedit, none)
     }
 
     fn install_destroy_cb(&mut self, im: XIM) {
@@ -190,22 +278,38 @@ impl XimInner {
         if self.cb_state.im_destroyed.swap(false, Ordering::AcqRel) {
             self.im = None;
             self.is_destroyed = true;
+            self.is_fallback = false;
             for ctx in self.contexts.values_mut() {
                 // Server already tore down IM; drop Rust wrappers without calling `XDestroyIC`.
                 *ctx = None;
             }
+            self.register_instantiate_cb();
+            // SAFETY: `self.display` is live.
+            unsafe { (self.xlib.XFlush)(self.display) };
         }
         if self.cb_state.im_instantiate_requested.swap(false, Ordering::AcqRel)
-            && (self.im.is_none() || self.is_destroyed)
+            && should_reconnect_on_instantiate(
+                self.im.is_some(),
+                self.is_destroyed,
+                self.is_fallback,
+            )
         {
-            self.reconnect_im();
+            let primary_only = self.im.is_some() && !self.is_destroyed && self.is_fallback;
+            self.reconnect_im(primary_only);
         }
     }
 
-    fn reconnect_im(&mut self) {
-        let Some((im, style)) = self.open_im() else {
+    fn reconnect_im(&mut self, primary_only: bool) {
+        if primary_only && self.primary_modifier.is_none() {
+            return;
+        }
+        let candidates = env_candidates();
+        let Some(opened) = self.open_im(&candidates, primary_only) else {
             return;
         };
+        let old_im = self.im;
+        let old_was_live =
+            !self.is_destroyed && !self.cb_state.im_destroyed.load(Ordering::Acquire);
         // Destroy any retained XICs before installing the new XIM so `destroy_context` still
         // observes the previous IM's lifecycle state (skipping `XDestroyIC` if it died).
         let previous = std::mem::take(&mut self.contexts);
@@ -217,9 +321,22 @@ impl XimInner {
             }
             windows.push((window, old_spot));
         }
-        self.install_destroy_cb(im);
-        self.im = Some(im);
-        self.preedit_style = style;
+        if let Some(prev_im) = old_im {
+            if old_was_live && !self.cb_state.im_destroyed.load(Ordering::Acquire) {
+                // SAFETY: `prev_im` is a live `XIM` and all of its `XIC`s were destroyed above.
+                unsafe { (self.xlib.XCloseIM)(prev_im) };
+            }
+        }
+        if !opened.is_fallback {
+            self.unregister_instantiate_cb();
+        }
+        // Any destroy flag raised above belonged to the retired IM; `opened.im` has no callback yet.
+        self.cb_state.im_destroyed.store(false, Ordering::Release);
+        self.install_destroy_cb(opened.im);
+        self.im = Some(opened.im);
+        self.preedit_style = opened.preedit_style;
+        self.none_style = opened.none_style;
+        self.is_fallback = opened.is_fallback;
         self.is_destroyed = false;
 
         let mut rebuilt = HashMap::with_capacity(windows.len());
@@ -229,10 +346,11 @@ impl XimInner {
             let is_allowed = self.allowed_windows.contains(&window);
             let mut ctx = ImeContext::new(
                 &self.xlib,
-                im,
+                opened.im,
                 window,
                 is_allowed,
                 self.preedit_style,
+                self.none_style,
                 self.event_sender.clone(),
             );
             if let Some(ref mut ic) = ctx {
@@ -277,29 +395,53 @@ pub(crate) struct XimManager {
 impl XimManager {
     /// Initializes XIM if `libX11.so.6` is present and an X display is reachable.
     pub(crate) fn new() -> Option<Self> {
-        // SAFETY: `setlocale(LC_CTYPE, "")` is standard POSIX locale initialization.
-        unsafe { libc::setlocale(libc::LC_CTYPE, c"".as_ptr()) };
-
-        let xlib = XlibFfi::load()?;
-        // SAFETY: `XInitThreads` / `XSetErrorHandler` / `XOpenDisplay` are standard Xlib calls.
+        let Some(xlib) = XlibFfi::load() else {
+            crate::diag_log!(warn, "X11 XIM disabled: failed to load libX11.so.6");
+            return None;
+        };
+        // SAFETY: `XInitThreads` initializes Xlib locking before any other Xlib call; `setlocale`
+        // reads and copies the prior `LC_CTYPE` string before applying `""`, and restores the
+        // saved string if `XSupportsLocale` reports the locale unsupported.
         let display = unsafe {
             (xlib.XInitThreads)();
+            let prev_ptr = libc::setlocale(libc::LC_CTYPE, ptr::null());
+            let prev_locale =
+                if prev_ptr.is_null() { None } else { Some(CStr::from_ptr(prev_ptr).to_owned()) };
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+            if (xlib.XSupportsLocale)() == 0 {
+                crate::diag_log!(
+                    warn,
+                    "X11 XIM: current LC_CTYPE locale is unsupported by libX11; restoring previous locale"
+                );
+                if let Some(ref prev) = prev_locale {
+                    libc::setlocale(libc::LC_CTYPE, prev.as_ptr());
+                }
+            }
             (xlib.XSetErrorHandler)(Some(silent_x_error_handler));
             (xlib.XOpenDisplay)(ptr::null())
         };
         if display.is_null() {
+            crate::diag_log!(warn, "X11 XIM disabled: XOpenDisplay failed");
             return None;
         }
+        let candidates = env_candidates();
+        let primary_modifier =
+            instantiate_modifier(&candidates).and_then(|m| CString::new(m).ok());
         let (event_tx, event_rx) = mpsc::channel();
         let cb_state = Box::new(XimCallbackState {
             im_destroyed: AtomicBool::new(false),
             im_instantiate_requested: AtomicBool::new(false),
         });
+        let nothing = XIMPreeditNothing | XIMStatusNothing;
         let mut inner = XimInner {
             xlib,
             display,
             im: None,
-            preedit_style: XIMPreeditNothing | XIMStatusNothing,
+            preedit_style: nothing,
+            none_style: nothing,
+            is_fallback: false,
+            primary_modifier,
+            instantiate_registered: false,
             contexts: HashMap::new(),
             focused_windows: HashSet::new(),
             allowed_windows: HashSet::new(),
@@ -308,27 +450,22 @@ impl XimManager {
             destroy_cb: XIMCallback { client_data: ptr::null_mut(), callback: None },
             cb_state,
         };
-        inner.reconnect_im();
-        let cb_ptr = inner.cb_state_ptr();
-        // SAFETY: `cb_state` is heap-pinned for the lifetime of `XimManager` and unregistered
-        // before being dropped.
-        unsafe {
-            (inner.xlib.XRegisterIMInstantiateCallback)(
-                inner.display,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                Some(im_instantiate_cb),
-                cb_ptr,
-            );
-            (inner.xlib.XFlush)(inner.display);
-        }
+        inner.reconnect_im(false);
+        // SAFETY: `inner.display` is live; flush any instantiate-callback registration even if
+        // no IM could be opened immediately.
+        unsafe { (inner.xlib.XFlush)(inner.display) };
         Some(Self { inner, event_rx })
     }
 
     pub(crate) fn fd(&self) -> RawFd {
         // SAFETY: `self.inner.display` is a live `Display*`.
         unsafe { (self.inner.xlib.XConnectionNumber)(self.inner.display) }
+    }
+
+    /// Returns whether Xlib already holds buffered events for the XIM `Display*` in userspace.
+    pub(crate) fn has_queued_events(&self) -> bool {
+        // SAFETY: `self.inner.display` is a live `Display*`.
+        unsafe { (self.inner.xlib.XEventsQueued)(self.inner.display, ffi::QUEUED_ALREADY) > 0 }
     }
 
     pub(crate) fn try_recv_event(&self) -> Option<(u32, ImeEvent)> {
@@ -351,6 +488,7 @@ impl XimManager {
                 window,
                 with_ime,
                 self.inner.preedit_style,
+                self.inner.none_style,
                 self.inner.event_sender.clone(),
             )
         } else {
@@ -507,7 +645,7 @@ impl XimManager {
             key: XKeyEvent {
                 type_: if pressed { ffi::KeyPress } else { ffi::KeyRelease },
                 serial: std::ffi::c_ulong::from(ev.sequence),
-                send_event: 0,
+                send_event: c_int::from((ev.response_type & 0x80) != 0),
                 display: self.inner.display,
                 window: ffi::Window::from(ev.event),
                 root: ffi::Window::from(ev.root),
@@ -534,15 +672,27 @@ impl XimManager {
     }
 
     /// Drains all queued Xlib XIM events (`_XIM_PROTOCOL`, preedit callbacks, committed text, and
-    /// replayed keys).
+    /// replayed keys), passing every event through `XFilterEvent` so Xlib clears fabricated-event
+    /// state and emits any pending `XIM_SYNC_REPLY` before flushing.
     pub(crate) fn drain_xim_events(&mut self) -> Vec<XimDrainedEvent> {
         self.inner.sync_im_lifecycle();
         let mut out = Vec::new();
+        let mut processed = false;
         // SAFETY: `self.inner.display` is a live `Display*`.
         while unsafe { (self.inner.xlib.XPending)(self.inner.display) } > 0 {
+            processed = true;
             let mut xev = XEvent::default();
             // SAFETY: `XPending > 0` guarantees `XNextEvent` reads without blocking.
             unsafe { (self.inner.xlib.XNextEvent)(self.inner.display, &mut xev) };
+            // SAFETY: `xev` was populated by `XNextEvent` on `self.inner.display`; passing `0`
+            // tells Xlib to route against `xev.xany.window`. Every event (including replayed
+            // `KeyPress`/`KeyRelease` from `XPutBackEvent`) must pass through `XFilterEvent` so
+            // Xlib clears `IS_FABRICATED`/`fabricated_serial` and queues `XIM_SYNC_REPLY`.
+            let filtered = unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) != 0 };
+            if filtered {
+                self.inner.sync_im_lifecycle();
+                continue;
+            }
             // SAFETY: Reading `xev.type_` is always valid for any `XEvent` union variant.
             let ty = unsafe { xev.type_ };
             if ty == ffi::KeyPress || ty == ffi::KeyRelease {
@@ -565,11 +715,13 @@ impl XimManager {
                         pressed: ty == ffi::KeyPress,
                     });
                 }
-            } else {
-                // SAFETY: Passing non-key XIM protocol events to `XFilterEvent`.
-                unsafe { (self.inner.xlib.XFilterEvent)(&mut xev, 0) };
             }
             self.inner.sync_im_lifecycle();
+        }
+        if processed {
+            // SAFETY: `self.inner.display` is a live `Display*`; flush any queued `XIM_SYNC_REPLY`
+            // or protocol reply packets before the event loop sleeps in `poll()`.
+            unsafe { (self.inner.xlib.XFlush)(self.inner.display) };
         }
         out
     }
@@ -577,19 +729,7 @@ impl XimManager {
 
 impl Drop for XimManager {
     fn drop(&mut self) {
-        self.inner.sync_im_lifecycle();
-        let cb_ptr = self.inner.cb_state_ptr();
-        // SAFETY: Unregister instantiate callback before closing IM/Display.
-        unsafe {
-            (self.inner.xlib.XUnregisterIMInstantiateCallback)(
-                self.inner.display,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                Some(im_instantiate_cb),
-                cb_ptr,
-            );
-        }
+        self.inner.unregister_instantiate_cb();
         // Retain each `ImeContext` (and its boxed `PreeditClientData`) until AFTER `XDestroyIC`
         // returns, then drop it cleanly.
         let contexts = std::mem::take(&mut self.inner.contexts);
