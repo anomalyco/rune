@@ -570,19 +570,19 @@ fn windows_undecorated_shadow_applies_to_attributes_and_preserves_default() {
     let base = WindowOptions { borderless: true, ..Default::default() }
         .attributes("panel", (320.0, 200.0), None, false);
     let unset = WindowsWindowOptions::default().apply_attributes(base.clone());
-    assert!(format!("{unset:?}").contains("decoration_shadow: false"), "{unset:?}");
+    assert!(format!("{unset:?}").contains("undecorated_shadow: false"), "{unset:?}");
     assert_eq!(unset.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
 
     let enabled = WindowsWindowOptions::default()
         .undecorated_shadow(true)
         .apply_attributes(base.clone());
-    assert!(format!("{enabled:?}").contains("decoration_shadow: true"), "{enabled:?}");
+    assert!(format!("{enabled:?}").contains("undecorated_shadow: true"), "{enabled:?}");
     assert_eq!(enabled.inner_size, Some(Size::Logical(LogicalSize::new(320.0, 200.0))));
 
     let disabled = WindowsWindowOptions::default()
         .undecorated_shadow(false)
         .apply_attributes(base);
-    assert!(format!("{disabled:?}").contains("decoration_shadow: false"), "{disabled:?}");
+    assert!(format!("{disabled:?}").contains("undecorated_shadow: false"), "{disabled:?}");
 }
 
 #[test]

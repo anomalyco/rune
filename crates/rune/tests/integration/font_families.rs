@@ -82,11 +82,11 @@ fn default_faces_keep_batch_c_pixels() {
         // 17 tall at 1× in official OpenCode, not 16. This is the hash from before #448 cut the
         // span's box to fit (Kit's 70909822 followed that); #8391 refreshed only the 1× digest
         // after #8111 replaced `zeno` with `rune_svg::aaa` because the 1× assertion panicked
-        // before checking 2×. Refresh the macOS 2× `FontSmoothing::On` digest (`Part of #6275`)
-        // and keep `10933675232581112092` on non-macOS until Linux/Windows Shard 2 confirms it.
+        // before checking 2×. Refresh the macOS and Windows 2× `FontSmoothing::On` digest
+        // (`Part of #6275`) and keep `10933675232581112092` until Linux Shard 2 confirms it.
         let expected = if scale == 1.0 {
             4890242563851754801
-        } else if cfg!(target_os = "macos") {
+        } else if cfg!(any(target_os = "macos", target_os = "windows")) {
             6769976400333023412
         } else {
             10933675232581112092
