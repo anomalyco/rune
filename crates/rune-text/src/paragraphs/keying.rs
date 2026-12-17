@@ -9,6 +9,8 @@ use super::*;
 #[cfg(test)]
 mod group_first_tests;
 pub(crate) mod hints;
+#[cfg(test)]
+mod same_rev_diff_tests;
 mod settled;
 pub(super) use hints::*;
 use settled::settled_paragraph_bounds;
@@ -560,12 +562,12 @@ pub(super) fn reuse_bounds_validated(
         Some((pre, suf, certified))
     });
 
-    let can_diff_lazy = if !hint_present {
-        true
-    } else {
-        verified_hint.is_some_and(|(prev_rev, h, _)| h.rev != prev_rev)
-            || (keyed.model_id.is_none() && valid_hint.is_some())
-    };
+    let can_diff_lazy = !hint_present
+        || verified_hint.is_some_and(|(prev_rev, h, certified)| {
+            h.rev != prev_rev
+                || (certified && h.text_hash != keyed.text_hash && keyed.preedit.is_none() && h.preedit.is_none())
+        })
+        || (keyed.model_id.is_none() && valid_hint.is_some());
 
     let (raw_prefix, raw_suffix, certified) = if let Some((p, s, c)) = hint_diff {
         (p, s, c)
