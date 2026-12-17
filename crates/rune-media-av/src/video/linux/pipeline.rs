@@ -10,7 +10,7 @@ use super::super::{Kind, MediaSource, Meta, Shared};
 use super::abi::{GstApi, GstState, GstStateChange};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
-use super::gpu::prefers_custom_decoder_order;
+use super::gpu::prefers_playbin;
 use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
 use super::pool::PlaneBufferPool;
 use super::state::{
@@ -205,10 +205,12 @@ impl GstPipeline {
         allow_dmabuf_hint: bool,
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
+        let skip_audio = kind == Kind::Video && video_only;
         // Prefer `playbin` (`uridecodebin` / `decodebin`, which exposes per-pipeline
-        // `autoplug-sort` across all GStreamer 1.x versions) on recognized NVIDIA/Intel/AMD GPUs
-        // so decoder preference stays scoped strictly to this pipeline with zero global rank edits.
-        let playbin = if prefers_custom_decoder_order(gpu.as_ref()) {
+        // `autoplug-sort` and `autoplug-continue` across all GStreamer 1.x versions) on recognized
+        // NVIDIA/Intel/AMD GPUs and for `video_only` playback so decoder preference and audio
+        // autoplug suppression stay scoped strictly to this pipeline with zero global rank edits.
+        let playbin = if prefers_playbin(gpu.as_ref(), skip_audio) {
             GstElementRef::make(api, c"playbin")
                 .or_else(|_| GstElementRef::make(api, c"playbin3"))?
         } else {
@@ -217,6 +219,9 @@ impl GstPipeline {
         };
         if let Some(gpu) = gpu {
             playbin.connect_gpu_decoder_sort(gpu);
+        }
+        if skip_audio {
+            playbin.connect_skip_audio_autoplug();
         }
 
         let stream_slot = match source {

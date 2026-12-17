@@ -750,3 +750,29 @@ fn odd_nv12_to_bgra(
     }
     out
 }
+
+/// Whether a `GstStructure` media type represents an audio stream (`audio/*`) that a
+/// `video_only` pipeline should leave un-autoplugged instead of loading parsers/decoders.
+#[inline]
+pub(super) fn is_audio_caps_media_type(name: &str) -> bool {
+    name.starts_with("audio/")
+}
+
+/// Whether `autoplug-continue` should proceed (`true`) for a `GstCaps` whose structure media
+/// types are `media_types` in a `video_only` pipeline.
+///
+/// Returns `false` only when `media_types` is non-empty and every entry is `audio/*`; `ANY` /
+/// `EMPTY` caps (0 structures), missing/non-UTF-8 names, containers (`video/quicktime`,
+/// `application/ogg`), and mixed caps continue autoplugging (`true`).
+pub(super) fn should_continue_autoplug_video_only<'a>(
+    media_types: impl IntoIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut count = 0usize;
+    for name in media_types {
+        count += 1;
+        if !name.is_some_and(is_audio_caps_media_type) {
+            return true;
+        }
+    }
+    count == 0
+}

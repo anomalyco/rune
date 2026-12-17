@@ -44,6 +44,7 @@ pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 
 // `GstStreamType` (`<gst/gststreams.h>`).
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
+pub(super) const GST_STREAM_TYPE_VIDEO: c_uint = 1 << 2;
 
 // `GstIteratorResult` (`<gst/gstiterator.h>`).
 pub(super) const GST_ITERATOR_DONE: c_int = 0;
@@ -296,6 +297,8 @@ pub(super) struct GstApi {
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int,
     pub(super) gst_structure_get_fraction:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int, *mut c_int) -> c_int,
+    pub(super) gst_structure_get_name:
+        Option<unsafe extern "C" fn(*const c_void) -> *const c_char>,
     pub(super) gst_structure_get_string:
         unsafe extern "C" fn(*const c_void, *const c_char) -> *const c_char,
     pub(super) gst_sample_get_buffer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -502,6 +505,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_structure_free: dlsym_fn(gst, c"gst_structure_free")?,
             gst_structure_get_int: dlsym_fn(gst, c"gst_structure_get_int")?,
             gst_structure_get_fraction: dlsym_fn(gst, c"gst_structure_get_fraction")?,
+            gst_structure_get_name: dlsym_opt(gst, c"gst_structure_get_name"),
             gst_structure_get_string: dlsym_fn(gst, c"gst_structure_get_string")?,
             gst_sample_get_buffer: dlsym_fn(gst, c"gst_sample_get_buffer")?,
             gst_sample_get_caps: dlsym_fn(gst, c"gst_sample_get_caps")?,

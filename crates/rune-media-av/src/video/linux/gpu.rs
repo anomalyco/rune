@@ -4,6 +4,8 @@
 //! hardware decoder preference (`nv*dec`, `varenderD<minor>*`, `va*dec`) with Rune's active
 //! Vulkan render GPU so decoded dmabufs land on the same GPU that samples them.
 
+use std::ffi::{c_int, c_uint};
+
 #[cfg(target_os = "linux")]
 pub(super) use crate::native_surface::linux::RenderGpuInfo;
 
@@ -162,6 +164,27 @@ pub(super) fn prefers_custom_decoder_order(gpu: Option<&RenderGpuInfo>) -> bool 
         gpu.map(|g| g.vendor_id),
         Some(PCI_VENDOR_NVIDIA | PCI_VENDOR_INTEL | PCI_VENDOR_AMD)
     )
+}
+
+/// Whether Linux pipeline construction should prefer `playbin` over `playbin3`.
+///
+/// `playbin` exposes `uridecodebin`/`decodebin`'s per-pipeline `autoplug-sort` (render-GPU
+/// decoder preference) and `autoplug-continue` (skipping audio parsers/decoders on `video_only`
+/// on every GPU, including software/unknown GPUs).
+#[inline]
+pub(super) fn prefers_playbin(gpu: Option<&RenderGpuInfo>, skip_audio: bool) -> bool {
+    skip_audio || prefers_custom_decoder_order(gpu)
+}
+
+/// Return value for `decodebin3`/`uridecodebin3`'s `select-stream` signal on `video_only`
+/// playback: `0` excludes pure-audio streams, while `-1` defers to GStreamer's default selection.
+#[inline]
+pub(super) const fn select_stream_decision_video_only(
+    stream_type: c_uint,
+    audio_mask: c_uint,
+    video_mask: c_uint,
+) -> c_int {
+    if (stream_type & audio_mask) != 0 && (stream_type & video_mask) == 0 { 0 } else { -1 }
 }
 
 /// Computes a stable index permutation ordering `factory_names` from highest to lowest preference

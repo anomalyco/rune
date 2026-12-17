@@ -395,6 +395,10 @@ impl GstElementRef {
         super::dmabuf::connect_gpu_decoder_sort(self.api, self.ptr, gpu);
     }
 
+    pub(in crate::video::linux) fn connect_skip_audio_autoplug(&self) {
+        super::dmabuf::connect_skip_audio_autoplug(self.api, self.ptr);
+    }
+
     /// Connects `playbin3`/`playbin`'s `source-setup` signal to attach custom HTTP headers to any
     /// source element exposing an `extra-headers` property (such as `souphttpsrc`).
     pub(in crate::video::linux) fn connect_source_setup_headers(&self, headers: Vec<(String, String)>) {
