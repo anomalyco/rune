@@ -255,6 +255,7 @@ impl HighlightSession {
                 line_changes: vec![LineChange { old_lines: 0..prev_lc, new_lines: 0..*clc }],
             };
         }
+        // Leave `compact_floor` untouched on `Faulted`/`Auto` (matching `compact()`) so transient fallbacks can retry.
         if matches!(fresh, Engine::Live { .. })
             && let Engine::Live { compact_floor, .. } = &mut self.engine
         {

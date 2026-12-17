@@ -579,9 +579,13 @@ fn paste_then_delete_churn_compacts_via_apply_edit_and_preserves_tokens() {
     fresh.flush();
     assert_eq!(session.line_count(), fresh.line_count());
     for line in 0..fresh.line_count() {
+        let got = session.line_tokens(line).expect("compacted line tokens");
+        let want = fresh.line_tokens(line).expect("fresh line tokens");
+        assert_eq!(got.revision, init_rev + 2, "line {line} revision after compaction");
+        assert_eq!(want.revision, 0, "fresh line {line} revision");
         assert_eq!(
-            session.line_tokens(line),
-            fresh.line_tokens(line),
+            (got.status, &got.runs),
+            (want.status, &want.runs),
             "line {line} tokens diverged after apply_edit compaction"
         );
     }
