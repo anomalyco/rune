@@ -9,7 +9,7 @@ use std::process::Command;
 
 use crate::CliError;
 use crate::args::error_fmt;
-use crate::bundle::archive::hash_file;
+use crate::bundle::archive::{hash_file, non_symlink_metadata};
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
     BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs,
@@ -286,15 +286,14 @@ fn measure_artifact(
     }
 }
 
-fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
+pub(super) fn dir_byte_size(root: &Path) -> Result<u64, CliError> {
     let mut total = 0u64;
     for entry in fs::read_dir(root)
         .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", root.display())))?
     {
         let entry = entry.map_err(|err| error_fmt(format_args!("failed to read dir entry: {err}")))?;
         let path = entry.path();
-        let meta = fs::metadata(&path)
-            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+        let meta = non_symlink_metadata(&path)?;
         if meta.is_dir() {
             total = total.saturating_add(dir_byte_size(&path)?);
         } else {

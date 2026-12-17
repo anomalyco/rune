@@ -744,8 +744,11 @@ fn mock_signer_executes_two_stage_signing_order_on_simulated_linux_host() {
 #[test]
 fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
     // Boundary pass: exact entry count, exact 1 GiB single entry, and exact 2 GiB total.
-    let at_entry_limit: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES];
-    assert!(validate_setup_archive_limits(at_entry_limit).is_ok());
+    let names: Vec<String> = (0..=MAX_SETUP_ZIP_ENTRIES).map(|i| format!("f{i}.bin")).collect();
+    assert!(
+        validate_setup_archive_limits(names[..MAX_SETUP_ZIP_ENTRIES].iter().map(|s| (s.as_str(), 1)))
+            .is_ok()
+    );
     assert!(
         validate_setup_archive_limits([
             ("part1.bin", MAX_SETUP_ZIP_ENTRY_BYTES),
@@ -755,8 +758,7 @@ fn win_setup_enforces_updater_zip_entry_and_byte_limits() {
     );
 
     // Over 32,768 entries fails clearly.
-    let over_entries: Vec<(&str, u64)> = vec![("a.bin", 1); MAX_SETUP_ZIP_ENTRIES + 1];
-    let err = validate_setup_archive_limits(over_entries).unwrap_err();
+    let err = validate_setup_archive_limits(names.iter().map(|s| (s.as_str(), 1))).unwrap_err();
     assert!(err.message.contains("32768"), "unexpected error: {}", err.message);
 
     // Over 1 GiB single entry fails clearly.
@@ -885,4 +887,85 @@ sign_identity = "Developer ID Application: Acme (TEAM123)"
     )
     .unwrap();
     assert!(resolve_windows_sign_method(&require_sign_cfg).is_err());
+}
+
+#[test]
+fn pe_layout_counts_section_headers_and_rejects_overlap_and_truncation() {
+    let section_count: usize = 3;
+    let section_bytes = section_count * 40;
+    for pe32_plus in [false, true] {
+        let opt_end = (0x80 + 24 + if pe32_plus { 240 } else { 224 }) as u64;
+        let mut pe = make_minimal_pe(pe32_plus, section_bytes + 64, true);
+        pe[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+
+        let (layout, file_len) =
+            parse_pe_layout_reader(&mut Cursor::new(pe.as_slice())).expect("parse PE with sections");
+        assert_eq!(layout.headers_end, opt_end + section_bytes as u64);
+        assert_eq!(file_len, pe.len() as u64);
+
+        let mut bad_cert = pe.clone();
+        let sec_off = layout.security_dir_offset.expect("security dir slot") as usize;
+        bad_cert[sec_off..sec_off + 4].copy_from_slice(&((opt_end + 40) as u32).to_le_bytes());
+        bad_cert[sec_off + 4..sec_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        let cert_err = strip_pe_cert_table(&mut bad_cert).unwrap_err();
+        assert!(cert_err.message.contains("overlaps PE headers"), "got: {}", cert_err.message);
+
+        let mut bad_overlay = pe.clone();
+        let mut footer = append_setup_overlay(&mut bad_overlay, b"PK\x05\x06", b"{}").unwrap();
+        footer.payload_offset = opt_end;
+        let fstart = bad_overlay.len() - OVERLAY_FOOTER_SIZE;
+        bad_overlay[fstart..].copy_from_slice(&footer.to_bytes());
+        let overlay_err = read_setup_overlay(&bad_overlay).unwrap_err();
+        assert!(overlay_err.message.contains("overlap PE headers"), "got: {}", overlay_err.message);
+
+        let mut exact = make_minimal_pe(pe32_plus, section_bytes, false);
+        exact[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let (exact_layout, exact_len) =
+            parse_pe_layout_reader(&mut Cursor::new(exact.as_slice())).expect("exact EOF sections");
+        assert_eq!(exact_layout.headers_end, exact_len);
+
+        let mut truncated = make_minimal_pe(pe32_plus, section_bytes - 1, false);
+        truncated[0x80 + 6..0x80 + 8].copy_from_slice(&(section_count as u16).to_le_bytes());
+        let trunc_err = parse_pe_layout_reader(&mut Cursor::new(truncated.as_slice())).unwrap_err();
+        assert_eq!(trunc_err.message, "PE section table extends past EOF");
+    }
+}
+
+#[test]
+fn win_setup_rejects_invalid_windows_paths_and_case_folded_collisions() {
+    let valid = [
+        "app.exe", "Sub/a.txt", "SUB/b.txt", "sub2/a.txt", ".hidden", "com10.bin", "console.txt",
+        "caf\u{00e9}.txt",
+    ];
+    assert!(validate_setup_archive_limits(valid.into_iter().map(|p| (p, 1))).is_ok());
+
+    let bad = [
+        "", "/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\0b", "a\nb", "a\x1fb",
+        "a\x7fb", "a\u{0085}b", "a\\b", "C:/a", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b",
+        "a|b", "a.", "a ", "dir./a", "dir /a", "CON", "prn.txt", "AUX", "nul.dat", "conin$",
+        "ConOut$.log", "con .txt", "nul   .tar.gz", "COM0", "com9.dll", "lpt0", "LPT9",
+        "com\u{00b9}", "LPT\u{00b2}.txt", "lpt\u{00b3} .bin", "dir/con .txt",
+    ];
+    for p in bad {
+        assert!(validate_setup_archive_limits([(p, 1)]).is_err(), "expected rejection for {p:?}");
+    }
+
+    let collisions = [
+        ("a.txt", "a.txt"),
+        ("Readme.txt", "README.txt"),
+        ("caf\u{00e9}.txt", "CAF\u{00c9}.txt"),
+        ("dir/\u{00df}.bin", "DIR/\u{1e9e}.bin"),
+        ("\u{03a9}.dat", "\u{03c9}.dat"),
+        ("sub", "sub/a.txt"),
+        ("sub/a.txt", "sub"),
+        ("Sub", "SUB/a.txt"),
+        ("CAF\u{00c9}", "caf\u{00e9}/a.txt"),
+        ("a/b/c.txt", "A/B"),
+    ];
+    for (a, b) in collisions {
+        assert!(
+            validate_setup_archive_limits([(a, 1), (b, 1)]).is_err(),
+            "expected collision for {a:?} vs {b:?}"
+        );
+    }
 }
