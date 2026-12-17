@@ -162,6 +162,8 @@ fn finish_exit_slots(
         &mut scratch.exit_next_by_parent,
     );
     let old_ids = &scratch.old_ids;
+    let culled = &scratch.culled;
+    let text_epoch = text.text_epoch();
     let collapses = plan_hold_layout_collapses(
         node_index, tables, scene, taffy, virtuals, flying, reduced_motion,
         nodes, old_nodes, old_ids, old_present_len, present_len, tx, instant, drew_nothing, exit_parents,
@@ -172,9 +174,13 @@ fn finish_exit_slots(
     let mut cut_unmounted: HashSet<NodeId> = HashSet::default();
     let has_hover_prune =
         !hover_within.is_empty() || !hover_delays.is_empty() || link_hover_id.is_some() || text_hover_id.is_some();
-    let mut drop_unmounted = |mut old: Node, text: &mut TextSystem| {
+    let mut drop_unmounted = |mut old: Node, park: bool, text: &mut TextSystem| {
         if let Some(tl) = old.take_text_layout() {
-            text.retire_text_layout(tl);
+            if park && matches!(tl, TextLayout::Single(_) | TextLayout::Columns(_)) {
+                text.park_culled_layout(tl);
+            } else {
+                text.retire_text_layout(tl);
+            }
         }
         if !retreating_shadows.is_empty() {
             retreating_shadows.remove(&old.id);
@@ -206,7 +212,8 @@ fn finish_exit_slots(
                 l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                 cut_unmounted.insert(old.id);
             }
-            drop_unmounted(old, text);
+            let park = culled.get(oi).copied().unwrap_or(false) && old.text_epoch() == text_epoch;
+            drop_unmounted(old, park, text);
             continue;
         }
         let parent_remained_present =
@@ -226,7 +233,7 @@ fn finish_exit_slots(
                     cut_unmounted.insert(old.id);
                 }
                 scene.unmount(old.id);
-                drop_unmounted(old, text);
+                drop_unmounted(old, false, text);
                 continue;
             } else {
                 if let Some(vis) = old_parent_id.and_then(|pid| node_index.get(&pid)).map(|&p| &nodes[p].vis) {
@@ -278,7 +285,7 @@ fn finish_exit_slots(
                         l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                         cut_unmounted.insert(old.id);
                     }
-                    drop_unmounted(old, text);
+                    drop_unmounted(old, false, text);
                     continue;
                 }
                 if let Some(plan) = collapses.get(&oi).copied() {
@@ -296,7 +303,7 @@ fn finish_exit_slots(
                     l.note_gone(old.path.as_str(), rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY);
                     cut_unmounted.insert(old.id);
                 }
-                drop_unmounted(old, text);
+                drop_unmounted(old, false, text);
                 continue;
             }
         }
