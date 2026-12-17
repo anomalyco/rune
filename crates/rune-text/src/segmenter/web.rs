@@ -31,8 +31,15 @@ pub(super) fn dictionary_words(text: &str, language: &str, out: &mut Vec<usize>)
 }
 
 /// `text`'s word boundaries by the browser's rules and dictionaries, as byte offsets, ascending,
-/// ending with `text.len()` (as ICU4X's segmenter gives them, past the leading 0).
+/// ending with `text.len()` (empty for `""`), falling back to `rune-unicode`'s UAX #29
+/// rule-based segmentation when `Intl.Segmenter` is unavailable.
 pub(crate) fn words(text: &str) -> Vec<usize> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if !has_segmenter() {
+        return rune_unicode::word_break_boundaries(text).filter(|&b| b > 0).collect();
+    }
     let mut out: Vec<usize> = bytes(text, &word_bounds(text, "und")).collect();
     if out.last() != Some(&text.len()) { out.push(text.len()); }
     out

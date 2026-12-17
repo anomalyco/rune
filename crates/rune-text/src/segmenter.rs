@@ -14,9 +14,10 @@ mod win32;
 
 #[doc(hidden)]
 pub use rune_text_types::segmenter::{
-    GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary, floor_grapheme_boundary,
-    grapheme_indices, graphemes, next_grapheme_boundary, non_complex_word_starts,
-    prev_grapheme_boundary, split_word_bound_indices, word_starts_for_lengths,
+    GraphemeIndices, Graphemes, WORD_WINDOW_HALF, WordBoundIndices, ceil_grapheme_boundary,
+    floor_grapheme_boundary, grapheme_indices, graphemes, next_grapheme_boundary,
+    non_complex_word_starts, prev_grapheme_boundary, split_word_bound_indices,
+    word_starts_for_lengths, word_window,
 };
 
 /// Installs the platform dictionary word segmenter.
