@@ -604,3 +604,86 @@ fn blame_pixel_off_viewport_blur_respects_nested_layer_clips() {
     assert_eq!(rot_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
     assert!(nested_rot.blame_pixel(40, 15).complete);
 }
+
+#[test]
+fn blame_pixel_off_viewport_blur_skips_non_finite_nested_layers() {
+    let make_scene = |primitives| Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // Non-finite nested layer open is skipped together with its subtree (no false LayerBlur).
+    for mutate in [0usize, 1] {
+        let mut bad_open = layer_open(2, NO_CLIP, 1.0, 0.0);
+        if mutate == 0 {
+            bad_open.fill[0] = f32::NAN;
+        } else {
+            bad_open.clip[0] = f32::NAN;
+        }
+        let scene = make_scene(vec![
+            layer_open(1, NO_CLIP, 1.0, 2.0),
+            bad_open,
+            rect_prim(3, "inside_bad", [0.0, 0.0, 32.0, 32.0], [1.0; 4]),
+            layer_close(2),
+            layer_close(1),
+        ]);
+        assert!(scene.blame_pixel(10, 10).complete, "mutate={mutate}");
+    }
+
+    // Non-finite leaf inside an empty-clipped nested layer is skipped with its enclosing layer.
+    let bad_leaf = rect_prim(3, "nan_leaf", [f32::NAN, 0.0, 10.0, 10.0], [1.0; 4]);
+    let clipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [0.0; 4], 1.0, 0.0),
+        bad_leaf.clone(),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(clipped_bad.blame_pixel(10, 10).complete);
+
+    // Non-finite leaf inside a far finite nested clip stays bounded by that clip.
+    let far_clipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_leaf.clone(),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(far_clipped_bad.blame_pixel(10, 10).complete);
+
+    // Reachable unclipped non-finite leaf conservatively reports LayerBlur.
+    let unclipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        bad_leaf,
+        layer_close(1),
+    ]);
+    let hit = unclipped_bad.blame_pixel(10, 10);
+    assert!(!hit.complete);
+    assert_eq!(hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+
+    // Non-finite nested close still pops the enclosing clip without falsely flagging empty scopes,
+    // and leaves a subsequent reachable sibling able to flag LayerBlur.
+    let mut bad_close = layer_close(2);
+    bad_close.rect[0] = f32::NAN;
+    let close_only = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_close.clone(),
+        layer_close(1),
+    ]);
+    assert!(close_only.blame_pixel(1, 20).complete);
+
+    let close_then_sibling = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_close,
+        rect_prim(4, "sibling", [-4.0, 10.0, 2.0, 20.0], [1.0; 4]),
+        layer_close(1),
+    ]);
+    let sib_hit = close_then_sibling.blame_pixel(1, 20);
+    assert!(!sib_hit.complete);
+    assert_eq!(sib_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+}
