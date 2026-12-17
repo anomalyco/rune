@@ -13,14 +13,7 @@ use super::*;
 #[doc(hidden)] pub use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
 #[doc(hidden)] pub use records::{classify_unfit_node, unmark_after};
 
-/// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
-#[derive(Clone, Copy, Default)]
-#[doc(hidden)] pub enum NodeImage {
-    #[default]
-    None,
-    Held(crate::pixels::Held),
-    Unkeepable,
-}
+#[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
 /// Folds the active scaled snap layer's `LayerSnap` bits into an inherited base key so any
 /// change to `to`, `near`, fading rests, layer `rigid`, or `shift_y` invalidates keep reuse.

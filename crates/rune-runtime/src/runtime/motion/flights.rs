@@ -217,15 +217,15 @@ impl tracks::MotionState {
                     let cover = paint.inh_cold_of(&h).cover;
                     [h.dx - cover[0], h.dy - cover[1] + row]
                 });
-                let anc_off = super::super::paint::build::pose::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent());
+                let anc_off = super::tracks::ancestor_scene_offset(&tree.nodes, scene, tree.nodes[from_i].parent());
                 let row_h = built.get(&from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
                 let from_node = &tree.nodes[from_i];
                 let from_p = scene.presented(from);
                 let p_rect = from_p.map_or(from_node.local, |p| p.rect);
                 let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
                     * if from_node.scale_track() { scene.get(from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-                    * super::super::paint::build::pose::interaction_scale(scene, from_node);
-                let delta = super::super::paint::build::pose::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
+                    * super::tracks::interaction_scale(scene, from_node);
+                let delta = super::tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, root_dy);
                 let travel = scene.store().sample(from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
                 let k_t = (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
                 let radius_scale = 1.0 + (held.0 - 1.0) * k_t;

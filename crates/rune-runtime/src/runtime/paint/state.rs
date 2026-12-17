@@ -4,10 +4,12 @@ use super::*;
 
 #[doc(hidden)] pub mod bitvec;
 #[doc(hidden)] pub mod layer_order;
+#[doc(hidden)] pub mod pods;
 #[doc(hidden)] pub mod scratch;
 #[doc(hidden)] pub mod slot;
 
 #[doc(hidden)] pub use bitvec::BitVec;
+#[doc(hidden)] pub use pods::{AnotherFrame, CaDotCandidate, HostDotCycleDraw, NodeImage};
 #[doc(hidden)] pub use scratch::{
     PooledRanges, caret_center_offset_px, caret_pixel_rect, caret_radius_px, caret_vertical_span,
     caret_width_px, current_epoch, expand_text_line_layout_x, highlight_caret_style, next_epoch,
@@ -80,7 +82,7 @@ use super::*;
     /// Current node painted a live animated icon (moving or waiting): prevents `PaintKeep` from
     /// freezing its quad across frames while active, without blocking sibling subtrees.
     #[doc(hidden)] pub node_animated_icon: bool,
-    #[doc(hidden)] pub node_image: paint_keep::NodeImage,
+    #[doc(hidden)] pub node_image: NodeImage,
     /// How `El::shape_with_rev` nodes sample their passive revision cell during this paint pass.
     #[doc(hidden)] pub passive_shape_mode: crate::el::PassiveShapeMode,
     /// This paint pass observed a blinking-eligible caret; clears `edit.caret_blink` otherwise.
@@ -214,9 +216,9 @@ use super::*;
     /// `El::native_view` elements built this frame, in paint order.
     #[doc(hidden)] pub native_views: Vec<crate::native_view::NativeViewDraw>,
     /// Pending macOS Core Animation `El::dot_cycle` offload candidates before overlap check.
-    #[doc(hidden)] pub ca_dot_candidates: Vec<paint_keep::cycle::dot_cycle::CaDotCandidate>,
+    #[doc(hidden)] pub ca_dot_candidates: Vec<CaDotCandidate>,
     /// Unobstructed `El::dot_cycle` elements offloaded to Core Animation this frame.
-    #[doc(hidden)] pub host_dot_cycles: Vec<paint_keep::cycle::dot_cycle::HostDotCycleDraw>,
+    #[doc(hidden)] pub host_dot_cycles: Vec<HostDotCycleDraw>,
     /// Earliest ambient wake interval armed by GPU-painted `El::dot_cycle` elements this frame.
     #[doc(hidden)] pub dot_cycle_ambient: Option<f64>,
     /// Whether the built tree contains any `El::system_material` element this frame, including
@@ -299,7 +301,7 @@ impl PaintState {
             animated_icons: false,
             animated_icons_shown: false,
             node_animated_icon: false,
-            node_image: paint_keep::NodeImage::None,
+            node_image: NodeImage::None,
             passive_shape_mode: crate::el::PassiveShapeMode::Live,
             caret_blink_seen: false,
             drawn_rect_wrote: false,
@@ -527,7 +529,7 @@ impl PaintState {
     #[cfg(any(any(test, feature = "test-helpers"), target_os = "macos"))] #[inline]
     #[doc(hidden)] pub fn set_native_dot_cycles(&mut self, native: bool) { self.native_dot_cycles = native; }
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))] #[inline]
-    #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] { &self.host_dot_cycles }
+    #[doc(hidden)] pub fn host_dot_cycles(&self) -> &[HostDotCycleDraw] { &self.host_dot_cycles }
 
     #[inline]
     #[doc(hidden)] pub fn truncate_selection_rects(&mut self, inst_len: usize) {

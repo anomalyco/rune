@@ -7,35 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod dot_cycle {
     use super::*;
 
-    /// One visible, unobstructed [`crate::DotCycle`] element eligible for platform Core Animation
-    /// offload, in physical device pixels and paint order.
-    #[derive(Clone, Debug, PartialEq)]
-    #[doc(hidden)] pub struct HostDotCycleDraw {
-        #[doc(hidden)] pub id: NodeId,
-        #[doc(hidden)] pub rect: [f32; 4],
-        #[doc(hidden)] pub clip: [f32; 4],
-        #[doc(hidden)] pub color: Color,
-        #[doc(hidden)] pub opacity: f32,
-        #[doc(hidden)] pub continuous: bool,
-        #[doc(hidden)] pub mirror_x: bool,
-        #[doc(hidden)] pub spec: crate::DotCycle,
-    }
-
-    impl HostDotCycleDraw {
-        #[inline]
-        #[doc(hidden)] pub fn points(&self, scale: f32) -> ([f64; 4], [f64; 4]) {
-            let s = f64::from(scale.max(1e-3));
-            (
-                self.rect.map(|v| f64::from(v) / s),
-                self.clip.map(|v| f64::from(v) / s),
-            )
-        }
-    }
-
-    #[derive(Clone)]
-    #[doc(hidden)] pub struct CaDotCandidate {
-        #[doc(hidden)] pub after_instance: usize,
-    }
+    #[doc(hidden)] pub use crate::runtime::paint::state::{CaDotCandidate, HostDotCycleDraw};
 
     #[derive(Clone, Copy)]
     #[doc(hidden)] pub struct DotCycleSlot {

@@ -275,7 +275,7 @@ impl RuntimeCore {
                 {
                     return true;
                 }
-                let [wf, hf] = crate::runtime::paint::build::pose::size_frac(&self.scene, n);
+                let [wf, hf] = crate::runtime::motion::tracks::size_frac(&self.scene, n);
                 let pw = p.rect.w * wf.unwrap_or(1.0);
                 let ph = p.rect.h * hf.unwrap_or(1.0);
                 if !p.mask.is_none() {
