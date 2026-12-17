@@ -248,7 +248,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         }
         // Matches `semantic::forward::a11y_active` (`a11y::tree::active`)
         // without coupling `paint` to `semantic/`.
-        if self.host.a11y.is_none() {
+        if !cfg!(any(feature = "a11y-tree", test)) || self.host.a11y.is_none() {
             self.paint.bump_drawn_gen();
         } else {
             let drawn_changed = {
