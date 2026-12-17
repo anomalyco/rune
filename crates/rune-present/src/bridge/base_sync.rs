@@ -124,35 +124,40 @@ impl PresentBridge {
         if !self.has_base_stream || base_start > base_end || base_end > self.base_instances.len() {
             return;
         }
-        let delta = new_slice.len() as isize - (base_end - base_start) as isize;
+        let old_len = base_end - base_start;
+        let new_len = new_slice.len();
         self.invalidate_base_fingerprint();
-        if delta == 0 {
+        if old_len == new_len {
             self.base_instances[base_start..base_end].copy_from_slice(new_slice);
-            if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
-                && base_end <= base_marks.len()
-            {
+            if let Some(base_marks) = self.base_marks.as_mut() {
+                let m = mark.unwrap_or(0);
+                if base_marks.len() < base_end {
+                    base_marks.resize(base_end, 0);
+                }
                 base_marks[base_start..base_end].fill(m);
             }
+            self.reset_pose_to_full_quiet();
+            self.update_gauge();
             return;
         }
         self.base_instances
             .splice(base_start..base_end, new_slice.iter().copied());
-        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut())
-            && base_end <= base_marks.len()
-        {
-            base_marks.splice(
-                base_start..base_end,
-                core::iter::repeat_n(m, new_slice.len()),
-            );
+        if let Some(base_marks) = self.base_marks.as_mut() {
+            let m = mark.unwrap_or(0);
+            if base_marks.len() < base_end {
+                base_marks.resize(base_end, 0);
+            }
+            base_marks.splice(base_start..base_end, core::iter::repeat_n(m, new_len));
         }
         let shift_usize = |v: &mut usize| {
             if *v >= base_end {
-                *v = (*v as isize + delta) as usize;
+                *v = (*v - old_len).saturating_add(new_len);
             }
         };
         let shift_u32 = |v: &mut u32| {
             if *v as usize >= base_end {
-                *v = (*v as isize + delta) as u32;
+                *v = u32::try_from((*v as usize - old_len).saturating_add(new_len))
+                    .unwrap_or(u32::MAX);
             }
         };
         for c in &mut self.contents {
@@ -214,15 +219,25 @@ impl PresentBridge {
         }
         self.base_instances
             .splice(base_at..base_at, new_slice.iter().copied());
-        if let (Some(m), Some(base_marks)) = (mark, self.base_marks.as_mut()) {
+        if let Some(base_marks) = self.base_marks.as_mut() {
+            let m = mark.unwrap_or(0);
             if base_marks.len() < base_at {
                 base_marks.resize(base_at, 0);
             }
             base_marks.splice(base_at..base_at, core::iter::repeat_n(m, count));
         }
+        let add = u32::try_from(count).unwrap_or(u32::MAX);
         for (idx, c) in self.contents.iter_mut().enumerate() {
             if c.z_slot > base_at || (c.z_slot == base_at && idx >= retained_slot) {
                 c.z_slot = c.z_slot.saturating_add(count);
+            }
+            if let Some(slot) = c
+                .scroll_chrome
+                .as_mut()
+                .and_then(|sc| sc.base_thumb_slot.as_mut())
+                && (*slot as usize) >= base_at
+            {
+                *slot = slot.saturating_add(add);
             }
         }
         for (z_slot, content_idx, _, _) in &mut self.spliced_captures {
@@ -237,7 +252,6 @@ impl PresentBridge {
         for &(z_slot, _, surface_slot, inserted) in &self.spliced_captures {
             self.shifts.push_merged(z_slot, surface_slot, inserted);
         }
-        let add = count as u32;
         for off in &mut self.base_surface_offsets {
             if *off as usize >= base_at {
                 *off = off.saturating_add(add);
@@ -253,6 +267,7 @@ impl PresentBridge {
                 *off = off.saturating_add(add);
             }
         }
+        self.reset_pose_to_full_quiet();
         self.invalidate_base_fingerprint();
         self.update_gauge();
     }
@@ -321,3 +336,7 @@ impl PresentBridge {
         changed
     }
 }
+
+#[cfg(test)]
+#[path = "base_sync_tests.rs"]
+mod tests;

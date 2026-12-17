@@ -357,13 +357,18 @@ impl PopulatedRange {
         viewport: Vec2,
         refill_horizon_s: f32,
     ) -> Option<PrefetchHint> {
-        if !refill_horizon_s.is_finite() || refill_horizon_s <= 0.0 {
+        if !refill_horizon_s.is_finite()
+            || refill_horizon_s <= 0.0
+            || !offset.x.is_finite()
+            || !offset.y.is_finite()
+        {
             return None;
         }
         let vel = sanitize_vec2(velocity);
         if vel.x.abs() < 1.0 && vel.y.abs() < 1.0 {
             return None;
         }
+        let range = Self::new(self.min_x, self.max_x, self.min_y, self.max_y);
         let vw = if viewport.x.is_finite() {
             viewport.x.max(0.0)
         } else {
@@ -374,23 +379,25 @@ impl PopulatedRange {
         } else {
             0.0
         };
-        let proj_x = offset.x + vel.x * refill_horizon_s;
-        let proj_y = offset.y + vel.y * refill_horizon_s;
-        let want_min_x = self.min_x.min(proj_x);
-        let want_max_x = self.max_x.max(proj_x + vw);
-        let want_min_y = self.min_y.min(proj_y);
-        let want_max_y = self.max_y.max(proj_y + vh);
+        let proj_x = (offset.x + vel.x * refill_horizon_s).clamp(-f32::MAX, f32::MAX);
+        let proj_y = (offset.y + vel.y * refill_horizon_s).clamp(-f32::MAX, f32::MAX);
+        let proj_end_x = (proj_x + vw).min(f32::MAX);
+        let proj_end_y = (proj_y + vh).min(f32::MAX);
+        let want_min_x = range.min_x.min(proj_x);
+        let want_max_x = range.max_x.max(proj_end_x);
+        let want_min_y = range.min_y.min(proj_y);
+        let want_max_y = range.max_y.max(proj_end_y);
         let needs_x =
-            (vel.x < 0.0 && proj_x < self.min_x) || (vel.x > 0.0 && proj_x + vw > self.max_x);
+            (vel.x < 0.0 && proj_x < range.min_x) || (vel.x > 0.0 && proj_end_x > range.max_x);
         let needs_y =
-            (vel.y < 0.0 && proj_y < self.min_y) || (vel.y > 0.0 && proj_y + vh > self.max_y);
+            (vel.y < 0.0 && proj_y < range.min_y) || (vel.y > 0.0 && proj_end_y > range.max_y);
         if needs_x || needs_y {
             Some(PrefetchHint {
                 layer,
-                desired_min_x: if needs_x { want_min_x } else { self.min_x },
-                desired_max_x: if needs_x { want_max_x } else { self.max_x },
-                desired_min_y: if needs_y { want_min_y } else { self.min_y },
-                desired_max_y: if needs_y { want_max_y } else { self.max_y },
+                desired_min_x: if needs_x { want_min_x } else { range.min_x },
+                desired_max_x: if needs_x { want_max_x } else { range.max_x },
+                desired_min_y: if needs_y { want_min_y } else { range.min_y },
+                desired_max_y: if needs_y { want_max_y } else { range.max_y },
                 velocity: vel,
             })
         } else {
