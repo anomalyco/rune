@@ -43,6 +43,8 @@ pub mod layer_blur;
 pub mod layers;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod draw_frame_fx_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod dxbc_freshness;
 #[cfg(all(test, target_os = "windows"))]
 mod fx_passes_tests;

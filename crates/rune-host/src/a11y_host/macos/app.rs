@@ -59,8 +59,10 @@ use super::state::{AppAxAttr, AppAxRegistry, WindowRegistration};
 
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
-    fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const c_void;
-    fn method_getImplementation(method: *const c_void) -> *const c_void;
+    #[doc(hidden)]
+    pub fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const c_void;
+    #[doc(hidden)]
+    pub fn method_getImplementation(method: *const c_void) -> *const c_void;
     fn method_getTypeEncoding(method: *const c_void) -> *const c_char;
     fn method_setImplementation(method: *const c_void, imp: *const c_void) -> *const c_void;
     fn imp_implementationWithBlock(block: *const c_void) -> *const c_void;

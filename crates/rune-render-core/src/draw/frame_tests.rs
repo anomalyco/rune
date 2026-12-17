@@ -120,7 +120,7 @@ mod gpu_tests {
 
     use rune_text::Atlas;
 
-    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    use crate::{Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
     fn test_gpu() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
         let mut desc = rune_gpu::InstanceDescriptor::new_without_display_handle();
@@ -260,118 +260,5 @@ mod gpu_tests {
             pixels.chunks_exact(4).all(|px| px == [0, 0, 255, 255]),
             "inverted Clear must overwrite prior pixels with blue",
         );
-    }
-
-    #[test]
-    #[allow(clippy::reversed_empty_ranges)]
-    fn empty_interior_clear_inside_layer_and_oob_range_rejection() {
-        let Some((device, queue)) = test_gpu() else {
-            return;
-        };
-        let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
-        let mut atlas = Atlas::new();
-        let target = Offscreen::new(&device, 8, 8);
-        let layer_instances = [
-            Instance::begin_layer(
-                [0.0, 0.0, 8.0, 8.0],
-                [0.0, 0.0, 8.0, 8.0],
-                LayerSpec { opacity: 0.5, ..LayerSpec::default() },
-            ),
-            plain_rect([1.0, 1.0, 6.0, 6.0], [1.0, 0.0, 0.0, 1.0]),
-            plain_rect([2.0, 2.0, 4.0, 4.0], [0.0, 0.0, 1.0, 1.0]),
-            Instance::end_layer(),
-        ];
-        renderer.prepare(&device, &queue, &mut atlas, &layer_instances, (8, 8));
-        assert!(
-            renderer.layers.plan.iter().any(|l| l.begin == 0 && l.end == 3),
-            "expected planned layer scope covering 0..=3",
-        );
-
-        // `validate_layer_range` still rejects splitting a layer scope or exceeding `self.count`.
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                renderer.validate_layer_range(&(2..2));
-            }))
-            .is_err(),
-            "validate_layer_range must reject interior layer boundary 2..2",
-        );
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                renderer.validate_layer_range(&(0..5));
-            }))
-            .is_err(),
-            "validate_layer_range must reject range.end > count",
-        );
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                renderer.validate_layer_range(&(5..4));
-            }))
-            .is_err(),
-            "validate_layer_range must reject range.start > count",
-        );
-
-        // Empty interior `Clear` (`2..2` inside `0..=3`) opens and clears without panicking.
-        renderer.reset_frame_draw_stats();
-        let mut enc = device.create_command_encoder(&Default::default());
-        renderer.draw_target_range_with(
-            &mut enc,
-            &target.view,
-            OFFSCREEN_FORMAT,
-            rune_gpu::LoadOp::Clear(rune_gpu::Color::RED),
-            2..2,
-            &mut |_, _| {},
-        );
-        let stats = renderer.take_frame_draw_stats();
-        assert_eq!(stats.render_passes, 1);
-        assert_eq!(stats.draw_calls, 0);
-        target.copy(&mut enc);
-        renderer.submit(&queue, enc);
-        assert!(target.read(&device).chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
-
-        // Empty tail `Clear` (`4..4` with no active surfaces) and inverted `4..2` inside the layer
-        // also open empty passes and clear cleanly without panicking.
-        for (range, color, expected) in [
-            (4..4, rune_gpu::Color::GREEN, [0, 255, 0, 255]),
-            (4..2, rune_gpu::Color::BLUE, [0, 0, 255, 255]),
-        ] {
-            renderer.reset_frame_draw_stats();
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.draw_target_range_with(
-                &mut enc,
-                &target.view,
-                OFFSCREEN_FORMAT,
-                rune_gpu::LoadOp::Clear(color),
-                range,
-                &mut |_, _| {},
-            );
-            let stats = renderer.take_frame_draw_stats();
-            assert_eq!(stats.render_passes, 1);
-            assert_eq!(stats.draw_calls, 0);
-            target.copy(&mut enc);
-            renderer.submit(&queue, enc);
-            assert!(target.read(&device).chunks_exact(4).all(|px| px == expected));
-        }
-
-        // Out-of-bounds empty/inverted/non-empty ranges and non-empty layer splits are rejected
-        // under both Clear and Load (bounds are checked before skipping preserving empty ranges).
-        for load in [rune_gpu::LoadOp::Clear(rune_gpu::Color::BLACK), rune_gpu::LoadOp::Load] {
-            for bad_range in [5..5, 6..5, 5..4, 0..5, 0..2] {
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut enc = device.create_command_encoder(&Default::default());
-                    renderer.draw_target_range_with(
-                        &mut enc,
-                        &target.view,
-                        OFFSCREEN_FORMAT,
-                        load,
-                        bad_range.clone(),
-                        &mut |_, _| {},
-                    );
-                }));
-                assert!(
-                    res.is_err(),
-                    "expected draw_target_range_with({load:?}, {bad_range:?}) to panic",
-                );
-            }
-        }
     }
 }
