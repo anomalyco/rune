@@ -10,9 +10,8 @@
 
 
 use rune_core::tok::{Family, TextStyle};
-use skrifa::raw::tables::layout::{FeatureList, FeatureVariations, LookupFlag};
-use skrifa::raw::{FontRef, TableProvider};
-use skrifa::Tag;
+use rune_font::audit::{FeatureList, FeatureVariations, Gdef, Gpos, Gsub, LookupFlag};
+use rune_font::{FontError, FontRef, Tag};
 
 mod context;
 mod placement;
@@ -40,15 +39,15 @@ pub(super) fn verify_run_tables(
     };
     // Reject AAT state-machine tables: their arbitrary state transitions are not bounded by
     // OpenType lookup structure.
-    for aat in [b"morx", b"mort", b"kerx"] {
-        if font.table_data(Tag::new(aat)).is_some() {
+    for aat in [*b"morx", *b"mort", *b"kerx"] {
+        if font.table_record(Tag::new(aat)).is_some() {
             return false;
         }
     }
     // Legacy TrueType `kern` is safe only when every subtable is strictly pairwise (no AAT
     // state-machine or cross-stream subtables).
-    if font.table_data(Tag::new(b"kern")).is_some() {
-        let Ok(kern) = font.kern() else { return false };
+    let Ok(kern) = font.kern() else { return false };
+    if let Some(kern) = kern {
         for sub in kern.subtables() {
             let Ok(sub) = sub else { return false };
             if sub.is_state_machine() || sub.is_cross_stream() {
@@ -61,19 +60,8 @@ pub(super) fn verify_run_tables(
         return false;
     };
 
-    let mark_class_def = match font.gdef() {
-        Ok(gdef) => match gdef.glyph_class_def() {
-            Some(Ok(cd)) => Some(cd),
-            Some(Err(_)) => return false,
-            None => None,
-        },
-        Err(_) => {
-            if font.table_data(Tag::new(b"GDEF")).is_some() {
-                return false;
-            }
-            None
-        }
-    };
+    let Ok(gdef) = Gdef::from_font(&font) else { return false };
+    let mark_class_def = gdef.and_then(|g| g.glyph_class_def());
     let no_marks = |st: &RunState| -> bool {
         let Some(cd) = &mark_class_def else { return true };
         st.pos_glyphs.iter().all(|gs| gs.iter().all(|&g| cd.get(g) != 3))
@@ -84,8 +72,8 @@ pub(super) fn verify_run_tables(
 
     let active_tags = active_feature_tags(style, family_defaults);
 
-    if font.table_data(Tag::new(b"GSUB")).is_some() {
-        let Ok(gsub) = font.gsub() else { return false };
+    let Ok(gsub) = Gsub::from_font(&font) else { return false };
+    if let Some(gsub) = gsub {
         if !verify_gsub(&gsub, &active_tags, &mut state) {
             return false;
         }
@@ -100,8 +88,8 @@ pub(super) fn verify_run_tables(
     // For GPOS, use the exact final shaped digit glyphs as `cur_digit`.
     state.cur_digit.clone_from(&state.observed_digits);
 
-    if font.table_data(Tag::new(b"GPOS")).is_some() {
-        let Ok(gpos) = font.gpos() else { return false };
+    let Ok(gpos) = Gpos::from_font(&font) else { return false };
+    if let Some(gpos) = gpos {
         if !verify_gpos(&gpos, &active_tags, &state) {
             return false;
         }
@@ -114,15 +102,15 @@ pub(super) fn verify_run_tables(
 /// HarfRust's defaults plus `shape.rs`'s overrides.
 fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> Vec<Tag> {
     let mut tags: Vec<Tag> = [
-        b"abvm", b"blwm", b"calt", b"ccmp", b"clig", b"curs", b"dist", b"kern", b"liga", b"locl",
-        b"ltra", b"ltrm", b"mark", b"mkmk", b"rand", b"rclt", b"rlig", b"rvrn",
+        *b"abvm", *b"blwm", *b"calt", *b"ccmp", *b"clig", *b"curs", *b"dist", *b"kern", *b"liga",
+        *b"locl", *b"ltra", *b"ltrm", *b"mark", *b"mkmk", *b"rand", *b"rclt", *b"rlig", *b"rvrn",
     ]
     .into_iter()
     .map(Tag::new)
     .collect();
 
     for &(raw, value) in family_defaults {
-        let tag = Tag::new(&raw);
+        let tag = Tag::new(raw);
         if value != 0 {
             if !tags.contains(&tag) {
                 tags.push(tag);
@@ -132,7 +120,7 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
         }
     }
     for feat in crate::fonts::css::parse_css_feature_list(style.features).flatten() {
-        let tag = Tag::new(&feat.tag);
+        let tag = Tag::new(feat.tag);
         if feat.value != 0 {
             if !tags.contains(&tag) {
                 tags.push(tag);
@@ -142,7 +130,7 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
         }
     }
     if matches!(style.family, Family::Mono | Family::SystemMono) {
-        for off in [b"liga", b"clig", b"calt", b"dlig"].map(Tag::new) {
+        for off in [*b"liga", *b"clig", *b"calt", *b"dlig"].map(Tag::new) {
             tags.retain(|&t| t != off);
         }
     }
@@ -153,41 +141,33 @@ fn active_feature_tags(style: TextStyle, family_defaults: &[([u8; 4], u16)]) -> 
 /// `active_tags`, including alternate feature tables in `FeatureVariations`.
 fn collect_active_lookups(
     feature_list: &FeatureList<'_>,
-    feature_variations: Option<Result<FeatureVariations<'_>, skrifa::raw::ReadError>>,
+    feature_variations: Result<Option<FeatureVariations<'_>>, FontError>,
     active_tags: &[Tag],
 ) -> Option<Vec<u16>> {
-    let data = feature_list.offset_data();
-    let records = feature_list.feature_records();
     let mut active_feature_indices = Vec::new();
     let mut lookups = Vec::new();
 
-    for (fi, rec) in records.iter().enumerate() {
-        if !active_tags.contains(&rec.feature_tag()) {
+    for (fi, rec) in feature_list.iter().enumerate() {
+        if !active_tags.contains(&rec.tag) {
             continue;
         }
         active_feature_indices.push(fi as u16);
-        let feat = rec.feature(data).ok()?;
-        for idx in feat.lookup_list_indices() {
-            lookups.push(idx.get());
+        let feat = rec.feature().ok()?;
+        for idx in feat.lookup_list_indices().iter() {
+            lookups.push(idx);
         }
     }
 
-    if let Some(fv) = feature_variations {
-        let fv = fv.ok()?;
-        let fv_data = fv.offset_data();
-        for rec in fv.feature_variation_records() {
-            let Some(subst) = rec.feature_table_substitution(fv_data) else { continue };
-            let subst = subst.ok()?;
-            let s_data = subst.offset_data();
-            for srec in subst.substitutions() {
+    if let Some(fv) = feature_variations.ok()? {
+        for rec in fv.iter() {
+            let Some(subst) = rec.feature_table_substitution().ok()? else { continue };
+            for srec in subst.iter() {
                 if !active_feature_indices.contains(&srec.feature_index()) {
                     continue;
                 }
-                let alt_off = srec.alternate_feature_offset().to_u32() as usize;
-                let alt_bytes = s_data.slice(alt_off..)?;
-                let feat = skrifa::raw::tables::layout::Feature::read(alt_bytes, Tag::new(b"    ")).ok()?;
-                for idx in feat.lookup_list_indices() {
-                    lookups.push(idx.get());
+                let feat = srec.alternate_feature().ok()?;
+                for idx in feat.lookup_list_indices().iter() {
+                    lookups.push(idx);
                 }
             }
         }

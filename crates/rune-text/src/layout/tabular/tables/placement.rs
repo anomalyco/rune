@@ -1,19 +1,18 @@
 //! OpenType `GPOS` lookup verification for tabular-digit substitution.
 
-use skrifa::raw::tables::gpos::{self, PositionLookup, PositionSubtables};
-use skrifa::Tag;
+use rune_font::Tag;
+use rune_font::audit::{Gpos, GposLookupList, PositionSubtables};
 
 use super::context::{check_chained_context, check_sequence_context};
 use super::run::RunState;
 use super::{collect_active_lookups, flag_skips_bases_or_ligs};
 
-pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &RunState) -> bool {
+pub(super) fn verify_gpos(gpos: &Gpos<'_>, active_tags: &[Tag], state: &RunState) -> bool {
     let Ok(fl) = gpos.feature_list() else { return false };
-    let Ok(ll) = gpos.lookup_list() else { return false };
+    let Ok(lookups) = gpos.lookup_list() else { return false };
     let Some(active) = collect_active_lookups(&fl, gpos.feature_variations(), active_tags) else {
         return false;
     };
-    let lookups = ll.lookups();
 
     for idx in active {
         let Ok(lookup) = lookups.get(idx as usize) else { return false };
@@ -32,7 +31,7 @@ pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &Ru
             PositionSubtables::Cursive(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.coverage() else { return false };
+                    let cov = sub.coverage();
                     if (0..state.len()).any(|p| state.pos_matches(p, &cov)) {
                         return false;
                     }
@@ -41,7 +40,7 @@ pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &Ru
             PositionSubtables::MarkToBase(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.mark_coverage() else { return false };
+                    let cov = sub.mark_coverage();
                     if (0..state.len()).any(|p| state.pos_matches(p, &cov)) {
                         return false;
                     }
@@ -50,7 +49,7 @@ pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &Ru
             PositionSubtables::MarkToLig(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.mark_coverage() else { return false };
+                    let cov = sub.mark_coverage();
                     if (0..state.len()).any(|p| state.pos_matches(p, &cov)) {
                         return false;
                     }
@@ -59,7 +58,7 @@ pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &Ru
             PositionSubtables::MarkToMark(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov1) = sub.mark1_coverage() else { return false };
+                    let cov1 = sub.mark1_coverage();
                     if (0..state.len()).any(|p| state.pos_matches(p, &cov1)) {
                         return false;
                     }
@@ -94,10 +93,7 @@ pub(super) fn verify_gpos(gpos: &gpos::Gpos<'_>, active_tags: &[Tag], state: &Ru
     true
 }
 
-fn check_nested_gpos_single<'a>(
-    lookups: &skrifa::raw::ArrayOfOffsets<'a, PositionLookup<'a>, skrifa::raw::types::Offset16>,
-    nested: &[(usize, u16)],
-) -> bool {
+fn check_nested_gpos_single(lookups: &GposLookupList<'_>, nested: &[(usize, u16)]) -> bool {
     for &(_, idx) in nested {
         let Ok(l) = lookups.get(idx as usize) else { return false };
         if !matches!(l.subtables(), Ok(PositionSubtables::Single(_) | PositionSubtables::EmptyExtension)) {

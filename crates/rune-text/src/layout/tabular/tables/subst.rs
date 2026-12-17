@@ -1,49 +1,21 @@
 //! OpenType `GSUB` lookup verification for tabular-digit substitution.
 
-use skrifa::raw::tables::gsub::{self, SingleSubst, SubstitutionLookup, SubstitutionSubtables};
-use skrifa::raw::tables::layout::CoverageTable;
-use skrifa::{GlyphId16, Tag};
+use rune_font::Tag;
+use rune_font::audit::{Coverage, Gsub, GsubLookup, SubstitutionSubtables};
 
 use super::context::{check_chained_context, check_sequence_context};
 use super::run::RunState;
 use super::{collect_active_lookups, flag_skips_bases_or_ligs};
 
-fn apply_single_subst_to_gid(sub: &SingleSubst<'_>, g: GlyphId16) -> Option<Option<GlyphId16>> {
-    match sub {
-        SingleSubst::Format1(f1) => {
-            let cov = f1.coverage().ok()?;
-            if cov.get(g).is_some() {
-                let next = (g.to_u16() as i32 + f1.delta_glyph_id() as i32) & 0xffff;
-                Some(Some(GlyphId16::new(next as u16)))
-            } else {
-                Some(None)
-            }
-        }
-        SingleSubst::Format2(f2) => {
-            let cov = f2.coverage().ok()?;
-            if let Some(idx) = cov.get(g) {
-                let next = f2.substitute_glyph_ids().get(idx as usize)?.get();
-                Some(Some(next))
-            } else {
-                Some(None)
-            }
-        }
-    }
-}
-
-fn apply_single_lookup_at(
-    lookup: &SubstitutionLookup<'_>,
-    state: &mut RunState,
-    pos: usize,
-) -> bool {
+fn apply_single_lookup_at(lookup: &GsubLookup<'_>, state: &mut RunState, pos: usize) -> bool {
     let Ok(SubstitutionSubtables::Single(subs)) = lookup.subtables() else {
         return false;
     };
     let existing = state.pos_glyphs[pos].clone();
     for sub in subs.iter() {
         let Ok(sub) = sub else { return false };
-        for g in &existing {
-            let Some(mapped) = apply_single_subst_to_gid(&sub, *g) else { return false };
+        for &g in &existing {
+            let Ok(mapped) = sub.apply(g) else { return false };
             if let Some(next) = mapped {
                 state.add_glyph_at(pos, next);
             }
@@ -52,13 +24,12 @@ fn apply_single_lookup_at(
     true
 }
 
-pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mut RunState) -> bool {
+pub(super) fn verify_gsub(gsub: &Gsub<'_>, active_tags: &[Tag], state: &mut RunState) -> bool {
     let Ok(fl) = gsub.feature_list() else { return false };
-    let Ok(ll) = gsub.lookup_list() else { return false };
+    let Ok(lookups) = gsub.lookup_list() else { return false };
     let Some(active) = collect_active_lookups(&fl, gsub.feature_variations(), active_tags) else {
         return false;
     };
-    let lookups = ll.lookups();
 
     for idx in active {
         let Ok(lookup) = lookups.get(idx as usize) else { return false };
@@ -76,7 +47,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
                             let mut all_mapped = true;
                             for (d, slot) in next_cur.iter_mut().enumerate() {
                                 let g = state.cur_digit[ds][d];
-                                let Some(mapped) = apply_single_subst_to_gid(&sub, g) else { return false };
+                                let Ok(mapped) = sub.apply(g) else { return false };
                                 if let Some(next) = mapped {
                                     any_mapped = true;
                                     state.add_glyph_at(pos, next);
@@ -98,7 +69,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
                         } else {
                             let cur = state.pos_glyphs[pos].clone();
                             for g in cur {
-                                let Some(mapped) = apply_single_subst_to_gid(&sub, g) else { return false };
+                                let Ok(mapped) = sub.apply(g) else { return false };
                                 if let Some(next) = mapped {
                                     state.add_glyph_at(pos, next);
                                 }
@@ -110,7 +81,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
             SubstitutionSubtables::Multiple(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.coverage() else { return false };
+                    let cov = sub.coverage();
                     if (0..state.len()).any(|p| state.pos_matches(p, &cov)) {
                         return false;
                     }
@@ -119,16 +90,14 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
             SubstitutionSubtables::Alternate(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.coverage() else { return false };
-                    let sets = sub.alternate_sets();
+                    let cov = sub.coverage();
                     for pos in 0..state.len() {
                         if let Some(ds) = state.digit_slot[pos] {
                             for d in 0..10 {
                                 let g = state.cur_digit[ds][d];
                                 if let Some(ci) = cov.get(g) {
-                                    let Ok(aset) = sets.get(ci as usize) else { return false };
-                                    for alt in aset.alternate_glyph_ids() {
-                                        let a = alt.get();
+                                    let Ok(alts) = sub.alternate_set(ci as usize) else { return false };
+                                    for a in alts.iter() {
                                         state.add_glyph_at(pos, a);
                                         if a == state.observed_digits[ds][d] {
                                             state.cur_digit[ds][d] = a;
@@ -140,9 +109,9 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
                             let cur = state.pos_glyphs[pos].clone();
                             for g in cur {
                                 if let Some(ci) = cov.get(g) {
-                                    let Ok(aset) = sets.get(ci as usize) else { return false };
-                                    for alt in aset.alternate_glyph_ids() {
-                                        state.add_glyph_at(pos, alt.get());
+                                    let Ok(alts) = sub.alternate_set(ci as usize) else { return false };
+                                    for a in alts.iter() {
+                                        state.add_glyph_at(pos, a);
                                     }
                                 }
                             }
@@ -153,7 +122,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
             SubstitutionSubtables::Ligature(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.coverage() else { return false };
+                    let cov = sub.coverage();
                     let lsets = sub.ligature_sets();
                     for pos in 0..state.len() {
                         for &g in &state.pos_glyphs[pos] {
@@ -170,7 +139,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
                                     continue;
                                 }
                                 let matched = comps.iter().enumerate().all(|(k, c)| {
-                                    state.pos_glyphs[pos + 1 + k].contains(&c.get())
+                                    state.pos_glyphs[pos + 1 + k].contains(&c)
                                 });
                                 if matched {
                                     return false;
@@ -213,12 +182,12 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
             SubstitutionSubtables::Reverse(subs) => {
                 for sub in subs.iter() {
                     let Ok(sub) = sub else { return false };
-                    let Ok(cov) = sub.coverage() else { return false };
-                    let b_covs: Vec<CoverageTable<'_>> = match sub.backtrack_coverages().iter().collect::<Result<_, _>>() {
+                    let cov = sub.coverage();
+                    let b_covs: Vec<Coverage<'_>> = match sub.backtrack_coverages().iter().collect::<Result<_, _>>() {
                         Ok(v) => v,
                         Err(_) => return false,
                     };
-                    let l_covs: Vec<CoverageTable<'_>> = match sub.lookahead_coverages().iter().collect::<Result<_, _>>() {
+                    let l_covs: Vec<Coverage<'_>> = match sub.lookahead_coverages().iter().collect::<Result<_, _>>() {
                         Ok(v) => v,
                         Err(_) => return false,
                     };
@@ -253,7 +222,7 @@ pub(super) fn verify_gsub(gsub: &gsub::Gsub<'_>, active_tags: &[Tag], state: &mu
                         for g in cur {
                             if let Some(ci) = cov.get(g) {
                                 let Some(rep) = subst_gids.get(ci as usize) else { return false };
-                                state.add_glyph_at(pos, rep.get());
+                                state.add_glyph_at(pos, rep);
                             }
                         }
                     }

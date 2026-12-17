@@ -10,14 +10,15 @@
 use std::rc::Rc;
 
 use rune_core::tok::TextStyle;
-use skrifa::FontRef;
+use rune_font::{FontRef, Tag};
 
 use super::take_incremental_hits;
 use crate::atlas::AtlasGlyph;
 use crate::engine::breaker::splice::last_rebuilt_lines;
 use crate::engine::breaker::{MASK_PLACED, MaskEpochStamp, PackedMask};
+use crate::fonts::blob::FontBlob;
 use crate::fonts::system_fonts::tests::make_test_font;
-use crate::fonts::trak::Trak;
+use crate::fonts::trak::Traks;
 use crate::layout::cache::{CACHES_GAUGE, LAYOUTS_GAUGE};
 use crate::paragraphs::ParagraphLayout;
 use crate::paragraphs::keying::hints::fx_hash_bytes;
@@ -147,7 +148,11 @@ fn make_trak_font_system() -> TextSystem {
         &[(*b"STAT", minimal_stat_table()), (*b"trak", system_like_trak_table())],
     );
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic trak SFNT");
-    assert!(Trak::of(&fr).is_some(), "synthetic font must carry STAT + trak");
+    assert!(fr.table_data(Tag::new(*b"STAT")).is_some() && fr.table_data(Tag::new(*b"trak")).is_some());
+    assert!(
+        Traks::new().has_trak(&FontBlob::from_vec(bytes.clone()), 0),
+        "synthetic font must carry STAT + trak"
+    );
     TextSystem::with_config(
         FontConfig::new()
             .with_font(bytes)
@@ -762,7 +767,7 @@ fn make_calt_long_lookahead_system() -> TextSystem {
     let gsub = build_calt_long_lookahead_gsub(gid(b'A'), gid(b'Z'), gid(b'b'), gid(b'd'));
     let bytes = rebuild_sfnt(&base, &[*b"GPOS", *b"GDEF"], &[(*b"GSUB", gsub)]);
     let fr = FontRef::from_index(&bytes, 0).expect("valid synthetic calt SFNT");
-    assert!(fr.table_data(skrifa::Tag::new(b"GSUB")).is_some());
+    assert!(fr.table_data(Tag::new(*b"GSUB")).is_some());
     assert!(!crate::engine::incremental::face_is_window_safe(&bytes, 0), "calt ChainContext font must fail window-safe audit");
     let kerx_bytes = rebuild_sfnt(&base, &[*b"GSUB", *b"GPOS", *b"GDEF"], &[(*b"kerx", vec![0u8; 8])]);
     assert!(!crate::engine::incremental::face_is_window_safe(&kerx_bytes, 0), "AAT kerx font must fail window-safe audit");

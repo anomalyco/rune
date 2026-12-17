@@ -4,9 +4,10 @@
 use std::ops::Range;
 
 use crate::engine::{BrokenParagraph, ClusterView, Glyph, GlyphRunView, PositionedItem, RunView};
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use rune_font::{
+    BitmapData, BitmapFormat, BitmapOrigin, Colr, F2Dot14, FontRef, GlyphId, GlyphScratch,
+    OutlineSink, select_bitmap_glyph, tags,
+};
 
 use crate::fonts::fallback;
 
@@ -39,26 +40,26 @@ pub(crate) fn glyph_bounds_calls() -> usize {
 /// Stack-backed normalized variation coordinates for up to 8 axes, spilling to the heap only for
 /// unusually high-axis variable fonts.
 enum RunCoords {
-    Inline { buf: [NormalizedCoord; 8], len: usize },
-    Heap(Vec<NormalizedCoord>),
+    Inline { buf: [F2Dot14; 8], len: usize },
+    Heap(Vec<F2Dot14>),
 }
 
 impl RunCoords {
     fn from_run(run: &RunView<'_>) -> Self {
         let raw = run.normalized_coords();
         if raw.len() <= 8 {
-            let mut buf = [NormalizedCoord::ZERO; 8];
+            let mut buf = [F2Dot14::ZERO; 8];
             for (dst, src) in buf.iter_mut().zip(raw) {
-                *dst = NormalizedCoord::from_bits(*src);
+                *dst = F2Dot14::from_raw(*src);
             }
             Self::Inline { buf, len: raw.len() }
         } else {
-            Self::Heap(raw.iter().map(|&c| NormalizedCoord::from_bits(c)).collect())
+            Self::Heap(raw.iter().map(|&c| F2Dot14::from_raw(c)).collect())
         }
     }
 
     #[inline]
-    fn as_slice(&self) -> &[NormalizedCoord] {
+    fn as_slice(&self) -> &[F2Dot14] {
         match self {
             Self::Inline { buf, len } => &buf[..*len],
             Self::Heap(v) => v.as_slice(),
@@ -99,7 +100,7 @@ impl BoundsPen {
     }
 }
 
-impl OutlinePen for BoundsPen {
+impl OutlineSink for BoundsPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.add(x, y);
     }
@@ -119,19 +120,54 @@ impl OutlinePen for BoundsPen {
 }
 
 fn glyph_bounds(
-    outlines: &OutlineGlyphCollection<'_>,
+    font_ref: &FontRef<'_>,
     gid: u32,
     size: f32,
-    coords: &[NormalizedCoord],
+    coords: &[F2Dot14],
+    scratch: &mut GlyphScratch,
 ) -> Option<[f32; 4]> {
     #[cfg(test)]
     GLYPH_BOUNDS_CALLS.with(|c| c.set(c.get() + 1));
-    let outline = outlines.get(GlyphId::new(gid))?;
+    let gid = u16::try_from(gid).ok().map(GlyphId::new)?;
+    let upem = f32::from(font_ref.head().ok()?.units_per_em);
+    if !(size.is_finite() && size > 0.0 && upem > 0.0) {
+        return None;
+    }
     let mut pen = BoundsPen::new();
-    outline
-        .draw(DrawSettings::unhinted(Size::new(size), LocationRef::new(coords)), &mut pen)
-        .ok()?;
+    font_ref.outline_glyph_scaled(gid, coords, size / upem, scratch, &mut pen).ok()?;
     pen.finish()
+}
+
+fn color_bitmap_bounds_x(font: &FontRef<'_>, gid: GlyphId, size: f32) -> Option<(f32, f32)> {
+    if !size.is_finite() || size <= 0.0 {
+        return None;
+    }
+    let bitmap = [BitmapFormat::Sbix, BitmapFormat::Cbdt]
+        .into_iter()
+        .find_map(|fmt| select_bitmap_glyph(font, fmt, Some(size), gid))?;
+    if bitmap.ppem_x <= 0.0 {
+        return None;
+    }
+    let src_w = match bitmap.data {
+        BitmapData::Png(b) if b.len() >= 24 && &b[..8] == b"\x89PNG\r\n\x1a\n" => {
+            u32::from_be_bytes([b[16], b[17], b[18], b[19]])
+        }
+        BitmapData::Bgra(_) => bitmap.width,
+        _ => return None,
+    };
+    if src_w == 0 {
+        return None;
+    }
+    let scale_x = size / bitmap.ppem_x;
+    let left = match bitmap.placement_origin {
+        BitmapOrigin::TopLeft => bitmap.inner_bearing_x * scale_x,
+        BitmapOrigin::BottomLeft => {
+            let upem = font.head().ok().map_or(0, |h| h.units_per_em);
+            let outer_x = if upem > 0 { bitmap.bearing_x * bitmap.ppem_x / f32::from(upem) } else { 0.0 };
+            (outer_x + bitmap.inner_bearing_x) * scale_x
+        }
+    };
+    Some((left, left + src_w as f32 * scale_x))
 }
 
 /// Horizontal ink bounds `(x_min, x_max)` in px matching paint priority: COLR first, then
@@ -140,27 +176,21 @@ fn glyph_bounds(
 /// `1\u{FE0F}\u{20E3}2\u{FE0F}\u{20E3}`) measure their actual rendered width.
 fn glyph_x_bounds(
     font_ref: &FontRef<'_>,
-    outlines: &OutlineGlyphCollection<'_>,
     gid: u32,
     size: f32,
-    coords: &[NormalizedCoord],
+    coords: &[F2Dot14],
     has_colr: bool,
     has_bitmap: bool,
+    scratch: &mut GlyphScratch,
 ) -> Option<(f32, f32)> {
-    if has_colr
-        && let Some(b) = crate::raster::colr::bounds(font_ref, gid, size, LocationRef::new(coords))
-    {
+    let gid16 = u16::try_from(gid).ok().map(GlyphId::new)?;
+    if has_colr && let Some(b) = Colr::glyph_bounds(font_ref, gid16, Some(size), coords) {
         return Some((b.x_min, b.x_max));
     }
-    if has_bitmap
-        && let Some(bounds) = crate::raster::bitmap::color_bounds_x(font_ref, gid, size)
-    {
+    if has_bitmap && let Some(bounds) = color_bitmap_bounds_x(font_ref, gid16, size) {
         return Some(bounds);
     }
-    if let Some([x_min, _, x_max, _]) = glyph_bounds(outlines, gid, size, coords) {
-        return Some((x_min, x_max));
-    }
-    None
+    glyph_bounds(font_ref, gid, size, coords, scratch).map(|[x_min, _, x_max, _]| (x_min, x_max))
 }
 
 #[inline]
@@ -201,8 +231,8 @@ enum LazyRunXFont<'r> {
     Unavailable,
     Ready {
         font_ref: FontRef<'r>,
-        outlines: OutlineGlyphCollection<'r>,
         coords: RunCoords,
+        scratch: GlyphScratch,
         has_colr: bool,
         has_bitmap: bool,
     },
@@ -241,18 +271,16 @@ fn resolve_cluster_ink<'r>(
         let font = run.font();
         *font_entry = match FontRef::from_index(font.blob.as_ref(), font.index) {
             Ok(font_ref) => {
-                let outlines = font_ref.outline_glyphs();
                 let coords = RunCoords::from_run(run);
-                let has_colr = font_ref.table_data(Tag::new(b"COLR")).is_some();
-                let has_bitmap = font_ref.table_data(Tag::new(b"sbix")).is_some()
-                    || font_ref.table_data(Tag::new(b"CBDT")).is_some();
-                LazyRunXFont::Ready { font_ref, outlines, coords, has_colr, has_bitmap }
+                let has_colr = font_ref.table_data(tags::COLR).is_some();
+                let has_bitmap = font_ref.table_data(tags::SBIX).is_some()
+                    || font_ref.table_data(tags::CBDT).is_some();
+                LazyRunXFont::Ready { font_ref, coords, scratch: GlyphScratch::new(), has_colr, has_bitmap }
             }
             Err(_) => LazyRunXFont::Unavailable,
         };
     }
-    let LazyRunXFont::Ready { font_ref, outlines, coords, has_colr, has_bitmap } = font_entry
-    else {
+    let LazyRunXFont::Ready { font_ref, coords, scratch, has_colr, has_bitmap } = font_entry else {
         raw.ink = ClusterInk::Empty;
         return None;
     };
@@ -262,12 +290,12 @@ fn resolve_cluster_ink<'r>(
     for g in raw.cl.glyphs() {
         if let Some((x_min, x_max)) = glyph_x_bounds(
             font_ref,
-            outlines,
             g.id,
             raw.font_size,
             coords.as_slice(),
             *has_colr,
             *has_bitmap,
+            scratch,
         ) {
             ink_left = ink_left.min(gx + g.x + x_min);
             ink_right = ink_right.max(gx + g.x + x_max);
@@ -480,15 +508,16 @@ fn marks_precede_base(run: &RunView<'_>) -> bool {
 /// below-baseline mark. Returns `None` when `g` has no outline, else `Some((y, adjusted))`.
 #[allow(clippy::too_many_arguments)]
 fn resolve_mark_y(
-    outlines: &OutlineGlyphCollection<'_>,
-    coords: &[NormalizedCoord],
+    font_ref: &FontRef<'_>,
+    coords: &[F2Dot14],
     font_size: f32,
     g: Glyph,
     base: (u32, f32),
     env: &mut Option<(f32, f32)>,
     env_ready: &mut bool,
+    scratch: &mut GlyphScratch,
 ) -> Option<(f32, bool)> {
-    let [_, y_min, _, y_max] = glyph_bounds(outlines, g.id, font_size, coords)?;
+    let [_, y_min, _, y_max] = glyph_bounds(font_ref, g.id, font_size, coords, scratch)?;
     let mut y = g.y;
     let m_top = y - y_max;
     let m_bot = y - y_min;
@@ -501,7 +530,7 @@ fn resolve_mark_y(
     }
     if !*env_ready {
         let (base_id, base_y) = base;
-        *env = glyph_bounds(outlines, base_id, font_size, coords)
+        *env = glyph_bounds(font_ref, base_id, font_size, coords, scratch)
             .map(|[_, by_min, _, by_max]| (base_y - by_max, base_y - by_min));
         *env_ready = true;
     }
@@ -529,10 +558,7 @@ fn resolve_mark_y(
 enum MarkYFont<'a> {
     Unloaded,
     Unavailable,
-    Ready {
-        outlines: OutlineGlyphCollection<'a>,
-        coords: RunCoords,
-    },
+    Ready { font_ref: FontRef<'a>, coords: RunCoords, scratch: GlyphScratch },
 }
 
 /// Streaming single-pass stacked-mark Y-offset adjuster for one `GlyphRun`.
@@ -649,23 +675,25 @@ impl<'a> RunMarkY<'a> {
             let font = run.font();
             self.font = match FontRef::from_index(font.blob.as_ref(), font.index) {
                 Ok(font_ref) => MarkYFont::Ready {
-                    outlines: font_ref.outline_glyphs(),
+                    font_ref,
                     coords: RunCoords::from_run(&run),
+                    scratch: GlyphScratch::new(),
                 },
                 Err(_) => MarkYFont::Unavailable,
             };
         }
-        let MarkYFont::Ready { outlines, coords } = &self.font else {
+        let MarkYFont::Ready { font_ref, coords, scratch } = &mut self.font else {
             return g.y;
         };
         match resolve_mark_y(
-            outlines,
+            font_ref,
             coords.as_slice(),
             self.font_size,
             g,
             base,
             &mut self.env,
             &mut self.env_ready,
+            scratch,
         ) {
             Some((y, _)) => y,
             None => {
@@ -728,23 +756,25 @@ pub(crate) fn run_mark_y_offsets(glyph_run: &GlyphRunView<'_>) -> Option<Vec<f32
             let run_font = run.font();
             font = match FontRef::from_index(run_font.blob.as_ref(), run_font.index) {
                 Ok(font_ref) => MarkYFont::Ready {
-                    outlines: font_ref.outline_glyphs(),
+                    font_ref,
                     coords: RunCoords::from_run(&run),
+                    scratch: GlyphScratch::new(),
                 },
                 Err(_) => MarkYFont::Unavailable,
             };
         }
-        let MarkYFont::Ready { outlines, coords } = &font else {
+        let MarkYFont::Ready { font_ref, coords, scratch } = &mut font else {
             return None;
         };
         match resolve_mark_y(
-            outlines,
+            font_ref,
             coords.as_slice(),
             font_size,
             g,
             base,
             &mut env,
             &mut env_ready,
+            scratch,
         ) {
             Some((y, adjusted)) => {
                 if adjusted {

@@ -1,9 +1,7 @@
 //! Contextual and chained contextual OpenType rule verification (`SequenceContext` / `ChainedSequenceContext`).
 
-use skrifa::raw::tables::layout::{
-    ChainedSequenceContext, CoverageTable, LookupFlag, SequenceContext, SequenceLookupRecord,
-};
-use skrifa::GlyphId16;
+use rune_font::GlyphId;
+use rune_font::audit::{ChainedSequenceContext, Coverage, LookupFlag, SeqLookupArray, SequenceContext};
 
 use super::flag_skips_bases_or_ligs;
 use super::run::{ClassMatcher, CoveredClassMatcher, GlyphMatcher, RunState};
@@ -19,7 +17,7 @@ fn check_matched_window<B: GlyphMatcher, I: GlyphMatcher, L: GlyphMatcher>(
     first_input: &impl GlyphMatcher,
     rest_input: &[I],
     lookahead: &[L],
-    records: &[SequenceLookupRecord],
+    records: SeqLookupArray<'_>,
     nested_out: &mut Vec<(usize, u16)>,
 ) -> bool {
     let input_len = 1 + rest_input.len();
@@ -36,7 +34,7 @@ fn check_matched_window<B: GlyphMatcher, I: GlyphMatcher, L: GlyphMatcher>(
             return false;
         }
     }
-    for rec in records {
+    for rec in records.iter() {
         let target = pos + rec.sequence_index() as usize;
         if target >= state.len() || state.digit_slot[target].is_some() {
             return false;
@@ -52,10 +50,10 @@ pub(super) fn check_sequence_context(
     state: &RunState,
     nested_out: &mut Vec<(usize, u16)>,
 ) -> bool {
-    const EMPTY: &[GlyphId16] = &[];
+    const EMPTY: &[GlyphId] = &[];
     match ctx {
         SequenceContext::Format1(f1) => {
-            let Ok(cov) = f1.coverage() else { return false };
+            let cov = f1.coverage();
             let sets = f1.seq_rule_sets();
             for pos in 0..state.len() {
                 for &g in &state.pos_glyphs[pos] {
@@ -63,11 +61,11 @@ pub(super) fn check_sequence_context(
                     if flag_skips_bases_or_ligs(flag) {
                         return false;
                     }
-                    let Some(rset) = sets.get(ci as usize) else { continue };
-                    let Ok(rset) = rset else { return false };
+                    let Ok(rset) = sets.get(ci as usize) else { return false };
+                    let Some(rset) = rset else { continue };
                     for rule in rset.seq_rules().iter() {
                         let Ok(rule) = rule else { return false };
-                        let rest: Vec<GlyphId16> = rule.input_sequence().iter().map(|v| v.get()).collect();
+                        let rest: Vec<GlyphId> = rule.input_sequence().iter().collect();
                         if pos + 1 + rest.len() > state.len() {
                             continue;
                         }
@@ -82,8 +80,8 @@ pub(super) fn check_sequence_context(
             true
         }
         SequenceContext::Format2(f2) => {
-            let Ok(cov) = f2.coverage() else { return false };
-            let Ok(cd) = f2.class_def() else { return false };
+            let cov = f2.coverage();
+            let cd = f2.class_def();
             let sets = f2.class_seq_rule_sets();
             for pos in 0..state.len() {
                 let mut seen_classes = Vec::new();
@@ -99,15 +97,15 @@ pub(super) fn check_sequence_context(
                         continue;
                     }
                     seen_classes.push(cls);
-                    let Some(rset) = sets.get(cls as usize) else { continue };
-                    let Ok(rset) = rset else { return false };
+                    let Ok(rset) = sets.get(cls as usize) else { return false };
+                    let Some(rset) = rset else { continue };
                     let first_m = CoveredClassMatcher { coverage: &cov, class_def: &cd, class: cls };
                     for rule in rset.class_seq_rules().iter() {
                         let Ok(rule) = rule else { return false };
                         let rest: Vec<ClassMatcher<'_>> = rule
                             .input_sequence()
                             .iter()
-                            .map(|c| ClassMatcher { class_def: &cd, class: c.get() })
+                            .map(|class| ClassMatcher { class_def: &cd, class })
                             .collect();
                         if pos + 1 + rest.len() > state.len() {
                             continue;
@@ -123,7 +121,7 @@ pub(super) fn check_sequence_context(
             true
         }
         SequenceContext::Format3(f3) => {
-            let covs: Vec<CoverageTable<'_>> = match f3.coverages().iter().collect::<Result<_, _>>() {
+            let covs: Vec<Coverage<'_>> = match f3.coverages().iter().collect::<Result<_, _>>() {
                 Ok(v) => v,
                 Err(_) => return false,
             };
@@ -157,7 +155,7 @@ pub(super) fn check_chained_context(
 ) -> bool {
     match ctx {
         ChainedSequenceContext::Format1(f1) => {
-            let Ok(cov) = f1.coverage() else { return false };
+            let cov = f1.coverage();
             let sets = f1.chained_seq_rule_sets();
             for pos in 0..state.len() {
                 for &g in &state.pos_glyphs[pos] {
@@ -165,13 +163,13 @@ pub(super) fn check_chained_context(
                     if flag_skips_bases_or_ligs(flag) {
                         return false;
                     }
-                    let Some(rset) = sets.get(ci as usize) else { continue };
-                    let Ok(rset) = rset else { return false };
+                    let Ok(rset) = sets.get(ci as usize) else { return false };
+                    let Some(rset) = rset else { continue };
                     for rule in rset.chained_seq_rules().iter() {
                         let Ok(rule) = rule else { return false };
-                        let back: Vec<GlyphId16> = rule.backtrack_sequence().iter().map(|v| v.get()).collect();
-                        let rest: Vec<GlyphId16> = rule.input_sequence().iter().map(|v| v.get()).collect();
-                        let look: Vec<GlyphId16> = rule.lookahead_sequence().iter().map(|v| v.get()).collect();
+                        let back: Vec<GlyphId> = rule.backtrack_sequence().iter().collect();
+                        let rest: Vec<GlyphId> = rule.input_sequence().iter().collect();
+                        let look: Vec<GlyphId> = rule.lookahead_sequence().iter().collect();
                         let input_len = 1 + rest.len();
                         if pos < back.len() || pos + input_len + look.len() > state.len() {
                             continue;
@@ -188,10 +186,10 @@ pub(super) fn check_chained_context(
             true
         }
         ChainedSequenceContext::Format2(f2) => {
-            let Ok(cov) = f2.coverage() else { return false };
-            let Ok(b_cd) = f2.backtrack_class_def() else { return false };
-            let Ok(i_cd) = f2.input_class_def() else { return false };
-            let Ok(l_cd) = f2.lookahead_class_def() else { return false };
+            let cov = f2.coverage();
+            let b_cd = f2.backtrack_class_def();
+            let i_cd = f2.input_class_def();
+            let l_cd = f2.lookahead_class_def();
             let sets = f2.chained_class_seq_rule_sets();
             for pos in 0..state.len() {
                 let mut seen_classes = Vec::new();
@@ -207,25 +205,25 @@ pub(super) fn check_chained_context(
                         continue;
                     }
                     seen_classes.push(cls);
-                    let Some(rset) = sets.get(cls as usize) else { continue };
-                    let Ok(rset) = rset else { return false };
+                    let Ok(rset) = sets.get(cls as usize) else { return false };
+                    let Some(rset) = rset else { continue };
                     let first_m = CoveredClassMatcher { coverage: &cov, class_def: &i_cd, class: cls };
                     for rule in rset.chained_class_seq_rules().iter() {
                         let Ok(rule) = rule else { return false };
                         let back: Vec<ClassMatcher<'_>> = rule
                             .backtrack_sequence()
                             .iter()
-                            .map(|c| ClassMatcher { class_def: &b_cd, class: c.get() })
+                            .map(|class| ClassMatcher { class_def: &b_cd, class })
                             .collect();
                         let rest: Vec<ClassMatcher<'_>> = rule
                             .input_sequence()
                             .iter()
-                            .map(|c| ClassMatcher { class_def: &i_cd, class: c.get() })
+                            .map(|class| ClassMatcher { class_def: &i_cd, class })
                             .collect();
                         let look: Vec<ClassMatcher<'_>> = rule
                             .lookahead_sequence()
                             .iter()
-                            .map(|c| ClassMatcher { class_def: &l_cd, class: c.get() })
+                            .map(|class| ClassMatcher { class_def: &l_cd, class })
                             .collect();
                         let input_len = 1 + rest.len();
                         if pos < back.len() || pos + input_len + look.len() > state.len() {
@@ -243,15 +241,15 @@ pub(super) fn check_chained_context(
             true
         }
         ChainedSequenceContext::Format3(f3) => {
-            let back: Vec<CoverageTable<'_>> = match f3.backtrack_coverages().iter().collect::<Result<_, _>>() {
+            let back: Vec<Coverage<'_>> = match f3.backtrack_coverages().iter().collect::<Result<_, _>>() {
                 Ok(v) => v,
                 Err(_) => return false,
             };
-            let input: Vec<CoverageTable<'_>> = match f3.input_coverages().iter().collect::<Result<_, _>>() {
+            let input: Vec<Coverage<'_>> = match f3.input_coverages().iter().collect::<Result<_, _>>() {
                 Ok(v) => v,
                 Err(_) => return false,
             };
-            let look: Vec<CoverageTable<'_>> = match f3.lookahead_coverages().iter().collect::<Result<_, _>>() {
+            let look: Vec<Coverage<'_>> = match f3.lookahead_coverages().iter().collect::<Result<_, _>>() {
                 Ok(v) => v,
                 Err(_) => return false,
             };
