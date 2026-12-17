@@ -102,8 +102,12 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
     };
 
     // Close the heavy view via a normal handler calling `Tx::request_cold_trim()` and commit the
-    // compact mounted view.
-    rt.click("close_btn");
+    // compact mounted view in a single commit (`rt.click` runs an extra `settle_and_frame` commit
+    // first, which would promote `hr0..hr239` and age out `gen 1` `seeded` layouts early).
+    let (cx, cy) = rt.find("close_btn").expect("close_btn mounted");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.heavy_open);
     assert!(rt.core().tree.nodes.len() < 16, "heavy view unmounted cleanly");
