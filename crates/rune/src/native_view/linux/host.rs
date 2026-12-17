@@ -14,7 +14,7 @@ use winit::raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 use crate::platform::layer_shell::SharedGlobals;
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
-use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices};
+use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices, upgrade_inner};
 use super::backend::BackendState;
 use super::plan::{
     WaylandAppliedState, WaylandSlotPlan, plan_wayland_slot, shown_matches_wayland_draws,
@@ -311,7 +311,7 @@ impl NativeViewsInner {
         }
         let caps = x11.conn.caps;
         let needs_attach = draws.iter().any(|d| {
-            d.upgrade_inner().is_some_and(|inner| {
+            upgrade_inner(d).is_some_and(|inner| {
                 inner.backend.with_state(|st| {
                     !matches!(st, BackendState::X11(slot) if slot.is_in_parent(parent_win))
                 })
@@ -349,7 +349,7 @@ impl NativeViewsInner {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let (init_clip, init_inner) = clip_and_inner_physical(draw.rect, draw.clip);
@@ -375,7 +375,7 @@ impl NativeViewsInner {
                     } else {
                         x11.tracked.push(X11Tracked {
                             id: draw.view_id,
-                            weak: draw.weak.clone(),
+                            weak: Rc::downgrade(&inner),
                             applied: None,
                         });
                     }
@@ -387,7 +387,7 @@ impl NativeViewsInner {
                         } else {
                             x11.tracked.push(X11Tracked {
                                 id: draw.view_id,
-                                weak: draw.weak.clone(),
+                                weak: Rc::downgrade(&inner),
                                 applied: Some(state.clone()),
                             });
                             None
@@ -489,7 +489,7 @@ impl NativeViewsInner {
             return;
         }
         let needs_attach = draws.iter().any(|d| {
-            d.upgrade_inner().is_some_and(|inner| {
+            upgrade_inner(d).is_some_and(|inner| {
                 inner.backend.with_state(|st| {
                     !matches!(st, BackendState::Wayland(slot) if slot.is_in_parent(parent_ptr))
                 })
@@ -526,7 +526,7 @@ impl NativeViewsInner {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             if !ensure_wayland_slot(&inner, &wl.globals, &wl.owned_display, wl.display, wl.parent_ptr) {
@@ -548,7 +548,7 @@ impl NativeViewsInner {
                     } else {
                         wl.tracked.push(WaylandTracked {
                             id: draw.view_id,
-                            weak: draw.weak.clone(),
+                            weak: Rc::downgrade(&inner),
                             applied: None,
                         });
                     }
@@ -570,7 +570,7 @@ impl NativeViewsInner {
                         } else {
                             wl.tracked.push(WaylandTracked {
                                 id: draw.view_id,
-                                weak: draw.weak.clone(),
+                                weak: Rc::downgrade(&inner),
                                 applied: Some(state),
                             });
                         }

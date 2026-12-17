@@ -1,12 +1,12 @@
 use super::*;
 
 #[inline]
-fn enqueue_share(queue: &mut ActionQueue, f: crate::share::DoneFn, result: crate::ShareResult) {
+fn enqueue_share(queue: &mut ActionQueue, f: rune_el::share::DoneFn, result: crate::ShareResult) {
     queue.push(Action::Shared(f, result));
 }
 
 impl RuntimeCore {
-    pub(crate) fn request_share(&mut self, request: crate::share::Request) {
+    pub(crate) fn request_share(&mut self, request: rune_el::share::Request) {
         let queue = &mut self.frame.queue;
         self.host.sharing.request(request, self.host.native_overlay, |f, result| {
             enqueue_share(queue, f, result);
@@ -26,7 +26,7 @@ impl RuntimeCore {
 
     /// The share for the host to show, marked shown, with its answer's way back.
     #[cfg(any(test, target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
-    pub(crate) fn take_share(&mut self, wake: Waker) -> Option<crate::share::Shown> {
+    pub(crate) fn take_share(&mut self, wake: Waker) -> Option<rune_el::runtime_pods::share::Shown> {
         let anchor = match self.host.sharing.requested_anchor()? {
             crate::popup_menu::PopupAnchor::Key(key) => self.anchor_rect(key),
             &crate::popup_menu::PopupAnchor::Point(x, y) => Some([x, y, 0.0, 0.0]),
@@ -50,7 +50,7 @@ impl RuntimeCore {
     #[cfg(target_os = "macos")]
     #[inline]
     pub(crate) fn forget_native_shares(&self) {
-        self.host.sharing.forget_native();
+        crate::runtime::hooks::share_forget_native(&self.host.sharing);
     }
 
     pub(crate) fn dismiss_share(&mut self) {

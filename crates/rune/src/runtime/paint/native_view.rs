@@ -170,7 +170,7 @@ impl RuntimeCore {
         }
         let n = &self.tree.nodes[i];
         let id = n.id;
-        let view_id = nv.id();
+        let view_id = nv.view_id();
         let weak = nv.downgrade();
         let continuous = n.vis_flags.continuous_corners();
         let inert = n.inert() || !in_modal;
@@ -239,10 +239,10 @@ impl RuntimeCore {
             self.push_native_view_under_punch([r[0], r[1], w, h], radii, content_clip, fade, fade_origin)
         });
         let radius = crate::system_material::clamp_radius(radii.map(f32::abs), w, h);
-        self.paint.push_native_view(NativeViewDraw {
+        self.paint.push_native_view(NativeViewDraw::from_parts(
             id,
             view_id,
-            rect: [r[0], r[1], w, h],
+            [r[0], r[1], w, h],
             clip,
             radius,
             continuous,
@@ -250,10 +250,10 @@ impl RuntimeCore {
             placement,
             inert,
             ignores_invert_colors,
-            occluders: Vec::new(),
+            Vec::new(),
             weak,
             punch_at,
-        });
+        ));
         punch_at.is_some()
     }
 

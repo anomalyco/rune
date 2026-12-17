@@ -9,13 +9,8 @@
 
 #[doc(hidden)]
 pub mod motion_gate {
-    /// Vertical thumb geometry attached via `El::data` for observer-driven scrollbars.
     #[doc(hidden)]
-    pub struct VerticalThumbMetrics {
-        pub min_thumb: f32,
-        pub device_pixels: f32,
-        pub clear_border: f32,
-    }
+    pub use rune_el::runtime_pods::motion_gate::VerticalThumbMetrics;
 }
 
 pub(crate) mod rewind {

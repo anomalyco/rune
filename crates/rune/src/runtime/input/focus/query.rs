@@ -337,7 +337,7 @@ impl RuntimeCore {
         n.focus.enabled
             || n.native_view
                 .as_ref()
-                .is_some_and(crate::NativeView::takes_tab_focus)
+                .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
             || (self.commit.defaults.web_focus
                 && n.handlers.on_press.is_some()
                 && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())

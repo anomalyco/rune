@@ -25,21 +25,21 @@ fn make_draw(
     inert: bool,
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
-    NativeViewDraw {
-        id: NodeId(1),
-        view_id: slot.id(),
+    NativeViewDraw::from_parts(
+        NodeId(1),
+        slot.id(),
         rect,
         clip,
         radius,
-        continuous: false,
-        opacity: 1.0,
-        placement: crate::NativeViewPlacement::Above,
+        false,
+        1.0,
+        crate::NativeViewPlacement::Above,
         inert,
-        ignores_invert_colors: true,
+        true,
         occluders,
-        weak: slot.downgrade(),
-        punch_at: None,
-    }
+        slot.downgrade(),
+        None,
+    )
 }
 
 fn occ(rect: [f32; 4]) -> Occluder {

@@ -31,7 +31,7 @@ use super::cutout::{ClipMask, MaskPlan};
 use super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::{
     AppliedState, NativeViewDraw, NativeViewId, NativeViewInner, dedup_last_indices,
-    shown_matches_draws,
+    shown_matches_draws, upgrade_inner,
 };
 use self::focus::{
     IosDispatch, container_presses_began, enter_ios_container, has_first_responder_descendant,
@@ -549,7 +549,7 @@ impl NativeViews {
         }
         let reparent = self.host.as_deref().is_some_and(|host| {
             draws.iter().any(|d| {
-                d.upgrade_inner().is_some_and(|inner| {
+                upgrade_inner(d).is_some_and(|inner| {
                     inner.backend.is_backed() && !inner.backend.is_in_host(host)
                 })
             })
@@ -590,7 +590,7 @@ impl NativeViews {
 
         for idx in winners {
             let draw = &draws[idx];
-            let Some(inner) = draw.upgrade_inner() else {
+            let Some(inner) = upgrade_inner(draw) else {
                 continue;
             };
             let Some(clip) = inner.backend.clip.as_ref() else {
@@ -614,7 +614,7 @@ impl NativeViews {
             } else {
                 self.tracked.push(Tracked {
                     id: draw.view_id,
-                    weak: draw.weak.clone(),
+                    weak: Rc::downgrade(&inner),
                     applied: Some(state.clone()),
                 });
                 None

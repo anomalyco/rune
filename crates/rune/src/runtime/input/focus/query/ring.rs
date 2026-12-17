@@ -109,7 +109,7 @@ impl RuntimeCore {
             || !self.can_focus(i)
             || n.native_view
                 .as_ref()
-                .is_some_and(|nv| self.kbd.native_view_focus.suppresses_default_ring(nv.id()))
+                .is_some_and(|nv| self.kbd.native_view_focus.suppresses_default_ring(nv.view_id()))
         {
             return None;
         }

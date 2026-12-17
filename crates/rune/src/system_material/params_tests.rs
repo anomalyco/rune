@@ -227,17 +227,17 @@ fn bounded_mask_cache_enforces_entry_and_byte_caps_with_fifo_eviction() {
 
 #[test]
 fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
-    let base_draw = MaterialDraw {
-        id: NodeId(11),
-        material: SystemMaterial::Popover,
-        rect: [20.0, 40.0, 200.0, 100.0],
-        radius: 24.0,
-        continuous: true,
-        opacity: 1.0,
-        params: MaterialParams::new()
+    let base_draw = MaterialDraw::new(
+        NodeId(11),
+        SystemMaterial::Popover,
+        [20.0, 40.0, 200.0, 100.0],
+        24.0,
+        true,
+        1.0,
+        MaterialParams::new()
             .macos_material(MacVisualEffectMaterial::HudWindow)
             .fade_x(1.0, 0.0),
-    };
+    );
     let slot = MaterialSlotState {
         material: SystemMaterial::Popover,
         owner: Some(NodeId(11)),
@@ -252,16 +252,14 @@ fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
     assert!(slots_match_draws(&[slot], &[base_draw], 2.0, resolve_synced));
 
     // Changing macos_material invalidates static settle match.
-    let diff_mat = MaterialDraw {
-        params: base_draw.params.macos_material(MacVisualEffectMaterial::FullScreenUi),
-        ..base_draw
-    };
+    let mut diff_mat = base_draw;
+    diff_mat.params = base_draw.params.macos_material(MacVisualEffectMaterial::FullScreenUi);
     assert!(!slots_match_draws(&[slot], &[diff_mat], 2.0, resolve_synced));
 
     // Changing or clearing fade invalidates static settle match.
-    let diff_fade = MaterialDraw { params: base_draw.params.fade_x(0.5, 0.0), ..base_draw };
+    let diff_fade = { let mut d = base_draw; d.params = base_draw.params.fade_x(0.5, 0.0); d };
     assert!(!slots_match_draws(&[slot], &[diff_fade], 2.0, resolve_synced));
-    let cleared_fade = MaterialDraw { params: base_draw.params.fade_x(1.0, 1.0), ..base_draw };
+    let cleared_fade = { let mut d = base_draw; d.params = base_draw.params.fade_x(1.0, 1.0); d };
     assert!(!slots_match_draws(&[slot], &[cleared_fade], 2.0, resolve_synced));
 
     // On resolved Glass (NSGlassEffectView), macos_material and fade are ignored so slots stay matched.
@@ -275,20 +273,18 @@ fn slots_match_draws_tracks_ve_config_and_fade_and_ignores_them_on_glass() {
         backdrop: None,
         backdrop_cutout_digest: 0,
     };
-    let glass_draw = MaterialDraw {
-        material: SystemMaterial::Glass,
-        params: MaterialParams::new()
-            .macos_material(MacVisualEffectMaterial::HudWindow)
-            .fade_x(1.0, 0.0)
-            .fade_y(0.5, 0.5),
-        ..base_draw
-    };
+    let mut glass_draw = base_draw;
+    glass_draw.material = SystemMaterial::Glass;
+    glass_draw.params = MaterialParams::new()
+        .macos_material(MacVisualEffectMaterial::HudWindow)
+        .fade_x(1.0, 0.0)
+        .fade_y(0.5, 0.5);
     assert!(slots_match_draws(&[glass_slot], &[glass_draw], 2.0, resolve_synced));
 
     // In Legacy mode, Glass resolves to Popover so ve_config and fade ARE tracked.
     let resolve_legacy = |m, _| Mode::Legacy.resolve_with(m, true, true);
-    assert!(slots_match_draws(&[slot], &[MaterialDraw { material: SystemMaterial::Glass, ..base_draw }], 2.0, resolve_legacy));
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { material: SystemMaterial::Glass, ..diff_mat }], 2.0, resolve_legacy));
+    assert!(slots_match_draws(&[slot], &[{ let mut d = base_draw; d.material = SystemMaterial::Glass; d }], 2.0, resolve_legacy));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = diff_mat; d.material = SystemMaterial::Glass; d }], 2.0, resolve_legacy));
 }
 
 #[test]
@@ -563,15 +559,15 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
     // slots_match_draws detects every Backdrop param knob change AND overlap/order changes.
     let base_params = MaterialParams::new()
         .blur(20.0).saturation(1.4).brightness(0.9).lift(0.05).highlights(0.9).shadows(0.1);
-    let base_draw = MaterialDraw {
-        id: NodeId(30),
-        material: SystemMaterial::Backdrop,
-        rect: [20.0, 40.0, 400.0, 200.0],
-        radius: 24.0,
-        continuous: true,
-        opacity: 1.0,
-        params: base_params,
-    };
+    let base_draw = MaterialDraw::new(
+        NodeId(30),
+        SystemMaterial::Backdrop,
+        [20.0, 40.0, 400.0, 200.0],
+        24.0,
+        true,
+        1.0,
+        base_params,
+    );
     let slot = MaterialSlotState {
         material: SystemMaterial::Backdrop,
         owner: Some(NodeId(30)),
@@ -588,18 +584,18 @@ fn backdrop_union_overlap_masks_and_slot_param_resync_detection() {
         base_params.blur(12.0), base_params.saturation(0.8), base_params.brightness(1.1),
         base_params.lift(-0.05), base_params.highlights(0.75), base_params.shadows(0.25),
     ] {
-        assert!(!slots_match_draws(&[slot], &[MaterialDraw { params: tweaked, ..base_draw }], 2.0, resolve_on));
+        assert!(!slots_match_draws(&[slot], &[{ let mut d = base_draw; d.params = tweaked; d }], 2.0, resolve_on));
     }
 
-    let upper_draw = MaterialDraw {
-        id: NodeId(31),
-        material: SystemMaterial::Backdrop,
-        rect: [100.0, 90.0, 160.0, 80.0],
-        radius: 16.0,
-        continuous: false,
-        opacity: 1.0,
-        params: MaterialParams::new(),
-    };
+    let upper_draw = MaterialDraw::new(
+        NodeId(31),
+        SystemMaterial::Backdrop,
+        [100.0, 90.0, 160.0, 80.0],
+        16.0,
+        false,
+        1.0,
+        MaterialParams::new(),
+    );
     let upper_slot = MaterialSlotState {
         material: SystemMaterial::Backdrop,
         owner: Some(NodeId(31)),
@@ -663,15 +659,7 @@ mod macos_live {
     }
 
     fn draw(material: SystemMaterial, params: MaterialParams) -> MaterialDraw {
-        MaterialDraw {
-            id: NodeId(42),
-            material,
-            rect: [20.0, 20.0, 200.0, 100.0],
-            radius: 24.0,
-            continuous: true,
-            opacity: 1.0,
-            params,
-        }
+        MaterialDraw::new(NodeId(42), material, [20.0, 20.0, 200.0, 100.0], 24.0, true, 1.0, params)
     }
 
     #[test]
@@ -904,24 +892,14 @@ mod macos_live {
                 .lift(0.05)
                 .highlights(0.85)
                 .shadows(0.10);
-            let lower = MaterialDraw {
-                id: NodeId(70),
-                material: SystemMaterial::Backdrop,
-                rect: [20.0, 20.0, 200.0, 100.0],
-                radius: 20.0,
-                continuous: true,
-                opacity: 1.0,
-                params: lower_params,
-            };
-            let upper = MaterialDraw {
-                id: NodeId(71),
-                material: SystemMaterial::Backdrop,
-                rect: [60.0, 40.0, 100.0, 60.0],
-                radius: 16.0,
-                continuous: false,
-                opacity: 1.0,
-                params: MaterialParams::new().blur(12.0),
-            };
+            let lower = MaterialDraw::new(
+                NodeId(70), SystemMaterial::Backdrop, [20.0, 20.0, 200.0, 100.0], 20.0, true, 1.0,
+                lower_params,
+            );
+            let upper = MaterialDraw::new(
+                NodeId(71), SystemMaterial::Backdrop, [60.0, 40.0, 100.0, 60.0], 16.0, false, 1.0,
+                MaterialParams::new().blur(12.0),
+            );
             materials.present(&[lower, upper], 2.0, || ());
             if materials.slot_material(0) == Some(SystemMaterial::Backdrop) {
                 assert_eq!(materials.slot_material(1), Some(SystemMaterial::Backdrop));
@@ -949,13 +927,13 @@ mod macos_live {
                 }
 
                 // Param-only mutation invalidates static match and updates filters in place.
-                let lower_retuned = MaterialDraw { params: lower_params.blur(8.0), ..lower };
+                let lower_retuned = { let mut d = lower; d.params = lower_params.blur(8.0); d };
                 assert!(!materials.matches_for_test(&[lower_retuned, upper], 2.0));
                 materials.present(&[lower_retuned, upper], 2.0, || ());
                 assert_eq!(materials.slot_view(0).unwrap() as *const AnyObject as usize, v0_ptr);
 
                 // Moving upper backdrop away clears the lower backdrop's cutout mask.
-                let upper_disjoint = MaterialDraw { rect: [260.0, 40.0, 100.0, 60.0], ..upper };
+                let upper_disjoint = { let mut d = upper; d.rect = [260.0, 40.0, 100.0, 60.0]; d };
                 assert!(!materials.matches_for_test(&[lower_retuned, upper_disjoint], 2.0));
                 materials.present(&[lower_retuned, upper_disjoint], 2.0, || ());
                 let v0_after = materials.slot_view(0).expect("lower backdrop view");

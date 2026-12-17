@@ -119,7 +119,7 @@ pub(crate) struct NodeRare {
     /// `El::aspect_fit`: the ratio and the element's own style, which the fitted size replaces.
     pub(in crate::runtime) aspect_fit: Option<Box<(f32, CompactStyle)>>,
     pub(in crate::runtime) material: Option<(crate::SystemMaterial, crate::MaterialParams)>,
-    pub(crate) native_view: Option<crate::NativeView>,
+    pub(crate) native_view: Option<rune_el::el::HostedNativeView>,
     /// Per-keycap icons for `El::help_keys`.
     pub(crate) help_icons: Vec<(u32, crate::el::HelpKeyIcon)>,
     /// Relative descendant key path whose visible text node gates `help_cut`.

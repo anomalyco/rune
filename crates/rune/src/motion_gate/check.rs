@@ -44,6 +44,7 @@ pub use evidence::dump;
 #[cfg(feature = "png")]
 pub use evidence::{SheetImage, sheet};
 pub use handovers::Handover;
+#[allow(unused_imports)]
 pub(crate) use recording::NodeMotionProbe;
 pub use recording::{FrameMeta, LumaFrame, PoseSample, Recording, Snap, Track, semantic_id_of};
 pub use rules::{RULES, Rule, rule};

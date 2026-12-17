@@ -2,116 +2,12 @@
 //! blurs, shadow, effect payload, image and place in the paint order, and how far apart two
 //! frames of it look.
 
-use std::sync::Arc;
-
 use crate::color::{Color, over};
-use crate::el::motion::MotionIntent;
 
-/// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on one
-/// node, for `pixel-jitter`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GlyphProbe {
-    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]`.
-    pub bounds: [f32; 4],
-    /// Per-glyph `[x, y]` device-pixel origins in emission order.
-    pub origins: Arc<[[f32; 2]]>,
-}
-
-/// Colours an element paints, in linear RGBA (`C_*` index them).
-pub const COLORS: usize = 6;
-pub const C_FILL: usize = 0;
-pub const C_BORDER: usize = 1;
-pub const C_TEXT: usize = 2;
-pub const C_SHADOW: usize = 3;
-pub const C_GRADIENT: usize = 4;
-pub const C_OUTLINE: usize = 5;
-
-/// Sizes an element paints, in points (`S_*` index them).
-pub const SIZES: usize = 5;
-pub const S_RADIUS: usize = 0;
-pub const S_BORDER: usize = 1;
-pub const S_BLUR: usize = 2;
-pub const S_BACKDROP: usize = 3;
-pub const S_SHADOW: usize = 4;
-
-/// Every painted property an element presents on one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Paint {
-    /// Fill (with its hover and press overlays and its paint alpha), border, text or icon,
-    /// shadows together, gradient (its mean), outline.
-    pub colors: [Color; COLORS],
-    /// Corner radius (top-left), border width, blur, backdrop blur, shadow blur.
-    pub sizes: [f32; SIZES],
-    /// All four presented corner radii, in points (TL, TR, BR, BL), so a single joined corner
-    /// snapping is caught even when the leading corner stays put.
-    pub corners: [f32; 4],
-    /// The second gradient colour (bottom, or a radial gradient's last stop).
-    pub gradient_end: Color,
-    /// `El::effect_data`, when it has an effect.
-    pub effect: Option<[f32; 4]>,
-    /// Which image content it shows (`El::pixels`), changing with each new frame of it.
-    pub image: Option<(u64, u64)>,
-    /// Its place in the paint order: higher paints over lower.
-    pub rank: u32,
-    /// [`MotionIntent`] bits marked on it or an element it sits in.
-    pub intent: u16,
-    /// [`MotionIntent`] bits marked directly on this element itself (excluding ancestors), so
-    /// `alpha-kick` honors explicit `MotionIntent::CUT` on the named layer only.
-    pub own_intent: u16,
-    /// It or its parent changes at once by design (`El::instant_changes`).
-    pub instant: bool,
-    /// Channels (a bit per index in [`CHANNELS`]) it lands at once by design: those its own
-    /// `El::motion(Spring::NONE)` or `El::blur_motion(Spring::NONE)` governs (see [`at_once`]).
-    pub at_once: u16,
-    /// How hovered and how pressed it shows, 0 to 1 (hovered: its own hover, or its group's
-    /// when it has a `group_color`). A highlight lands with the pointer by design, so a fill or
-    /// group colour that steps with these isn't a snap.
-    pub pointer: [f32; 2],
-    /// Unsnapped exact screen edges `[x0, y0, x1, y1]` in device px (before `pixel_snap` /
-    /// `SnapPhase` / `offset_delta_px`), for `pixel-jitter`.
-    pub exact_px: Option<[f32; 4]>,
-    /// Snapped painted box edges `[x0, y0, x1, y1]` in device px, for `pixel-jitter`.
-    pub box_px: Option<[f32; 4]>,
-    /// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on
-    /// this node, for `pixel-jitter`.
-    pub glyph_px: Option<GlyphProbe>,
-}
-
-impl Default for Paint {
-    fn default() -> Self {
-        Paint { colors: [Color::TRANSPARENT; COLORS], sizes: [0.0; SIZES], corners: [0.0; 4], gradient_end: Color::TRANSPARENT, effect: None, image: None, rank: 0, intent: 0, own_intent: 0, instant: false, at_once: 0, pointer: [0.0; 2], exact_px: None, box_px: None, glyph_px: None }
-    }
-}
-
-impl Paint {
-    /// Whether channel `i` of [`CHANNELS`] lands at once on it by design.
-    pub fn at_once(&self, i: usize) -> bool {
-        self.at_once & (1 << i) != 0
-    }
-
-    pub fn intends(&self, any: MotionIntent) -> bool {
-        self.intent & any.bits() != 0
-    }
-
-    /// Whether it paints a box whose corners show.
-    pub fn shows_corners(&self) -> bool {
-        self.colors[C_FILL].a > 0.02 || self.colors[C_BORDER].a > 0.02 && self.sizes[S_BORDER] > 0.0 || self.colors[C_GRADIENT].a > 0.02 || self.sizes[S_BACKDROP] > 0.0
-    }
-
-    /// Whether it paints its own box (fill, border, gradient, outline, shadow, backdrop, image or effect).
-    pub fn paints_box(&self) -> bool {
-        self.shows_corners()
-            || self.colors[C_OUTLINE].a > 0.02
-            || self.colors[C_SHADOW].a > 0.02
-            || self.image.is_some()
-            || self.effect.is_some()
-    }
-
-    /// Whether its own fill hides what it covers.
-    pub fn opaque(&self) -> bool {
-        self.colors[C_FILL].a > 0.6 || self.colors[C_GRADIENT].a > 0.6 || self.image.is_some()
-    }
-}
+pub use rune_el::runtime_pods::motion_gate::{
+    C_BORDER, C_FILL, C_GRADIENT, C_OUTLINE, C_SHADOW, C_TEXT, COLORS, GlyphProbe, Paint,
+    S_BACKDROP, S_BLUR, S_BORDER, S_RADIUS, S_SHADOW, SIZES, at_once,
+};
 
 /// OKLab with its lightness through Ottosson's toe (`L_r`), which follows CIELAB's near black:
 /// plain OKLab's cube root makes the last percent of a fade to black look like a big step.
@@ -225,18 +121,10 @@ pub const CHANNELS: &[Channel] = &[
     Channel { name: "image", embed: |p| p.image.map_or([0.0; 6], |(id, g)| token(id.wrapping_mul(31).wrapping_add(g))), weight: |_, r| if area(r) >= 16.0 { 1.0 } else { 0.0 } },
 ];
 
-/// The [`Paint::at_once`] bits for an element whose own `El::motion` is `Spring::NONE`
-/// (`motion`) and whose own blur curve is instant (`blur`; `Some(false)` when it has a curve of
-/// its own that isn't). Its colours, corners and shadow land on that spring, and its blur too
-/// unless it has its own curve; text colour keeps a short fade, and border width, backdrop
-/// blur, effect and image don't spring at all.
-pub fn at_once(motion: bool, blur: Option<bool>) -> u16 {
-    let sprung: &[&str] = &["fill", "border", "shadow", "gradient", "outline", "radius", "shadow-blur"];
-    let blurs = blur.unwrap_or(motion);
-    CHANNELS.iter().enumerate()
-        .filter(|(_, c)| motion && sprung.contains(&c.name) || blurs && c.name == "blur")
-        .fold(0, |bits, (i, _)| bits | 1 << i)
-}
+// `rune_el::runtime_pods::motion_gate::at_once` encodes fixed bit indices against `CHANNELS`
+// (`0: fill`, `1: border`, `3: shadow`, `4: gradient`, `5: outline`, `6: radius`, `8: blur`,
+// `10: shadow-blur`).
+const _: () = assert!(CHANNELS.len() == 13);
 
 /// The colour a channel shows, for evidence: its swatch.
 pub fn swatch(p: &Paint, channel: &str) -> Option<Color> {

@@ -13,51 +13,7 @@ use super::{
     rule, seen, short, user_input_between,
 };
 
-/// Per-frame vertical scroll snapshot recorded after all keep/clamp passes for each mounted
-/// vertical scroll viewport.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScrollSample {
-    pub path: String,
-    /// Applied/drawn vertical scroll offset in points (post-keep, post-clamp).
-    pub offset_y: f32,
-    /// Maximum vertical scroll extent in points.
-    pub max_y: f32,
-    /// Whether the viewport is pinned to its bottom end.
-    pub pinned: bool,
-    /// Raw logical vertical scroll offset before slack/snap-phase holds.
-    pub raw_offset_y: f32,
-    /// Slack height held under a pinned growth stack.
-    pub slack_y: f32,
-    /// Viewport visible height in points.
-    pub viewport_h: f32,
-    /// Viewport screen-space `[x, y, w, h]` in window points.
-    pub viewport_rect: [f32; 4],
-    /// Per-frame user/wheel/glide input delta on this viewport (`0.0` when none).
-    pub input_delta_y: f32,
-    /// Net keep/anchor/prepend scroll adjustment committed on this frame (`0.0` when none).
-    pub committed_keep_y: f32,
-    /// True when direct user/hand scrolling was active on this frame.
-    pub user_scrolling: bool,
-    /// Final painted vertical scrollbar thumb `[x, y, w, h]` in window points, when shown.
-    pub painted_thumb: Option<[f32; 4]>,
-    /// Final painted vertical scrollbar rail/track `[x, y, w, h]` in window points, when shown.
-    pub painted_track: Option<[f32; 4]>,
-    /// Scrollbar `(min_thumb_pt, device_pixels, clear_border_pt)` convention when known.
-    pub thumb_spec: Option<(f32, f32, f32)>,
-}
-
-impl ScrollSample {
-    pub fn basic(path: impl Into<String>, offset_y: f32, max_y: f32, pinned: bool) -> Self {
-        Self {
-            path: path.into(),
-            offset_y,
-            max_y,
-            pinned,
-            raw_offset_y: offset_y,
-            ..Self::default()
-        }
-    }
-}
+pub use rune_el::runtime_pods::motion_gate::ScrollSample;
 
 /// Minimum `|Δoffset_y|` per frame to count as opposing `Δmax_y`.
 const OPPOSE_MIN_OFFSET: f32 = 1.0;

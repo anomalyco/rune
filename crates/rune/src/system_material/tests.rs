@@ -7,7 +7,7 @@ use bytemuck::Zeroable;
 
 #[test]
 fn native_frames_are_points_from_the_top_left() {
-    let draw = MaterialDraw { id: NodeId(1), material: SystemMaterial::Glass, rect: [20.0, 40.0, 200.0, 100.0], radius: 24.0, continuous: false, opacity: 1.0, params: MaterialParams::new() };
+    let draw = MaterialDraw::new(NodeId(1), SystemMaterial::Glass, [20.0, 40.0, 200.0, 100.0], 24.0, false, 1.0, MaterialParams::new());
     assert_eq!(draw.points(2.0), ([10.0, 20.0, 100.0, 50.0], 12.0));
     assert_eq!(draw.points(1.0), ([20.0, 40.0, 200.0, 100.0], 24.0));
 }
@@ -930,15 +930,15 @@ fn launch_transaction_flag_restores_async_present_without_clearing_materials_or_
 
 #[test]
 fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_materials() {
-    let draw = MaterialDraw {
-        id: NodeId(7),
-        material: SystemMaterial::Glass,
-        rect: [20.0, 40.0, 200.0, 100.0],
-        radius: 24.0,
-        continuous: true,
-        opacity: 1.0,
-        params: MaterialParams::new(),
-    };
+    let draw = MaterialDraw::new(
+        NodeId(7),
+        SystemMaterial::Glass,
+        [20.0, 40.0, 200.0, 100.0],
+        24.0,
+        true,
+        1.0,
+        MaterialParams::new(),
+    );
     let slot = MaterialSlotState {
         material: SystemMaterial::Popover, // resolved Glass on pre-26 macOS
         owner: Some(NodeId(7)),
@@ -962,10 +962,10 @@ fn slots_match_draws_and_static_settle_flag_drop_transactions_on_static_material
     let resolve = |m, _| Mode::Legacy.resolve_with(m, true, false);
     assert!(slots_match_draws(&[slot, spare], &[draw], 2.0, resolve));
     assert!(!slots_match_draws(&[slot], &[draw], 1.0, resolve), "scale change updates points");
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { rect: [22.0, 40.0, 200.0, 100.0], ..draw }], 2.0, resolve));
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { radius: 16.0, ..draw }], 2.0, resolve));
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { opacity: 0.5, ..draw }], 2.0, resolve));
-    assert!(!slots_match_draws(&[slot], &[MaterialDraw { id: NodeId(8), ..draw }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = draw; d.rect = [22.0, 40.0, 200.0, 100.0]; d }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = draw; d.radius = 16.0; d }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = draw; d.opacity = 0.5; d }], 2.0, resolve));
+    assert!(!slots_match_draws(&[slot], &[{ let mut d = draw; d.id = NodeId(8); d }], 2.0, resolve));
     assert!(!slots_match_draws(&[slot], &[], 2.0, resolve), "hiding a shown slot is a change");
     assert!(slots_match_draws(&[spare], &[], 2.0, resolve), "only hidden spares matches empty draws");
 

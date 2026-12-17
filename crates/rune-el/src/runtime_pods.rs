@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod frame;
+pub mod motion_gate;
+pub mod native_view;
+pub mod share;
+pub mod system_material;
 pub mod titlebar;
 
 /// App configuration normalization helpers and pure app PODs.
@@ -91,6 +95,37 @@ pub mod app {
         /// Keep the window open and commit any state or `Tx` changes made in the hook. Close the
         /// window later with `Tx::close_window`, `AppHandle::close`, or `WindowHandle::close`.
         Defer,
+    }
+
+    /// Accessibility preference overrides supplied via `--prefer` or a `{"prefer": {...}}` script
+    /// event. `None` leaves the runtime's current value (default `false`, or an active `RUNE_*`
+    /// capture preset) untouched.
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct PreferPrefs {
+        pub reduce_motion: Option<bool>,
+        pub reduce_transparency: Option<bool>,
+        pub increase_contrast: Option<bool>,
+    }
+
+    impl PreferPrefs {
+        /// Returns `self` with any unset fields filled from `fallback`.
+        #[inline]
+        pub const fn merge(self, fallback: Self) -> Self {
+            Self {
+                reduce_motion: match self.reduce_motion {
+                    Some(v) => Some(v),
+                    None => fallback.reduce_motion,
+                },
+                reduce_transparency: match self.reduce_transparency {
+                    Some(v) => Some(v),
+                    None => fallback.reduce_transparency,
+                },
+                increase_contrast: match self.increase_contrast {
+                    Some(v) => Some(v),
+                    None => fallback.increase_contrast,
+                },
+            }
+        }
     }
 }
 
@@ -462,6 +497,76 @@ pub mod overlay {
     #[inline]
     pub fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
         x >= rect[0] && y >= rect[1] && x < rect[2] && y < rect[3]
+    }
+
+    /// How an overlay derives its surface size from its layout content.
+    ///
+    /// Pass to `OverlaySpec::sizing` (default [`ContentSizing::Fixed`]), optionally bounded by
+    /// `OverlaySpec::min_size` and `OverlaySpec::max_size`. `OverlaySpec::fit_content_height` is
+    /// shorthand for `.sizing(ContentSizing::FitHeight)`.
+    ///
+    /// ```no_run
+    /// use rune::{ContentSizing, OverlayOptions, OverlaySpec, col, text};
+    ///
+    /// let _candidates = OverlaySpec::new("candidates", (0.0, 0.0), |items: &Vec<String>, _| {
+    ///     col().gap(2.0).padding(8.0).children(items.iter().map(|s| text(s)))
+    /// })
+    /// .options(OverlayOptions::default())
+    /// .sizing(ContentSizing::Fit)
+    /// .max_size((420.0, 320.0));
+    /// ```
+    #[non_exhaustive]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub enum ContentSizing {
+        /// Explicit fixed dimensions from `OverlaySpec::size` or `OverlayHandle::resize` (the
+        /// default).
+        #[default]
+        Fixed,
+        /// Fit both width and height to the root element's natural layout size, clamped to
+        /// `min_size`, `max_size`, and the target display's sizing bounds (on Windows,
+        /// `Display::work_area` for edge placements and full display bounds for
+        /// `OverlayPlacement::Rect`; full display bounds on other platforms).
+        Fit,
+        /// Keep width fixed and fit height to the root element's natural layout height, clamped to
+        /// `min_size`, `max_size`, and the target display's sizing bounds (see [`Self::Fit`]).
+        FitHeight,
+        /// Fit width to the root element's natural layout width and keep height fixed, clamped to
+        /// `min_size`, `max_size`, and the target display's sizing bounds (see [`Self::Fit`]).
+        FitWidth,
+    }
+
+    impl ContentSizing {
+        #[inline]
+        pub const fn is_fixed(self) -> bool {
+            matches!(self, Self::Fixed)
+        }
+
+        #[inline]
+        pub const fn fits_width(self) -> bool {
+            matches!(self, Self::Fit | Self::FitWidth)
+        }
+
+        #[inline]
+        pub const fn fits_height(self) -> bool {
+            matches!(self, Self::Fit | Self::FitHeight)
+        }
+
+        #[inline]
+        pub const fn fits_any(self) -> bool {
+            !matches!(self, Self::Fixed)
+        }
+
+        /// Strips any axis owned by the compositor (`width` / `height`) so content sizing fits
+        /// only client-sized axes and never fights a compositor-stretched bar or dock axis.
+        #[inline]
+        pub const fn without_stretched_axes(self, width: bool, height: bool) -> Self {
+            match (self.fits_width() && !width, self.fits_height() && !height) {
+                (true, true) => Self::Fit,
+                (false, true) => Self::FitHeight,
+                (true, false) => Self::FitWidth,
+                (false, false) => Self::Fixed,
+            }
+        }
     }
 }
 

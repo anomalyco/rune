@@ -20,44 +20,7 @@ pub struct LumaFrame {
     pub luma: Vec<u8>,
 }
 
-/// Per-frame runtime metadata captured alongside the presented element tree.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FrameMeta {
-    /// Monotonic frame timestamp on the runtime clock, in seconds.
-    pub timestamp_s: f64,
-    /// Exact display/view scale (`device_px / pt`).
-    pub scale: f32,
-    /// Scripted input/step label that landed on this frame, if any.
-    pub script_step: Option<String>,
-    /// Active animation source bitmask (`AnimSource` bits; `0` when not animating).
-    pub wake_sources: u16,
-    /// Concise wake/deadline owner summary (`None` when completely quiet).
-    pub wake_reason: Option<String>,
-    /// Next scheduled logical wake deadline on the runtime clock (`None` allows indefinite sleep).
-    pub wake_deadline_s: Option<f64>,
-    /// True when any arming handler wake or scheduled deadline remains pending.
-    pub has_pending_wakes: bool,
-    /// True when `RuntimeCore::animating` remained active after this frame.
-    pub animating: bool,
-    /// Raw `CommitWhy` bitmask of commits on this frame (`0` when no commit ran).
-    pub commit_why: u16,
-}
-
-impl Default for FrameMeta {
-    fn default() -> Self {
-        Self {
-            timestamp_s: 0.0,
-            scale: 1.0,
-            script_step: None,
-            wake_sources: 0,
-            wake_reason: None,
-            wake_deadline_s: None,
-            has_pending_wakes: false,
-            animating: false,
-            commit_why: 0,
-        }
-    }
-}
+pub use rune_el::runtime_pods::motion_gate::FrameMeta;
 
 /// Per-node motion trajectory, velocity, retarget epoch, and vector port metadata on one frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,16 +61,7 @@ impl Default for PoseSample {
     }
 }
 
-/// Runtime-only per-node motion probe collected after `RuntimeCore::frame` finishes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct NodeMotionProbe {
-    pub ancestor_clip: [f32; 4],
-    pub eff_opacity: f32,
-    pub velocity: [f32; 4],
-    pub target_op: f32,
-    pub vel_op: f32,
-    pub spring_id: u32,
-}
+pub(crate) use rune_el::runtime_pods::motion_gate::NodeMotionProbe;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Snap {

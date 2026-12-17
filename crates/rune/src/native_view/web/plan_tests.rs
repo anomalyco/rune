@@ -23,21 +23,21 @@ fn make_draw(
     inert: bool,
     occluders: Vec<Occluder>,
 ) -> NativeViewDraw {
-    NativeViewDraw {
-        id: rune_motion::NodeId(1),
-        view_id: view.id(),
+    NativeViewDraw::from_parts(
+        rune_motion::NodeId(1),
+        view.id(),
         rect,
         clip,
         radius,
-        continuous: false,
+        false,
         opacity,
-        placement: crate::NativeViewPlacement::Above,
+        crate::NativeViewPlacement::Above,
         inert,
-        ignores_invert_colors: true,
+        true,
         occluders,
-        weak: view.downgrade(),
-        punch_at: None,
-    }
+        view.downgrade(),
+        None,
+    )
 }
 
 #[test]

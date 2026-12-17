@@ -246,7 +246,7 @@ pub(crate) fn forget(sharing: &super::Sharing) {
     let ours = |s: &Showing| {
         // SAFETY: `s.delegate` is a live `RuneSharePickerDelegate` on the main thread.
         unsafe { delegate_state(s.delegate.as_ptr()) }
-            .is_some_and(|cell| cell.borrow().as_ref().is_some_and(|r| r.of(sharing)))
+            .is_some_and(|cell| cell.borrow().as_ref().is_some_and(|r| r.ptr_eq(sharing)))
     };
     let gone: Vec<Showing> = SHOWING.with(|showing| {
         let mut showing = showing.borrow_mut();

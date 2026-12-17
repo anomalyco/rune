@@ -20,7 +20,7 @@ use crate::runtime::Waker;
 struct ShareHooks {
     show_in_window: fn(&mut crate::runtime::RuntimeCore, Option<&dyn Any>, Waker) -> bool,
     #[cfg(target_os = "macos")]
-    forget_native: fn(&crate::share::Sharing),
+    forget_native: fn(&rune_el::runtime_pods::share::Sharing),
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -85,7 +85,7 @@ pub(crate) fn share_show_in_window(
 /// Tears down any macOS `NSSharingServicePicker` owned by `sharing` if `SHARE_HOOK` is active.
 #[cfg(target_os = "macos")]
 #[inline]
-pub(crate) fn share_forget_native(sharing: &crate::share::Sharing) {
+pub(crate) fn share_forget_native(sharing: &rune_el::runtime_pods::share::Sharing) {
     if let Some(h) = share_hooks() {
         (h.forget_native)(sharing);
     }

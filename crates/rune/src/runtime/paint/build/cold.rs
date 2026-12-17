@@ -70,15 +70,15 @@ pub(super) fn record_node_material_cold(
             let radius = crate::system_material::clamp_radius(radii, w, h);
             let continuous = n.vis_flags.continuous_corners();
             let material_opacity = effective_opacity * n.vis.paint_alpha;
-            let draw = crate::system_material::MaterialDraw {
-                id: n.id,
+            let draw = crate::system_material::MaterialDraw::new(
+                n.id,
                 material,
-                rect: [r[0], r[1], w, h],
+                [r[0], r[1], w, h],
                 radius,
                 continuous,
-                opacity: material_opacity,
+                material_opacity,
                 params,
-            };
+            );
             paint.materials.push(draw);
             let hole_r = if continuous { -radius } else { radius };
             let native_hole = paint.native_materials.then_some(hole_r);

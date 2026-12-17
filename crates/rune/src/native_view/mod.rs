@@ -97,13 +97,12 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use self::draw::NativeViewDraw;
 #[allow(unused_imports)]
 pub(crate) use self::draw::{
     AppliedState, clip_and_inner_frames, dedup_last_indices, present_draws,
-    shown_matches_draws,
+    shown_matches_draws, upgrade_inner,
 };
 use self::focus::{FocusDir, FocusInbox, PlatformFocusEvent};
 
@@ -121,8 +120,6 @@ use self::web::Backend;
 use self::windows::Backend;
 #[cfg(any(not(feature = "desktop-shell"), not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))))]
 use self::stub::Backend;
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Registers the native-view paint and host coordinator hooks on first [`NativeView`],
 /// [`El::native_view`](crate::El::native_view), or [`El::native_view_under`](crate::El::native_view_under)
@@ -145,52 +142,37 @@ pub(crate) fn register_native_view() {
     web::register_native_views();
 }
 
-/// Where a hosted [`NativeView`] composites relative to Rune's canvas.
-///
-/// - [`Self::Above`] (the default, used by [`El::native_view`](crate::El::native_view)) stacks
-///   the hosted container above Rune's canvas.
-/// - [`Self::Under`] (used by [`El::native_view_under`](crate::El::native_view_under) on targets
-///   where [`NativeView::under_supported`] is `true`) stacks the hosted container beneath Rune's
-///   canvas and punches a transparent hole at the element's paint position so Rune's UI, overlays,
-///   and glass composite cleanly over it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum NativeViewPlacement {
-    /// Hosted above Rune's canvas (default).
-    #[default]
-    Above,
-    /// Hosted beneath Rune's canvas so Rune's UI and glass draw over it.
-    Under,
-}
-
-/// Stable process-unique identifier for a [`NativeView`] slot.
-///
-/// Every clone of a [`NativeView`] shares the same [`NativeViewId`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NativeViewId(u64);
-
-impl NativeViewId {
-    fn next() -> Self {
-        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// Raw numeric identifier (always non-zero).
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    #[inline]
-    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
-        if raw == 0 { None } else { Some(Self(raw)) }
-    }
-}
+pub use rune_el::runtime_pods::native_view::{NativeViewId, NativeViewPlacement};
 
 pub(crate) struct NativeViewInner {
     pub(crate) id: NativeViewId,
     pub(crate) backend: Backend,
     pub(crate) inbox: RefCell<Option<Weak<FocusInbox>>>,
     pub(crate) occupied: Cell<bool>,
+}
+
+impl crate::el::HostedNativeViewSlot for NativeViewInner {
+    #[inline]
+    fn takes_tab_focus(&self) -> bool {
+        self.backend.supports_tab_focus() && (self.occupied.get() || self.backend.has_subviews())
+    }
+
+    #[inline]
+    fn has_windows_hwnd_child(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.backend.has_subviews()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn under_supported(&self) -> bool {
+        NativeView::under_supported()
+    }
 }
 
 /// A cloneable slot that hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS)
@@ -273,19 +255,6 @@ impl NativeView {
         cfg!(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))
     }
 
-    #[inline]
-    pub(crate) const fn placement(&self) -> NativeViewPlacement {
-        self.placement
-    }
-
-    #[inline]
-    pub(crate) fn with_placement(&self, placement: NativeViewPlacement) -> Self {
-        Self {
-            inner: Rc::clone(&self.inner),
-            placement,
-        }
-    }
-
     /// Stable process-unique identifier shared across all clones of this slot.
     #[inline]
     pub fn id(&self) -> NativeViewId {
@@ -347,16 +316,10 @@ impl NativeView {
     /// so [`El::native_view_under`](crate::El::native_view_under) falls back to
     /// [`NativeViewPlacement::Above`] when a child `HWND` is attached instead of punching a black
     /// hole through Rune's canvas.
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
     #[inline]
     pub(crate) fn has_windows_hwnd_child(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.backend.has_subviews()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        self.inner.backend.has_subviews()
     }
 
     /// Returns this slot's non-owning DirectComposition container `IDCompositionVisual*` on
@@ -445,21 +408,12 @@ impl NativeView {
         *self.inner.inbox.borrow_mut() = inbox;
     }
 
-    /// Whether this slot participates in Rune's Tab order (occupied by at least one subview and
-    /// backed by a platform that supports programmatic keyboard focus handoff).
-    #[inline]
-    pub(crate) fn takes_tab_focus(&self) -> bool {
-        if !self.inner.backend.supports_tab_focus() {
-            return false;
-        }
-        self.has_subviews()
-    }
-
     #[cfg(test)]
     pub(crate) fn set_test_occupied(&self, occupied: bool) {
         self.set_occupied(occupied);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn downgrade(&self) -> Weak<NativeViewInner> {
         Rc::downgrade(&self.inner)
@@ -499,7 +453,7 @@ impl Hash for NativeView {
 impl fmt::Debug for NativeView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeView")
-            .field("id", &self.inner.id.0)
+            .field("id", &self.inner.id.get())
             .field("backed", &self.is_backed())
             .field("in_window", &self.in_window())
             .finish()
@@ -522,15 +476,11 @@ impl crate::el::AsHostedNativeView for NativeView {
     #[inline]
     fn to_hosted_native_view(&self, under: bool) -> crate::el::HostedNativeView {
         register_native_view();
-        let placement = if under && NativeView::under_supported() {
-            NativeViewPlacement::Under
-        } else {
-            NativeViewPlacement::Above
-        };
-        crate::el::HostedNativeView::new(
-            self.with_placement(placement),
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = self.inner.clone();
+        crate::el::HostedNativeView::from_slot(
+            slot,
             self.inner.id.get(),
-            matches!(placement, NativeViewPlacement::Under),
+            under && NativeView::under_supported(),
         )
     }
 }
@@ -544,8 +494,9 @@ impl NativeViewTestExt for crate::El {
     fn native_view_with_placement(mut self, view: &NativeView, placement: NativeViewPlacement) -> Self {
         crate::native_view::register_native_view();
         crate::el::used::mark_native_view();
-        self.cold_mut().native_view = Some(crate::el::HostedNativeView::new(
-            view.with_placement(placement),
+        let slot: Rc<dyn crate::el::HostedNativeViewSlot> = view.inner.clone();
+        self.cold_mut().native_view = Some(crate::el::HostedNativeView::from_slot(
+            slot,
             view.id().get(),
             matches!(placement, NativeViewPlacement::Under),
         ));

@@ -18,20 +18,14 @@ fn flag_err(args: std::fmt::Arguments<'_>) -> String {
 #[allow(unused_imports)]
 pub(crate) use crate::app::args::{Length, PreferPrefs, TreeTime};
 
-impl PreferPrefs {
-    /// Returns `self` with any unset fields filled from `fallback`.
-    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    pub(crate) fn merge(self, fallback: Self) -> Self {
-        Self {
-            reduce_motion: self.reduce_motion.or(fallback.reduce_motion),
-            reduce_transparency: self.reduce_transparency.or(fallback.reduce_transparency),
-            increase_contrast: self.increase_contrast.or(fallback.increase_contrast),
-        }
-    }
-
+pub(crate) trait PreferPrefsExt {
     /// Applies each `Some` preference onto `rt` through its normal host setters.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn apply_to(self, rt: &mut RuntimeCore) {
+    fn apply_to(self, rt: &mut RuntimeCore);
+}
+
+impl PreferPrefsExt for PreferPrefs {
+    fn apply_to(self, rt: &mut RuntimeCore) {
         if let Some(v) = self.reduce_motion { rt.set_system_reduced_motion(v); }
         if let Some(v) = self.reduce_transparency { rt.set_system_reduced_transparency(v); }
         if let Some(v) = self.increase_contrast { rt.set_system_increased_contrast(v); }
