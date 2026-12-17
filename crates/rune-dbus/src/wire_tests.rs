@@ -1,6 +1,6 @@
 //! Cross-platform D-Bus v1 wire codec, alignment, nesting depth, message framing, and match rule tests.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{
     DbusDecode, DbusEncode, Decoder, EncodeBody, EncodedBody, Encoder, Error, MatchRule, Message,
@@ -581,7 +581,7 @@ fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
     assert!(matches!(Encoder::new().write_value_raw(&bytes_65), Err(Error::Protocol(_))));
     assert!(matches!(
         new_decoder(bytes_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_65_sig),
-        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+        Err(Error::Protocol(msg)) if msg.contains("signature exceeds maximum nesting depth")
     ));
     let mut vec_64_raw = Encoder::new();
     assert!(nest_byte_vec(&mut vec_64_raw, 63).is_ok());
@@ -620,7 +620,7 @@ fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
     assert!(matches!(Encoder::new().write_value_raw(&bytes_arr_65), Err(Error::Protocol(_))));
     assert!(matches!(
         new_decoder(bytes_arr_64_raw.as_bytes(), false).decode_value_with_sig(&bytes_arr_65_sig),
-        Err(Error::Protocol(msg)) if msg.contains("wire nesting")
+        Err(Error::Protocol(msg)) if msg.contains("signature exceeds maximum nesting depth")
     ));
 
     // Typed `Value::Dict` counts +2 (array + dict entry struct): 32 * 2 = 64.
@@ -663,4 +663,145 @@ fn bytes_and_nested_dict_match_max_depth_across_encoder_and_signature() {
         assert!(matches!(err.value_signature(), Err(Error::Protocol(_))));
         assert!(matches!(Encoder::new().write_value_raw(&err), Err(Error::Protocol(_))));
     }
+}
+
+#[test]
+fn decode_value_with_sig_rejects_malformed_and_utf8_signatures_without_panic() {
+    let payload = [0u8; 32];
+    for sig in [
+        "",
+        "(\u{00e9}",
+        "a{",
+        "a{}",
+        "a{\u{00e9}}",
+        "()",
+        "(u",
+        "uu",
+        "a{vs}",
+        "a",
+        "{su}",
+        "a{su",
+        "\u{00e9}",
+    ] {
+        let mut dec = new_decoder(&payload, false);
+        assert!(matches!(dec.decode_value_with_sig(sig), Err(Error::Protocol(_))), "sig={sig:?}");
+        assert_eq!(dec.pos(), 0, "sig={sig:?}");
+    }
+    let valid_payload = [7u8, 0, 0, 0, 9, 0, 0, 0];
+    let mut dec = new_decoder(&valid_payload, false);
+    assert_eq!(
+        dec.decode_value_with_sig("(uy)").unwrap(),
+        Value::Struct(vec![Value::U32(7), Value::U8(9)])
+    );
+}
+
+#[test]
+fn align_and_array_helpers_reject_non_dbus_alignments() {
+    for bad in [0, 3, 5, 6, 7, 16, usize::MAX] {
+        let raw = [0u8; 16];
+        let mut dec = new_decoder(&raw, false);
+        assert_eq!(dec.read_u8().unwrap(), 0);
+        assert!(matches!(dec.align(bad), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(dec.pos(), 1, "align={bad}");
+
+        let mut arr_dec = new_decoder(&raw, false);
+        assert!(matches!(arr_dec.read_array_end(bad), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(arr_dec.pos(), 0, "align={bad}");
+
+        let mut enc = Encoder::new();
+        enc.write_u8(0xAB);
+        enc.align(bad);
+        assert_eq!(enc.as_bytes(), &[0xAB], "align={bad}");
+        assert!(matches!(enc.write_array(bad, |_| Ok(())), Err(Error::Protocol(_))), "align={bad}");
+        assert_eq!(enc.as_bytes(), &[0xAB], "align={bad}");
+    }
+    for good in [1, 2, 4, 8] {
+        let raw = [0u8; 16];
+        let mut dec = new_decoder(&raw, false);
+        dec.read_u8().unwrap();
+        assert!(dec.align(good).is_ok(), "align={good}");
+        assert_eq!(dec.pos(), good, "align={good}");
+
+        let mut enc = Encoder::new();
+        enc.write_u8(1);
+        enc.align(good);
+        assert_eq!(enc.len(), good, "align={good}");
+        assert!(enc.write_array(good, |_| Ok(())).is_ok(), "align={good}");
+    }
+}
+
+#[test]
+fn encoded_body_rejects_non_basic_map_keys_and_overlong_body_signatures() {
+    let mut enc = Encoder::new();
+    let bad_hash: HashMap<Vec<u8>, u32> = HashMap::new();
+    let bad_btree: BTreeMap<(u8, u8), u32> = BTreeMap::new();
+    assert!(matches!(bad_hash.encode(&mut enc), Err(Error::Protocol(_))));
+    assert!(matches!(bad_btree.encode(&mut enc), Err(Error::Protocol(_))));
+    assert!(enc.is_empty());
+    assert!(matches!(EncodedBody::encode(&(&bad_hash,)), Err(Error::Protocol(_))));
+    assert!(matches!(EncodedBody::encode(&(&bad_btree,)), Err(Error::Protocol(_))));
+
+    type T8 = (u8, u8, u8, u8, u8, u8, u8, u8);
+    type T64 = (T8, T8, T8, T8, T8, T8, T8, T8);
+    let overlong: (T64, T64, T64, T64) = Default::default();
+    assert!(matches!(EncodedBody::encode(&overlong), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn frame_header_rejects_code_zero_duplicate_fields_zero_reply_serial_and_nested_variants() {
+    fn write_field(e: &mut Encoder, code: u8, val: &Value) -> crate::Result<()> {
+        e.write_struct(|e| {
+            e.write_u8(code);
+            val.encode(e)
+        })
+    }
+    fn build_hdr(msg_type: MessageType, write_fields: fn(&mut Encoder) -> crate::Result<()>) -> Vec<u8> {
+        let mut hdr = Encoder::new();
+        hdr.write_u8(b'l');
+        hdr.write_u8(msg_type as u8);
+        hdr.write_u8(0);
+        hdr.write_u8(1);
+        hdr.write_u32(0);
+        hdr.write_u32(1);
+        hdr.write_array(8, write_fields).unwrap();
+        hdr.align(8);
+        hdr.into_bytes()
+    }
+
+    let cases = [
+        build_hdr(MessageType::Signal, |e| write_field(e, 0, &Value::U32(1))),
+        build_hdr(MessageType::Signal, |e| {
+            let path = Value::ObjectPath(ObjectPath::from_static("/p"));
+            write_field(e, 1, &path)?;
+            write_field(e, 1, &path)
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 200, &Value::U32(1))?;
+            write_field(e, 200, &Value::U32(2))
+        }),
+        build_hdr(MessageType::MethodReturn, |e| write_field(e, 5, &Value::U32(0))),
+        build_hdr(MessageType::Signal, |e| write_field(e, 1, &Value::Str("/p".into()))),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 1, &Value::Variant(Box::new(Value::ObjectPath(ObjectPath::from_static("/p")))))
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 3, &Value::Variant(Box::new(Value::Str("Ping".into()))))
+        }),
+        build_hdr(MessageType::MethodReturn, |e| {
+            write_field(e, 5, &Value::Variant(Box::new(Value::U32(7))))
+        }),
+        build_hdr(MessageType::Signal, |e| {
+            write_field(e, 8, &Value::Variant(Box::new(Value::Signature(Signature::empty()))))
+        }),
+    ];
+    for bad in cases {
+        assert!(matches!(Message::parse_header(&bad), Err(Error::Protocol(_))));
+        assert!(matches!(parse_wire(&bad), Err(Error::Protocol(_))));
+    }
+
+    let valid = build_hdr(MessageType::MethodReturn, |e| {
+        write_field(e, 5, &Value::U32(7))?;
+        write_field(e, 200, &Value::U32(1))
+    });
+    assert_eq!(parse_wire(&valid).unwrap().header.reply_serial, Some(7));
 }

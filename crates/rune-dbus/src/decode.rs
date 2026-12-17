@@ -48,7 +48,9 @@ impl<'a> Decoder<'a> {
 
     #[inline]
     pub fn align(&mut self, align: usize) -> Result<()> {
-        debug_assert!(align.is_power_of_two() && align <= 8);
+        if !matches!(align, 1 | 2 | 4 | 8) {
+            return Err(Error::Protocol(format!("invalid D-Bus alignment: {align}")));
+        }
         let rem = self.pos & (align - 1);
         if rem != 0 {
             let pad = align - rem;
@@ -195,6 +197,9 @@ impl<'a> Decoder<'a> {
     /// Reads an array length prefix and aligns to `elem_align` (even for empty arrays),
     /// returning the end byte offset of the array payload.
     pub fn read_array_end(&mut self, elem_align: usize) -> Result<usize> {
+        if !matches!(elem_align, 1 | 2 | 4 | 8) {
+            return Err(Error::Protocol(format!("invalid D-Bus array alignment: {elem_align}")));
+        }
         let byte_len = self.read_u32()? as usize;
         if byte_len > MAX_ARRAY_LEN {
             return Err(Error::Protocol("D-Bus array exceeds 64 MiB limit".into()));
@@ -236,13 +241,18 @@ impl<'a> Decoder<'a> {
                 let inner = dec.read_value()?;
                 Ok(Value::Variant(Box::new(inner)))
             } else {
-                dec.decode_value_with_sig(sig.as_str())
+                dec.decode_value_with_validated_sig(sig.as_str())
             }
         })
     }
 
     /// Decodes a single complete D-Bus value whose wire signature is `sig`.
     pub fn decode_value_with_sig(&mut self, sig: &str) -> Result<Value> {
+        validate_single_complete_type(sig)?;
+        self.decode_value_with_validated_sig(sig)
+    }
+
+    fn decode_value_with_validated_sig(&mut self, sig: &str) -> Result<Value> {
         let bytes = sig.as_bytes();
         let &first = bytes
             .first()
@@ -292,8 +302,8 @@ impl<'a> Decoder<'a> {
                 let mut entries = Vec::new();
                 while dec.pos < end {
                     dec.read_struct(|dec| {
-                        let k = dec.decode_value_with_sig(k_sig)?;
-                        let v = dec.decode_value_with_sig(v_sig)?;
+                        let k = dec.decode_value_with_validated_sig(k_sig)?;
+                        let v = dec.decode_value_with_validated_sig(v_sig)?;
                         entries.push((k, v));
                         Ok(())
                     })?;
@@ -310,7 +320,7 @@ impl<'a> Decoder<'a> {
                 let end = dec.read_array_end(elem_align)?;
                 let mut items = Vec::new();
                 while dec.pos < end {
-                    items.push(dec.decode_value_with_sig(elem_sig)?);
+                    items.push(dec.decode_value_with_validated_sig(elem_sig)?);
                 }
                 if dec.pos != end {
                     return Err(Error::Protocol("D-Bus array element overran array boundary".into()));
@@ -327,7 +337,7 @@ impl<'a> Decoder<'a> {
             let mut off = 0;
             while off < bytes.len() {
                 let next = parse_complete_type(bytes, off, 0)?;
-                fields.push(dec.decode_value_with_sig(&fields_sig[off..next])?);
+                fields.push(dec.decode_value_with_validated_sig(&fields_sig[off..next])?);
                 off = next;
             }
             Ok(Value::Struct(fields))

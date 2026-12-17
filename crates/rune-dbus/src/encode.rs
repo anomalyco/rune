@@ -95,9 +95,13 @@ impl Encoder {
     }
 
     /// Pads the buffer with NUL bytes to the next multiple of `align` (1, 2, 4, or 8).
+    ///
+    /// Returns without modifying the buffer if `align` is not one of `1`, `2`, `4`, or `8`.
     #[inline]
     pub fn align(&mut self, align: usize) {
-        debug_assert!(align.is_power_of_two() && align <= 8);
+        if !matches!(align, 1 | 2 | 4 | 8) {
+            return;
+        }
         let rem = self.buf.len() & (align - 1);
         if rem != 0 {
             let pad = align - rem;
@@ -237,6 +241,9 @@ impl Encoder {
         elem_align: usize,
         f: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
+        if !matches!(elem_align, 1 | 2 | 4 | 8) {
+            return Err(Error::Protocol(format!("invalid D-Bus array alignment: {elem_align}")));
+        }
         self.enter_depth(|enc| {
             enc.align(4);
             let len_pos = enc.buf.len();
@@ -568,6 +575,9 @@ impl<K: DbusEncode, V: DbusEncode, S: BuildHasher> DbusEncode for HashMap<K, V, 
     }
     fn alignment() -> usize { 4 }
     fn encode(&self, enc: &mut Encoder) -> Result<()> {
+        let mut key_sig = String::new();
+        K::write_signature(&mut key_sig);
+        validate_basic_dict_key(&key_sig)?;
         enc.write_array(8, |enc| {
             for (k, v) in self {
                 enc.write_struct(|enc| {
@@ -589,6 +599,9 @@ impl<K: DbusEncode, V: DbusEncode> DbusEncode for BTreeMap<K, V> {
     }
     fn alignment() -> usize { 4 }
     fn encode(&self, enc: &mut Encoder) -> Result<()> {
+        let mut key_sig = String::new();
+        K::write_signature(&mut key_sig);
+        validate_basic_dict_key(&key_sig)?;
         enc.write_array(8, |enc| {
             for (k, v) in self {
                 enc.write_struct(|enc| {
@@ -653,6 +666,9 @@ macro_rules! impl_encode_body_tuples {
                     Signature::new(sig).expect("DbusEncode produced invalid body signature")
                 }
                 fn encode_body(&self, enc: &mut Encoder) -> Result<()> {
+                    let mut sig = String::new();
+                    $( $T::write_signature(&mut sig); )+
+                    let _ = Signature::new(sig)?;
                     $( self.$idx.encode(enc)?; )+
                     Ok(())
                 }
