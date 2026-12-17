@@ -493,3 +493,62 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
     assert!(got_key.load(Ordering::SeqCst), "Enter reached --window compose");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn probe_order_and_default_target_skip_finished_windows() {
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = crate::tooling::try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let make = |key: &'static str, primary: bool| {
+        HostedWindow::from_app(
+            key.into(),
+            App::new(AppSpec::new(key, (100.0, 80.0), || (), |_: &(), _: &mut Cx<()>| el())),
+            WindowOptions::default(),
+            None,
+            false,
+            &args,
+            primary,
+            primary,
+            1.0,
+            true,
+            wake.clone(),
+        )
+        .unwrap()
+    };
+    let mut pool = WindowPool::new(
+        vec![make("main", true), make("mid", false), make("top", false)],
+        &args,
+        &desktop,
+        1.0,
+        true,
+        wake,
+    )
+    .unwrap();
+    pool.z = vec![0, 1, 2];
+    pool.active = Some(2);
+    pool.capture = Some(0);
+    assert_eq!(pool.probe_order(), vec![2, 1, 0]);
+    assert_eq!(pool.default_target(), 2);
+
+    // Closing active without settle_active skips it and falls back to live capture.
+    pool.windows[2].keep_running = false;
+    pool.windows[2].close();
+    assert!(pool.windows[2].finished());
+    assert_eq!(pool.probe_order(), vec![1, 0]);
+    assert_eq!(pool.default_target(), 0);
+
+    // Closing capture as well falls back to the frontmost live window in z-order.
+    pool.windows[0].keep_running = false;
+    pool.windows[0].close();
+    assert!(pool.windows[0].finished());
+    assert_eq!(pool.probe_order(), vec![1]);
+    assert_eq!(pool.default_target(), 1);
+
+    // Once every window is finished, probe_order is empty and default_target falls back to 0.
+    pool.windows[1].keep_running = false;
+    pool.windows[1].close();
+    assert!(pool.windows[1].finished());
+    assert!(pool.probe_order().is_empty());
+    assert_eq!(pool.default_target(), 0);
+}

@@ -373,7 +373,7 @@ impl SemanticTracker {
 }
 
 /// Dispatches a semantic accessibility action fenced strictly by `requested_revision` and clean
-/// runtime state (`!rt.stale()`).
+/// runtime state (`!rt.stale() && !rt.has_pending_input() && !rt.has_pending_clipboard()`).
 pub(crate) fn dispatch_semantic_action(
     rt: &mut RuntimeCore,
     tracker: &SemanticTracker,
@@ -389,7 +389,7 @@ pub(crate) fn dispatch_semantic_action(
             current: cur,
         });
     }
-    if rt.stale() {
+    if rt.stale() || rt.has_pending_input() || rt.has_pending_clipboard() {
         return Err(ActionDispatchError::StalePending { current });
     }
 

@@ -814,3 +814,85 @@ fn parse_and_eval_a11y_audit_roundtrip_and_strict_redaction() {
     assert!(!serialized.contains("TOP_SECRET_VALUE"));
     assert!(!serialized.contains("SECRET_IMG_MUST_NOT_LEAK"));
 }
+
+#[test]
+fn dispatch_semantic_action_rejects_pending_clipboard_and_input() {
+    #[derive(Default)]
+    struct State {
+        clicks: u32,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        crate::col().trace_name("root").size(200.0, 120.0).child(
+            crate::el()
+                .key("submit-btn")
+                .trace_name("submit")
+                .size(80.0, 28.0)
+                .on_press(|st: &mut State| st.clicks += 1),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 120.0), Env::new(false, 1.0));
+    rt.frame(1.0 / 60.0);
+
+    let mut tracker = SemanticTracker::default();
+    let initial = tracker.diff_json(rt.core(), "main", 1, true, None, &PrivacyPolicy::Strict);
+    let rev = initial["revision"].as_u64().expect("revision");
+    let submit_id = initial["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "submit")
+        .expect("submit node")["id"]
+        .as_u64()
+        .unwrap() as u32;
+
+    assert!(!rt.core().stale());
+    assert!(!rt.core().has_pending_input());
+    assert!(!rt.core().has_pending_clipboard());
+
+    // Pending clipboard work without `stale()` or `has_pending_input()` must still fence actions.
+    rt.core_mut().queue_paste_request(None);
+    assert!(!rt.core().stale());
+    assert!(!rt.core().has_pending_input());
+    assert!(rt.core().has_pending_clipboard());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Err(ActionDispatchError::StalePending { current: rev }),
+    );
+
+    // Clearing pending clipboard work allows queuing; pending input then fences a second action.
+    rt.core_mut().cancel_pending_pastes();
+    assert!(!rt.core().has_pending_clipboard());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Ok(()),
+    );
+    assert!(rt.core().has_pending_input());
+    assert_eq!(
+        dispatch_semantic_action(
+            rt.core_mut(),
+            &tracker,
+            rev,
+            &ActionTarget::NodeId(submit_id),
+            SemanticAction::Click,
+            None,
+        ),
+        Err(ActionDispatchError::StalePending { current: rev }),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+}

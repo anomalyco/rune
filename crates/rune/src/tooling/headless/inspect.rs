@@ -34,8 +34,8 @@ mod tests;
 
 use dispatch::HeadlessInspectBridge;
 use pacing::{
-    compute_next_deadline, next_paced_tick, poll_hidden_window, window_needs_immediate_work,
-    window_should_render_now, window_wants_paced_ticks,
+    compute_next_deadline, next_paced_tick, poll_hidden_window, sanitize_tick_dur,
+    window_needs_immediate_work, window_should_render_now, window_wants_paced_ticks,
 };
 use surface::{WindowSurface, render_window};
 
@@ -133,15 +133,14 @@ pub(super) fn run(
 
     let server = InspectServer::bind(&socket_path, dev_tooling_enabled(), wake.waker())
         .map_err(StartError::Headless)?;
-    let mut bridge = HeadlessInspectBridge::new(server, args.window.clone());
+    let mut bridge = HeadlessInspectBridge::new(server, args.window.clone(), gpu.device.limits().max_texture_dimension_2d);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     let _sigterm = unix_sigterm::install(Arc::clone(&stop_flag), wake.waker());
 
     let wall_start = crate::time::now();
-    let fps = if args.fps > 0.0 { args.fps } else { 60.0 };
-    let tick_dur = Duration::from_secs_f64(1.0 / fps);
+    let tick_dur = sanitize_tick_dur(args.fps);
     let run_deadline = max_run_secs(&args)
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
         .and_then(|d| wall_start.checked_add(d));
