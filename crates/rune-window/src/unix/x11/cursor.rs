@@ -91,9 +91,10 @@ impl X11CursorCache {
         let root = xconn.default_root().root;
         let pixmap = xcb.generate_id().ok()?;
         let cursor = xcb.generate_id().ok()?;
-        xcb.create_pixmap(1, pixmap, root, 1, 1).ok()?.ignore_error();
-        let cursor_created =
-            discard_void(xcb.create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0));
+        xcb.create_pixmap(1, pixmap, root, 1, 1).ok()?.check().ok()?;
+        let cursor_created = xcb
+            .create_cursor(cursor, pixmap, pixmap, 0, 0, 0, 0, 0, 0, 0, 0)
+            .is_ok_and(|c| c.check().is_ok());
         let pixmap_freed = discard_void(xcb.free_pixmap(pixmap));
         if !cursor_created || !pixmap_freed {
             if cursor_created {
@@ -227,9 +228,9 @@ fn create_argb_cursor(
     let mut cursor_created = false;
 
     let created = (|| -> Option<()> {
-        xcb.create_pixmap(32, pixmap, root, w, h).ok()?.ignore_error();
+        xcb.create_pixmap(32, pixmap, root, w, h).ok()?.check().ok()?;
         pixmap_created = true;
-        xcb.create_gc(gc, pixmap, &xproto::CreateGCAux::new()).ok()?.ignore_error();
+        xcb.create_gc(gc, pixmap, &xproto::CreateGCAux::new()).ok()?.check().ok()?;
         gc_created = true;
 
         let mut y = 0u16;
@@ -252,15 +253,17 @@ fn create_argb_cursor(
                 argb.get(start..end)?,
             )
             .ok()?
-            .ignore_error();
+            .check()
+            .ok()?;
             y = y.checked_add(rows)?;
         }
 
         xcb.render_create_picture(picture, pixmap, argb32.id, &render::CreatePictureAux::new())
             .ok()?
-            .ignore_error();
+            .check()
+            .ok()?;
         picture_created = true;
-        xcb.render_create_cursor(cursor, picture, xhot, yhot).ok()?.ignore_error();
+        xcb.render_create_cursor(cursor, picture, xhot, yhot).ok()?.check().ok()?;
         cursor_created = true;
         Some(())
     })();

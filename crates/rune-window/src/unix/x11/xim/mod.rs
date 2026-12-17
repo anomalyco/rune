@@ -599,7 +599,9 @@ impl Drop for XimManager {
             }
         }
         if let Some(im) = self.inner.im.take() {
-            if !self.inner.is_destroyed {
+            if !self.inner.is_destroyed
+                && !self.inner.cb_state.im_destroyed.load(Ordering::Acquire)
+            {
                 // SAFETY: `im` is live and all its XICs have been destroyed above.
                 unsafe { (self.inner.xlib.XCloseIM)(im) };
             }
