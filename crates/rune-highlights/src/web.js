@@ -35,7 +35,7 @@ export const WORKER_RECYCLE_MEMORY_BYTES = 2 * 1024 * 1024;
 export const WORKER_MAX_MEMORY_BYTES = 8 * 1024 * 1024;
 export const MAX_WORKER_REPLY_BYTES = 4 * 1024 * 1024;
 
-export const DISABLED_LANG_IDS = Object.freeze([9, 143]);
+export const DISABLED_LANG_IDS = Object.freeze([9, 80, 105, 143]);
 export const ALIAS_TABLE_OFFSET = 6976;
 export const ALIAS_TABLE_LEN = 2698;
 const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);
@@ -43,13 +43,15 @@ const DISABLED_LANG_ID_SET = new Set(DISABLED_LANG_IDS);
 const EXPECTED_DISABLED_ALIASES = Object.freeze([
     Object.freeze([9, 'adoc']),
     Object.freeze([9, 'asciidoc']),
+    Object.freeze([80, 'imba']),
+    Object.freeze([105, 'marko']),
     Object.freeze([143, 'rst']),
     Object.freeze([143, 'restructuredtext']),
 ]);
 
 // Two-phase validate-then-write: checks `@pierre/highlights` 0.7.0's embedded fence-alias table
-// (20 u16 LE bucket offsets for lengths 0..19, stride = len + 1) and zeros the 4 expected disabled
-// lang-ID bytes (-> 0, PLAIN) only when all 4 exact `(id, tag)` entries match with no duplicates
+// (20 u16 LE bucket offsets for lengths 0..19, stride = len + 1) and zeros the expected disabled
+// lang-ID bytes (-> 0, PLAIN) only when all exact `(id, tag)` entries match with no duplicates
 // or extras. Returns `false` without mutating `bytes` on any mismatch.
 export function disableEmbeddedAliases(bytes) {
     const base = ALIAS_TABLE_OFFSET;
@@ -60,7 +62,7 @@ export function disableEmbeddedAliases(bytes) {
         return false;
     }
     const targets = [];
-    const seen = [false, false, false, false];
+    const seen = EXPECTED_DISABLED_ALIASES.map(() => false);
     for (let len = 0; len < 19; len++) {
         const start = dv.getUint16(base + len * 2, true);
         const end = dv.getUint16(base + (len + 1) * 2, true);
@@ -236,7 +238,7 @@ function validateExports(e) {
   );
 }
 
-const EXPECTED_DISABLED_ALIASES = [[9,'adoc'],[9,'asciidoc'],[143,'rst'],[143,'restructuredtext']];
+const EXPECTED_DISABLED_ALIASES = ${JSON.stringify(EXPECTED_DISABLED_ALIASES)};
 function disableEmbeddedAliases(mem) {
   const base = ${ALIAS_TABLE_OFFSET};
   const hdr = 40;
@@ -245,7 +247,7 @@ function disableEmbeddedAliases(mem) {
   const dv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
   if (dv.getUint16(base, true) !== hdr || dv.getUint16(base + hdr - 2, true) !== total) return false;
   const targets = [];
-  const seen = [false, false, false, false];
+  const seen = EXPECTED_DISABLED_ALIASES.map(() => false);
   for (let len = 0; len < 19; len++) {
     const start = dv.getUint16(base + len * 2, true);
     const end = dv.getUint16(base + (len + 1) * 2, true);

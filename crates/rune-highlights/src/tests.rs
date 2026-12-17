@@ -146,8 +146,8 @@ fn auto_tables_are_strictly_sorted() {
 fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     assert_eq!(Lang::AUTO.name(), "auto");
     assert_ne!(Lang::AUTO, Lang::PLAIN);
-    assert_eq!(Lang::all().count(), 188, "Lang::all() lists only the 188 active Highlights lexers");
-    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 188 active Highlights lexers");
+    assert_eq!(Lang::all().count(), 186, "Lang::all() lists only the 186 active Highlights lexers");
+    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 186 active Highlights lexers");
     assert!(!Lang::aliases().any(|(_, l)| l == Lang::AUTO));
     assert_eq!(Lang::from_name("blood"), None);
     assert_eq!(Lang::from_name("auto"), None);
@@ -170,7 +170,8 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "logs",
         "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
         "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL", "rst", "RST",
-        "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC",
+        "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC", "imba",
+        "IMBA", "marko", "MARKO",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
     }
@@ -817,8 +818,11 @@ fn generated_highlights_matches_vendored_wasm_and_translator() {
 }
 
 #[test]
-fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
-    for tag in ["rst", "RST", "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC"] {
+fn disabled_lexers_are_plain_and_do_not_stall() {
+    for tag in [
+        "rst", "RST", "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC", "imba", "IMBA",
+        "marko", "MARKO",
+    ] {
         assert_eq!(Lang::from_name(tag), None, "from_name({tag:?})");
         assert_eq!(Lang::from_name_or_auto(tag), Lang::PLAIN, "from_name_or_auto({tag:?})");
     }
@@ -831,6 +835,8 @@ fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
         let disabled = Lang(id);
         assert!(h.highlight(disabled, "\x0c\n\x0b\n").is_empty());
         assert_eq!(h.highlight_checked(disabled, "title\n=====\n"), (Vec::new(), false));
+        assert!(h.highlight(disabled, "<[----").is_empty());
+        assert!(h.highlight(disabled, "<a ==\x0c").is_empty());
         let mut s = HighlightSession::new(disabled, "\x0c\n");
         assert_eq!(s.lang(), Lang::PLAIN);
         s.flush();
@@ -868,7 +874,7 @@ fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
         assert!(rt::disable_embedded_aliases(&mut raw.mem));
         assert!(!rt::disable_embedded_aliases(&mut raw.mem));
         let patched = Wasm::new_patched();
-        for addr in [7304, 7890, 8788, 9620] {
+        for addr in [7304, 7755, 7890, 8140, 8788, 9620] {
             assert_eq!(patched.mem[addr], 0, "alias slot {addr} must be zeroed");
         }
     }
@@ -884,6 +890,14 @@ fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
         (md, "```adoc\n\x0b\n```\n"),
         (md, "```restructuredtext\n\x0c\n```\n"),
         (mdx, "```rst\n\x0c\n```\n"),
+        (md, "```imba\n<[----\n```\n"),
+        (md, "```imba\n<[----"),
+        (md, "```marko\n<a ==\x0c\n```\n"),
+        (md, "```marko\n<a ==\x0c"),
+        (mdx, "```imba\n<[----\n```\n"),
+        (mdx, "```marko\n<a ==\x0c\n```\n"),
+        (org, "#+BEGIN_SRC imba\n<[----\n#+END_SRC\n"),
+        (org, "#+BEGIN_SRC marko\n<a ==\x0c\n#+END_SRC\n"),
         (org, "#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n"),
         (org, "#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n"),
     ] {
@@ -903,9 +917,9 @@ fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
         );
     }
 
-    // Every remaining active lexer finishes cleanly on VT/FF inputs.
+    // Every remaining active lexer finishes cleanly on VT/FF inputs and the known hang inputs.
     for lang in Lang::all() {
-        for src in ["\x0c", "\x0b", "\x0ca\n", "\x0ba\n"] {
+        for src in ["\x0c", "\x0b", "\x0ca\n", "\x0ba\n", "<[----", "<a ==\x0c", "<[", "<a =="] {
             let _ = h.highlight(lang, src);
         }
     }

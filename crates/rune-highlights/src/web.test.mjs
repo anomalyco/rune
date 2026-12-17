@@ -463,7 +463,7 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
     assert.equal(ERR_TRAPPED, 2);
 });
 
-test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents worker stalls', async () => {
+test('disableEmbeddedAliases patches only disabled lexer entries and prevents worker stalls', async () => {
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const mod = await WebAssembly.compile(wasmBytes);
     assert.equal(disableEmbeddedAliases(new Uint8Array(0)), false);
@@ -488,11 +488,11 @@ test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents work
     }
     assert.equal(disableEmbeddedAliases(mem), true);
     assert.equal(disableEmbeddedAliases(mem), false);
-    for (const addr of [7304, 7890, 8788, 9620]) {
+    for (const addr of [7304, 7755, 7890, 8140, 8788, 9620]) {
         assert.equal(mem[addr], 0, `expected alias slot ${addr} zeroed`);
     }
 
-    // Verify all 188 remaining active lexers complete on real VT/FF inputs, plus nested fences.
+    // Verify all 186 remaining active lexers complete on real VT/FF inputs, plus nested fences.
     const ex = inst.exports;
     const input = Number(ex.inputPtr.value);
     const runHl = (lang, src) => {
@@ -518,6 +518,14 @@ test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents work
         [md, `${bt}adoc\n\x0b\n${bt}\n`],
         [md, `${bt}restructuredtext\n\x0c\n${bt}\n`],
         [mdx, `${bt}rst\n\x0c\n${bt}\n`],
+        [md, `${bt}imba\n<[----\n${bt}\n`],
+        [md, `${bt}imba\n<[----`],
+        [md, `${bt}marko\n<a ==\x0c\n${bt}\n`],
+        [md, `${bt}marko\n<a ==\x0c`],
+        [mdx, `${bt}imba\n<[----\n${bt}\n`],
+        [mdx, `${bt}marko\n<a ==\x0c\n${bt}\n`],
+        [org, `#+BEGIN_SRC imba\n<[----\n#+END_SRC\n`],
+        [org, `#+BEGIN_SRC marko\n<a ==\x0c\n#+END_SRC\n`],
         [org, `#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n`],
         [org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`],
     ]) {
@@ -526,7 +534,7 @@ test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents work
     assert.ok(runHl(md, `${bt}rust\nfn x(){}\n${bt}\n`) > 0);
     for (let id = 1; id <= 190; id++) {
         if (DISABLED_LANG_IDS.includes(id)) continue;
-        for (const s of ['\x0c', '\x0b', '\x0ca\n', '\x0ba\n']) runHl(id, s);
+        for (const s of ['\x0c', '\x0b', '\x0ca\n', '\x0ba\n', '<[----', '<a ==\x0c', '<[', '<a ==']) runHl(id, s);
     }
 
     // Verify worker script rejects disabled IDs and patches instances for nested fences.
@@ -565,6 +573,10 @@ test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents work
     }
     const rMd = await call(501, OP_HIGHLIGHT, md, `${bt}rst\n\x0c\n${bt}\n`);
     assert.equal(rMd.kind, WIRE_KIND_REPLY_OK);
+    const rImba = await call(504, OP_HIGHLIGHT, md, `${bt}imba\n<[----\n${bt}\n`);
+    assert.equal(rImba.kind, WIRE_KIND_REPLY_OK);
+    const rMarko = await call(505, OP_HIGHLIGHT_LINES, mdx, `${bt}marko\n<a ==\x0c\n${bt}\n`);
+    assert.equal(rMarko.kind, WIRE_KIND_REPLY_OK);
     const rOrg = await call(502, OP_HIGHLIGHT_LINES, org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`);
     assert.equal(rOrg.kind, WIRE_KIND_REPLY_OK);
     const rRust = await call(503, OP_HIGHLIGHT, md, `${bt}rust\nfn x(){}\n${bt}\n`);

@@ -22,16 +22,18 @@ const ALIAS_TABLE_HEADER_LEN: usize = (ALIAS_TABLE_BUCKETS + 1) * 2;
 /// Total byte length of the embedded fence-alias table (`header[19]`).
 pub(crate) const ALIAS_TABLE_LEN: usize = 2698;
 /// Expected `(lang_id, tag)` entries disabled in `@pierre/highlights` 0.7.0's embedded alias table.
-const EXPECTED_DISABLED_ENTRIES: [(u8, &[u8]); 4] = [
+const EXPECTED_DISABLED_ENTRIES: [(u8, &[u8]); 6] = [
     (9, b"adoc"),
     (9, b"asciidoc"),
+    (80, b"imba"),
+    (105, b"marko"),
     (143, b"rst"),
     (143, b"restructuredtext"),
 ];
 
 /// Validates `@pierre/highlights` 0.7.0's embedded fence-alias table (slice starting at
 /// [`ALIAS_TABLE_OFFSET`]) and, only if the entire table is structurally valid and contains the
-/// exact 4 expected disabled `(id, tag)` entries with no duplicates or extras, zeros those 4
+/// exact expected disabled `(id, tag)` entries with no duplicates or extras, zeros those
 /// language-ID bytes (`-> 0`, `PLAIN`). Returns `false` without mutating `table` on any mismatch.
 #[must_use]
 pub(crate) fn disable_embedded_aliases_in_table(table: &mut [u8]) -> bool {
