@@ -6,7 +6,7 @@
 
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, GlyphId, round_f32};
+use crate::be::{F2Dot14, GlyphId, round_f32, vec_bytes};
 use crate::error::FontError;
 use crate::glyf::GlyphScratch;
 use crate::hint::HintError;
@@ -87,6 +87,19 @@ impl AutoHintScratch {
                 segments: Vec::new(),
             },
         }
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self { recorded, work } = self;
+        let WorkScratch {
+            contour_buf,
+            segments,
+        } = work;
+        recorded
+            .allocated_bytes()
+            .saturating_add(vec_bytes(contour_buf))
+            .saturating_add(vec_bytes(segments))
     }
 }
 

@@ -51,6 +51,12 @@ impl<'a> DeltaSetIndexMap<'a> {
         })
     }
 
+    /// Returns `true` when the map contains zero entries.
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.map_count == 0
+    }
+
     /// Maps an input index (such as a glyph ID) to `(outer_index, inner_index)`.
     pub fn get(&self, index: u32) -> (u16, u16) {
         if self.map_count == 0 {
@@ -149,13 +155,13 @@ impl<'a> ItemVariationStore<'a> {
                     if coord <= start {
                         return 0.0;
                     }
-                    scalar *= (coord - start) / (peak - start);
+                    scalar = (scalar * (coord - start)) / (peak - start);
                 }
                 Ordering::Greater => {
                     if coord >= end {
                         return 0.0;
                     }
-                    scalar *= (end - coord) / (end - peak);
+                    scalar = (scalar * (end - coord)) / (end - peak);
                 }
             }
         }
@@ -202,6 +208,12 @@ impl<'a> ItemVariationStore<'a> {
 
     /// Computes the accumulated delta for `(outer, inner)` at normalized `coords`.
     pub fn compute_delta(&self, outer: u16, inner: u16, coords: &[F2Dot14]) -> f32 {
+        self.compute_delta_f64(outer, inner, coords) as f32
+    }
+
+    /// Computes the accumulated delta for `(outer, inner)` with `f64` accumulation (matching
+    /// `read-fonts-0.41.0/src/tables/variations.rs:1517-1545`).
+    pub(crate) fn compute_delta_f64(&self, outer: u16, inner: u16, coords: &[F2Dot14]) -> f64 {
         if outer >= self.data_count || coords.is_empty() {
             return 0.0;
         }
@@ -253,7 +265,7 @@ impl<'a> ItemVariationStore<'a> {
             return 0.0;
         };
 
-        let mut total = 0.0f32;
+        let mut total = 0.0f64;
         let mut pos = 0usize;
         for r in 0..region_idx_count {
             let delta = if r < word_count {
@@ -280,7 +292,7 @@ impl<'a> ItemVariationStore<'a> {
                 return 0.0;
             };
             let scalar = self.region_scalar(region_idx, coords);
-            total += delta as f32 * scalar;
+            total += delta as f64 * scalar as f64;
         }
         total
     }

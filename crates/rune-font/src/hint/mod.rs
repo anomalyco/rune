@@ -23,7 +23,7 @@ mod zone;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at};
+use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at, vec_bytes};
 use crate::error::FontError;
 use crate::gvar::PHANTOM_POINTS;
 use crate::sfnt::FontRef;
@@ -66,6 +66,10 @@ pub enum HintMode {
     /// Runs TrueType v40 hinting when the face carries `glyf` outlines with hinting tables,
     /// otherwise falls back to [`Self::AutoLight`].
     AutoFallback,
+    /// Runs TrueType v40 horizontal LCD hinting ([`Self::SmoothLcd`]) when the face carries `glyf`
+    /// outlines with hinting tables, otherwise falls back to [`Self::AutoLight`] (including on
+    /// `CFF`/`CFF2` faces, as `rune-font` does not implement a native PostScript hinter).
+    AutoFallbackLcd,
 }
 
 impl HintMode {
@@ -74,7 +78,11 @@ impl HintMode {
     pub const fn is_smooth(self) -> bool {
         matches!(
             self,
-            Self::Vertical | Self::SmoothLcd | Self::AutoLight | Self::AutoFallback
+            Self::Vertical
+                | Self::SmoothLcd
+                | Self::AutoLight
+                | Self::AutoFallback
+                | Self::AutoFallbackLcd
         )
     }
 
@@ -84,7 +92,11 @@ impl HintMode {
     pub const fn preserves_linear_metrics(self) -> bool {
         matches!(
             self,
-            Self::Vertical | Self::SmoothLcd | Self::AutoLight | Self::AutoFallback
+            Self::Vertical
+                | Self::SmoothLcd
+                | Self::AutoLight
+                | Self::AutoFallback
+                | Self::AutoFallbackLcd
         )
     }
 
@@ -335,6 +347,13 @@ impl HintInstance {
                     HintMode::AutoLight
                 }
             }
+            HintMode::AutoFallbackLcd => {
+                if program.has_hinting() {
+                    HintMode::SmoothLcd
+                } else {
+                    HintMode::AutoLight
+                }
+            }
             other => other,
         };
         if resolved_mode == HintMode::AutoLight {
@@ -471,7 +490,8 @@ impl HintInstance {
         self.requested_mode
     }
 
-    /// Returns the resolved [`HintMode`] after evaluating [`HintMode::AutoFallback`].
+    /// Returns the resolved [`HintMode`] after evaluating [`HintMode::AutoFallback`] or
+    /// [`HintMode::AutoFallbackLcd`].
     #[inline]
     pub const fn effective_mode(&self) -> HintMode {
         self.retained.mode
@@ -590,6 +610,34 @@ impl HintScratch {
         self.out_contours.clear();
         self.components.clear();
         self.comp_deltas.clear();
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            out_scaled,
+            out_tags,
+            out_contours,
+            stack,
+            cvt,
+            storage,
+            twilight,
+            glyph,
+            components,
+            comp_deltas,
+            auto,
+        } = self;
+        vec_bytes(out_scaled)
+            .saturating_add(vec_bytes(out_tags))
+            .saturating_add(vec_bytes(out_contours))
+            .saturating_add(vec_bytes(stack))
+            .saturating_add(vec_bytes(cvt))
+            .saturating_add(vec_bytes(storage))
+            .saturating_add(twilight.allocated_bytes())
+            .saturating_add(glyph.allocated_bytes())
+            .saturating_add(vec_bytes(components))
+            .saturating_add(vec_bytes(comp_deltas))
+            .saturating_add(auto.allocated_bytes())
     }
 }
 

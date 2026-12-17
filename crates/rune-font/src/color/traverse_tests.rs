@@ -64,8 +64,11 @@ fn base_font_tables(upem: u16, glyphs: &[Option<&[u8]>]) -> Vec<(Tag, Vec<u8>)> 
     pu32(&mut maxp, 0x0000_5000);
     pu16(&mut maxp, n);
     let mut hmtx = Vec::new();
-    for _ in 0..n {
-        pi16s(&mut hmtx, &[500, 0]);
+    for entry in glyphs {
+        let lsb = entry
+            .filter(|b| b.len() >= 4)
+            .map_or(0, |b| i16::from_be_bytes([b[2], b[3]]));
+        pi16s(&mut hmtx, &[500, lsb]);
     }
     let (mut loca, mut glyf) = (Vec::new(), Vec::new());
     for entry in glyphs {

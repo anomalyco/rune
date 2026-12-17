@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::be::{F2Dot14, round_f32, round_f32_to_i32, try_reserve};
+use crate::be::{F2Dot14, round_f32, round_f32_to_i32, try_reserve, vec_bytes};
 use crate::cff::index::Index;
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
@@ -28,6 +28,12 @@ impl CffScratch {
             stack: Vec::new(),
             scalars: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self { stack, scalars } = self;
+        vec_bytes(stack).saturating_add(vec_bytes(scalars))
     }
 }
 

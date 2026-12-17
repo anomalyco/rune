@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use crate::be::try_resize_fill;
+use crate::be::{try_resize_fill, vec_bytes};
 use crate::error::FontError;
 use crate::hint::HintError;
 use crate::hint::math::{Point26, PointI32};
@@ -205,6 +205,22 @@ impl Zone {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.cur.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let Self {
+            orig,
+            cur,
+            unscaled,
+            tags,
+            contours,
+        } = self;
+        vec_bytes(orig)
+            .saturating_add(vec_bytes(cur))
+            .saturating_add(vec_bytes(unscaled))
+            .saturating_add(vec_bytes(tags))
+            .saturating_add(vec_bytes(contours))
     }
 
     #[inline]
