@@ -49,7 +49,8 @@ use crate::runtime::web::ext::*;
 /// into a Rune [`Ime`](crate::Ime), converting UTF-16 preedit selection offsets into validated
 /// UTF-8 byte offsets (falling back to the end of `text` if an offset is out of range or splits
 /// a surrogate pair).
-#[doc(hidden)] pub fn parse_web_ime_event(event: &serde_json::Value) -> Option<crate::Ime> {
+#[doc(hidden)] pub fn parse_web_ime_event(event: &impl crate::AsRuneJson) -> Option<crate::Ime> {
+    let event = event.as_serde_json();
     match event["phase"].as_str()? {
         "enabled" => Some(crate::Ime::Enabled),
         "disabled" => Some(crate::Ime::Disabled),
@@ -317,17 +318,17 @@ pub(crate) trait WebRuntimeCoreExt {
     fn should_defer_web_mirror_sync(&self, focus: bool, dismiss_keyboard: bool) -> bool;
     fn web_context(&self, mirror: &mut Mirror) -> bool;
     fn web_context_step(&self, mirror: &mut Mirror, reset: bool) -> WebSyncStep;
-    fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) -> bool;
+    fn web_ime<E: crate::AsRuneJson>(&mut self, app: &dyn AppDriver, event: &E, mirror: &mut Mirror) -> bool;
     #[cfg(any(test, feature = "test-helpers"))]
     fn web_field_blur(&mut self, key: &str) -> bool;
     fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool;
     fn web_canvas_blur(&mut self) -> bool;
     fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool;
-    fn web_key(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value) -> bool;
+    fn web_key<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E) -> bool;
     fn web_secure(&mut self, key: &str, text: String);
     fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String);
     fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool);
-    fn web_edit(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror);
+    fn web_edit<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E, mirror: &mut Mirror);
 }
 
 impl WebRuntimeCoreExt for RuntimeCore {
@@ -510,7 +511,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
 
     /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
     /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
-    fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) -> bool {
+    fn web_ime<E: crate::AsRuneJson>(&mut self, app: &dyn AppDriver, event: &E, mirror: &mut Mirror) -> bool {
         let Some(ime) = parse_web_ime_event(event) else { return false };
         let target = self.web_ime_target();
         let app_composing = self.app_ime_composing_queued(app);
@@ -567,7 +568,8 @@ impl WebRuntimeCoreExt for RuntimeCore {
         true
     }
 
-    fn web_key(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value) -> bool {
+    fn web_key<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E) -> bool {
+        let event = event.as_serde_json();
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
@@ -695,7 +697,8 @@ impl WebRuntimeCoreExt for RuntimeCore {
         merge(&mut self.frame.pending, tx);
     }
 
-    fn web_edit(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) {
+    fn web_edit<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E, mirror: &mut Mirror) {
+        let event = event.as_serde_json();
         let kind = event["kind"].as_str().unwrap_or_default();
         let Some(key) = event["key"].as_str() else { if kind == "edit" { mirror.invalidate(); } return; };
         let matches_focus = self.kbd.focus.path() == Some(key);

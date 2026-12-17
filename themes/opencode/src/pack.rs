@@ -588,7 +588,7 @@ fn is_shape_tag(tag: &str) -> bool {
     matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "use")
 }
 
-/// Validates SVG 2 path data grammar matching `rune_core::shape::parse_svg_path`.
+/// Validates SVG 2 path data grammar matching `rune_shape::parse_svg_path`.
 fn validate_svg_path(d: &str) -> bool {
     let mut p = PathLexer { s: d.as_bytes(), raw: d, i: 0 };
     let mut cmd = 0u8;

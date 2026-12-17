@@ -136,7 +136,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool { web::hooks::web_a11y_action(self.core_mut(), event) }
+    #[doc(hidden)] pub fn web_a11y_action(&mut self, event: &impl crate::AsRuneJson) -> bool { web::hooks::web_a11y_action(self.core_mut(), event) }
 
     #[inline(always)]
     #[doc(hidden)] pub fn export_nodes(&self) -> Vec<web_export::ExportNode> { web::hooks::export_nodes(self.core()) }
@@ -215,13 +215,13 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn web_key(&mut self, event: &serde_json::Value) -> bool {
+    #[doc(hidden)] pub fn web_key(&mut self, event: &impl crate::AsRuneJson) -> bool {
         self.with_scoped_driver(|core, app| web::hooks::web_key(core, app, event))
     }
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn web_ime(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) -> bool {
+    #[doc(hidden)] pub fn web_ime(&mut self, event: &impl crate::AsRuneJson, mirror: &mut web_runtime::Mirror) -> bool {
         self.with_scoped_driver(|core, app| web::hooks::web_ime(core, app, event, mirror))
     }
 
@@ -243,7 +243,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn web_edit(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) {
+    #[doc(hidden)] pub fn web_edit(&mut self, event: &impl crate::AsRuneJson, mirror: &mut web_runtime::Mirror) {
         self.with_scoped_driver(|core, app| web::hooks::web_edit(core, app, event, mirror));
     }
 }

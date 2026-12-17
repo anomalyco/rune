@@ -26,6 +26,47 @@ pub use rune_el::runtime::web_export::{
 use crate::runtime::AppDriver;
 use crate::runtime::RuntimeCore;
 
+/// Transitional adapter allowing internal web entrypoints to accept both `&serde_json::Value` and
+/// `&rune_json::Value` while the `serde_json` -> `rune-json` migration PRs land in parallel.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+#[doc(hidden)]
+pub trait AsRuneJson {
+    fn as_rune_json(&self) -> std::borrow::Cow<'_, rune_json::Value>;
+    fn as_serde_json(&self) -> std::borrow::Cow<'_, serde_json::Value>;
+}
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl AsRuneJson for rune_json::Value {
+    #[inline]
+    fn as_rune_json(&self) -> std::borrow::Cow<'_, rune_json::Value> {
+        std::borrow::Cow::Borrowed(self)
+    }
+
+    #[inline]
+    fn as_serde_json(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        let value = rune_json::to_string(self)
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or(serde_json::Value::Null);
+        std::borrow::Cow::Owned(value)
+    }
+}
+
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+impl AsRuneJson for serde_json::Value {
+    #[inline]
+    fn as_rune_json(&self) -> std::borrow::Cow<'_, rune_json::Value> {
+        std::borrow::Cow::Owned(
+            rune_json::parse_owned(&self.to_string()).unwrap_or(rune_json::Value::Null),
+        )
+    }
+
+    #[inline]
+    fn as_serde_json(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+
 /// One element of the exported tree, in document order.
 #[cfg(any(
     feature = "headless",
@@ -279,8 +320,8 @@ pub fn web_a11y_focus<'a>(
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 #[inline(always)]
 #[doc(hidden)]
-pub fn web_a11y_action(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
-    (get().web_a11y_action)(rt, event)
+pub fn web_a11y_action(rt: &mut RuntimeCore, event: &impl AsRuneJson) -> bool {
+    (get().web_a11y_action)(rt, &event.as_serde_json())
 }
 
 #[inline(always)]
@@ -333,8 +374,8 @@ pub fn web_context(rt: &RuntimeCore, mirror: &mut super::runtime::Mirror) -> boo
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 #[inline(always)]
 #[doc(hidden)]
-pub fn web_key(rt: &mut RuntimeCore, app: &mut dyn AppDriver, event: &serde_json::Value) -> bool {
-    (get().web_key)(rt, app, event)
+pub fn web_key(rt: &mut RuntimeCore, app: &mut dyn AppDriver, event: &impl AsRuneJson) -> bool {
+    (get().web_key)(rt, app, &event.as_serde_json())
 }
 
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -343,10 +384,10 @@ pub fn web_key(rt: &mut RuntimeCore, app: &mut dyn AppDriver, event: &serde_json
 pub fn web_ime(
     rt: &mut RuntimeCore,
     app: &dyn AppDriver,
-    event: &serde_json::Value,
+    event: &impl AsRuneJson,
     mirror: &mut super::runtime::Mirror,
 ) -> bool {
-    (get().web_ime)(rt, app, event, mirror)
+    (get().web_ime)(rt, app, &event.as_serde_json(), mirror)
 }
 
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -382,8 +423,8 @@ pub fn web_autofill(
 pub fn web_edit(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
-    event: &serde_json::Value,
+    event: &impl AsRuneJson,
     mirror: &mut super::runtime::Mirror,
 ) {
-    (get().web_edit)(rt, app, event, mirror);
+    (get().web_edit)(rt, app, &event.as_serde_json(), mirror);
 }
