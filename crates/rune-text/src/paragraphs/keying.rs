@@ -261,7 +261,12 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 row_cached = true;
                 record_group_first_hit();
-                Some(grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h))
+                let bound = words.len() as f32 * r.ascii.widest;
+                Some(if bound <= floor && AsciiLine::fits_one_line(bound, r.max_width) {
+                    (r.ascii.height, [floor, floor], 1u32, false)
+                } else {
+                    grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
+                })
             } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap

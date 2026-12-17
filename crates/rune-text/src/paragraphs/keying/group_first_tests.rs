@@ -383,3 +383,62 @@ fn group_first_bypass_and_rejection_controls() {
     let (_, hits_wa, _, unit_wa, _) = compare_staged_vs_unstaged(&spec_wa, &ascii_wa, Some(0.0), fw_wa, Flow::Ltr, None, None, true, "min-content-wa");
     assert_eq!((hits_wa, unit_wa), (0, 0));
 }
+
+#[test]
+fn group_first_preserves_floor_shortcut_under_positive_kerning() {
+    use std::sync::Arc;
+
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let tab = NonZeroU8::new(4).unwrap();
+    let ascii_rc = {
+        let mut ts = local_text_system();
+        ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii")
+    };
+    let mut synth = Rc::try_unwrap(ascii_rc).ok().expect("unique ascii");
+    {
+        let sp = synth.shape_plan.as_mut().expect("shape_plan");
+        sp.table = Arc::new(sp.table.clone_with_overrides(&[], &[(b'A', b'V', 8_192)]));
+        sp.has_kern = sp.table.has_any_kerning();
+    }
+    synth.kern = None;
+
+    let line = "AV ".repeat(16);
+    assert_eq!(line.len(), GROUP_MIN_BYTES);
+    let bound = line.len() as f32 * synth.widest;
+    let kerned_w = synth.one_line(&line, None, 0.0, false).expect("kerned_w").1;
+
+    let unit_w = synth.one_line("WW ", None, 0.0, false).expect("WW ").1;
+    let reps = ((bound / unit_w).ceil() as usize + 2).max(GROUP_MIN_BYTES / 3);
+    let floor_line = "WW ".repeat(reps);
+    let floor_w = synth.one_line(&floor_line, None, 0.0, false).expect("floor_w").1;
+    let mw = floor_w * 1.03 + 2.0;
+    assert!(bound <= floor_w && AsciiLine::fits_one_line(bound, Some(mw)), "bound must trigger floor shortcut");
+    assert!(kerned_w > mw, "positive kerning ({kerned_w}) must exceed max_width ({mw})");
+
+    let fw = FixedWrapCfg::from_ascii(&synth, style.family, 1.0, Some(mw), tab, false).expect("fw");
+    assert!(BreakGroupPlan::from_ascii_cfg(&synth, fw).is_some(), "synthetic table must stay on exact proportional plan");
+
+    // Without a preceding wider line (`floor == 0`), the kerned line wraps onto multiple lines.
+    let (alone_doc, _) = build_doc(EAGER_START + 1 + EAGER_END, "\n", |_| line.clone());
+    let alone_spec = editor_input(&alone_doc, style);
+    let (alone_found, alone_hits, _, _, _) =
+        compare_staged_vs_unstaged(&alone_spec, &synth, Some(mw), Some(fw), Flow::Ltr, None, None, false, "pos-kern-alone");
+    let alone_run = alone_found[EAGER_START].5.expect("wrapped run");
+    assert!(alone_run.fixed_wrap && alone_run.lines >= 2, "kerned line must wrap when floor == 0");
+    assert_eq!(alone_hits, 1);
+
+    // After `floor_line` sets `floor = floor_w >= bound`, group-first must match the pre-measurement
+    // shortcut in `one_line_with_pairs` and keep the kerned row as a single un-wrapped line.
+    let (pair_doc, _) = build_doc(EAGER_START + 2 + EAGER_END, "\n", |i| {
+        if i == EAGER_START + 1 { line.clone() } else { floor_line.clone() }
+    });
+    let pair_spec = editor_input(&pair_doc, style);
+    let (pair_found, pair_hits, _, _, _) =
+        compare_staged_vs_unstaged(&pair_spec, &synth, Some(mw), Some(fw), Flow::Ltr, None, None, false, "pos-kern-floor");
+    let pair_run = pair_found[EAGER_START].5.expect("combined 1-line run");
+    assert!(!pair_run.fixed_wrap, "floor shortcut must keep positive-kerned row unwrapped");
+    assert_eq!(pair_run.lines, 2, "floor_line + shortcut kerned line must report 2 visual lines");
+    assert_eq!(pair_run.widths[0].to_bits(), floor_w.to_bits());
+    assert_eq!(pair_run.widths[1].to_bits(), floor_w.to_bits());
+    assert_eq!(pair_hits, 2);
+}
