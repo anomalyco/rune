@@ -8,7 +8,7 @@ use wasm_bindgen::JsValue;
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, upgrade_inner};
-use super::plan::{WebSlotPlan, build_frame_plan, responder_command_json, to_json};
+use super::plan::{WebSlotPlan, build_frame_plan, encode_slot_updates, responder_command_json};
 
 static NEXT_WEB_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +32,10 @@ struct NativeViewsInner {
     handle: JsValue,
     tracked: Vec<Tracked>,
     last_plans: Vec<WebSlotPlan>,
+    last_scale: f32,
+    sync_nums: Vec<f64>,
+    sync_clips: String,
+    newly_attached: Vec<NativeViewId>,
     inbox: Rc<FocusInbox>,
 }
 
@@ -42,6 +46,10 @@ impl NativeViewsInner {
             handle,
             tracked: Vec::new(),
             last_plans: Vec::new(),
+            last_scale: 0.0,
+            sync_nums: Vec::new(),
+            sync_clips: String::new(),
+            newly_attached: Vec::new(),
             inbox: Rc::new(FocusInbox::default()),
         }
     }
@@ -104,17 +112,21 @@ impl NativeViewsInner {
         if pruned_dead {
             self.tracked.retain(|t| t.weak.strong_count() > 0);
         }
+        let scale_changed = scale.to_bits() != self.last_scale.to_bits();
         let plans = build_frame_plan(draws, scale, doc_y_offset);
         if plans.is_empty() && self.last_plans.is_empty() && !pruned_dead {
+            self.last_scale = scale;
             return;
         }
         if !pruned_dead
+            && !scale_changed
             && plans == self.last_plans
             && !self.needs_attach_or_prune(draws, &plans)
         {
             return;
         }
 
+        self.newly_attached.clear();
         let mut effective = Vec::with_capacity(plans.len());
         for mut plan in plans {
             let Some(draw) = draws.iter().rev().find(|d| d.view_id == plan.view_id) else {
@@ -136,6 +148,7 @@ impl NativeViewsInner {
                     container_el.as_ref(),
                 );
                 inner.backend.set_attached_host(self.host_id);
+                self.newly_attached.push(plan.view_id);
             }
             if !self.tracked.iter().any(|t| t.id == plan.view_id) {
                 self.tracked.push(Tracked {
@@ -147,8 +160,25 @@ impl NativeViewsInner {
             effective.push(plan);
         }
 
-        let json = to_json(&effective);
-        rune_host::platform::target_hooks::web_sync_native_views(&self.handle, &json);
+        encode_slot_updates(
+            &self.last_plans,
+            &effective,
+            &self.newly_attached,
+            scale_changed,
+            &mut self.sync_nums,
+            &mut self.sync_clips,
+        );
+        self.newly_attached.clear();
+        if !self.sync_nums.is_empty() || pruned_dead {
+            rune_host::platform::target_hooks::web_sync_native_views(
+                &self.handle,
+                f64::from(scale),
+                pruned_dead,
+                &self.sync_nums,
+                &self.sync_clips,
+            );
+        }
+        self.last_scale = scale;
         self.last_plans = effective;
     }
 
@@ -171,6 +201,10 @@ impl NativeViewsInner {
             }
         }
         self.last_plans.clear();
+        self.last_scale = 0.0;
+        self.sync_nums.clear();
+        self.sync_clips.clear();
+        self.newly_attached.clear();
         if had_any {
             rune_host::platform::target_hooks::web_detach_native_views(&self.handle);
         }

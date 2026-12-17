@@ -1,5 +1,6 @@
 //! Pure-Rust web (`wasm32`) DOM overlay frame planning, CSS `clip-path` occlusion mask
-//! generation, and JSON contract helpers shared between Rust and `platform/web/bridge.js`.
+//! generation, flat diffed update encoding, and focus JSON helpers shared between Rust and
+//! `platform/web/bridge.js`.
 //!
 //! Kept platform-independent so every coordinate conversion, scroll-clip split, rounded-corner
 //! occlusion SVG path, z-index assignment, and focus event parser runs under deterministic unit
@@ -308,38 +309,108 @@ pub(crate) fn build_frame_plan(
     out
 }
 
-/// Serializes `plans` into compact JSON consumed by `platform/web/bridge.js::syncNativeViews`.
-pub(crate) fn to_json(plans: &[WebSlotPlan]) -> String {
-    if plans.is_empty() {
-        return "[]".into();
+/// Number of `f64` lanes emitted per changed or hidden slot by [`encode_slot_updates`]:
+/// `[id_lo, id_hi, cx, cy, cw, ch, ix, iy, iw, ih, radius, opacity, flags, z_index]`.
+pub(crate) const SLOT_UPDATE_STRIDE: usize = 14;
+/// Slot flag: inside an `El::inert` subtree (visible, non-interactive, skipped in Tab order).
+pub(crate) const SLOT_FLAG_INERT: u32 = 1 << 0;
+/// Slot flag: completely covered by non-modal overlays.
+pub(crate) const SLOT_FLAG_OCCLUDED: u32 = 1 << 1;
+/// Slot flag: slot currently carries a CSS `clip-path` value.
+pub(crate) const SLOT_FLAG_HAS_CLIP_PATH: u32 = 1 << 2;
+/// Slot flag: `clip-path` changed (or initial/forced sync); consumes one NUL-delimited entry from
+/// `clip_paths` iff [`SLOT_FLAG_HAS_CLIP_PATH`] is also set, otherwise clears `clipPath`.
+pub(crate) const SLOT_FLAG_CLIP_PATH_CHANGED: u32 = 1 << 3;
+/// Slot flag: hide a slot present in `prev` and absent from `next`.
+pub(crate) const SLOT_FLAG_HIDE: u32 = 1 << 4;
+
+/// Encodes only changed, newly attached, forced, and newly hidden slots into reusable `nums`
+/// (stride [`SLOT_UPDATE_STRIDE`]) and NUL-delimited `clip_paths` buffers for
+/// `platform/web/bridge.js::syncNativeViews`.
+pub(crate) fn encode_slot_updates(
+    prev: &[WebSlotPlan],
+    next: &[WebSlotPlan],
+    newly_attached: &[NativeViewId],
+    force_all: bool,
+    nums: &mut Vec<f64>,
+    clip_paths: &mut String,
+) {
+    nums.clear();
+    clip_paths.clear();
+    let mut clip_count = 0usize;
+
+    for plan in next {
+        let is_new = newly_attached.contains(&plan.view_id);
+        let prev_plan = prev.iter().find(|p| p.view_id == plan.view_id);
+        if !force_all && !is_new && prev_plan == Some(plan) {
+            continue;
+        }
+        let raw = plan.view_id.get();
+        let clip_changed = force_all
+            || is_new
+            || prev_plan.is_none_or(|old| {
+                old.clip_path != plan.clip_path || old.fully_occluded != plan.fully_occluded
+            });
+        let mut flags = 0u32;
+        if plan.inert {
+            flags |= SLOT_FLAG_INERT;
+        }
+        if plan.fully_occluded {
+            flags |= SLOT_FLAG_OCCLUDED;
+        }
+        if clip_changed {
+            flags |= SLOT_FLAG_CLIP_PATH_CHANGED;
+        }
+        if let Some(cp) = &plan.clip_path {
+            flags |= SLOT_FLAG_HAS_CLIP_PATH;
+            if clip_changed {
+                debug_assert!(!cp.as_bytes().contains(&0), "CSS clip-path must not contain NUL");
+                if clip_count > 0 {
+                    clip_paths.push('\0');
+                }
+                clip_paths.push_str(cp);
+                clip_count += 1;
+            }
+        }
+        nums.extend_from_slice(&[
+            f64::from((raw & 0xffff_ffff) as u32),
+            f64::from((raw >> 32) as u32),
+            plan.clip_frame[0],
+            plan.clip_frame[1],
+            plan.clip_frame[2],
+            plan.clip_frame[3],
+            plan.inner_frame[0],
+            plan.inner_frame[1],
+            plan.inner_frame[2],
+            plan.inner_frame[3],
+            plan.radius,
+            plan.opacity,
+            f64::from(flags),
+            f64::from(plan.z_index),
+        ]);
     }
-    let items: Vec<Value> = plans
-        .iter()
-        .map(|p| {
-            let mut obj: Vec<(String, Value)> = Vec::with_capacity(9);
-            obj.push(("id".into(), Value::String(p.view_id.get().to_string())));
-            obj.push(("c".into(), json!(p.clip_frame)));
-            obj.push(("i".into(), json!(p.inner_frame)));
-            if p.radius >= 0.05 {
-                obj.push(("r".into(), json!(p.radius)));
-            }
-            if p.opacity < 0.999 {
-                obj.push(("o".into(), json!(p.opacity)));
-            }
-            if p.inert {
-                obj.push(("in".into(), Value::Bool(true)));
-            }
-            if p.fully_occluded {
-                obj.push(("occ".into(), Value::Bool(true)));
-            }
-            if let Some(cp) = &p.clip_path {
-                obj.push(("cp".into(), Value::String(cp.clone())));
-            }
-            obj.push(("z".into(), json!(p.z_index)));
-            Value::Object(obj)
-        })
-        .collect();
-    rune_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into())
+
+    for old in prev {
+        if !next.iter().any(|p| p.view_id == old.view_id) {
+            let raw = old.view_id.get();
+            nums.extend_from_slice(&[
+                f64::from((raw & 0xffff_ffff) as u32),
+                f64::from((raw >> 32) as u32),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                f64::from(SLOT_FLAG_HIDE),
+                0.0,
+            ]);
+        }
+    }
 }
 
 /// Serializes a deferred [`ResponderCommand`] into JSON for `bridge.js::focusNativeView`.

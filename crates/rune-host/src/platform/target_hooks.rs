@@ -166,7 +166,7 @@ impl Default for WebGpuCanvasProfile {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue),
     #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, &str),
+    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, f64, bool, &[f64], &str),
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_focus_native_view: fn(&JsValue, &str),
     #[cfg(target_arch = "wasm32")]
@@ -484,9 +484,15 @@ fn unregistered_web_promise() -> js_sys::Promise {
 
 #[cfg(target_arch = "wasm32")]
 #[inline]
-#[doc(hidden)] pub fn web_sync_native_views(handle: &JsValue, json: &str) {
+#[doc(hidden)] pub fn web_sync_native_views(
+    handle: &JsValue,
+    scale: f64,
+    prune: bool,
+    updates: &[f64],
+    clip_paths: &str,
+) {
     if let Some(hooks) = get() {
-        (hooks.web_sync_native_views)(handle, json);
+        (hooks.web_sync_native_views)(handle, scale, prune, updates, clip_paths);
     }
 }
 
