@@ -590,3 +590,32 @@ fn remap_span_map_rejects_u32_overflow_without_truncation() {
     underflow.push(4..8, 0..4);
     assert!(super::remap_span_map(&mut underflow, 12, 100).is_none());
 }
+
+#[test]
+fn table_tail_bails_out_when_prefix_plus_tail_exceeds_cell_budget() {
+    let dialect = Dialect::default();
+    let base_src = "| a | b | c | d |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |\n| 5 | 6 | 7 | 8 |\n";
+    let _ = doc_cached_with_meta(base_src, dialect);
+    let base = CACHE.with_borrow(|c| c.peek(base_src, dialect).expect("cached table").clone());
+    // Retained prefix = 4 header cells + 8 settled body cells = 12 cells.
+    let one_row = format!("{base_src}| 9 | 10 | 11 | 12 |\n");
+    let (open, eof_scan) = super::plan_table_tail(&base, base_src.len(), &one_row).expect("open tail");
+
+    let run = |limit| {
+        super::extend_table_tail_with_limit(
+            base.clone(),
+            base_src.len(),
+            open,
+            eof_scan,
+            &one_row,
+            crate::markdown::parser::parse_doc_with_refs,
+            false,
+            dialect,
+            limit,
+        )
+    };
+    // 12 retained + 4 added + 4 transient margin = 20.
+    assert!(run(20).is_some(), "tail within retained + added + margin budget must stay incremental");
+    assert!(run(19).is_none(), "tail crossing budget across retained prefix + tail must bail out");
+    assert!(run(12).is_none(), "already-exhausted prefix must bail out immediately");
+}

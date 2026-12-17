@@ -5,6 +5,8 @@ use super::style::{TableBody, TableFrame};
 use super::*;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod card_tests;
 mod document;
 mod measure;
@@ -62,6 +64,11 @@ pub enum TableShrink {
     /// line while prose columns wrap first.
     WidestFirst,
 }
+
+/// Default maximum logical body cells (`visible_rows * cols`) materialized eagerly by a
+/// non-windowed GFM table before truncating the remaining rows with a summary line. Windowed
+/// tables (`Markdown::windowed(true)`) and [`TablePlan`] virtualize rows on demand instead.
+pub(in crate::markdown) const MAX_TABLE_RENDERED_CELLS: usize = 4_096;
 
 /// Flex growth on cells under [`TableShrink::WidestFirst`] with `table_full_width`: a power of
 /// two (`2^20`, exact in `bf16`) that swamps the `1.0` total growth of the trailing gaps while
@@ -370,6 +377,9 @@ impl Renderer<'_> {
         };
         let n = geom.cols.natural.len();
         let windowed_body = self.windowed && t.rows.len() > window::WINDOW_TABLE_MIN_ROWS;
+        let max_eager_rows = (MAX_TABLE_RENDERED_CELLS / n.max(1)).max(1);
+        let visible_rows = if windowed_body { t.rows.len() } else { t.rows.len().min(max_eager_rows) };
+        let omitted_rows = t.rows.len() - visible_rows;
         let stationary_body = fixed.is_some() && s.table_body.is_some();
         let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full();
         if !stationary_body {
@@ -379,7 +389,7 @@ impl Renderer<'_> {
         if stationary_body {
             decor = decor.padding(inset);
         }
-        if windowed_body {
+        if windowed_body || omitted_rows > 0 {
             if fixed.is_some() {
                 decor = decor.row_count(t.rows.len() + 1).column_count(n);
             } else {
@@ -435,8 +445,11 @@ impl Renderer<'_> {
                         .child_exit(rune::Transition::none())
                         .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
-                    for i in 0..t.rows.len() {
+                    for i in 0..visible_rows {
                         rows = rows.child(data.body(self, &geom, i));
+                    }
+                    if omitted_rows > 0 {
+                        rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
                     }
                 }
                 let rows = if live_cols { col_motion(rows, true).growth_card(inset, 0.0) } else { rows };
@@ -477,8 +490,14 @@ impl Renderer<'_> {
                     .child_exit(rune::Transition::none())
                     .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
-                for i in 0..t.rows.len() {
+                for i in 0..visible_rows {
                     frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
+                }
+                if omitted_rows > 0 {
+                    let radius = (s.table_radius - geom.inset).max(0.0);
+                    frame = frame
+                        .child(self.table_rule(Some(visible_rows), false))
+                        .child(self.table_truncation_row(omitted_rows, geom.ring.is_some(), radius));
                 }
             }
             if ring.is_none() {
@@ -566,6 +585,7 @@ impl Renderer<'_> {
         color: Color,
         [pad_x, pad_y]: [f32; 2],
         cell_role: &'static str,
+        keep_trailing: bool,
     ) -> El {
         let empty = Inline::default();
         let (cols, widths, total) = (&geom.cols, geom.widths(), geom.total);
@@ -581,7 +601,19 @@ impl Renderer<'_> {
             )),
             None => e,
         };
-        for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
+        let col_count = cols.natural.len().min(cols.min.len());
+        let rendered_len = if keep_trailing {
+            col_count
+        } else {
+            // Skip absent trailing body cells so sparse wide rows do not materialize an empty cell
+            // tree per column; keep at least one cell so all-empty rows retain line height/padding.
+            cells
+                .iter()
+                .take(col_count)
+                .rposition(|c| !c.text.is_empty() || !c.spans.is_empty() || !c.links.is_empty())
+                .map_or_else(|| usize::from(col_count > 0), |i| i + 1)
+        };
+        for (j, (natural, min)) in cols.natural[..rendered_len].iter().zip(&cols.min[..rendered_len]).enumerate() {
             let inl = cells.get(j).unwrap_or(&empty);
             let (resolved, code_ranges) = self.resolve_links_with_code(inl);
             let col_align = if self.s.table_align { align.get(j).copied().unwrap_or_default() } else { Align::Start };
@@ -672,6 +704,11 @@ impl Renderer<'_> {
             } else {
                 r = r.child(with_col_rule(cell, col_rule));
             }
+        }
+        if rendered_len < col_count {
+            r = self.append_trailing_cell_spacer(
+                r, geom, rendered_len, col_count, pad_x, full, widest_first, live_cols,
+            );
         }
         r
     }

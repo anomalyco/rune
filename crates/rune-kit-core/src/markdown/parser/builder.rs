@@ -18,6 +18,11 @@ pub(super) const MAX_FLATTENED_TAIL_ITEMS: usize = 64;
 /// row's cells past its header's.
 pub(in crate::markdown) const MAX_TABLE_COLUMNS: usize = 128;
 
+/// Maximum retained cells (header + non-trailing-empty body cells) stored in a single parsed GFM
+/// table. Matches `cache::table_tail::MAX_TABLE_TAIL_CELLS` so incremental tail parsing never
+/// diverges from a full-document parse.
+pub(in crate::markdown) const MAX_TABLE_PARSED_CELLS: usize = 1 << 18;
+
 /// Maximum nested flex containers on targets without `rune-taffy` stack continuation (`wasm32`,
 /// `ios` 1 MiB main thread, `android` 2 MiB `NativeActivity` thread, etc.). `770` preserves all
 /// `255` nested lists (`765`), `1` quote + `255` lists (`767`), and `10` quotes + `250` lists
@@ -61,6 +66,7 @@ pub(super) struct TableContainer {
     pub(super) head: Vec<SpanMap>,
     pub(super) rows: Vec<Vec<SpanMap>>,
     pub(super) cell_maps: Vec<SpanMap>,
+    pub(super) parsed_cells: usize,
 }
 
 pub(super) enum Container {
@@ -327,9 +333,11 @@ impl Builder {
             }
             self.image_starts.clear();
             if let InlineKind::Cell = kind {
-                // Empty cells still hold their column, up to MAX_TABLE_COLUMNS.
+                // Empty cells still hold their column, up to MAX_TABLE_COLUMNS and
+                // MAX_TABLE_PARSED_CELLS; trailing empty cells are trimmed when the row closes.
                 if let Some((Container::Table(tc), _, _)) = self.stack.last_mut()
                     && tc.cells.len() < MAX_TABLE_COLUMNS
+                    && tc.parsed_cells.saturating_add(tc.cells.len()) < MAX_TABLE_PARSED_CELLS
                 {
                     tc.cells.push(inl);
                     tc.cell_maps.push(map);
@@ -369,8 +377,9 @@ impl Builder {
             }
             Container::Quote => self.push(Block::Quote(blocks), BlockMap::Quote(maps)),
             Container::Table(tc) => {
-                let TableContainer { table: mut t, cells, head, mut rows, cell_maps } = *tc;
+                let TableContainer { table: mut t, mut cells, head, mut rows, mut cell_maps, .. } = *tc;
                 if !cells.is_empty() {
+                    trim_trailing_empty_cells(&mut cells, &mut cell_maps);
                     t.rows.push(cells);
                     rows.push(cell_maps);
                 }
@@ -421,10 +430,53 @@ impl Builder {
     pub(super) fn table(&mut self) -> Option<OpenTable<'_>> {
         match self.stack.last_mut() {
             Some((Container::Table(tc), _, _)) => {
-                let TableContainer { table, cells, head, rows, cell_maps } = &mut **tc;
+                let TableContainer { table, cells, head, rows, cell_maps, .. } = &mut **tc;
                 Some((table, cells, head, rows, cell_maps))
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn table_cell_budget_exhausted(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some((Container::Table(tc), _, _))
+                if tc.parsed_cells.saturating_add(tc.cells.len()) >= MAX_TABLE_PARSED_CELLS
+        )
+    }
+
+    pub(super) fn finish_table_head(&mut self) {
+        self.flush_inline();
+        if let Some((Container::Table(tc), _, _)) = self.stack.last_mut() {
+            tc.table.head = std::mem::take(&mut tc.cells);
+            tc.head = std::mem::take(&mut tc.cell_maps);
+            tc.parsed_cells = tc.parsed_cells.saturating_add(tc.table.head.len());
+        }
+    }
+
+    pub(super) fn finish_table_row(&mut self) {
+        self.flush_inline();
+        if let Some((Container::Table(tc), _, _)) = self.stack.last_mut() {
+            trim_trailing_empty_cells(&mut tc.cells, &mut tc.cell_maps);
+            tc.parsed_cells = tc.parsed_cells.saturating_add(tc.cells.len());
+            tc.table.rows.push(std::mem::take(&mut tc.cells));
+            tc.rows.push(std::mem::take(&mut tc.cell_maps));
+        }
+    }
+}
+
+fn trim_trailing_empty_cells(cells: &mut Vec<Inline>, maps: &mut Vec<SpanMap>) {
+    while let (Some(inl), Some(map)) = (cells.last(), maps.last()) {
+        if inl.text.is_empty()
+            && inl.spans.is_empty()
+            && inl.links.is_empty()
+            && map.0.is_empty()
+            && map.1.is_empty()
+        {
+            cells.pop();
+            maps.pop();
+        } else {
+            break;
         }
     }
 }
