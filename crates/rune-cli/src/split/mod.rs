@@ -9,6 +9,7 @@
 //! feature chunks described by a deterministic JSON manifest.
 
 pub mod abi;
+mod data;
 pub mod emit;
 pub mod graph;
 pub mod manifest;
@@ -17,6 +18,8 @@ pub mod patch;
 pub mod plan;
 pub mod reloc;
 
+#[cfg(test)]
+mod data_tests;
 #[cfg(test)]
 mod reachability_tests;
 #[cfg(test)]
