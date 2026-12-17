@@ -2,9 +2,9 @@
 
 use super::{
     MRect, Measurement, Node, NodeId, anchor_bounds, anchor_bounds_zoomed, anchor_index,
-    anchor_position, boundary_index, clean_viewport_bounds, clear_resolved_anchor, in_subtree,
-    inherited_zoom, propagate_placed_subtree_with, rect_all_finite, sanitize_zoom, sticky,
-    store_resolved_anchor, zoomed_gap, zoomed_rect,
+    anchor_position, anchor_position_finite, boundary_index, clean_viewport_bounds,
+    clear_resolved_anchor, in_subtree, inherited_zoom, propagate_placed_subtree_with,
+    rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap, zoomed_rect,
 };
 use crate::runtime::memo_reuse::ReusedSpan;
 
@@ -197,7 +197,14 @@ impl Measurement<'_> {
                     clean_a = zoomed_gap(&a, 1.0);
                     &clean_a
                 };
-                let (x, y, mut side, mut align) = anchor_position(a_base, target, (w, h), bounds);
+                let Some((x, y, mut side, mut align)) =
+                    anchor_position_finite(a_base, target, (w, h), bounds)
+                else {
+                    clear_resolved_anchor(&mut nodes[i]);
+                    propagate_placed_subtree_with(nodes, i, on_cleared);
+                    progressed = true;
+                    continue;
+                };
                 if let Some(j) = j {
                     let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
                     if (k - 1.0).abs() > 1e-5 {

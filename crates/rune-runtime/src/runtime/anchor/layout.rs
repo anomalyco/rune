@@ -50,6 +50,53 @@ fn rect_bits_eq(a: MRect, b: MRect) -> bool {
 
 #[doc(hidden)] pub use crate::el::anchor::anchor_position;
 
+/// Calls [`anchor_position`] and returns `None` when the unclamped resolved main-axis coordinate
+/// exceeds `f32::MAX`, which `rune_el::el::anchor::anchor_position` computes in `f64` and
+/// saturates to `f32::MAX`. Non-backdrop placement clamps the cross axis inside `bounds` and only
+/// lower-bounds the main axis, so overflow occurs strictly above `f32::MAX` along the resolved
+/// side; returning `None` lets layout suppress the overlay instead of storing a degenerate rect at
+/// `f32::MAX`.
+#[inline]
+pub(super) fn anchor_position_finite(
+    a: &Anchor,
+    t: [f32; 4],
+    size: (f32, f32),
+    bounds: [f32; 4],
+) -> Option<(f32, f32, Side, Align)> {
+    let (x, y, side, align) = anchor_position(a, t, size, bounds);
+    if !a.backdrop {
+        let main = match side {
+            Side::Top | Side::Bottom => y,
+            Side::Left | Side::Right => x,
+        };
+        if !main.is_finite() || main >= f32::MAX {
+            let gap = if a.gap.is_finite() { a.gap } else { 0.0 };
+            let (w, h) = (
+                if size.0.is_finite() {
+                    size.0.max(0.0)
+                } else {
+                    0.0
+                },
+                if size.1.is_finite() {
+                    size.1.max(0.0)
+                } else {
+                    0.0
+                },
+            );
+            let raw = match side {
+                Side::Top => f64::from(t[1]) - f64::from(h) - f64::from(gap),
+                Side::Bottom => f64::from(t[3]) + f64::from(gap),
+                Side::Left => f64::from(t[0]) - f64::from(w) - f64::from(gap),
+                Side::Right => f64::from(t[2]) + f64::from(gap),
+            };
+            if !raw.is_finite() || raw > f64::from(f32::MAX) {
+                return None;
+            }
+        }
+    }
+    (x.is_finite() && y.is_finite()).then_some((x, y, side, align))
+}
+
 /// Clears a node's anchored placement when its target, bounds, or size cannot be resolved finitely.
 #[doc(hidden)] pub fn clear_resolved_anchor(n: &mut Node) {
     n.local.x = 0.0;
@@ -235,7 +282,7 @@ fn rect_bits_eq(a: MRect, b: MRect) -> bool {
         }
         let clean_a;
         let a = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-        let (_, _, side, align) = anchor_position(a, target, size, bounds);
+        let (_, _, side, align) = anchor_position_finite(a, target, size, bounds)?;
         return Some((side, align));
     };
     let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp, inset_win);
@@ -350,8 +397,11 @@ impl Measurement<'_> {
                             } else {
                                 let clean_a;
                                 let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                                let (ax, ay, side, align) = anchor_position(a_base, target, (l.w, l.h), bounds);
-                                store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
+                                if let Some((ax, ay, side, align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
+                                    store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
+                                } else {
+                                    clear_resolved_anchor(&mut nodes[i]);
+                                }
                             }
                         } else {
                             deferred.push((i, None, b));
@@ -374,22 +424,25 @@ impl Measurement<'_> {
                         } else {
                             let clean_a;
                             let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-                            let (ax, ay, mut side, mut align) = anchor_position(a_base, target, (l.w, l.h), bounds);
-                            let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
-                            if (k - 1.0).abs() > 1e-5 {
-                                let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
-                                let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
-                                if rect_all_finite(zt) && rect_all_finite(zb) {
-                                    let za = zoomed_gap(a, k);
-                                    let (zw, zh) = (l.w * k, l.h * k);
-                                    let scaled = (
-                                        if zw.is_finite() { zw.max(0.0) } else { 0.0 },
-                                        if zh.is_finite() { zh.max(0.0) } else { 0.0 },
-                                    );
-                                    (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
+                            if let Some((ax, ay, mut side, mut align)) = anchor_position_finite(a_base, target, (l.w, l.h), bounds) {
+                                let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
+                                if (k - 1.0).abs() > 1e-5 {
+                                    let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
+                                    let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
+                                    if rect_all_finite(zt) && rect_all_finite(zb) {
+                                        let za = zoomed_gap(a, k);
+                                        let (zw, zh) = (l.w * k, l.h * k);
+                                        let scaled = (
+                                            if zw.is_finite() { zw.max(0.0) } else { 0.0 },
+                                            if zh.is_finite() { zh.max(0.0) } else { 0.0 },
+                                        );
+                                        (_, _, side, align) = anchor_position(&za, zt, scaled, zb);
+                                    }
                                 }
+                                store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
+                            } else {
+                                clear_resolved_anchor(&mut nodes[i]);
                             }
-                            store_resolved_anchor(&mut nodes[i], (ax, ay), (px, py), (l.w, l.h), (side, align));
                         }
                     } else {
                         deferred.push((i, Some(j), b));
