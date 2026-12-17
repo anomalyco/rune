@@ -587,9 +587,8 @@ impl Dx12Buffer {
                 if *st == BufferMapState::Destroyed {
                     Some(slice)
                 } else {
-                    self.sync
-                        .upload_ring
-                        .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
+                    let copy_len = slice.upload_ref.size;
+                    self.sync.upload_ring.enqueue_staged_buffer_slice(slice, self.clone(), 0, copy_len);
                     None
                 }
             } else {

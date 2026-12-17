@@ -13,8 +13,8 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
 
 use super::{
-    Dx12Buffer, Dx12Texture, StagedTextureWritePlan, align_up, plan_staged_texture_write,
-    resolve_dx12_texture_copy,
+    Dx12Buffer, Dx12Texture, StagedTextureWritePlan, align_up, can_skip_non_rtds_init,
+    plan_staged_texture_write, resolve_dx12_texture_copy, zero_buffer_uncovered,
 };
 use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
 use crate::dx12::readback::BufferMapState;
@@ -588,6 +588,10 @@ impl UploadRing {
                     let (dst_offset, size) = (*dst_offset, *size);
                     lazy_shadow.save_buf_state(dst);
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if lazy_shadow.buffer_needs_zero(dst) {
+                        zero_buffer_uncovered(device, self, &list, dst, dst_offset, size, &mut retained)?;
+                        lazy_shadow.mark_buffer_zeroed(dst);
+                    }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
@@ -597,8 +601,11 @@ impl UploadRing {
                     let (mip_level, plane, origin, size, row_pitch, slice_bytes, format) =
                         (*mip_level, *plane, *origin, *size, *row_pitch, *slice_bytes, *format);
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
+                    let skip_clear = can_skip_non_rtds_init(
+                        dst, false, dst.size.mip_level_size(mip_level, dst.dimension), origin, size,
+                    );
                     if dst.dimension == types::TextureDimension::D3 {
-                        ensure_subresource_initialized_direct(&list, dst, mip_level, 0, lazy_shadow, &mut retained)?;
+                        ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, 0, skip_clear, lazy_shadow, &mut retained)?;
                         lazy_shadow.save_tex_state(dst);
                         let sub = dst.calc_subresource_plane(mip_level, 0, plane);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -636,7 +643,7 @@ impl UploadRing {
                             .min(dst.array_layer_count);
                         for layer in origin.z..end_layer {
                             let layer_idx = layer - origin.z;
-                            ensure_subresource_initialized_direct(&list, dst, mip_level, layer, lazy_shadow, &mut retained)?;
+                            ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut retained)?;
                             lazy_shadow.save_tex_state(dst);
                             let sub = dst.calc_subresource_plane(mip_level, layer, plane);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);

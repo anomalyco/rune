@@ -1,6 +1,9 @@
 use super::resource::resolve_texture_view_range;
 use super::ring::validate_staged_texture_source_len;
-use super::{StagedTextureWritePlan, align_up, plan_staged_texture_write, resolve_texture_copy_plane};
+use super::{
+    PlacedBlock, StagedTextureWritePlan, align_up, can_zero_via_copy, plan_staged_texture_write,
+    resolve_texture_copy_plane,
+};
 use crate::dx12::Dx12Error;
 use crate::dx12::command::{build_cube_array_srv, build_srv_desc};
 use crate::types::{
@@ -385,4 +388,85 @@ fn cube_view_defaults_square_face_validation_and_srv_base_layer() {
         (0, 3, 6, 2)
     );
     assert_eq!(carr_payload.ResourceMinLODClamp.to_bits(), 0);
+}
+
+#[test]
+fn placed_block_virgin_cursor_tracks_virgin_recycled_and_coalesced_ranges() {
+    let mut block = PlacedBlock::with_heap((), 4096);
+    assert_eq!(block.alloc(512, 512), Some((0..512, false)));
+    assert_eq!(block.alloc(512, 512), Some((512..1024, false)));
+    assert_eq!(block.alloc(512, 512), Some((1024..1536, false)));
+    assert_eq!(block.virgin_cursor, 1536);
+
+    // Reusing a freed interior slot marks it recycled without advancing the cursor.
+    block.free(512..1024);
+    assert_eq!(block.alloc(512, 512), Some((512..1024, true)));
+    assert_eq!(block.virgin_cursor, 1536);
+
+    // Coalescing two freed interior slots keeps the entire hole recycled.
+    block.free(0..512);
+    block.free(512..1024);
+    assert_eq!(block.alloc(768, 256), Some((0..768, true)));
+    assert_eq!(block.alloc(256, 256), Some((768..1024, true)));
+
+    // Advancing strictly past the high-water mark yields a virgin tail range.
+    assert_eq!(block.alloc(512, 512), Some((1536..2048, false)));
+    assert_eq!(block.virgin_cursor, 2048);
+
+    // Coalescing a freed range with the virgin tail marks any overlap recycled and advances cursor.
+    block.free(1024..1536);
+    block.free(1536..2048);
+    assert_eq!(block.alloc(1536, 512), Some((1024..2560, true)));
+    assert_eq!(block.virgin_cursor, 2560);
+
+    // Tail beyond the new high-water mark remains virgin.
+    assert_eq!(block.alloc(512, 512), Some((2560..3072, false)));
+    assert_eq!(block.virgin_cursor, 3072);
+
+    // Full-block drain retains the high-water mark while the block remains live.
+    for range in [0..768, 768..1024, 1024..2560, 2560..3072] {
+        block.free(range);
+    }
+    assert_eq!(block.live_bytes, 0);
+    assert_eq!(block.alloc(512, 512), Some((0..512, true)));
+    assert_eq!(block.alloc(4096, 512), None);
+
+    // Alignment-skipped gap below the high-water mark is conservatively treated as recycled.
+    let mut aligned = PlacedBlock::with_heap((), 4096);
+    assert_eq!(aligned.alloc(256, 512), Some((0..256, false)));
+    assert_eq!(aligned.alloc(256, 1024), Some((1024..1280, false)));
+    assert_eq!(aligned.alloc(256, 256), Some((256..512, true)));
+    assert_eq!(aligned.alloc(256, 256), Some((512..768, true)));
+    assert_eq!(aligned.alloc(256, 1024), Some((2048..2304, false)));
+}
+
+#[test]
+fn can_zero_via_copy_rejects_uncopyable_depth_formats_and_accepts_copyable_ones() {
+    let e64 = Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+    let e6 = Extent3d { width: 6, height: 6, depth_or_array_layers: 1 };
+    for (fmt, raw) in [
+        (Tf::Depth24Plus, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth24Plus, DXGI_FORMAT_D32_FLOAT),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::Depth24PlusStencil8, DXGI_FORMAT_D24_UNORM_S8_UINT),
+        (Tf::Etc2Rgb8Unorm, DXGI_FORMAT_UNKNOWN),
+    ] {
+        assert!(!can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
+    assert!(!can_zero_via_copy(Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM, Td::D2, e64, 1, 4));
+    assert!(!can_zero_via_copy(Tf::NV12, DXGI_FORMAT_NV12, Td::D2, e6, 2, 1));
+    for (fmt, raw) in [
+        (Tf::Rgba8Unorm, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (Tf::Rgba8UnormSrgb, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+        (Tf::Bc1RgbaUnorm, DXGI_FORMAT_BC1_TYPELESS),
+        (Tf::Bc7RgbaUnorm, DXGI_FORMAT_BC7_UNORM),
+        (Tf::Depth16Unorm, DXGI_FORMAT_R16_TYPELESS),
+        (Tf::Depth32Float, DXGI_FORMAT_R32_TYPELESS),
+        (Tf::Depth32FloatStencil8, DXGI_FORMAT_R32G8X24_TYPELESS),
+        (Tf::Stencil8, DXGI_FORMAT_R24G8_TYPELESS),
+        (Tf::NV12, DXGI_FORMAT_NV12),
+        (Tf::P010, DXGI_FORMAT_P010),
+    ] {
+        assert!(can_zero_via_copy(fmt, raw, Td::D2, e64, 1, 1), "{fmt:?} ({raw:?})");
+    }
 }

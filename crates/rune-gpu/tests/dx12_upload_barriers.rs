@@ -12,15 +12,17 @@
 
 use rune_gpu::dx12::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
-    CommandEncoderDescriptor, DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode,
+    CommandEncoderDescriptor, DeviceDescriptor, Extent3d, ImageSubresourceRange, InstanceFlags, LoadOp, MapMode,
     Operations, Origin3d, PollType, ShaderStages, StoreOp, TexelCopyBufferLayout,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
 };
 use rune_gpu::dx12::{
     BufferMapState, Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12Buffer,
     Dx12BufferBinding, Dx12ComputePassDescriptor, Dx12ComputePipelineDescriptor, Dx12Device,
     Dx12Error, Dx12Instance, Dx12PipelineLayoutDescriptor, Dx12Queue,
     Dx12RenderPassColorAttachment, Dx12RenderPassDepthStencilAttachment, Dx12RenderPassDescriptor,
+    Dx12Texture,
 };
 use rune_gpu::win_com::{
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
@@ -625,4 +627,289 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     device.poll(PollType::wait_indefinitely()).expect("poll enc2");
     let copied = readback_bytes(&device, &rb, 64);
     assert_eq!(u32::from_le_bytes(copied[0..4].try_into().unwrap()), 42);
+}
+
+#[test]
+fn recycled_placed_buffers_zero_uncovered_bytes_and_cbv_tail() {
+    let (_instance, device, queue) = open_warp();
+    assert!(device.memory_stats().placed_suballoc_enabled, "WARP uses placed suballocation");
+
+    let mk_buf = |label, size, usage, mapped_at_creation| {
+        device
+            .create_buffer(&BufferDescriptor { label: Some(label), size, usage, mapped_at_creation })
+            .expect(label)
+    };
+    let rb = mk_buf("rb", 256, BufferUsages::COPY_DST | BufferUsages::MAP_READ, false);
+    let out_buf = mk_buf("out_buf", 256, BufferUsages::STORAGE | BufferUsages::COPY_SRC, false);
+    let dirty_slot = |fill: u8| -> u64 {
+        let dirty = mk_buf("dirty_buf", 256, BufferUsages::COPY_DST | BufferUsages::COPY_SRC, false);
+        let va = dirty.gpu_va;
+        queue.write_buffer(&dirty, 0, &[fill; 256]).expect("write dirty");
+        queue.submit(std::iter::empty()).expect("submit dirty");
+        device.poll(PollType::wait_indefinitely()).expect("poll dirty");
+        drop(dirty);
+        va
+    };
+
+    // 1. Partial staged write zeroes uncovered prefix and suffix while preserving written bytes.
+    let va1 = dirty_slot(0xDE);
+    let partial = mk_buf("partial", 256, BufferUsages::COPY_DST | BufferUsages::COPY_SRC, false);
+    assert_eq!(partial.gpu_va, va1, "partial buffer must reuse recycled slot");
+    queue.write_buffer(&partial, 64, &[0xAB; 32]).expect("partial write");
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_buffer_to_buffer(&partial, 0, &rb, 0, 256).expect("copy partial");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    let out = readback_bytes(&device, &rb, 256);
+    assert!(out[..64].iter().all(|&b| b == 0), "uncovered prefix must be zero");
+    assert_eq!(&out[64..96], &[0xAB; 32]);
+    assert!(out[96..].iter().all(|&b| b == 0), "uncovered suffix must be zero");
+    drop(partial);
+
+    // 2. Unwritten recycled buffer read directly in a command buffer is zeroed in the preamble.
+    let va2 = dirty_slot(0xEE);
+    let unread = mk_buf("unread", 256, BufferUsages::COPY_DST | BufferUsages::COPY_SRC, false);
+    assert_eq!(unread.gpu_va, va2, "unread buffer must reuse recycled slot");
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_buffer_to_buffer(&unread, 0, &rb, 0, 256).expect("copy unread");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert!(readback_bytes(&device, &rb, 256).iter().all(|&b| b == 0));
+    drop(unread);
+
+    // 3. Full aligned staged overwrite skips allocating an extra zero-fill upload slice.
+    let va3 = dirty_slot(0xCC);
+    let full = mk_buf("full", 256, BufferUsages::COPY_DST | BufferUsages::COPY_SRC, false);
+    assert_eq!(full.gpu_va, va3, "full buffer must reuse recycled slot");
+    let before = device.upload_ring_stats().total_uploads;
+    queue.write_buffer(&full, 0, &[0x55; 256]).expect("full write");
+    assert_eq!(device.upload_ring_stats().total_uploads, before + 1);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_buffer_to_buffer(&full, 0, &rb, 0, 256).expect("copy full");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert_eq!(device.upload_ring_stats().total_uploads, before + 1, "full write skips zero slice");
+    assert_eq!(readback_bytes(&device, &rb, 256), vec![0x55; 256]);
+    drop(full);
+
+    // 4. `mapped_at_creation` recycled UNIFORM buffer keeps mapped length `desc.size` (16 B)
+    //    while flushing zeroed trailing 256 B CBV padding on `unmap`.
+    let va4 = dirty_slot(0xDD);
+    let ubo = mk_buf("ubo", 16, BufferUsages::UNIFORM | BufferUsages::COPY_SRC, true);
+    assert_eq!(ubo.gpu_va, va4, "ubo must reuse recycled slot");
+    assert_eq!(ubo.size(), 16);
+    assert!(ubo.get_mapped_range(0..256).is_err(), "mapped view must stay clamped to desc.size");
+    ubo.get_mapped_range_mut(0..16).expect("map ubo").fill(0x77);
+    ubo.unmap().expect("unmap ubo");
+
+    let hlsl = "
+cbuffer Params : register(b0, space0) { uint4 w[16]; };
+RWByteAddressBuffer Dst : register(u0, space0);
+[numthreads(1, 1, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    [unroll] for (uint i = 0; i < 16; ++i) { Dst.Store4(i * 16, w[i]); }
+}
+";
+    let shader = device.create_shader_hlsl(Some("cbv_tail_cs"), hlsl, "cs_main", "cs_5_1").expect("cs");
+    let bgl = device.create_bind_group_layout(
+        Some("cbv_tail_bgl"),
+        &[
+            BindGroupLayoutEntry {
+                binding: 0, visibility: ShaderStages::COMPUTE, count: None,
+                ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            },
+            BindGroupLayoutEntry {
+                binding: 1, visibility: ShaderStages::COMPUTE, count: None,
+                ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+            },
+        ],
+    );
+    let bg = device
+        .create_bind_group(&Dx12BindGroupDescriptor {
+            label: Some("cbv_tail_bg"),
+            layout: &bgl,
+            entries: &[
+                Dx12BindGroupEntry { binding: 0, resource: Dx12BindingResource::Buffer(Dx12BufferBinding { buffer: &ubo, offset: 0, size: None }) },
+                Dx12BindGroupEntry { binding: 1, resource: Dx12BindingResource::Buffer(Dx12BufferBinding { buffer: &out_buf, offset: 0, size: None }) },
+            ],
+        })
+        .expect("bg");
+    let pl = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor { label: Some("cbv_tail_pl"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 })
+        .expect("pl");
+    let cp = device
+        .create_compute_pipeline(&Dx12ComputePipelineDescriptor { label: Some("cbv_tail_cp"), layout: &pl, module: &shader, entry_point: "cs_main", constants: &[] })
+        .expect("cp");
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    {
+        let mut pass = enc.begin_compute_pass(&Dx12ComputePassDescriptor { label: Some("cbv_tail") }).expect("pass");
+        pass.set_pipeline(&cp);
+        pass.set_bind_group(0, &bg, &[]).expect("set_bg");
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &rb, 0, 256).expect("copy out");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    let cbv = readback_bytes(&device, &rb, 256);
+    assert_eq!(&cbv[..16], &[0x77; 16]);
+    assert!(cbv[16..].iter().all(|&b| b == 0), "trailing CBV padding must be zeroed");
+}
+
+#[test]
+fn recycled_non_rtds_textures_zero_untouched_texels_and_skip_full_overwrite() {
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const ROW: u32 = W * 4;
+    const LEN: usize = (ROW * H) as usize;
+    let full_ext = Extent3d { width: W, height: H, depth_or_array_layers: 1 };
+    let full_layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROW), rows_per_image: Some(H) };
+    let (_instance, device, queue) = open_warp();
+    assert!(device.memory_stats().placed_suballoc_enabled);
+
+    let mk_tex = |label| -> Dx12Texture {
+        device
+            .create_texture(&TextureDescriptor {
+                label: Some(label), size: full_ext, mip_level_count: 1, sample_count: 1,
+                dimension: TextureDimension::D2, format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+                view_formats: &[] as &[TextureFormat],
+            })
+            .expect(label)
+    };
+    let rb = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("tex_rb"), size: LEN as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+        })
+        .expect("rb");
+    let read_tex = |tex: &Dx12Texture| -> Vec<u8> {
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+        enc.copy_texture_to_buffer(tex, 0, Origin3d::ZERO, &rb, full_layout, full_ext).expect("copy tex");
+        queue.submit([enc.finish().expect("finish")]).expect("submit");
+        device.poll(PollType::wait_indefinitely()).expect("poll");
+        readback_bytes(&device, &rb, LEN as u64)
+    };
+    let dirty_tex = |fill: u8| {
+        let t = mk_tex("dirty_tex");
+        let data = vec![fill; LEN];
+        queue.write_texture(&t, 0, Origin3d::ZERO, &data, full_layout, full_ext).expect("dirty wt");
+        queue.submit(std::iter::empty()).expect("submit dirty");
+        device.poll(PollType::wait_indefinitely()).expect("poll dirty");
+        drop(t);
+        let st = device.memory_stats();
+        assert_eq!((st.placed_heaps, st.placed_live_bytes), (1, 0));
+    };
+
+    // 1. Partial staged `write_texture` (8x8 at (16, 16)) leaves all untouched texels zero.
+    dirty_tex(0xEE);
+    let t1 = mk_tex("t1");
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    queue
+        .write_texture(
+            &t1, 0, Origin3d { x: 16, y: 16, z: 0 }, &[0x33u8; 8 * 8 * 4],
+            TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32), rows_per_image: Some(8) },
+            Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+        )
+        .expect("partial wt");
+    let px1 = read_tex(&t1);
+    for y in 0..H {
+        for x in 0..W {
+            let off = (y * ROW + x * 4) as usize;
+            let expected = if (16..24).contains(&x) && (16..24).contains(&y) { [0x33; 4] } else { [0; 4] };
+            assert_eq!(&px1[off..off + 4], &expected, "t1 texel ({x},{y})");
+        }
+    }
+    drop(t1);
+
+    // 2. Encoder partial `copy_buffer_to_texture` (8x8 at (0, 0)) zeroes untouched texels in preamble.
+    dirty_tex(0xCC);
+    let stg = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("stg"), size: LEN as u64,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC, mapped_at_creation: true,
+        })
+        .expect("stg");
+    stg.get_mapped_range_mut(0..LEN as u64).expect("map stg").fill(0x44);
+    stg.unmap().expect("unmap stg");
+    let t2 = mk_tex("t2");
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_buffer_to_texture(
+        &stg,
+        TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROW), rows_per_image: Some(8) },
+        &t2, 0, Origin3d::ZERO, Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+    )
+    .expect("partial cbt");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    let px2 = read_tex(&t2);
+    for y in 0..H {
+        for x in 0..W {
+            let off = (y * ROW + x * 4) as usize;
+            let expected = if x < 8 && y < 8 { [0x44; 4] } else { [0; 4] };
+            assert_eq!(&px2[off..off + 4], &expected, "t2 texel ({x},{y})");
+        }
+    }
+    drop(t2);
+
+    // 3. Full-overwrite staged `write_texture` skips extra zero-copy, and `clear_texture` zeroes it.
+    dirty_tex(0xBB);
+    let t3 = mk_tex("t3");
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    let before = device.upload_ring_stats().total_uploads;
+    queue.write_texture(&t3, 0, Origin3d::ZERO, &[0x66; LEN], full_layout, full_ext).expect("full wt");
+    assert_eq!(device.upload_ring_stats().total_uploads, before + 1);
+    let px3 = read_tex(&t3);
+    assert_eq!(device.upload_ring_stats().total_uploads, before + 1, "full write_texture skips zero copy");
+    assert!(px3.iter().all(|&b| b == 0x66));
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.clear_texture(&t3, &ImageSubresourceRange::default()).expect("clear non-rt tex");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert!(read_tex(&t3).iter().all(|&b| b == 0));
+    drop(t3);
+
+    // 4. Full-overwrite encoder `copy_buffer_to_texture` skips extra zero-copy.
+    dirty_tex(0xAA);
+    let t4 = mk_tex("t4");
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    let before = device.upload_ring_stats().total_uploads;
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_buffer_to_texture(&stg, full_layout, &t4, 0, Origin3d::ZERO, full_ext).expect("full cbt");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert_eq!(device.upload_ring_stats().total_uploads, before, "full copy_buffer_to_texture skips zero copy");
+    assert!(read_tex(&t4).iter().all(|&b| b == 0x44));
+    drop(t4);
+
+    // 5. Non-RT Depth24Plus / Depth24PlusStencil8 bypass dirty PlacedBlock via OS-zeroed committed
+    //    allocations so submit never fails trying to CopyTextureRegion a depth plane or leaks VRAM.
+    dirty_tex(0xFF);
+    let committed_before = device.memory_stats().committed_allocations;
+    let mk_depth = |label, format, usage| {
+        device
+            .create_texture(&TextureDescriptor {
+                label: Some(label), size: full_ext, mip_level_count: 1, sample_count: 1,
+                dimension: TextureDimension::D2, format, usage, view_formats: &[] as &[TextureFormat],
+            })
+            .expect(label)
+    };
+    let d24 = mk_depth("d24", TextureFormat::Depth24Plus, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC);
+    let d24s8 = mk_depth("d24s8", TextureFormat::Depth24PlusStencil8, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC);
+    let st = device.memory_stats();
+    assert_eq!(st.committed_allocations, committed_before + 2, "uncopyable non-RT depth formats bypass PlacedBlock");
+    assert_eq!((st.placed_heaps, st.placed_live_bytes), (1, 0));
+    let d24_dst = mk_depth("d24_dst", TextureFormat::Depth24Plus, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
+    let d24s8_dst = mk_depth("d24s8_dst", TextureFormat::Depth24PlusStencil8, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
+    enc.copy_texture_to_texture(&d24, 0, Origin3d::ZERO, &d24_dst, 0, Origin3d::ZERO, full_ext).expect("copy d24");
+    enc.copy_texture_to_texture(&d24s8, 0, Origin3d::ZERO, &d24s8_dst, 0, Origin3d::ZERO, full_ext).expect("copy d24s8");
+    enc.copy_texture_to_buffer_aspect(&d24s8, 0, Origin3d::ZERO, TextureAspect::StencilOnly, &rb, full_layout, full_ext)
+        .expect("rb d24s8 stencil");
+    queue.submit([enc.finish().expect("finish")]).expect("submit non-rt depth copies");
+    device.poll(PollType::wait_indefinitely()).expect("poll depth copies");
+    let stencil = readback_bytes(&device, &rb, LEN as u64);
+    for y in 0..H as usize {
+        assert!(stencil[y * ROW as usize..y * ROW as usize + W as usize].iter().all(|&b| b == 0));
+    }
 }

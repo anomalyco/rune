@@ -667,10 +667,7 @@ impl Dx12Queue {
             while let Some(cb) = user_buffers.front() {
                 if cb.list.is_some()
                     && let Some(init_cb) = build_lazy_init_preamble(
-                        &self.sync.device,
-                        &self.sync.drain,
-                        &cb.lazy_init_ops,
-                        &mut lazy_shadow,
+                        &self.sync.device, &self.sync.drain, &self.sync.upload_ring, cb, &mut lazy_shadow,
                     )?
                 {
                     submitted_buffers.push(init_cb);

@@ -13,8 +13,8 @@ use crate::win_com::{DXGI_FORMAT, DxWrapper};
 use super::{Dx12CommandEncoder, validate};
 use crate::dx12::upload::{
     BufferTextureCopyPlan, Dx12Buffer, Dx12Texture, ResolvedTextureCopyPlane, VolumeCopyPlan,
-    is_full_subresource_slice, plan_buffer_texture_copy, resolve_dx12_texture_copy,
-    subsampled_mip_extent,
+    can_skip_non_rtds_init, is_full_subresource_slice, plan_buffer_texture_copy,
+    resolve_dx12_texture_copy, subsampled_mip_extent,
 };
 use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
@@ -428,7 +428,7 @@ impl Dx12CommandEncoder {
                 "copy_buffer_to_texture source cannot reside on a READBACK heap".into(),
             ));
         }
-        let (plane, _mip_ext, plan) = Self::validate_texture_buffer_copy(
+        let (plane, mip_ext, plan) = Self::validate_texture_buffer_copy(
             dst, mip_level, origin, aspect, src, layout, size, "copy_buffer_to_texture",
         )?;
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
@@ -437,9 +437,10 @@ impl Dx12CommandEncoder {
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.retained.buffers.push(src.clone());
         self.retained.textures.push(dst.clone());
+        let skip_init = can_skip_non_rtds_init(dst, false, mip_ext, origin, size);
 
         if dst.dimension == types::TextureDimension::D3 {
-            self.record_subresource_use(dst, mip_level, 0)?;
+            if skip_init { self.record_full_color_clear(dst, mip_level, 0)?; } else { self.record_subresource_use(dst, mip_level, 0)?; }
             let sub = dst.calc_subresource_plane(mip_level, 0, plane.plane);
             self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             let list = self.ensure_list()?;
@@ -476,7 +477,7 @@ impl Dx12CommandEncoder {
         } else {
             let end_layer = (origin.z + size.depth_or_array_layers).min(dst.array_layer_count);
             for layer in origin.z..end_layer {
-                self.record_subresource_use(dst, mip_level, layer)?;
+                if skip_init { self.record_full_color_clear(dst, mip_level, layer)?; } else { self.record_subresource_use(dst, mip_level, layer)?; }
             }
             for layer_idx in 0..size.depth_or_array_layers {
                 let sub = dst.calc_subresource_plane(mip_level, origin.z + layer_idx, plane.plane);
@@ -665,8 +666,10 @@ impl Dx12CommandEncoder {
         for layer in src_layers.clone() {
             self.record_subresource_use(src, src_mip, layer)?;
         }
+        let skip_init = subrects.is_empty()
+            && can_skip_non_rtds_init(dst, dst_aspect == types::TextureAspect::All, dst_ext, dst_origin, size);
         for layer in dst_layers.clone() {
-            self.record_subresource_use(dst, dst_mip, layer)?;
+            if skip_init { self.record_full_color_clear(dst, dst_mip, layer)?; } else { self.record_subresource_use(dst, dst_mip, layer)?; }
         }
         for layer in src_layers {
             for &plane in &src_planes[..plane_len] {

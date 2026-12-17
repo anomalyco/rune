@@ -5,13 +5,13 @@
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
+use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation, can_zero_via_copy};
 use crate::dx12::command::{
     build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
     infer_view_dimension, lazy_init_plane_count, srv_plane_slice,
@@ -53,8 +53,10 @@ pub struct Dx12Buffer {
     pub resource: ID3D12Resource,
     pub gpu_va: u64,
     size: u64,
+    pub(crate) aligned_size: u64,
     pub usage: types::BufferUsages,
     pub(crate) heap_type: D3D12_HEAP_TYPE,
+    pub(crate) needs_zero_init: Arc<AtomicBool>,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
     pub(crate) creation_staging: Arc<Mutex<Option<super::UploadSlice>>>,
     pub(crate) last_used_serial: Arc<AtomicU64>,
@@ -112,20 +114,13 @@ impl Dx12Buffer {
             Flags: flags,
         };
         let (resource, placed) = if heap_type == D3D12_HEAP_TYPE_DEFAULT {
-            allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None)?
+            allocator.alloc_default_resource(device, HeapClass::Buffers, &rdesc, initial_state, None, true)?
         } else {
             let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
             let mut raw: Option<ID3D12Resource> = None;
             // SAFETY: valid committed host-visible buffer descriptor.
             unsafe {
-                device.CreateCommittedResource(
-                    &hp,
-                    D3D12_HEAP_FLAG_NONE,
-                    &rdesc,
-                    initial_state,
-                    None,
-                    &mut raw,
-                )
+                device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdesc, initial_state, None, &mut raw)
             }
             .map_err(|e| Dx12Error::from_win("CreateCommittedResource(host buffer)", &e))?;
             (raw.ok_or_else(|| Dx12Error::OutOfMemory("null host buffer".into()))?, None)
@@ -148,8 +143,10 @@ impl Dx12Buffer {
         };
         // SAFETY: live D3D12 buffer has a constant GPU virtual address for its lifetime.
         let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
+        let is_recycled = placed.as_ref().is_some_and(|p| p.recycled);
+        let staging_size = if is_recycled { aligned_size } else { desc.size.max(4) };
         let creation_staging = if desc.mapped_at_creation && heap_type == D3D12_HEAP_TYPE_DEFAULT {
-            let mut slice = sync.upload_ring.alloc_upload_slice(device, desc.size.max(4), 4)?;
+            let mut slice = sync.upload_ring.alloc_upload_slice(device, staging_size, 4)?;
             slice.as_mut_slice().fill(0);
             Some(slice)
         } else {
@@ -171,8 +168,12 @@ impl Dx12Buffer {
             resource,
             gpu_va,
             size: desc.size,
+            aligned_size,
             usage: desc.usage,
             heap_type,
+            needs_zero_init: Arc::new(AtomicBool::new(
+                heap_type == D3D12_HEAP_TYPE_DEFAULT && !desc.mapped_at_creation && is_recycled,
+            )),
             mapped_ptr,
             creation_staging: Arc::new(Mutex::new(creation_staging)),
             last_used_serial: Arc::new(AtomicU64::new(0)),
@@ -381,25 +382,16 @@ impl Dx12Texture {
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: flags,
         };
-        let class = if flags.0
-            & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0)
-            != 0
-        {
-            HeapClass::RtDsTextures
-        } else {
-            HeapClass::NonRtDsTextures
-        };
+        let rtds_mask = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+        let class = if flags.0 & rtds_mask != 0 { HeapClass::RtDsTextures } else { HeapClass::NonRtDsTextures };
+        let use_placed = class == HeapClass::RtDsTextures
+            || can_zero_via_copy(desc.format, dxgi_fmt, desc.dimension, desc.size, mips, desc.sample_count.max(1));
         let (resource, placed) = allocator.alloc_default_resource(
-            device,
-            class,
-            &rdesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
+            device, class, &rdesc, D3D12_RESOURCE_STATE_COMMON, None, use_placed,
         )?;
         set_debug_name(&resource, desc.label);
-        let lazy_init = (class == HeapClass::RtDsTextures).then(|| {
-            Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format))))
-        });
+        let lazy_init = (class == HeapClass::RtDsTextures || placed.as_ref().is_some_and(|p| p.recycled))
+            .then(|| Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format)))));
         Ok(Self {
             resource,
             size: desc.size,
