@@ -635,7 +635,9 @@ unsafe fn configure_dialog(
         if let Some(dir) = options.directory.as_deref().and_then(format_directory)
             && let Ok(folder) = create_shell_item_from_path(&encode_wide_nul(&dir))
         {
-            (dialog.vtbl().SetFolder)(dialog.as_raw(), folder.as_raw()).ok().map_err(com_error)?;
+            // Starting directory is a best-effort hint: fall back to Windows's default folder if
+            // `SetFolder` rejects the shell item (for example a regular file or stale share).
+            let _ = (dialog.vtbl().SetFolder)(dialog.as_raw(), folder.as_raw());
         }
 
         if kind != FileDialogKind::Folder {
