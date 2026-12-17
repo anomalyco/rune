@@ -5,6 +5,7 @@
 //! into a single flat binary trie using fallible allocation.
 
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use super::imdct::{exp2_quarter_f32, pow43_f32};
 use super::{AacError, BitReader, reserve_exact};
@@ -158,6 +159,20 @@ pub struct Codebooks {
 }
 
 impl Codebooks {
+    /// Returns the fixed heap bytes allocated by [`Self::build`].
+    #[inline]
+    pub(super) const fn heap_bytes() -> usize {
+        let mut total_nodes = 0usize;
+        let mut i = 0;
+        while i < NUM_CODEBOOKS {
+            total_nodes += RAW_TABLES[i].len().saturating_sub(1);
+            i += 1;
+        }
+        total_nodes
+            .saturating_mul(size_of::<[i16; 2]>())
+            .saturating_add(POW43_LEN.saturating_mul(size_of::<f32>()))
+    }
+
     /// Builds all 12 Huffman tries and precomputed dequantization tables with fallible allocation.
     pub fn build() -> Result<Self, AacError> {
         let mut total_nodes = 0usize;

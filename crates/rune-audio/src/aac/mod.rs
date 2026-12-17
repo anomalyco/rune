@@ -27,6 +27,7 @@ pub use self::codebooks::SAMPLE_RATES;
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::mem::size_of;
 
 use self::codebooks::{Codebooks, SubbandInfo, subband_info};
 use self::ics::{IcsFrame, Lcg, MAX_SFBS, MAX_WINDOWS, apply_joint_stereo, skip_fill_element};
@@ -665,6 +666,19 @@ pub struct AacDecoder {
 }
 
 impl AacDecoder {
+    /// Returns the fixed heap bytes allocated by a configured [`AacDecoder`] for `channels`
+    /// (`1..=6`), including Huffman codebooks, IMDCT/window tables, and per-channel overlap and
+    /// frame scratch.
+    #[inline]
+    pub const fn scratch_bytes(channels: u8) -> usize {
+        let fixed = Codebooks::heap_bytes().saturating_add(Dsp::heap_bytes());
+        let per_channel = size_of::<ChannelOverlap>()
+            .saturating_add(FRAME_SAMPLES.saturating_mul(size_of::<f32>()))
+            .saturating_add(size_of::<IcsFrame>())
+            .saturating_add((2 * FRAME_SAMPLES).saturating_mul(size_of::<f32>()));
+        fixed.saturating_add((channels as usize).saturating_mul(per_channel))
+    }
+
     /// Creates a raw AAC-LC decoder configured from an MPEG-4 `AudioSpecificConfig` slice.
     pub fn from_asc(asc: &[u8]) -> Result<Self, AacError> {
         let config = AudioSpecificConfig::parse(asc)?;

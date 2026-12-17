@@ -135,22 +135,35 @@ struct Pulse {
 }
 
 impl Pulse {
-    fn read(br: &mut BitReader<'_>, bands: &[u16]) -> Result<Self, AacError> {
+    fn read(
+        br: &mut BitReader<'_>,
+        bands: &[u16],
+        max_sfb: usize,
+        sfb_cb: &[u8],
+    ) -> Result<Self, AacError> {
         let count = (br.read_bits(2)? as usize) + 1;
         let start_sfb = br.read_bits(6)? as usize;
-        if start_sfb + 1 >= bands.len() {
+        if max_sfb >= bands.len() || max_sfb > sfb_cb.len() || start_sfb >= max_sfb {
             return Err(AacError::InvalidData);
         }
+        let limit = usize::from(bands[max_sfb]).min(FRAME_SAMPLES);
         let mut offset = [0u8; 4];
         let mut amp = [0u8; 4];
         let mut pos = usize::from(bands[start_sfb]);
+        let mut sfb = start_sfb;
         for i in 0..count {
             offset[i] = br.read_bits(5)? as u8;
             amp[i] = br.read_bits(4)? as u8;
             pos = pos
                 .checked_add(usize::from(offset[i]))
                 .ok_or(AacError::InvalidData)?;
-            if pos >= FRAME_SAMPLES {
+            if pos >= limit {
+                return Err(AacError::InvalidData);
+            }
+            while sfb + 1 < max_sfb && pos >= usize::from(bands[sfb + 1]) {
+                sfb += 1;
+            }
+            if matches!(sfb_cb[sfb], NOISE_HCB | INTENSITY_HCB | INTENSITY_HCB2) {
                 return Err(AacError::InvalidData);
             }
         }
@@ -344,7 +357,7 @@ impl IcsFrame {
             if !self.info.long_win {
                 return Err(AacError::InvalidData);
             }
-            Some(Pulse::read(br, bands)?)
+            Some(Pulse::read(br, bands, self.info.max_sfb, &self.sfb_cb[0])?)
         } else {
             None
         };

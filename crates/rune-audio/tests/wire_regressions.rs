@@ -9,6 +9,8 @@ use rune_audio::{
 };
 
 const SINE_OPUS_OGG: &[u8] = include_bytes!("../../rune/tests/fixtures/sine-opus.ogg");
+const SILENCE_M4A: &[u8] = include_bytes!("../../rune/tests/fixtures/silence.m4a");
+const SINE_VORBIS_OGG: &[u8] = include_bytes!("../../rune/tests/fixtures/sine-vorbis.ogg");
 
 fn ogg_page(header_type: u8, granule: u64, serial: u32, seqno: u32, body: &[u8]) -> Vec<u8> {
     assert!(body.len() < 255);
@@ -380,5 +382,161 @@ fn rejects_unaligned_output_buffers_for_stereo_flac_and_pcm() {
     assert_eq!(
         decode_pcm_packet(EbmlCodec::PcmIntLit, &[0; 4], 2, Some(16), &lim, &mut odd),
         Err(AudioError::InvalidData)
+    );
+}
+
+#[test]
+fn container_decode_limits_cover_mp4_tables_aac_scratch_and_vorbis_headers() {
+    let mp4_atom = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    };
+    let mp4_full = |kind: &[u8; 4], body: &[u8]| -> Vec<u8> {
+        let mut full = Vec::with_capacity(4 + body.len());
+        full.extend_from_slice(&[0; 4]);
+        full.extend_from_slice(body);
+        mp4_atom(kind, &full)
+    };
+    let u32_full = |kind: &[u8; 4], vals: &[u32]| -> Vec<u8> {
+        let body: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        mp4_full(kind, &body)
+    };
+
+    // 1. MP4-FLAC: 1 sample => stsz(4) + stts(8) + stsc(8) + stco(8) = 28 B tables;
+    //    16-frame mono FLAC => scratch(128) + out(64) = 192 B.
+    let flac_frame = make_flac_frame_16(0, 1, 0);
+    let si = make_streaminfo(44_100, 1, 16);
+    let mut dfla_body = vec![0x80, 0x00, 0x00, 0x22];
+    dfla_body.extend_from_slice(&si);
+    let mut entry = vec![0u8; 28];
+    entry[6..8].copy_from_slice(&1u16.to_be_bytes());
+    entry[16..18].copy_from_slice(&1u16.to_be_bytes());
+    entry[18..20].copy_from_slice(&16u16.to_be_bytes());
+    entry[24..28].copy_from_slice(&(44_100u32 << 16).to_be_bytes());
+    entry.extend_from_slice(&mp4_full(b"dfLa", &dfla_body));
+    let mut stsd_body = 1u32.to_be_bytes().to_vec();
+    stsd_body.extend_from_slice(&mp4_atom(b"fLaC", &entry));
+    let mut stbl = mp4_full(b"stsd", &stsd_body);
+    stbl.extend_from_slice(&u32_full(b"stts", &[1, 1, 16]));
+    stbl.extend_from_slice(&u32_full(b"stsc", &[1, 1, 1, 1]));
+    stbl.extend_from_slice(&u32_full(b"stsz", &[0, 1, flac_frame.len() as u32]));
+    stbl.extend_from_slice(&u32_full(b"stco", &[1, 24]));
+    let mut hdr_v0 = vec![0u8; 16];
+    hdr_v0[8..12].copy_from_slice(&44_100u32.to_be_bytes());
+    hdr_v0[12..16].copy_from_slice(&16u32.to_be_bytes());
+    let mut hdlr_body = vec![0u8; 12];
+    hdlr_body[4..8].copy_from_slice(b"soun");
+    let mut mdia = mp4_full(b"mdhd", &hdr_v0);
+    mdia.extend_from_slice(&mp4_full(b"hdlr", &hdlr_body));
+    mdia.extend_from_slice(&mp4_atom(b"minf", &mp4_atom(b"stbl", &stbl)));
+    let mut moov = mp4_full(b"mvhd", &hdr_v0);
+    moov.extend_from_slice(&mp4_atom(b"trak", &mp4_atom(b"mdia", &mdia)));
+    let mut mp4_flac = mp4_atom(b"ftyp", b"isom\0\0\0\0");
+    mp4_flac.extend_from_slice(&mp4_atom(b"mdat", &flac_frame));
+    mp4_flac.extend_from_slice(&mp4_atom(b"moov", &moov));
+
+    let lim = |max_bytes| DecodeLimits {
+        max_bytes,
+        ..DecodeLimits::default()
+    };
+    assert_eq!(
+        decode_with_limits(&mp4_flac, &lim(27)),
+        Err(AudioError::MemoryLimitExceeded {
+            needed: Some(28),
+            max: 27,
+        })
+    );
+    assert!(matches!(
+        decode_with_limits(&mp4_flac, &lim(28 + 191)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(decode_with_limits(&mp4_flac, &lim(28 + 192)).unwrap().frame_count(), 16);
+
+    // 2. AAC scratch in ADTS and AAC scratch + table bytes in MP4 (SILENCE_M4A: 23 mono samples).
+    let aac_scratch = AacDecoder::scratch_bytes(1);
+    let adts_silence = [0xff, 0xf1, 0x50, 0x40, 0x01, 0x7f, 0xfc, 0x01, 0x40, 0x00, 0x07];
+    assert!(matches!(
+        decode_with_limits(&adts_silence, &lim(aac_scratch - 1)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    assert!(matches!(
+        decode_with_limits(&adts_silence, &lim(aac_scratch + 1024 * 4 - 1)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(
+        decode_with_limits(&adts_silence, &lim(aac_scratch + 1024 * 4))
+            .unwrap()
+            .frame_count(),
+        1024
+    );
+    let m4a_pcm = 23 * 1024 * 4;
+    let m4a_tables = 2 * 8 + 8 + 23 * 4 + 8;
+    assert!(matches!(
+        decode_with_limits(SILENCE_M4A, &lim(aac_scratch + m4a_pcm + m4a_tables - 1)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(
+        decode_with_limits(SILENCE_M4A, &lim(aac_scratch + m4a_pcm + m4a_tables))
+            .unwrap()
+            .frame_count(),
+        23 * 1024
+    );
+
+    // 3. Ogg Vorbis combined ident + comment + setup byte budget (each packet alone fits).
+    let mut ident = vec![0u8; 30];
+    ident[..7].copy_from_slice(b"\x01vorbis");
+    ident[11] = 1;
+    ident[12..16].copy_from_slice(&8_000u32.to_le_bytes());
+    ident[28] = 0x66;
+    ident[29] = 1;
+    let comment = vec![0u8; 120];
+    let setup = vec![0u8; 120];
+    let mut ogg_hdrs = ogg_page(0x02, 0, 7, 0, &ident);
+    ogg_hdrs.extend_from_slice(&ogg_page(0x00, 0, 7, 1, &comment));
+    ogg_hdrs.extend_from_slice(&ogg_page(0x04, 0, 7, 2, &setup));
+    assert_eq!(
+        decode_with_limits(&ogg_hdrs, &lim(149)),
+        Err(AudioError::MemoryLimitExceeded {
+            needed: Some(150),
+            max: 149,
+        })
+    );
+    assert_eq!(
+        decode_with_limits(&ogg_hdrs, &lim(269)),
+        Err(AudioError::MemoryLimitExceeded {
+            needed: Some(270),
+            max: 269,
+        })
+    );
+
+    // 4. Ogg and EBML Vorbis reject budgets above headers/PCM yet below decoder scratch.
+    assert!(matches!(
+        decode_with_limits(SINE_VORBIS_OGG, &lim(20_000)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    let mut r = OggPacketReader::new(SINE_VORBIS_OGG);
+    let mut vpkts = Vec::new();
+    while let Some(pkt) = r.next_packet().unwrap() {
+        vpkts.push(pkt.data);
+    }
+    let mut cp = vec![2u8, vpkts[0].len() as u8, vpkts[1].len() as u8];
+    cp.extend_from_slice(&vpkts[0]);
+    cp.extend_from_slice(&vpkts[1]);
+    cp.extend_from_slice(&vpkts[2]);
+    let mut vblocks = block_group(0x00, &vpkts[3], None);
+    vblocks.extend_from_slice(&block_group(0x00, &vpkts[4], None));
+    let ebml_vorbis = build_ebml(b"A_VORBIS", &cp, 22_050.0, 2, 16, &vblocks);
+    assert!(matches!(
+        decode_with_limits(&ebml_vorbis, &lim(20_000)),
+        Err(AudioError::MemoryLimitExceeded { .. })
+    ));
+    assert_eq!(
+        decode_with_limits(&ebml_vorbis, &DecodeLimits::default())
+            .unwrap()
+            .frame_count(),
+        1024
     );
 }

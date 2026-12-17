@@ -54,7 +54,7 @@ pub(super) fn decode_ogg(
         OggCodec::Vorbis => decode_ogg_vorbis(
             &mut reader,
             bos.serial,
-            &bos.data,
+            bos.data,
             bos.is_eos,
             limits,
             apply_trim,
@@ -186,14 +186,14 @@ fn decode_ogg_opus(
 fn decode_ogg_vorbis(
     reader: &mut OggPacketReader<'_>,
     serial: u32,
-    ident: &[u8],
+    ident: Vec<u8>,
     bos_is_eos: bool,
     limits: &DecodeLimits,
     apply_trim: bool,
     skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
-    let head = parse_vorbis_head(ident)?;
+    let head = parse_vorbis_head(&ident)?;
     let ch_u16 = u16::from(head.channels);
     let ch = usize::from(head.channels);
     limits.validate_stream(head.sample_rate, ch_u16)?;
@@ -213,10 +213,14 @@ fn decode_ogg_vorbis(
     let mut comment: Option<Vec<u8>> = None;
     let mut setup: Option<Vec<u8>> = None;
     let mut headers_ended = false;
+    let mut header_bytes = ident.len();
+    limits.check_bytes(header_bytes)?;
     while let Some(pkt) = reader.next_packet()? {
         if pkt.serial != serial {
             continue;
         }
+        header_bytes = header_bytes.saturating_add(pkt.data.len());
+        limits.check_bytes(header_bytes)?;
         if comment.is_none() {
             comment = Some(pkt.data);
             if pkt.is_eos {
@@ -231,8 +235,11 @@ fn decode_ogg_vorbis(
     let (Some(comment), Some(setup)) = (comment, setup) else {
         return Err(AudioError::MissingData);
     };
-    let mut dec = VorbisDecoder::from_headers(ident, &comment, &setup)
-        .map_err(|e| map_vorbis_err(e, limits))?;
+    let dec_budget = limits.max_bytes.saturating_sub(header_bytes);
+    let mut dec = VorbisDecoder::from_headers_with_limit(&ident, &comment, &setup, dec_budget)?;
+    drop(comment);
+    drop(setup);
+    drop(ident);
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
     let mut decoded_frames = 0u64;
@@ -246,17 +253,30 @@ fn decode_ogg_vorbis(
             }
             if primed {
                 let _min = checked_add_frames(decoded_frames, min_pkt_frames as u64, limits)?;
-                reserve_temp_samples(&mut pkt_buf, max_pkt_samples, out.len(), 0, limits)?;
+                let scratch_bytes = dec.scratch_bytes();
+                reserve_temp_samples(
+                    &mut pkt_buf,
+                    max_pkt_samples,
+                    out.len(),
+                    scratch_bytes,
+                    limits,
+                )?;
             } else {
                 pkt_buf.clear();
             }
+            let buf_bytes = out
+                .len()
+                .saturating_add(pkt_buf.capacity())
+                .saturating_mul(size_of::<f32>());
+            dec.set_max_bytes(limits.max_bytes.saturating_sub(buf_bytes));
             match dec.decode_packet(&pkt.data, &mut pkt_buf) {
                 Ok(frames) => {
                     primed = true;
                     decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
                     if !pkt_buf.is_empty() {
                         let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
-                        reserve_audio_samples(out, pkt_buf.len(), temp_bytes, limits, max_samples)?;
+                        let overhead = dec.scratch_bytes().saturating_add(temp_bytes);
+                        reserve_audio_samples(out, pkt_buf.len(), overhead, limits, max_samples)?;
                         out.extend_from_slice(&pkt_buf);
                     }
                 }

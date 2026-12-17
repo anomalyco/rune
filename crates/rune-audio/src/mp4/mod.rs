@@ -20,9 +20,11 @@ use self::boxes::{
     find_itunsmpb_in_udta, is_plain_container, parse_elst, parse_stsd, parse_timescale_duration,
     require_full_box_v0,
 };
+use crate::error::AudioError;
+
 use self::tables::{
-    RawChunkOffsets, RawSampleSizes, SampleTables, parse_sample_tables, read_sample_count,
-    read_stsc_desc_index,
+    RawChunkOffsets, RawSampleSizes, SampleTables, TableError, parse_sample_tables_with_limit,
+    read_sample_count, read_stsc_desc_index,
 };
 
 pub use self::boxes::MAX_BOX_DEPTH;
@@ -186,8 +188,8 @@ pub struct Mp4AudioReader<'a> {
 impl<'a> Mp4AudioReader<'a> {
     /// Parses `ftyp`, `moov`, metadata, and the first audio track's sample tables from `data`.
     pub fn new(data: &'a [u8]) -> Result<Self, Mp4Error> {
-        let (info, tables) = parse_container(data, true)?;
-        let tables = tables.ok_or(Mp4Error::MissingBox)?;
+        let (info, tables) = parse_container(data, Some(usize::MAX)).map_err(into_mp4_err)?;
+        let (tables, _) = tables.ok_or(Mp4Error::MissingBox)?;
         let state = initial_cursor(&tables);
         Ok(Self {
             data,
@@ -195,6 +197,33 @@ impl<'a> Mp4AudioReader<'a> {
             tables,
             state,
         })
+    }
+
+    /// Parses `ftyp`, `moov`, metadata, and the first audio track's sample tables from `data`
+    /// while capping cumulative table heap bytes to `max_bytes`, returning the reader and
+    /// reserved table byte count.
+    pub(crate) fn new_with_max_bytes(
+        data: &'a [u8],
+        max_bytes: usize,
+    ) -> Result<(Self, usize), AudioError> {
+        let (info, tables) = parse_container(data, Some(max_bytes)).map_err(|err| match err {
+            TableError::Mp4(e) => AudioError::from(e),
+            TableError::MemoryLimitExceeded { needed } => AudioError::MemoryLimitExceeded {
+                needed,
+                max: max_bytes,
+            },
+        })?;
+        let (tables, table_bytes) = tables.ok_or(AudioError::MissingData)?;
+        let state = initial_cursor(&tables);
+        Ok((
+            Self {
+                data,
+                info,
+                tables,
+                state,
+            },
+            table_bytes,
+        ))
     }
 
     /// Returns the parsed container and audio track metadata.
@@ -339,8 +368,16 @@ impl<'a> Iterator for Mp4AudioReader<'a> {
 
 /// Probes ISO BMFF container and first-audio-track metadata without allocating sample tables.
 pub fn probe_mp4(data: &[u8]) -> Result<Mp4AudioInfo<'_>, Mp4Error> {
-    let (info, _) = parse_container(data, false)?;
+    let (info, _) = parse_container(data, None).map_err(into_mp4_err)?;
     Ok(info)
+}
+
+#[inline]
+const fn into_mp4_err(err: TableError) -> Mp4Error {
+    match err {
+        TableError::Mp4(e) => e,
+        TableError::MemoryLimitExceeded { .. } => Mp4Error::LimitExceeded,
+    }
 }
 
 fn initial_cursor(tables: &SampleTables) -> CursorState {
@@ -364,15 +401,15 @@ fn initial_cursor(tables: &SampleTables) -> CursorState {
 
 fn parse_container(
     data: &[u8],
-    build_tables: bool,
-) -> Result<(Mp4AudioInfo<'_>, Option<SampleTables>), Mp4Error> {
+    max_table_bytes: Option<usize>,
+) -> Result<(Mp4AudioInfo<'_>, Option<(SampleTables, usize)>), TableError> {
     let mut iter = BoxIter::new(data);
     let first = iter.next_box()?.ok_or(Mp4Error::UnexpectedEof)?;
     if first.kind != *b"ftyp" {
-        return Err(Mp4Error::InvalidSignature);
+        return Err(Mp4Error::InvalidSignature.into());
     }
     if first.payload.len() < 8 {
-        return Err(Mp4Error::InvalidBox);
+        return Err(Mp4Error::InvalidBox.into());
     }
     let major_brand = [
         first.payload[0],
@@ -406,7 +443,7 @@ fn parse_container(
         moov_payload,
         top_itunsmpb,
         moov_depth,
-        build_tables,
+        max_table_bytes,
     )
 }
 
@@ -415,8 +452,8 @@ fn parse_moov(
     payload: &[u8],
     top_itunsmpb: Option<ParsedItunSmpb>,
     depth: usize,
-    build_tables: bool,
-) -> Result<(Mp4AudioInfo<'_>, Option<SampleTables>), Mp4Error> {
+    max_table_bytes: Option<usize>,
+) -> Result<(Mp4AudioInfo<'_>, Option<(SampleTables, usize)>), TableError> {
     let mut mvhd: Option<&[u8]> = None;
     let mut audio_track: Option<ParsedTrack<'_>> = None;
     let mut itunsmpb: Option<ParsedItunSmpb> = None;
@@ -432,7 +469,7 @@ fn parse_moov(
             b"trak" => {
                 let child_depth = enter_depth(depth)?;
                 if audio_track.is_none() {
-                    audio_track = parse_trak(item.payload, child_depth, build_tables)?;
+                    audio_track = parse_trak(item.payload, child_depth, max_table_bytes)?;
                 } else {
                     check_container_depth(item.payload, child_depth)?;
                 }
@@ -500,14 +537,14 @@ struct ParsedTrack<'a> {
     sample_size: u16,
     sample_count: u32,
     elst: Option<(i64, u64)>,
-    tables: Option<SampleTables>,
+    tables: Option<(SampleTables, usize)>,
 }
 
 fn parse_trak(
     payload: &[u8],
     depth: usize,
-    build_tables: bool,
-) -> Result<Option<ParsedTrack<'_>>, Mp4Error> {
+    max_table_bytes: Option<usize>,
+) -> Result<Option<ParsedTrack<'_>>, TableError> {
     let mut edts: Option<&[u8]> = None;
     let mut mdia: Option<&[u8]> = None;
 
@@ -530,7 +567,7 @@ fn parse_trak(
         return Ok(None);
     };
     let mdia_depth = enter_depth(depth)?;
-    let Some(mut track) = parse_mdia(mdia_payload, mdia_depth, build_tables)? else {
+    let Some(mut track) = parse_mdia(mdia_payload, mdia_depth, max_table_bytes)? else {
         if let Some(edts_payload) = edts {
             check_container_depth(edts_payload, enter_depth(depth)?)?;
         }
@@ -555,8 +592,8 @@ fn parse_trak(
 fn parse_mdia(
     payload: &[u8],
     depth: usize,
-    build_tables: bool,
-) -> Result<Option<ParsedTrack<'_>>, Mp4Error> {
+    max_table_bytes: Option<usize>,
+) -> Result<Option<ParsedTrack<'_>>, TableError> {
     let mut mdhd: Option<&[u8]> = None;
     let mut hdlr: Option<&[u8]> = None;
     let mut minf: Option<&[u8]> = None;
@@ -591,7 +628,7 @@ fn parse_mdia(
     let mdhd_payload = mdhd.ok_or(Mp4Error::MissingBox)?;
     let (media_timescale, media_duration) = parse_timescale_duration(mdhd_payload)?;
     if media_timescale == 0 {
-        return Err(Mp4Error::InvalidBox);
+        return Err(Mp4Error::InvalidBox.into());
     }
 
     let minf_payload = minf.ok_or(Mp4Error::MissingBox)?;
@@ -609,7 +646,7 @@ fn parse_mdia(
     let stbl_payload = stbl.ok_or(Mp4Error::MissingBox)?;
     let stbl_depth = enter_depth(minf_depth)?;
     let (stsd, sample_count, tables) =
-        parse_stbl(stbl_payload, media_timescale, stbl_depth, build_tables)?;
+        parse_stbl(stbl_payload, media_timescale, stbl_depth, max_table_bytes)?;
 
     Ok(Some(ParsedTrack {
         media_timescale,
@@ -628,8 +665,8 @@ fn parse_stbl(
     payload: &[u8],
     media_timescale: u32,
     depth: usize,
-    build_tables: bool,
-) -> Result<(ParsedStsd<'_>, u32, Option<SampleTables>), Mp4Error> {
+    max_table_bytes: Option<usize>,
+) -> Result<(ParsedStsd<'_>, u32, Option<(SampleTables, usize)>), TableError> {
     let mut stsd_raw: Option<&[u8]> = None;
     let mut stts_raw: Option<&[u8]> = None;
     let mut stsc_raw: Option<&[u8]> = None;
@@ -672,13 +709,14 @@ fn parse_stbl(
     )?;
     let sizes = sizes_raw.ok_or(Mp4Error::MissingBox)?;
 
-    if build_tables {
+    if let Some(max_bytes) = max_table_bytes {
         let stts = stts_raw.ok_or(Mp4Error::MissingBox)?;
         let stsc = stsc_raw.ok_or(Mp4Error::MissingBox)?;
         let chunks = chunks_raw.ok_or(Mp4Error::MissingBox)?;
-        let parsed = parse_sample_tables(stts, stsc, sizes, chunks)?;
+        let (parsed, table_bytes) =
+            parse_sample_tables_with_limit(stts, stsc, sizes, chunks, max_bytes)?;
         let sample_count = parsed.sample_count;
-        Ok((stsd, sample_count, Some(parsed)))
+        Ok((stsd, sample_count, Some((parsed, table_bytes))))
     } else {
         let sample_count = read_sample_count(sizes)?;
         Ok((stsd, sample_count, None))

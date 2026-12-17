@@ -2,6 +2,10 @@
 
 extern crate alloc;
 
+mod error {
+    pub use rune_audio::AudioError;
+}
+
 #[path = "../src/vorbis/mod.rs"]
 mod vorbis;
 
@@ -14,7 +18,7 @@ use rune_audio::OggPacketReader;
 
 use vorbis::bits::{BitReader, float32_unpack, ilog, lookup1_values};
 use vorbis::codebook::HuffmanTree;
-use vorbis::floor::{render_line, render_point};
+use vorbis::floor::{Floor1, MAX_FLOOR1_VALUES, render_line, render_point};
 use vorbis::mdct::{Imdct, build_window_slope, sin_cos_f64};
 use vorbis::tables::FLOOR1_FROMDB_INVERSE_TABLE;
 use vorbis::{
@@ -646,4 +650,57 @@ fn decode_real_sine_vorbis_fixture() {
     assert_near(pcm[1], 0.005_879_239, 1e-4);
     assert_near(pcm[2000], -0.025_797_436, 1e-4);
     assert_near(pcm[10_000], -0.088_527_486, 1e-4);
+}
+
+#[test]
+fn floor1_clamping_wide_arithmetic_and_decoder_byte_budget() {
+    const MAX_DIAG: i64 = render_point(i64::MIN, i64::MIN, i64::MAX, i64::MAX, i64::MAX);
+    const MIN_DIAG: i64 = render_point(i64::MIN, i64::MAX, i64::MAX, i64::MIN, i64::MAX);
+    assert_eq!(MAX_DIAG, i64::MAX);
+    assert_eq!(MIN_DIAG, i64::MIN);
+    assert_eq!(render_point(i64::MIN, i64::MAX, i64::MAX, i64::MIN, 0), -1);
+    assert_eq!(render_point(i64::MIN, 0, i64::MIN + 1, i64::MAX, i64::MAX), i64::MAX);
+    assert_eq!(render_point(i64::MIN, 0, i64::MIN + 1, i64::MIN, i64::MAX), i64::MIN);
+
+    let mut line = [0.0f32; 4];
+    render_line(0, i32::MIN, usize::MAX, i32::MAX, &mut line);
+    assert!(line.iter().all(|&v| v == FLOOR1_FROMDB_INVERSE_TABLE[0]));
+    render_line(0, i32::MAX, 2, i32::MIN, &mut line);
+    assert_eq!(line[0], FLOOR1_FROMDB_INVERSE_TABLE[255]);
+    assert_eq!(line[1], FLOOR1_FROMDB_INVERSE_TABLE[0]);
+
+    let mut bw = LsbWriter::default();
+    bw.write_all(&[(1, 5), (0, 4), (0, 3), (0, 2), (1, 8), (0, 2), (4, 4), (8, 4)]);
+    let fl_bytes = bw.finish();
+    let floor = Floor1::parse(&mut BitReader::new(&fl_bytes, 0), 1).unwrap();
+    let synth = |y0: u32, y1: u32, y2: u32| {
+        let mut y = [0u32; MAX_FLOOR1_VALUES];
+        y[0] = y0;
+        y[1] = y1;
+        y[2] = y2;
+        let mut spec = [1.0f32; 16];
+        floor.synthesize_and_mul(&y, &mut spec);
+        spec
+    };
+    assert_eq!(synth(999, 0, 0), synth(255, 0, 0));
+    assert_eq!(synth(0, 0, 1000), synth(0, 0, 255));
+    assert_eq!(synth(255, 255, 1000), synth(255, 255, 255));
+
+    let ident = make_ident(1, 8_000, 6, 6);
+    let comment = make_comment(b"", &[]);
+    let setup = make_setup(0, true, 1, false, false, false, 1);
+    let unbounded = VorbisDecoder::from_headers(&ident, &comment, &setup).unwrap();
+    let sb = unbounded.scratch_bytes();
+    assert!(sb > 1_000);
+    assert!(matches!(
+        VorbisDecoder::from_headers_with_limit(&ident, &comment, &setup, sb - 1),
+        Err(error::AudioError::MemoryLimitExceeded { .. })
+    ));
+    let mut bounded = VorbisDecoder::from_headers_with_limit(&ident, &comment, &setup, sb).unwrap();
+    let pkt = flat_pkt(false, &[0, 1]);
+    let mut pcm = Vec::new();
+    assert_eq!(bounded.decode_packet(&pkt, &mut pcm), Err(VorbisError::LimitExceeded));
+    bounded.set_max_bytes(sb + 1);
+    assert_eq!(bounded.decode_packet(&pkt, &mut pcm), Ok(0));
+    assert!(bounded.scratch_bytes() >= sb + 1);
 }

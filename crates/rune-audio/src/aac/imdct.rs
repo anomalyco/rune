@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
+use core::mem::size_of;
 
 use super::{AacError, alloc_zeroed, reserve_exact};
 
@@ -233,6 +234,16 @@ pub struct Imdct {
 }
 
 impl Imdct {
+    /// Returns the fixed heap bytes allocated by [`Self::build`] for block length `n`.
+    #[inline]
+    pub(super) const fn heap_bytes(n: usize) -> usize {
+        let n4 = n / 4;
+        let half_n4 = n4 / 2;
+        (4 * n4 + 2 * half_n4)
+            .saturating_mul(size_of::<f64>())
+            .saturating_add(n4.saturating_mul(size_of::<u16>()))
+    }
+
     /// Creates an inverse MDCT plan for time-domain block length `n` (e.g. `256` or `2048`).
     pub fn build(n: usize) -> Result<Self, AacError> {
         if !(16..=8192).contains(&n) || !n.is_power_of_two() {
@@ -368,6 +379,16 @@ pub(super) struct Dsp {
 }
 
 impl Dsp {
+    /// Returns the fixed heap bytes allocated by [`Self::build`].
+    #[inline]
+    pub(super) const fn heap_bytes() -> usize {
+        let f32_slots = 2 * (FRAME_SAMPLES + SHORT_SAMPLES) + 2 * FRAME_SAMPLES + 9 * SHORT_SAMPLES;
+        f32_slots
+            .saturating_mul(size_of::<f32>())
+            .saturating_add(Imdct::heap_bytes(2 * FRAME_SAMPLES))
+            .saturating_add(Imdct::heap_bytes(2 * SHORT_SAMPLES))
+    }
+
     /// Builds all Sine/KBD half-windows and 2048/256-point IMDCT plans with fallible allocation.
     pub(super) fn build() -> Result<Self, AacError> {
         Ok(Self {

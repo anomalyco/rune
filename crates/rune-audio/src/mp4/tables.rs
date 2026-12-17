@@ -2,9 +2,57 @@
 //! count caps and fallible `try_reserve_exact` allocations.
 
 use alloc::vec::Vec;
+use core::mem::size_of;
 
 use super::Mp4Error;
 use super::boxes::{read_u16_be, read_u32_be, read_u64_be, require_full_box_v0};
+
+/// Error returned when parsing MP4 sample tables under a cumulative heap byte budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TableError {
+    Mp4(Mp4Error),
+    MemoryLimitExceeded { needed: Option<usize> },
+}
+
+impl From<Mp4Error> for TableError {
+    #[inline]
+    fn from(err: Mp4Error) -> Self {
+        Self::Mp4(err)
+    }
+}
+
+struct TableBudget {
+    used: usize,
+    max: usize,
+}
+
+impl TableBudget {
+    #[inline]
+    const fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    #[inline]
+    fn reserve_exact<T>(&mut self, buf: &mut Vec<T>, additional: usize) -> Result<(), TableError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let bytes = additional
+            .checked_mul(size_of::<T>())
+            .ok_or(TableError::MemoryLimitExceeded { needed: None })?;
+        let next = self
+            .used
+            .checked_add(bytes)
+            .ok_or(TableError::MemoryLimitExceeded { needed: None })?;
+        if next > self.max {
+            return Err(TableError::MemoryLimitExceeded { needed: Some(next) });
+        }
+        buf.try_reserve_exact(additional)
+            .map_err(|_| TableError::Mp4(Mp4Error::OutOfMemory))?;
+        self.used = next;
+        Ok(())
+    }
+}
 
 /// Maximum entry count accepted in a single `stts`, `stsc`, `stco`, `co64`, or `elst` box.
 pub const MAX_TABLE_ENTRIES: usize = 1_048_576;
@@ -110,58 +158,64 @@ pub(super) fn read_sample_count(raw: RawSampleSizes<'_>) -> Result<u32, Mp4Error
     }
 }
 
-/// Parses and cross-validates `stts`, `stsc`, `stsz`/`stz2`, and `stco`/`co64`.
-pub(super) fn parse_sample_tables(
+/// Parses and cross-validates `stts`, `stsc`, `stsz`/`stz2`, and `stco`/`co64` while capping
+/// cumulative heap reservations to `max_bytes`, returning the tables and reserved byte count.
+pub(super) fn parse_sample_tables_with_limit(
     stts_raw: &[u8],
     stsc_raw: &[u8],
     sizes_raw: RawSampleSizes<'_>,
     chunks_raw: RawChunkOffsets<'_>,
-) -> Result<SampleTables, Mp4Error> {
+    max_bytes: usize,
+) -> Result<(SampleTables, usize), TableError> {
+    let mut budget = TableBudget::new(max_bytes);
     let (sample_count, sample_sizes) = match sizes_raw {
-        RawSampleSizes::Stsz(payload) => parse_stsz(payload)?,
-        RawSampleSizes::Stz2(payload) => parse_stz2(payload)?,
+        RawSampleSizes::Stsz(payload) => parse_stsz(payload, &mut budget)?,
+        RawSampleSizes::Stz2(payload) => parse_stz2(payload, &mut budget)?,
     };
-    let (stts, stts_total) = parse_stts(stts_raw)?;
-    let stsc = parse_stsc(stsc_raw)?;
+    let (stts, stts_total) = parse_stts(stts_raw, &mut budget)?;
+    let stsc = parse_stsc(stsc_raw, &mut budget)?;
     let chunk_offsets = match chunks_raw {
-        RawChunkOffsets::Stco(payload) => parse_stco(payload)?,
-        RawChunkOffsets::Co64(payload) => parse_co64(payload)?,
+        RawChunkOffsets::Stco(payload) => parse_stco(payload, &mut budget)?,
+        RawChunkOffsets::Co64(payload) => parse_co64(payload, &mut budget)?,
     };
 
     let expected = u64::from(sample_count);
     if stts_total != expected {
-        return Err(Mp4Error::InvalidBox);
+        return Err(Mp4Error::InvalidBox.into());
     }
     if sample_count == 0 {
         if !stsc.is_empty() || !chunk_offsets.is_empty() {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
     } else {
         if stts.is_empty() || chunk_offsets.is_empty() {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
         let first_stsc = stsc.first().ok_or(Mp4Error::InvalidBox)?;
         if first_stsc.first_chunk != 1 {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
         let chunk_count = chunk_offsets.len() as u64;
         if let Some(last_stsc) = stsc.last()
             && u64::from(last_stsc.first_chunk) > chunk_count
         {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
         if stsc_covered_samples(&stsc, chunk_count) != Some(expected) {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
     }
 
-    Ok(SampleTables {
-        sample_count,
-        stts,
-        stsc,
-        sample_sizes,
-        chunk_offsets,
-    })
+    Ok((
+        SampleTables {
+            sample_count,
+            stts,
+            stsc,
+            sample_sizes,
+            chunk_offsets,
+        },
+        budget.used,
+    ))
 }
 
 fn stsc_covered_samples(stsc: &[StscEntry], chunk_count: u64) -> Option<u64> {
@@ -179,7 +233,10 @@ fn stsc_covered_samples(stsc: &[StscEntry], chunk_count: u64) -> Option<u64> {
     Some(covered)
 }
 
-fn parse_stts(payload: &[u8]) -> Result<(Vec<SttsEntry>, u64), Mp4Error> {
+fn parse_stts(
+    payload: &[u8],
+    budget: &mut TableBudget,
+) -> Result<(Vec<SttsEntry>, u64), TableError> {
     let body = require_full_box_v0(payload)?;
     let raw_count = read_u32_be(body, 0)?;
     let count = checked_limit(raw_count, MAX_TABLE_ENTRIES)?;
@@ -187,7 +244,7 @@ fn parse_stts(payload: &[u8]) -> Result<(Vec<SttsEntry>, u64), Mp4Error> {
     check_table_bytes(count, 8, entries_data.len())?;
 
     let mut out = Vec::new();
-    reserve_exact(&mut out, count)?;
+    budget.reserve_exact(&mut out, count)?;
     let mut total_samples = 0u64;
     let mut total_duration = 0u64;
     for chunk in entries_data.chunks_exact(8).take(count) {
@@ -237,7 +294,7 @@ pub(super) fn read_stsc_desc_index(payload: &[u8]) -> Result<Option<u32>, Mp4Err
     Ok(selected)
 }
 
-fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
+fn parse_stsc(payload: &[u8], budget: &mut TableBudget) -> Result<Vec<StscEntry>, TableError> {
     let body = require_full_box_v0(payload)?;
     let raw_count = read_u32_be(body, 0)?;
     let count = checked_limit(raw_count, MAX_TABLE_ENTRIES)?;
@@ -245,7 +302,7 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
     check_table_bytes(count, 12, entries_data.len())?;
 
     let mut out = Vec::new();
-    reserve_exact(&mut out, count)?;
+    budget.reserve_exact(&mut out, count)?;
     let mut prev_first_chunk = 0u32;
     let mut selected_desc: Option<u32> = None;
     for chunk in entries_data.chunks_exact(12).take(count) {
@@ -257,11 +314,11 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
             || samples_per_chunk == 0
             || desc_index == 0
         {
-            return Err(Mp4Error::InvalidBox);
+            return Err(Mp4Error::InvalidBox.into());
         }
         match selected_desc {
             None => selected_desc = Some(desc_index),
-            Some(prev) if prev != desc_index => return Err(Mp4Error::Unsupported),
+            Some(prev) if prev != desc_index => return Err(Mp4Error::Unsupported.into()),
             Some(_) => {}
         }
         prev_first_chunk = first_chunk;
@@ -273,7 +330,10 @@ fn parse_stsc(payload: &[u8]) -> Result<Vec<StscEntry>, Mp4Error> {
     Ok(out)
 }
 
-fn parse_stsz(payload: &[u8]) -> Result<(u32, SampleSizes), Mp4Error> {
+fn parse_stsz(
+    payload: &[u8],
+    budget: &mut TableBudget,
+) -> Result<(u32, SampleSizes), TableError> {
     let body = require_full_box_v0(payload)?;
     let fixed_size = read_u32_be(body, 0)?;
     let raw_count = read_u32_be(body, 4)?;
@@ -285,17 +345,20 @@ fn parse_stsz(payload: &[u8]) -> Result<(u32, SampleSizes), Mp4Error> {
     check_table_bytes(count, 4, entries_data.len())?;
 
     let mut sizes = Vec::new();
-    reserve_exact(&mut sizes, count)?;
+    budget.reserve_exact(&mut sizes, count)?;
     for chunk in entries_data.chunks_exact(4).take(count) {
         sizes.push(read_u32_be(chunk, 0)?);
     }
     Ok((raw_count, SampleSizes::Variable(sizes)))
 }
 
-fn parse_stz2(payload: &[u8]) -> Result<(u32, SampleSizes), Mp4Error> {
+fn parse_stz2(
+    payload: &[u8],
+    budget: &mut TableBudget,
+) -> Result<(u32, SampleSizes), TableError> {
     let body = require_full_box_v0(payload)?;
     if body.len() < 8 {
-        return Err(Mp4Error::UnexpectedEof);
+        return Err(Mp4Error::UnexpectedEof.into());
     }
     let field_size = body[3];
     let raw_count = read_u32_be(body, 4)?;
@@ -307,9 +370,9 @@ fn parse_stz2(payload: &[u8]) -> Result<(u32, SampleSizes), Mp4Error> {
         4 => {
             let needed = count.div_ceil(2);
             if needed > entries_data.len() {
-                return Err(Mp4Error::UnexpectedEof);
+                return Err(Mp4Error::UnexpectedEof.into());
             }
-            reserve_exact(&mut sizes, count)?;
+            budget.reserve_exact(&mut sizes, count)?;
             for &byte in entries_data.iter().take(needed) {
                 sizes.push(u32::from(byte >> 4));
                 if sizes.len() < count {
@@ -319,24 +382,24 @@ fn parse_stz2(payload: &[u8]) -> Result<(u32, SampleSizes), Mp4Error> {
         }
         8 => {
             check_table_bytes(count, 1, entries_data.len())?;
-            reserve_exact(&mut sizes, count)?;
+            budget.reserve_exact(&mut sizes, count)?;
             for &byte in entries_data.iter().take(count) {
                 sizes.push(u32::from(byte));
             }
         }
         16 => {
             check_table_bytes(count, 2, entries_data.len())?;
-            reserve_exact(&mut sizes, count)?;
+            budget.reserve_exact(&mut sizes, count)?;
             for chunk in entries_data.chunks_exact(2).take(count) {
                 sizes.push(u32::from(read_u16_be(chunk, 0)?));
             }
         }
-        _ => return Err(Mp4Error::InvalidBox),
+        _ => return Err(Mp4Error::InvalidBox.into()),
     }
     Ok((raw_count, SampleSizes::Variable(sizes)))
 }
 
-fn parse_stco(payload: &[u8]) -> Result<Vec<u64>, Mp4Error> {
+fn parse_stco(payload: &[u8], budget: &mut TableBudget) -> Result<Vec<u64>, TableError> {
     let body = require_full_box_v0(payload)?;
     let raw_count = read_u32_be(body, 0)?;
     let count = checked_limit(raw_count, MAX_TABLE_ENTRIES)?;
@@ -344,14 +407,14 @@ fn parse_stco(payload: &[u8]) -> Result<Vec<u64>, Mp4Error> {
     check_table_bytes(count, 4, entries_data.len())?;
 
     let mut out = Vec::new();
-    reserve_exact(&mut out, count)?;
+    budget.reserve_exact(&mut out, count)?;
     for chunk in entries_data.chunks_exact(4).take(count) {
         out.push(u64::from(read_u32_be(chunk, 0)?));
     }
     Ok(out)
 }
 
-fn parse_co64(payload: &[u8]) -> Result<Vec<u64>, Mp4Error> {
+fn parse_co64(payload: &[u8], budget: &mut TableBudget) -> Result<Vec<u64>, TableError> {
     let body = require_full_box_v0(payload)?;
     let raw_count = read_u32_be(body, 0)?;
     let count = checked_limit(raw_count, MAX_TABLE_ENTRIES)?;
@@ -359,7 +422,7 @@ fn parse_co64(payload: &[u8]) -> Result<Vec<u64>, Mp4Error> {
     check_table_bytes(count, 8, entries_data.len())?;
 
     let mut out = Vec::new();
-    reserve_exact(&mut out, count)?;
+    budget.reserve_exact(&mut out, count)?;
     for chunk in entries_data.chunks_exact(8).take(count) {
         out.push(read_u64_be(chunk, 0)?);
     }
@@ -384,13 +447,4 @@ fn check_table_bytes(count: usize, stride: usize, available: usize) -> Result<()
     } else {
         Ok(())
     }
-}
-
-#[inline]
-fn reserve_exact<T>(buf: &mut Vec<T>, additional: usize) -> Result<(), Mp4Error> {
-    if additional == 0 {
-        return Ok(());
-    }
-    buf.try_reserve_exact(additional)
-        .map_err(|_| Mp4Error::OutOfMemory)
 }

@@ -20,6 +20,9 @@ pub(super) mod tables;
 
 use alloc::vec::Vec;
 use core::fmt;
+use core::mem::size_of;
+
+use crate::error::AudioError;
 
 use self::bits::{BitReader, advance_checked, alloc_zeroed, ilog, read_u32_le, reserve_exact};
 use self::codebook::Codebook;
@@ -101,10 +104,85 @@ enum OverlapState {
     Primed { block_size: usize },
 }
 
+struct ByteBudget {
+    used: usize,
+    max: usize,
+    exceeded: bool,
+    needed: Option<usize>,
+}
+
+impl ByteBudget {
+    #[inline]
+    const fn new(max: usize) -> Self {
+        Self {
+            used: 0,
+            max,
+            exceeded: false,
+            needed: None,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), VorbisError> {
+        let Some(next) = self.used.checked_add(bytes) else {
+            self.exceeded = true;
+            self.needed = None;
+            return Err(VorbisError::LimitExceeded);
+        };
+        if next > self.max {
+            self.exceeded = true;
+            self.needed = Some(next);
+            return Err(VorbisError::LimitExceeded);
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_count<T>(&mut self, count: usize) -> Result<(), VorbisError> {
+        let Some(bytes) = count.checked_mul(size_of::<T>()) else {
+            self.exceeded = true;
+            self.needed = None;
+            return Err(VorbisError::LimitExceeded);
+        };
+        self.charge(bytes)
+    }
+
+    #[inline]
+    fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResidueMeta {
+    is_format2: bool,
+    begin: usize,
+    end: usize,
+    partition_size: usize,
+    classifications: u8,
+}
+
+impl ResidueMeta {
+    #[inline]
+    fn scratch_lens(self, ch: usize, half_block: usize) -> (usize, usize) {
+        let (max_n, plan_ch, interleaved) = if self.is_format2 {
+            let total = half_block.saturating_mul(ch);
+            (total, 1, total)
+        } else {
+            (half_block, ch, 0)
+        };
+        let n_to_read = self.end.min(max_n).saturating_sub(self.begin.min(max_n));
+        let partitions = n_to_read / self.partition_size;
+        (interleaved, plan_ch.saturating_mul(partitions))
+    }
+}
+
 struct Setup {
     codebooks: Vec<Codebook>,
     floors: Vec<Floor1>,
     residues: Vec<Residue>,
+    residue_meta: Vec<ResidueMeta>,
     mappings: Vec<Mapping>,
     modes: Vec<Mode>,
 }
@@ -119,6 +197,7 @@ pub struct VorbisDecoder {
     codebooks: Vec<Codebook>,
     floors: Vec<Floor1>,
     residues: Vec<Residue>,
+    residue_meta: Vec<ResidueMeta>,
     mappings: Vec<Mapping>,
     modes: Vec<Mode>,
     imdct_short: Imdct,
@@ -131,19 +210,79 @@ pub struct VorbisDecoder {
     time: Vec<f32>,
     floor_y: Vec<[u32; MAX_FLOOR1_VALUES]>,
     residue_scratch: ResidueScratch,
+    fixed_bytes: usize,
+    max_bytes: usize,
 }
 
 impl VorbisDecoder {
     /// Parses the identification, comment, and setup headers and preallocates decode buffers.
     pub fn from_headers(ident: &[u8], comment: &[u8], setup: &[u8]) -> Result<Self, VorbisError> {
+        let mut budget = ByteBudget::new(usize::MAX);
+        Self::from_headers_inner(ident, comment, setup, &mut budget)
+    }
+
+    /// Parses the identification, comment, and setup headers while keeping cumulative heap
+    /// allocations within `max_bytes`.
+    pub(crate) fn from_headers_with_limit(
+        ident: &[u8],
+        comment: &[u8],
+        setup: &[u8],
+        max_bytes: usize,
+    ) -> Result<Self, AudioError> {
+        let mut budget = ByteBudget::new(max_bytes);
+        Self::from_headers_inner(ident, comment, setup, &mut budget).map_err(|err| {
+            if budget.exceeded {
+                AudioError::MemoryLimitExceeded {
+                    needed: budget.needed,
+                    max: max_bytes,
+                }
+            } else {
+                match err {
+                    VorbisError::UnexpectedEof => AudioError::UnexpectedEof,
+                    VorbisError::InvalidSignature => AudioError::InvalidSignature,
+                    VorbisError::InvalidHeader | VorbisError::InvalidCodebook => {
+                        AudioError::InvalidHeader
+                    }
+                    VorbisError::InvalidPacket => AudioError::InvalidData,
+                    VorbisError::Unsupported => AudioError::UnsupportedFormat,
+                    VorbisError::LimitExceeded => AudioError::MemoryLimitExceeded {
+                        needed: None,
+                        max: max_bytes,
+                    },
+                    VorbisError::OutOfMemory => AudioError::OutOfMemory,
+                }
+            }
+        })
+    }
+
+    fn from_headers_inner(
+        ident: &[u8],
+        comment: &[u8],
+        setup: &[u8],
+        budget: &mut ByteBudget,
+    ) -> Result<Self, VorbisError> {
         let (channels, sample_rate, blocksize_0, blocksize_1) = parse_ident(ident)?;
         parse_comment(comment)?;
-        let parsed = parse_setup(setup, channels)?;
 
         let bs0 = usize::from(blocksize_0);
         let bs1 = usize::from(blocksize_1);
         let ch = usize::from(channels);
         let max_half = bs1 / 2;
+
+        budget.charge(Imdct::heap_bytes(bs0))?;
+        budget.charge_count::<f32>(bs0 / 2)?;
+        if bs1 != bs0 {
+            budget.charge(Imdct::heap_bytes(bs1))?;
+            budget.charge_count::<f32>(max_half)?;
+        }
+        let half_slots = ch.checked_mul(max_half).ok_or(VorbisError::LimitExceeded)?;
+        let time_slots = ch.checked_mul(bs1).ok_or(VorbisError::LimitExceeded)?;
+        budget.charge_count::<f32>(half_slots)?;
+        budget.charge_count::<f32>(half_slots)?;
+        budget.charge_count::<f32>(time_slots)?;
+        budget.charge_count::<[u32; MAX_FLOOR1_VALUES]>(ch)?;
+
+        let parsed = parse_setup(setup, channels, budget)?;
 
         let imdct_short = Imdct::new(bs0)?;
         let window_short = build_window_slope(bs0 / 2)?;
@@ -161,6 +300,7 @@ impl VorbisDecoder {
             codebooks: parsed.codebooks,
             floors: parsed.floors,
             residues: parsed.residues,
+            residue_meta: parsed.residue_meta,
             mappings: parsed.mappings,
             modes: parsed.modes,
             imdct_short,
@@ -168,12 +308,32 @@ impl VorbisDecoder {
             window_short,
             window_long,
             overlap: OverlapState::Empty,
-            prev_right: alloc_zeroed(ch * max_half, 0.0)?,
-            spectrum: alloc_zeroed(ch * max_half, 0.0)?,
-            time: alloc_zeroed(ch * bs1, 0.0)?,
+            prev_right: alloc_zeroed(half_slots, 0.0)?,
+            spectrum: alloc_zeroed(half_slots, 0.0)?,
+            time: alloc_zeroed(time_slots, 0.0)?,
             floor_y: alloc_zeroed(ch, [0u32; MAX_FLOOR1_VALUES])?,
             residue_scratch: ResidueScratch::default(),
+            fixed_bytes: budget.used,
+            max_bytes: budget.max,
         })
+    }
+
+    /// Returns the heap bytes reserved by this decoder's tables, plans, and scratch buffers.
+    #[inline]
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        let res_bytes = self
+            .residue_scratch
+            .interleaved
+            .capacity()
+            .saturating_mul(size_of::<f32>())
+            .saturating_add(self.residue_scratch.classifications.capacity());
+        self.fixed_bytes.saturating_add(res_bytes)
+    }
+
+    /// Updates the total byte budget enforced before growing `ResidueScratch` during decoding.
+    #[inline]
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
     }
 
     /// Returns the stream sample rate in hertz.
@@ -272,7 +432,29 @@ impl VorbisDecoder {
                     count += 1;
                 }
             }
-            let residue = &self.residues[usize::from(mapping.submap_residues[s])];
+            let res_idx = usize::from(mapping.submap_residues[s]);
+            if count > 0 && dnd[..count].iter().any(|&skip| !skip) {
+                let (need_inter, need_class) = self.residue_meta[res_idx].scratch_lens(count, n2);
+                let cap_inter = self
+                    .residue_scratch
+                    .interleaved
+                    .capacity()
+                    .max(need_inter);
+                let cap_class = self
+                    .residue_scratch
+                    .classifications
+                    .capacity()
+                    .max(need_class);
+                let projected = cap_inter
+                    .checked_mul(size_of::<f32>())
+                    .and_then(|b| b.checked_add(cap_class))
+                    .and_then(|b| b.checked_add(self.fixed_bytes))
+                    .ok_or(VorbisError::LimitExceeded)?;
+                if projected > self.max_bytes {
+                    return Err(VorbisError::LimitExceeded);
+                }
+            }
+            let residue = &self.residues[res_idx];
             residue.decode(
                 &mut reader,
                 &self.codebooks,
@@ -411,7 +593,28 @@ fn parse_comment(comment: &[u8]) -> Result<(), VorbisError> {
     Ok(())
 }
 
-fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
+fn peek_residue_meta(mut reader: BitReader<'_>) -> Result<ResidueMeta, VorbisError> {
+    let kind = reader.read_bits(16)?;
+    if kind > 2 {
+        return Err(VorbisError::Unsupported);
+    }
+    let begin = reader.read_bits(24)? as usize;
+    let end = reader.read_bits(24)? as usize;
+    if end < begin {
+        return Err(VorbisError::InvalidHeader);
+    }
+    let partition_size = (reader.read_bits(24)? as usize) + 1;
+    let classifications = (reader.read_bits(6)? as u8) + 1;
+    Ok(ResidueMeta {
+        is_format2: kind == 2,
+        begin,
+        end,
+        partition_size,
+        classifications,
+    })
+}
+
+fn parse_setup(setup: &[u8], channels: u8, budget: &mut ByteBudget) -> Result<Setup, VorbisError> {
     if setup.len() < 7 {
         return Err(VorbisError::UnexpectedEof);
     }
@@ -425,6 +628,7 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
         return Err(VorbisError::LimitExceeded);
     }
     let (mut rem_entries, mut rem_mults) = (MAX_TOTAL_CODEBOOK_ENTRIES, MAX_TOTAL_MULTIPLICANDS);
+    budget.charge_count::<Codebook>(cb_count)?;
     let mut codebooks = Vec::new();
     reserve_exact(&mut codebooks, cb_count)?;
     for _ in 0..cb_count {
@@ -432,6 +636,7 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
             &mut reader,
             &mut rem_entries,
             &mut rem_mults,
+            budget,
         )?);
     }
 
@@ -443,6 +648,7 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
     }
 
     let floor_count = (reader.read_bits(6)? as usize) + 1;
+    budget.charge_count::<Floor1>(floor_count)?;
     let mut floors = Vec::new();
     reserve_exact(&mut floors, floor_count)?;
     for _ in 0..floor_count {
@@ -453,13 +659,21 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
     }
 
     let res_count = (reader.read_bits(6)? as usize) + 1;
+    budget.charge_count::<Residue>(res_count)?;
+    budget.charge_count::<ResidueMeta>(res_count)?;
     let mut residues = Vec::new();
     reserve_exact(&mut residues, res_count)?;
+    let mut residue_meta = Vec::new();
+    reserve_exact(&mut residue_meta, res_count)?;
     for _ in 0..res_count {
+        let meta = peek_residue_meta(reader)?;
+        budget.charge_count::<[Option<u8>; 8]>(usize::from(meta.classifications))?;
         residues.push(Residue::parse(&mut reader, &codebooks)?);
+        residue_meta.push(meta);
     }
 
     let map_count = (reader.read_bits(6)? as usize) + 1;
+    budget.charge_count::<Mapping>(map_count)?;
     let mut mappings = Vec::new();
     reserve_exact(&mut mappings, map_count)?;
     for _ in 0..map_count {
@@ -468,10 +682,12 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
             channels,
             floors.len(),
             residues.len(),
+            budget,
         )?);
     }
 
     let mode_count = (reader.read_bits(6)? as usize) + 1;
+    budget.charge_count::<Mode>(mode_count)?;
     let mut modes = Vec::new();
     reserve_exact(&mut modes, mode_count)?;
     for _ in 0..mode_count {
@@ -495,6 +711,7 @@ fn parse_setup(setup: &[u8], channels: u8) -> Result<Setup, VorbisError> {
         codebooks,
         floors,
         residues,
+        residue_meta,
         mappings,
         modes,
     })
@@ -505,6 +722,7 @@ fn parse_mapping(
     channels: u8,
     floor_count: usize,
     residue_count: usize,
+    budget: &mut ByteBudget,
 ) -> Result<Mapping, VorbisError> {
     if reader.read_bits(16)? != 0 {
         return Err(VorbisError::Unsupported);
@@ -519,6 +737,7 @@ fn parse_mapping(
     let mut coupling = Vec::new();
     if reader.read_bit()? {
         let steps = (reader.read_bits(8)? as usize) + 1;
+        budget.charge_count::<(u8, u8)>(steps)?;
         reserve_exact(&mut coupling, steps)?;
         for _ in 0..steps {
             let mag = reader.read_bits(ch_bits)? as usize;
