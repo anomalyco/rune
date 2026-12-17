@@ -4,6 +4,8 @@
 use bytemuck::Zeroable;
 
 #[cfg(any(feature = "layer-effects", test))]
+use super::effect_warm::DevicePipelineCacheFxExt;
+#[cfg(any(feature = "layer-effects", test))]
 use super::instance::shader_consts;
 
 pub const MAX_SIGMA: f32 = rune_paint::MAX_LAYER_BLUR_SIGMA;

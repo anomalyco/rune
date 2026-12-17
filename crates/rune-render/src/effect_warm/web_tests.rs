@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{WEB_ASYNC_DEFAULT, resolve_web_prewarm_effects};
-use crate::effect_warm::PrewarmEffects;
+use crate::effect_warm::{DevicePipelineCacheFxExt, PrewarmEffects};
 use crate::pipelines::cache::{self, DevicePipelineGuard, UberKey, UberPipelineKey};
 use crate::{Blend, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Renderer};
 
@@ -199,7 +199,7 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
     // `BlurAtlasPipelines` inside `breaker.rs::build_blur_atlas_pipelines_impl`.
     let mut second = Renderer::try_new(&device, OFFSCREEN_FORMAT).expect("create second renderer");
     assert!(second.layers.blur_atlas.pipelines.is_none());
-    second.build_blur_atlas_pipelines_impl(&device);
+    crate::layers::hooks::build_blur_atlas_pipelines_impl(&mut second, &device);
     let installed = second
         .layers
         .blur_atlas
@@ -216,7 +216,7 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
     if classic.uber_key != uber_key {
         let classic_layer_fmt = classic.layer_format();
         assert!(device_cache.get_blur_atlas(classic.uber_key, classic_layer_fmt, format).is_none());
-        classic.build_blur_atlas_pipelines_impl(&device);
+        crate::layers::hooks::build_blur_atlas_pipelines_impl(&mut classic, &device);
         assert!(
             device_cache.get_blur_atlas(classic.uber_key, classic_layer_fmt, format).is_none(),
             "build_blur_atlas_pipelines_impl must not populate DevicePipelineCache before error-scope validation",

@@ -15,8 +15,8 @@
 //! `uber_wgsl_gen_tests::precompiled_dxbc_metallib_and_spv_archives_are_fresh`.
 //!
 //! FX WGSL shader constants, helpers, and FX DXBC metadata (`5` FX `.wgsl` files and `33` FX
-//! `.dxbc` stage files) live in the sibling `fx_wgsl.rs` module (mounted below and re-exported
-//! transparently until `rune-render-fx` splits into its own crate).
+//! `.dxbc` stage files) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
+//! (mounted below and re-exported transparently until `rune-render-fx` splits into its own crate).
 
 #![cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
 
@@ -185,29 +185,9 @@ mod flat_core_stub {
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) use flat_core_stub::*;
-#[cfg(not(any(feature = "uber-shaders", test)))]
 #[allow(unused_imports)]
 pub(crate) use fx_wgsl::{
     BACKDROP_BLUR, BACKDROP_COMPOSITE, BLUR_ATLAS, BLUR_ATLAS_COMPOSITE, LAYER_BLUR,
-};
-#[cfg(all(not(any(feature = "uber-shaders", test)), target_os = "windows"))]
-#[allow(unused_imports)]
-pub(crate) use fx_wgsl::{
-    AFFINE_DXBC_BYTES, AFFINE_FS_BLAKE3, AFFINE_VS_BLAKE3, BACKDROP_BLUR_DXBC_BYTES,
-    BACKDROP_COMPOSITE_DXBC_BYTES, BACKDROP_FILTER_COMPOSITE_DXBC_BYTES,
-    BACKDROP_FILTER_COMPOSITE_FS_BLAKE3, BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
-    BLUR_ATLAS_COMPOSITE_DXBC_BYTES, BLUR_ATLAS_COMPOSITE_FS_BLAKE3,
-    BLUR_ATLAS_COMPOSITE_VS_BLAKE3, BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3, BLUR_ATLAS_DXBC_BYTES,
-    BLUR_ATLAS_FS_BLAKE3, BLUR_ATLAS_VS_BLAKE3, BLUR_ATLAS_WGSL_BLAKE3, CUTOUT_DXBC_BYTES,
-    CUTOUT_FS_BLAKE3, CUTOUT_VS_BLAKE3, DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES,
-    DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3, DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
-    DROP_SHADOW_COMPOSITE_DXBC_BYTES, DROP_SHADOW_COMPOSITE_FS_BLAKE3,
-    DROP_SHADOW_COMPOSITE_VS_BLAKE3, LAYER_BLUR_FS_DXBC_BYTES, LAYER_BLUR_VS_DXBC_BYTES,
-    LAYER_MASK_DXBC_BYTES, LAYER_MASK_FS_BLAKE3, LAYER_MASK_VS_BLAKE3, MOTION_BLUR_DXBC_BYTES,
-    MOTION_BLUR_FS_BLAKE3, MOTION_BLUR_VS_BLAKE3, SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES,
-    SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3, SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
-    SCROLL_FADE_BLUR_PASS1_DXBC_BYTES, SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
-    SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
 };
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
@@ -528,8 +508,11 @@ pub fn vulkan_shader_fingerprint() -> String {
         ] {
             feed(part);
         }
-        for part in fx_wgsl::SHADER_SOURCES {
-            feed(part);
+        crate::ensure_fx_bootstrap();
+        if let Some(hooks) = crate::layers_core::fx_make_hooks() {
+            for &part in (hooks.fx_shader_sources)() {
+                feed(part);
+            }
         }
         // Keep SURFACE_ALPHA last so existing auxiliary `vk-*.bin` cache keys remain unchanged.
         feed(SURFACE_ALPHA);

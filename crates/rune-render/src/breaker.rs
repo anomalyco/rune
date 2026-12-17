@@ -231,10 +231,13 @@ impl Renderer {
             }
             if wanted(feature) {
                 if REGISTER {
-                    if feature == Feature::LayerBlur {
-                        super::layers::register_layer_effects();
-                    } else {
-                        super::layers::register_layer_isolation();
+                    crate::ensure_fx_bootstrap();
+                    if let Some(b) = crate::layers_core::fx_bootstrap() {
+                        if feature == Feature::LayerBlur {
+                            (b.register_layer_shader_effects)();
+                        } else {
+                            (b.register_layer_isolation)();
+                        }
                     }
                 }
                 self.run_breaker(device, feature, Event::Wanted);
@@ -270,8 +273,8 @@ impl Renderer {
                     queue.extend(self.breakers.step_blur_atlas(Event::Built(v)));
                 }
                 Effect::Drop => {
-                    if let Some(h) = super::layers::hooks::shader_effects() {
-                        (h.clear_blur_atlas_all)(&mut self.layers);
+                    if let Some(h) = crate::layers_core::fx_hooks::fx_breaker_hooks() {
+                        (h.clear_blur_atlas_all)(self);
                     }
                 }
                 Effect::Report(why) => report_blur_atlas(device, &why),
@@ -285,95 +288,15 @@ impl Renderer {
     /// Publishes validated `BlurAtlasPipelines` into `DevicePipelineCache` only after the GPU
     /// error scope confirms zero errors (`Verdict::Now(None)` / `Event::Answered { error: None }`).
     fn cache_validated_blur_atlas_pipelines(&self, device: &rune_gpu::Device) {
-        #[cfg(any(feature = "layer-effects", test))]
-        {
-            let Some(ba) = self.layers.blur_atlas.pipelines.as_ref() else { return };
-            let layer_fmt = self.layer_format();
-            let main_fmt = self.format;
-            if let Some(c) = super::pipelines::cache::for_device(device)
-                && c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt).is_none()
-            {
-                let mut to_cache = ba.clone();
-                to_cache.drop_shader_modules();
-                c.put_blur_atlas(self.uber_key, layer_fmt, main_fmt, to_cache);
-            }
+        if let Some(h) = crate::layers_core::fx_hooks::fx_breaker_hooks() {
+            (h.cache_validated_blur_atlas)(self, device);
         }
-        #[cfg(not(any(feature = "layer-effects", test)))]
-        let _ = device;
     }
 
     fn build_blur_atlas_pipelines(&mut self, device: &rune_gpu::Device) {
-        if let Some(h) = super::layers::hooks::shader_effects() {
-            (h.build_blur_atlas_pipelines)(self, device);
-        } else {
-            debug_assert!(
-                false,
-                "BlurAtlasPipelines built without LAYER_SHADER_EFFECTS_HOOK registered"
-            );
-        }
-    }
-
-    #[cfg(any(feature = "layer-effects", test))]
-    pub(crate) fn build_blur_atlas_pipelines_impl(&mut self, device: &rune_gpu::Device) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        let refused = self.breakers.refuse_blur_atlas;
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let refused = false;
-        let layer_fmt = self.layer_format();
-        let main_fmt = self.format;
-        let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
-        let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
-        if !refused
-            && self.layers.blur_atlas.pipelines.is_none()
-            && let Some(cached) = super::pipelines::cache::for_device(device)
-                .and_then(|c| c.get_blur_atlas(self.uber_key, layer_fmt, main_fmt))
-        {
-            self.layers.blur_atlas.pipelines = Some(cached);
-        }
-        let cache = self
-            .layers
-            .blur_atlas
-            .pipelines
-            .get_or_insert_with(|| super::layers::blur_atlas::BlurAtlasPipelines::new_with_key(device, &self.bind_layout, self.uber_key));
-        cache.ensure_blur(device, blur_fmt);
-        cache.ensure_for_format(device, comp_main);
-        cache.ensure_for_format(device, blur_fmt);
-        if !refused {
-            for fmt in self
-                .layers
-                .explicit_formats
-                .iter()
-                .copied()
-                .chain(self.extra.iter().map(|&(f, _)| f))
-            {
-                cache.ensure_for_format(device, fmt);
-            }
-        }
-    }
-
-    /// Validates an extra surface/target format for already-working `BlurAtlasPipelines` inside
-    /// error scopes; on refusal, drops `BlurAtlasPipelines` and falls back to own-target blur.
-    #[cfg(any(feature = "layer-effects", test))]
-    pub(crate) fn ensure_blur_atlas_format_checked(
-        &mut self,
-        device: &rune_gpu::Device,
-        format: rune_gpu::TextureFormat,
-    ) {
-        if !self.breakers.blur_atlas.working() || self.layers.blur_atlas.pipelines.is_none() {
-            return;
-        }
-        if self.layers.blur_atlas.pipelines.as_ref().is_some_and(|p| p.get_composite(format).is_some()) {
-            return;
-        }
-        let verdict = checked_sync_scopes(device, || {
-            if let Some(ba) = &mut self.layers.blur_atlas.pipelines {
-                ba.ensure_for_format(device, format);
-            }
-        });
-        if let Verdict::Now(Some(why)) = verdict {
-            self.layers.blur_atlas.clear_all();
-            self.breakers.blur_atlas = Health::Broken;
-            report_blur_atlas(device, &why);
+        crate::ensure_fx_bootstrap();
+        if let Some(h) = crate::layers_core::fx_hooks::fx_breaker_hooks() {
+            (h.build_blur_atlas)(self, device);
         }
     }
 
@@ -384,7 +307,9 @@ impl Renderer {
         // When `LAYER_EFFECTS_HOOK` is unset, no layer breaker can have left `Health::Untried`,
         // so `Event::ShaderChanged` emits zero effects. Gating here lets Thin LTO dead-strip
         // `run_breaker` and `run_blur_atlas_breaker` from flat apps that never build layers.
-        if super::layers::hooks::get().is_none() {
+        if !crate::layers_core::fx_hooks::fx_breaker_hooks()
+            .is_some_and(|h| (h.layer_effects_active)())
+        {
             return;
         }
         for feature in FEATURES { self.run_breaker(device, feature, Event::ShaderChanged); }
@@ -485,23 +410,9 @@ impl Renderer {
                 self.layers.additive = Some((primary, composite));
             }
             Feature::LayerBlur => {
-                #[cfg(any(feature = "layer-effects", test))]
-                {
-                    let precompiled = cache::pass_precompiled();
-                    let blur = device_cache
-                        .as_ref()
-                        .and_then(|c| c.get_layer_blur(format, precompiled))
-                        .or_else(|| {
-                            let h = super::layers::hooks::shader_effects()?;
-                            Some((h.new_layer_blur_uncached)(device, format))
-                        });
-                    debug_assert!(
-                        blur.is_some(),
-                        "Feature::LayerBlur built without LAYER_SHADER_EFFECTS_HOOK registered"
-                    );
-                    if let Some(blur) = blur {
-                        self.layers.blur = Some(blur);
-                    }
+                crate::ensure_fx_bootstrap();
+                if let Some(h) = crate::layers_core::fx_hooks::fx_breaker_hooks() {
+                    (h.build_layer_blur)(self, device, format, refused);
                     if !refused {
                         self.run_blur_atlas_breaker(device, Event::Wanted);
                     }
@@ -565,9 +476,8 @@ impl Renderer {
                 }
             }
             Feature::LayerBlur => {
-                #[cfg(any(feature = "layer-effects", test))]
-                if let Some(blur) = &self.layers.blur {
-                    c.put_layer_blur(layer_fmt, cache::pass_precompiled(), blur.clone());
+                if let Some(h) = crate::layers_core::fx_hooks::fx_breaker_hooks() {
+                    (h.cache_layer_blur)(self, &c, layer_fmt);
                 }
             }
         }
@@ -590,7 +500,7 @@ impl Renderer {
 
 /// Runs `build` inside synchronous error scopes (`wgpu-core`, shared by native and WebGL2),
 /// unconditionally popping all three scopes in reverse order.
-fn checked_sync_scopes(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
+pub(crate) fn checked_sync_scopes(device: &rune_gpu::Device, build: impl FnOnce()) -> Verdict {
     let ((), errors) = rune_gpu::health::with_error_scopes(device, build);
     let error = errors.internal.or(errors.memory).or(errors.validation);
     Verdict::Now(error.map(|e| e.to_string()))
@@ -647,7 +557,7 @@ fn report(device: &rune_gpu::Device, feature: Feature, why: &str) {
 
 #[cold]
 #[inline(never)]
-fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
+pub(crate) fn report_blur_atlas(device: &rune_gpu::Device, why: &str) {
     let fallback = "batched blur atlas disabled; falling back to per-layer Gaussian blur";
     #[cfg(target_arch = "wasm32")]
     let msg = {

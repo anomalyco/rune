@@ -6,7 +6,7 @@
 //! `DevicePipelineCache` from a lightweight [`WebEffectWarmContext`] without constructing a second
 //! `Renderer`.
 
-use super::PrewarmEffects;
+use super::{DevicePipelineCacheFxExt, PrewarmEffects};
 use crate::pipelines::cache;
 use crate::{Blend, Renderer, backdrop_blur, dxbc, layer_blur, layers};
 

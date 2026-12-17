@@ -923,6 +923,16 @@ impl Renderer {
     }
 }
 
+/// Publishes the FX companion hook tables and lazy bootstrap handle once on builds that include
+/// the FX modules (`layer-effects` or `test`), without eagerly activating any lazy effect hook.
+#[inline]
+pub(crate) fn ensure_fx_bootstrap() {
+    #[cfg(any(feature = "layer-effects", test))]
+    if layers_core::fx_bootstrap().is_none() {
+        layers::hooks::install_fx_bootstrap();
+    }
+}
+
 /// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).
 /// Cached once in a `OnceLock` so disabled runs pay zero overhead on the hot path.
 #[inline]

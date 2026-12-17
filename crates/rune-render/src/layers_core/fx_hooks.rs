@@ -177,7 +177,41 @@ const _: fn() = || {
     assert_send::<EffectWarmSlot>();
 };
 
-/// Companion hook table for on-demand WGSL shader-compilation entry points (`regen_dxbc`).
+/// Type-erased bundle of chained warmed effect pipelines stored on `WindfoilWarmCoordinator`.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub trait ErasedWarmedEffects: Any + Send {
+    fn is_empty(&self) -> bool;
+    fn prune(&mut self, built: PrewarmEffects, blur_atlas: bool);
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
+}
+
+/// Chained warmed effects retained on `WindfoilWarmCoordinator` until a renderer adopts Windfoil
+/// and installs them into its effect-warming state.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub struct RetainedWarmedEffects {
+    pub format: rune_gpu::TextureFormat,
+    pub layer_format: rune_gpu::TextureFormat,
+    pub effects: Box<dyn ErasedWarmedEffects>,
+}
+
+/// Copyable snapshot of effect-warming configuration passed to the background Windfoil worker so
+/// effect pipelines warm directly against Windfoil's 7-binding layout on an idle renderer without
+/// requiring a subsequent user frame or interaction.
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "android", test)))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct DeferredEffectPlan {
+    pub wanted: PrewarmEffects,
+    pub format: rune_gpu::TextureFormat,
+    pub layer_format: rune_gpu::TextureFormat,
+    pub prefer_backdrop_blit: bool,
+    pub observer_id: Option<u64>,
+}
+
+/// Companion hook table for on-demand WGSL shader-compilation entry points (`regen_dxbc`,
+/// `first_use`) and auxiliary Vulkan shader fingerprint inputs.
 #[derive(Clone, Copy)]
 pub struct FxMakeHooks {
     pub make_backdrop_filter_composite:
@@ -195,6 +229,78 @@ pub struct FxMakeHooks {
     pub make_cutout: fn(&rune_gpu::Device, &rune_gpu::BindGroupLayout, rune_gpu::TextureFormat),
     pub make_motion_blur:
         fn(&rune_gpu::Device, &rune_gpu::BindGroupLayout, rune_gpu::TextureFormat),
+    pub make_backdrop_blur: fn(
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
+        crate::pipelines::cache::UberKey,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
+    ),
+    pub make_backdrop_filter: fn(
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
+        crate::pipelines::cache::UberKey,
+        rune_gpu::TextureFormat,
+    ),
+    pub make_blur_atlas: fn(
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
+        crate::pipelines::cache::UberKey,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
+    ),
+    pub make_layer_blur: fn(&rune_gpu::Device, rune_gpu::TextureFormat),
+    pub make_layer_effects_builtins: fn(
+        &rune_gpu::Device,
+        &rune_gpu::BindGroupLayout,
+        crate::pipelines::cache::UberKey,
+        rune_gpu::TextureFormat,
+        rune_gpu::TextureFormat,
+        bool,
+    ),
+    #[cfg(any(
+        target_os = "android",
+        target_os = "linux",
+        all(test, not(target_arch = "wasm32")),
+    ))]
+    pub fx_shader_sources: fn() -> &'static [&'static str],
+}
+
+/// Companion hook table bridging `breaker` to optional FX layer-blur and blur-atlas pipeline
+/// validation, caching, and reset callbacks without naming concrete FX types.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct FxBreakerHooks {
+    pub layer_effects_active: fn() -> bool,
+    pub build_blur_atlas: fn(&mut crate::Renderer, &rune_gpu::Device),
+    pub clear_blur_atlas_all: fn(&mut crate::Renderer),
+    pub cache_validated_blur_atlas: fn(&crate::Renderer, &rune_gpu::Device),
+    pub build_layer_blur:
+        fn(&mut crate::Renderer, &rune_gpu::Device, rune_gpu::TextureFormat, bool),
+    pub cache_layer_blur: fn(
+        &crate::Renderer,
+        &crate::pipelines::cache::DevicePipelineCache,
+        rune_gpu::TextureFormat,
+    ),
+}
+
+/// Companion hook table bridging `variant::windfoil_warm` to optional FX chained effect warming
+/// and retained-effect harvest without naming concrete `effect_warm` types.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct FxWindfoilWarmHooks {
+    #[cfg(any(target_os = "android", test))]
+    pub run_chained: fn(
+        rune_gpu::Device,
+        &crate::variant::Built,
+        crate::pipelines::cache::UberKey,
+        DeferredEffectPlan,
+        &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<RetainedWarmedEffects>,
+    pub can_harvest: fn(&crate::Renderer) -> bool,
+    pub install_retained:
+        fn(&mut crate::Renderer, Box<dyn ErasedWarmedEffects>, PrewarmEffects) -> bool,
 }
 
 /// Primary FX lazy-registration bootstrap callbacks published by the FX crate/module.
@@ -207,12 +313,32 @@ pub struct FxBootstrap {
 }
 
 static FX_MAKE_HOOKS: OnceLock<FxMakeHooks> = OnceLock::new();
+static FX_BREAKER_HOOKS: OnceLock<FxBreakerHooks> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static FX_WINDFOIL_WARM_HOOKS: OnceLock<FxWindfoilWarmHooks> = OnceLock::new();
 static FX_BOOTSTRAP: OnceLock<FxBootstrap> = OnceLock::new();
 
 /// Publishes the companion [`FxMakeHooks`] table (first caller wins).
 #[inline]
 pub fn register_fx_make_hooks(hooks: FxMakeHooks) {
     FX_MAKE_HOOKS.set(hooks).ok();
+}
+
+/// Publishes the companion [`FxBreakerHooks`] table (first caller wins). Always call before
+/// publishing the primary [`FxBootstrap`] handle or activating layer isolation hooks.
+#[doc(hidden)]
+#[inline]
+pub fn register_fx_breaker_hooks(hooks: FxBreakerHooks) {
+    FX_BREAKER_HOOKS.set(hooks).ok();
+}
+
+/// Publishes the companion [`FxWindfoilWarmHooks`] table (first caller wins). Always call before
+/// publishing the primary [`FxBootstrap`] handle or activating effect-warm hooks.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+#[inline]
+pub fn register_fx_windfoil_warm_hooks(hooks: FxWindfoilWarmHooks) {
+    FX_WINDFOIL_WARM_HOOKS.set(hooks).ok();
 }
 
 /// Publishes the companion [`FxMakeHooks`] table **before** the primary [`FxBootstrap`] handle
@@ -227,6 +353,21 @@ pub fn register_fx_bootstrap(bootstrap: FxBootstrap, make_hooks: FxMakeHooks) {
 #[inline]
 pub fn fx_make_hooks() -> Option<&'static FxMakeHooks> {
     FX_MAKE_HOOKS.get()
+}
+
+/// Returns the registered companion [`FxBreakerHooks`] table, if installed.
+#[doc(hidden)]
+#[inline]
+pub fn fx_breaker_hooks() -> Option<&'static FxBreakerHooks> {
+    FX_BREAKER_HOOKS.get()
+}
+
+/// Returns the registered companion [`FxWindfoilWarmHooks`] table, if installed.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+#[inline]
+pub fn fx_windfoil_warm_hooks() -> Option<&'static FxWindfoilWarmHooks> {
+    FX_WINDFOIL_WARM_HOOKS.get()
 }
 
 /// Returns the registered primary [`FxBootstrap`] handle, if installed.

@@ -897,7 +897,7 @@ fn give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damag
         renderer.submit(&busy.gpu.queue, enc);
         assert!(!renderer.has_retained_damage(), "test exercises resource-drop retirement without retained damage");
         assert!(!renderer.core.backdrops.is_empty());
-        assert!(renderer.core.backdrop_blur.as_ref().is_some_and(|b| b.pyramid.is_some()));
+        assert!(renderer.backdrop_blur_fx().is_some_and(|b| b.pyramid.is_some()));
 
         let mut retire = Retire::default();
         let started = crate::time::now();
@@ -906,7 +906,7 @@ fn give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damag
         assert!(!busy.gpu.is_lost());
         assert!(renderer.core.backdrops.is_empty(), "give_back(false) must release backdrop copies");
         assert!(
-            renderer.core.backdrop_blur.as_ref().is_some_and(|b| b.pyramid.is_none()),
+            renderer.backdrop_blur_fx().is_some_and(|b| b.pyramid.is_none()),
             "give_back(false) must release blur pyramid textures",
         );
         if !done.load(Ordering::Acquire) {
