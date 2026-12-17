@@ -22,6 +22,10 @@ impl RuntimeCore {
     }
 
     fn cancel_pointer_unended_with(&mut self, keep_hover: bool) -> Option<Box<capture::GestureOwners>> {
+        // Snapshot whether a real `pointer_leave()` already arrived during capture before
+        // cancellation drops `held.left` / secondary / long-press / app-drag preview state;
+        // otherwise keeping stale coordinates would resurrect hover on the next frame.
+        let was_left = keep_hover && (self.pointer.left() || self.pointer.app_drag.preview.pointer_left());
         self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
@@ -30,7 +34,7 @@ impl RuntimeCore {
             || matches!(owners.rotate, capture::GestureOwner::Owned(_))
             || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
         let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
-        self.cancel_pointer_keep_raw_touches_with(keep_hover);
+        self.cancel_pointer_keep_raw_touches_with(keep_hover && !was_left);
         unended
     }
 

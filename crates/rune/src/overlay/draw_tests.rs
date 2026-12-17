@@ -664,6 +664,49 @@ fn window_focus_keep_hover_preserves_hover_and_cancels_active_drag() {
     assert_eq!(rt.state.delayed_hover, [true, false, true, false]);
 }
 
+#[test]
+fn window_focus_keep_hover_finishes_deferred_pointer_leave_from_capture() {
+    #[derive(Default)]
+    struct S {
+        hover: Vec<bool>,
+        presses: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("btn").size(200.0, 80.0).hit()
+            .on_hover_change(|s: &mut S, inside, _| s.hover.push(inside))
+            .on_press(|s: &mut S| s.presses += 1)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hover, [true]);
+
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(0.0);
+    assert!(rt.pressing());
+
+    // Leaving during capture retains coordinates and records `pointer.left()`.
+    rt.pointer_leave();
+    rt.frame(0.0);
+    assert!(rt.core().pointer_left());
+    assert!(rt.pointer().is_some());
+    assert_eq!(rt.state.hover, [true, false]);
+
+    // Keyboard blur cancels capture and must finish the deferred leave instead of resurrecting hover.
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert!(!rt.pressing() && !rt.core().any_button_down());
+    assert_eq!(rt.state.presses, 0);
+    assert!(!rt.core().pointer_left());
+    assert!(rt.pointer().is_none(), "stale pointer_pos must be cleared after deferred leave");
+    assert!(rt.core().pointer.hovered.is_none());
+    assert_eq!(rt.state.hover, [true, false], "hover must not resurrect after deferred leave");
+}
+
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 #[test]
 fn surface_input_focus_blur_keeps_hover_until_leave() {
