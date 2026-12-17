@@ -569,7 +569,7 @@ fn text_changed_bubbles_to_nearest_document_deduped_without_crossing_boundaries(
 }
 
 #[test]
-fn get_children_excludes_partially_covered_paragraphs_and_keeps_enclosed_middle() {
+fn get_children_includes_partially_overlapping_children_and_excludes_enclosing() {
     let r = |y: f64| Some(Rect::new(0.0, y, 100.0, y + 10.0));
     let ctx = make_context(vec![
         (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
@@ -582,35 +582,44 @@ fn get_children_excludes_partially_covered_paragraphs_and_keeps_enclosed_middle(
         (NodeId(7), text_run("World", r(20.0))),
     ]);
     let tp = text_provider_of(&ctx, NodeId(1));
+    let move_ep = |range: &ComPtr<ITextRangeProvider>, ep: TextPatternRangeEndpoint, count: i32| {
+        let mut moved = 0i32;
+        // SAFETY: in-process COM range call in unit test.
+        unsafe {
+            (range.vtbl().MoveEndpointByUnit)(range.as_raw(), ep, TextUnit_Character, count, &mut moved)
+        }
+        .ok()
+        .unwrap();
+        moved
+    };
+
+    // Start 2 chars into "Hello" ("llo"), end 2 chars before end of "World" ("Wor").
+    // Per Win32 `ITextRangeProvider::GetChildren`, partially overlapping boundary paragraphs
+    // are included alongside the fully enclosed middle paragraph.
     // SAFETY: in-process COM call in unit test.
     let mid = unsafe { test_client::document_range(&tp) }.unwrap();
-    let (mut moved_s, mut moved_e) = (0i32, 0i32);
-    // Start 2 chars into "Hello" ("llo"), end 2 chars before end of "World" ("Wor").
-    // SAFETY: in-process COM range calls in unit test.
-    unsafe {
-        (mid.vtbl().MoveEndpointByUnit)(
-            mid.as_raw(),
-            TextPatternRangeEndpoint_Start,
-            TextUnit_Character,
-            2,
-            &mut moved_s,
-        )
-        .ok()
-        .unwrap();
-        (mid.vtbl().MoveEndpointByUnit)(
-            mid.as_raw(),
-            TextPatternRangeEndpoint_End,
-            TextUnit_Character,
-            -2,
-            &mut moved_e,
-        )
-        .ok()
-        .unwrap();
-    }
-    assert_eq!((moved_s, moved_e), (2, -2));
+    assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_Start, 2), 2);
+    assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_End, -2), -2);
     assert_eq!(range_text(&mid), "lloMidWor");
     assert_eq!(enclosing_id(&mid), "doc");
-    assert_eq!(child_ids(&mid), vec!["p2"]);
+    assert_eq!(child_ids(&mid), vec!["p1", "p2", "p3"]);
+
+    // Non-overlapping trailing paragraph `p3` is excluded when ending midway through `p2`.
+    let partial_12 = clone_range(&mid);
+    assert_eq!(move_ep(&partial_12, TextPatternRangeEndpoint_End, -4), -4);
+    assert_eq!(range_text(&partial_12), "lloMi");
+    assert_eq!(enclosing_id(&partial_12), "doc");
+    assert_eq!(child_ids(&partial_12), vec!["p1", "p2"]);
+
+    // Subrange strictly inside `p1` ("ell") has `enclosing == p1` and must not return `p1` itself.
+    let r_p1 = range_from_child_raw(&tp, simple_of(&ctx, NodeId(2)).as_raw()).unwrap();
+    assert!(child_ids(&r_p1).is_empty());
+    let inner = clone_range(&r_p1);
+    assert_eq!(move_ep(&inner, TextPatternRangeEndpoint_Start, 1), 1);
+    assert_eq!(move_ep(&inner, TextPatternRangeEndpoint_End, -1), -1);
+    assert_eq!(range_text(&inner), "ell");
+    assert_eq!(enclosing_id(&inner), "p1");
+    assert!(child_ids(&inner).is_empty());
 }
 
 #[test]

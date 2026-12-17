@@ -446,7 +446,9 @@ impl PlatformRange {
                         last.data().character_lengths().len(),
                     );
                     if c_start < c_end {
-                        start_key < end_key && start_key <= c_start && c_end <= end_key
+                        // Per Win32 `ITextRangeProvider::GetChildren`, include child elements of
+                        // the enclosing element partially or completely contained in the range.
+                        start_key < end_key && c_start < end_key && c_end > start_key
                     } else {
                         start_key < end_key
                             && (at_start || start_key.0 <= c_start.0)
