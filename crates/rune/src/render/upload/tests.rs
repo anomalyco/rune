@@ -218,6 +218,7 @@ fn a_frame_with_nothing_to_upload_never_touches_the_staging() {
     renderer.before_submit(&mut encoder);
     assert_eq!(writes.stats().flushes, flushes);
     queue.submit([encoder.finish()]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 /// A compositor asking for `IMMEDIATES` gets the adapter's immediate size and can colour a
