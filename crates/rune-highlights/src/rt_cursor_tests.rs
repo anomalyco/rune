@@ -255,7 +255,7 @@ fn assert_traps(f: impl FnOnce()) {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn native_rt_traps_on_overflowing_offsets_and_invalid_lang_ids() {
-    let mut wasm = Wasm::new();
+    let mut wasm = Wasm::new_patched();
     let mem_len = wasm.mem.len() as i32;
 
     assert_traps(|| {

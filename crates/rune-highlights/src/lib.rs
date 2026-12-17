@@ -1,7 +1,7 @@
 //! Pierre's Highlights, the code highlighter OpenCode's desktop app colours diffs, files and
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
-//! Highlights is a set of hand-written lexers, one per language (190 of them), shipped as one
+//! Highlights is a set of hand-written lexers, one per language (190 bundled; 2 disabled), shipped as one
 //! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
 //! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
 //! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
@@ -91,6 +91,34 @@ pub struct Lang(u8);
 
 const AUTO_ID: u8 = u8::MAX;
 
+/// Language IDs disabled because their upstream lexer stalls on lines starting with VT (`\x0b`)
+/// or FF (`\x0c`): `asciidoc` (`9`) and `rst` (`143`).
+pub(crate) const DISABLED_LANG_IDS: [u8; 2] = [9, 143];
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = {
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[0] as usize].as_bytes(), b"asciidoc"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"rst"));
+};
+
+#[inline]
+pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
+    id == DISABLED_LANG_IDS[0] || id == DISABLED_LANG_IDS[1]
+}
+
 impl Lang {
     /// Text without a lexer: no tokens.
     pub const PLAIN: Lang = Lang(0);
@@ -99,30 +127,39 @@ impl Lang {
 
     /// The language `name` names, ignoring ASCII case: Highlights' names and aliases (`ts`,
     /// `typescript`, `c++`, `dockerfile`, `text`), as its `isSupportedLanguage` accepts them.
-    /// A name that is also a plain tag (`rst`, `restructuredtext`, `asciidoc`, `adoc`) is
-    /// [`Self::PLAIN`].
+    #[inline]
+    pub(crate) const fn is_disabled(self) -> bool {
+        is_disabled_lang_id(self.0)
+    }
+
+    #[inline]
+    pub(crate) const fn normalize(self) -> Self {
+        if self.is_disabled() { Self::PLAIN } else { self }
+    }
+
     pub fn from_name(name: &str) -> Option<Lang> {
         let lower = || name.bytes().map(|b| b.to_ascii_lowercase());
-        let i = langs::ALIASES.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok()?;
-        Some(if auto::is_plain_tag(name) { Self::PLAIN } else { Lang(langs::ALIASES[i].1) })
+        langs::ALIASES
+            .binary_search_by(|(k, _)| k.bytes().cmp(lower()))
+            .ok()
+            .map(|i| langs::ALIASES[i].1)
+            .filter(|&id| !is_disabled_lang_id(id))
+            .map(Lang)
     }
 
     /// Resolves a code language tag or alias, ignoring ASCII case and surrounding ASCII
     /// whitespace: returns Highlights' dedicated lexer when [`Self::from_name`] matches one,
     /// [`Self::PLAIN`] for empty or explicitly plain/non-code tags (`plain`, `text`, `txt`,
-    /// `plaintext`, `logs`, `raw`, `none`, `output`, `ansi`, `rst`, `asciidoc`, ...), and
+    /// `plaintext`, `log`, `csv`, `tsv`, `raw`, `none`, `output`, `ansi`, ...), and
     /// [`Self::AUTO`] for any other non-empty language tag (`blood`, `mojo`, `odin`, `lean`,
     /// `prisma`, `cue`, `nu`, `v`, `kdl`, `ron`, `wit`, `capnp`, ...).
     pub fn from_name_or_auto(name: &str) -> Lang {
         let name = name.trim_ascii();
-        if name.is_empty() {
+        if name.is_empty() || auto::is_plain_tag(name) {
             return Self::PLAIN;
         }
         if let Some(lang) = Self::from_name(name) {
             return lang;
-        }
-        if auto::is_plain_tag(name) {
-            return Self::PLAIN;
         }
         Self::AUTO
     }
@@ -138,13 +175,15 @@ impl Lang {
 
     /// Every language with a lexer, in Highlights' order.
     pub fn all() -> impl Iterator<Item = Lang> {
-        (1..langs::NAMES.len() as u8).map(Lang)
+        (1..langs::NAMES.len() as u8).filter(|&id| !is_disabled_lang_id(id)).map(Lang)
     }
 
-    /// Every name and alias [`Self::from_name`] resolves to a language with a lexer, with its
-    /// language.
+    /// Every name and alias of a language with a lexer, with its language.
     pub fn aliases() -> impl Iterator<Item = (&'static str, Lang)> {
-        langs::ALIASES.iter().filter(|(k, l)| *l != 0 && !auto::is_plain_tag(k)).map(|&(k, l)| (k, Lang(l)))
+        langs::ALIASES
+            .iter()
+            .filter(|(_, l)| *l != 0 && !is_disabled_lang_id(*l))
+            .map(|&(k, l)| (k, Lang(l)))
     }
 }
 
@@ -229,7 +268,7 @@ impl Highlighter {
     /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
     /// trap (so host caches never permanently pin provisional or faulted results as settled).
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
-        if lang == Lang::PLAIN || src.is_empty() {
+        if lang == Lang::PLAIN || lang.is_disabled() || src.is_empty() {
             return (Vec::new(), false);
         }
         if lang == Lang::AUTO {
@@ -265,7 +304,7 @@ impl Highlighter {
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
-            let wasm = self.wasm.get_or_insert_with(Wasm::new);
+            let wasm = self.wasm.get_or_insert_with(Wasm::new_patched);
             let mut out = Vec::new();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let records = wasm.highlight_records(lang, src);

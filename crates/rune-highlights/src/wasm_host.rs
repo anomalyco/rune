@@ -360,6 +360,20 @@ fn instantiate_wasm(module: &WebAssembly::Module) -> Option<Wasm> {
         .as_f64()
         .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
         .map(|n| n as u32 as usize)?;
+    let raw = memory.buffer();
+    let view = Uint8Array::new(&raw);
+    let (start, end) = validate_guest_range(
+        view.length() as usize,
+        crate::rt::ALIAS_TABLE_OFFSET,
+        crate::rt::ALIAS_TABLE_LEN,
+    )?;
+    let mut table = [0u8; crate::rt::ALIAS_TABLE_LEN];
+    let sub = view.subarray(start, end);
+    sub.copy_to(&mut table);
+    if !crate::rt::disable_embedded_aliases_in_table(&mut table) {
+        return None;
+    }
+    sub.copy_from(&table);
     *mem_slot.borrow_mut() = Some(memory.clone());
 
     let js_inst = JsInstance {
@@ -702,7 +716,7 @@ impl Wasm {
     /// Runs one-shot `highlight()` directly against guest memory and returns the raw 8-byte
     /// `(utf16_end, token_type)` record slice in `aux_buf`.
     pub(crate) fn highlight_records(&mut self, lang: crate::Lang, src: &str) -> &[u8] {
-        if self.poisoned {
+        if self.poisoned || lang.is_disabled() {
             crate::rt::trap();
         }
         let input_ptr = with_instance(self.id, |inst| inst.input_ptr);
@@ -756,6 +770,9 @@ impl Wasm {
     pub(crate) fn live_stats(&mut self, a0: i32) -> i32 { self.call1_i32(|i| &i.live_stats, a0) }
 
     pub(crate) fn live_init_doc(&mut self, a0: i32, a1: i32, a2: i32) {
+        if u8::try_from(a2).is_ok_and(crate::is_disabled_lang_id) {
+            crate::rt::trap();
+        }
         drop(self.invoke(|i| i.live_init_doc.call3(&JsValue::UNDEFINED, &js_i32(a0), &js_i32(a1), &js_i32(a2))));
     }
 
