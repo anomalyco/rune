@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::HlslWriter;
@@ -12,8 +12,9 @@ use super::helpers::{
     is_abstract_literal,
 };
 use super::ptr::PtrTarget;
+use crate::wgsl::WgslError;
 use crate::wgsl::ast::{AccessMode, AssignOp, Expr, UnOp};
-use crate::wgsl::check::{Scalar, Type};
+use crate::wgsl::check::{Scalar, Type, ValidatedModule};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexCache {
@@ -90,8 +91,161 @@ pub(super) fn raw_store_stmt(buf_expr: &str, off_expr: &str, ty: &Type, val: &st
     }
 }
 
+const MAX_RAW_STORAGE_ARRAY_DEPTH: usize = 16;
+const MAX_RAW_STORAGE_TYPE_DEPTH: usize = 64;
+const RAW_ARRAY_DEPTH_ERR: &str = "HLSL: storage struct array nesting exceeds maximum depth (16)";
+/// SM 5.1 `ByteAddressBuffer` / `RWByteAddressBuffer` only provides 32-bit aligned loads/stores
+/// (and FXC treats legacy `half` as `float`), so `f16` storage blocks cannot be lowered race-free
+/// or with native 16-bit packing (matching SPIR-V 1.3's `F16_BLOCK_ERR`).
+const F16_STORAGE_ERR: &str = "HLSL: f16 in storage buffers is not supported in SM 5.1";
+const RAW_TYPE_DEPTH_ERR: &str = "HLSL: packed f16 or overly nested struct in raw storage buffer";
+const RAW_TYPE_CYCLE_ERR: &str = "HLSL: cyclic struct type in raw storage buffer";
+
+#[derive(Clone, Copy)]
+enum Visit {
+    Visiting,
+    Done(usize),
+}
+
+fn raw_array_stride(stride: u32) -> u32 {
+    stride.max(1)
+}
+
+fn check_raw_storage_type<'m>(
+    ty: &'m Type,
+    module: &'m ValidatedModule,
+    depth: usize,
+    visits: &mut HashMap<&'m str, Visit>,
+) -> Result<usize, &'static str> {
+    if depth > MAX_RAW_STORAGE_TYPE_DEPTH {
+        return Err(RAW_TYPE_DEPTH_ERR);
+    }
+    match ty {
+        Type::Scalar(Scalar::F16)
+        | Type::Vec(_, Scalar::F16)
+        | Type::Mat(_, _, Scalar::F16)
+        | Type::Atomic(Scalar::F16) => Err(F16_STORAGE_ERR),
+        Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => {
+            Ok(check_raw_storage_type(elem, module, depth + 1, visits)?.saturating_add(1))
+        }
+        Type::Struct(sn) => {
+            let name = sn.as_str();
+            match visits.get(name).copied() {
+                Some(Visit::Visiting) => return Err(RAW_TYPE_CYCLE_ERR),
+                Some(Visit::Done(height)) => {
+                    return if depth.saturating_add(height) > MAX_RAW_STORAGE_TYPE_DEPTH {
+                        Err(RAW_TYPE_DEPTH_ERR)
+                    } else {
+                        Ok(height)
+                    };
+                }
+                None => {}
+            }
+            visits.insert(name, Visit::Visiting);
+            let mut max_child = 0usize;
+            if let Some(sl) = module.struct_layout_for(sn, false) {
+                for fl in &sl.fields {
+                    max_child =
+                        max_child.max(check_raw_storage_type(&fl.ty, module, depth + 1, visits)?);
+                }
+            }
+            let height = max_child.saturating_add(1);
+            visits.insert(name, Visit::Done(height));
+            Ok(height)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn emit_raw_storage_field_load(
+    out: &mut String,
+    dst: &str,
+    off: &str,
+    ty: &Type,
+    is_buf: bool,
+    is_rw: bool,
+    depth: usize,
+) -> bool {
+    let pad = "    ".repeat(depth + 1);
+    if depth > 0 && is_buf && let Type::Mat(c, 2, Scalar::F32) = *ty {
+        for k in 0..c {
+            writeln!(out, "{pad}{dst}.col{k} = asfloat(_b.Load2({off} + {}u));", u32::from(k) * 8)
+                .ok();
+        }
+        return true;
+    }
+    if let Type::Array { elem, len: Some(n), stride } = ty {
+        if depth >= MAX_RAW_STORAGE_ARRAY_DEPTH {
+            return false;
+        }
+        let st = raw_array_stride(*stride);
+        let iv = format!("_i{depth}");
+        let eoff = format!("({off} + {iv} * {st}u)");
+        let edst = format!("{dst}[{iv}]");
+        writeln!(out, "{pad}for (uint {iv} = 0u; {iv} < {n}u; {iv}++) {{").ok();
+        let ok = emit_raw_storage_field_load(out, &edst, &eoff, elem, is_buf, is_rw, depth + 1);
+        writeln!(out, "{pad}}}").ok();
+        return ok;
+    }
+    let load = raw_load_expr("_b", off, ty, is_rw);
+    writeln!(out, "{pad}{dst} = {load};").ok();
+    true
+}
+
+fn emit_raw_storage_field_store(
+    out: &mut String,
+    src: &str,
+    off: &str,
+    ty: &Type,
+    is_buf: bool,
+    depth: usize,
+) -> bool {
+    let pad = "    ".repeat(depth + 1);
+    if depth > 0 && is_buf && let Type::Mat(c, 2, Scalar::F32) = *ty {
+        for k in 0..c {
+            writeln!(
+                out,
+                "{pad}_b.Store2({off} + {}u, asuint({src}.col{k}));",
+                u32::from(k) * 8
+            )
+            .ok();
+        }
+        return true;
+    }
+    if let Type::Array { elem, len: Some(n), stride } = ty {
+        if depth >= MAX_RAW_STORAGE_ARRAY_DEPTH {
+            return false;
+        }
+        let step = raw_array_stride(*stride);
+        let iv = format!("_i{depth}");
+        let eoff = format!("({off} + {iv} * {step}u)");
+        let esrc = format!("{src}[{iv}]");
+        writeln!(out, "{pad}for (uint {iv} = 0u; {iv} < {n}u; {iv}++) {{").ok();
+        let ok = emit_raw_storage_field_store(out, &esrc, &eoff, elem, is_buf, depth + 1);
+        writeln!(out, "{pad}}}").ok();
+        return ok;
+    }
+    let st = raw_store_stmt("_b", off, ty, src);
+    writeln!(out, "{pad}{st};").ok();
+    true
+}
+
 impl<'a> HlslWriter<'a> {
+    fn reject_f16_storage(&self, ty: &Type) -> bool {
+        let mut visits = HashMap::new();
+        if let Err(msg) = check_raw_storage_type(ty, self.module, 0, &mut visits) {
+            self.record_emit_error(WgslError::msg(msg));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn write_raw_storage_struct_helpers(&mut self) {
+        for ty in self.raw_storage.values() {
+            if self.reject_f16_storage(ty) {
+                return;
+            }
+        }
         let mut needed = HashSet::new();
         for ty in self.raw_storage.values() {
             collect_hlsl_buffer_structs(ty, self.module, &mut needed);
@@ -130,33 +284,17 @@ impl<'a> HlslWriter<'a> {
                             )
                             .ok();
                         }
-                    } else if let Type::Array { elem, len: Some(n), stride } = &fl.ty {
-                        let st = (*stride).max(4);
-                        if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
-                            writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
-                            for k in 0..c {
-                                writeln!(
-                                    self.out,
-                                    "        _r.{fid}[_i].col{k} = asfloat(_b.Load2(_off + {}u + _i * {st}u + {}u));",
-                                    fl.offset,
-                                    u32::from(k) * 8
-                                )
-                                .ok();
-                            }
-                            self.out.push_str("    }\n");
-                        } else {
-                            let eoff = format!("(_off + {}u + _i * {st}u)", fl.offset);
-                            let load = raw_load_expr("_b", &eoff, elem, is_rw);
-                            writeln!(
-                                self.out,
-                                "    for (uint _i = 0u; _i < {n}u; _i++) {{ _r.{fid}[_i] = {load}; }}"
-                            )
-                            .ok();
-                        }
-                    } else {
-                        let foff = format!("(_off + {}u)", fl.offset);
-                        let load = raw_load_expr("_b", &foff, &fl.ty, is_rw);
-                        writeln!(self.out, "    _r.{fid} = {load};").ok();
+                    } else if !emit_raw_storage_field_load(
+                        &mut self.out,
+                        &format!("_r.{fid}"),
+                        &format!("(_off + {}u)", fl.offset),
+                        &fl.ty,
+                        is_buf,
+                        is_rw,
+                        0,
+                    ) {
+                        self.record_emit_error(WgslError::msg(RAW_ARRAY_DEPTH_ERR));
+                        return;
                     }
                 }
                 self.out.push_str("    return _r;\n}\n");
@@ -178,34 +316,16 @@ impl<'a> HlslWriter<'a> {
                         )
                         .ok();
                     }
-                } else if let Type::Array { elem, len: Some(n), stride } = &fl.ty {
-                    let step = (*stride).max(4);
-                    if is_buf && let Type::Mat(c, 2, Scalar::F32) = **elem {
-                        writeln!(self.out, "    for (uint _i = 0u; _i < {n}u; _i++) {{").ok();
-                        for k in 0..c {
-                            writeln!(
-                                self.out,
-                                "        _b.Store2(_off + {}u + _i * {step}u + {}u, asuint(_v.{fid}[_i].col{k}));",
-                                fl.offset,
-                                u32::from(k) * 8
-                            )
-                            .ok();
-                        }
-                        self.out.push_str("    }\n");
-                    } else {
-                        let eoff = format!("(_off + {}u + _i * {step}u)", fl.offset);
-                        let st = raw_store_stmt("_b", &eoff, elem, &format!("_v.{fid}[_i]"));
-                        writeln!(
-                            self.out,
-                            "    for (uint _i = 0u; _i < {n}u; _i++) {{ {st}; }}"
-                        )
-                        .ok();
-                    }
-                } else {
-                    let foff = format!("(_off + {}u)", fl.offset);
-                    let fval = format!("_v.{fid}");
-                    let st = raw_store_stmt("_b", &foff, &fl.ty, &fval);
-                    writeln!(self.out, "    {st};").ok();
+                } else if !emit_raw_storage_field_store(
+                    &mut self.out,
+                    &format!("_v.{fid}"),
+                    &format!("(_off + {}u)", fl.offset),
+                    &fl.ty,
+                    is_buf,
+                    0,
+                ) {
+                    self.record_emit_error(WgslError::msg(RAW_ARRAY_DEPTH_ERR));
+                    return;
                 }
             }
             self.out.push_str("}\n\n");
@@ -284,7 +404,7 @@ impl<'a> HlslWriter<'a> {
             Expr::Index { base, index } => {
                 let place = self.resolve_raw_storage_place_inner(base, cache)?;
                 let (step_stride, elem_ty) = match place.ty {
-                    Type::Array { elem, stride, .. } => (stride.max(4), *elem),
+                    Type::Array { elem, stride, .. } => (raw_array_stride(stride), *elem),
                     Type::Mat(_, r, Scalar::F32) => {
                         (if r == 2 { 8 } else { 16 }, Type::Vec(r, Scalar::F32))
                     }
@@ -312,7 +432,7 @@ impl<'a> HlslWriter<'a> {
     ) -> Option<(String, bool, String, u32, Option<u32>)> {
         let place = self.resolve_raw_storage_place(unwrap_addr_of(expr))?;
         let Type::Array { len, stride, .. } = place.ty else { return None };
-        Some((place.buf, place.is_rw, place.off, stride.max(4), len))
+        Some((place.buf, place.is_rw, place.off, raw_array_stride(stride), len))
     }
 
     /// Resolves an `atomic*(&place, ...)` operand backed by a raw storage buffer into
@@ -331,7 +451,7 @@ impl<'a> HlslWriter<'a> {
             return None;
         }
         let ty = self.raw_storage.get(name)?;
-        if matches!(ty, Type::Array { .. }) {
+        if matches!(ty, Type::Array { .. }) || self.reject_f16_storage(ty) {
             return None;
         }
         Some(raw_load_expr(&hlsl_ident(name), "0u", ty, self.is_rw_storage(name)))
@@ -340,7 +460,7 @@ impl<'a> HlslWriter<'a> {
     pub(super) fn try_emit_raw_storage_place_load(&self, expr: &Expr) -> Option<String> {
         let saved = self.hoisted_stmts.borrow().len();
         let place = self.resolve_raw_storage_place(expr)?;
-        if matches!(place.ty, Type::Array { .. }) {
+        if matches!(place.ty, Type::Array { .. }) || self.reject_f16_storage(&place.ty) {
             self.hoisted_stmts.borrow_mut().truncate(saved);
             return None;
         }
@@ -356,7 +476,7 @@ impl<'a> HlslWriter<'a> {
         let saved_hoisted = self.hoisted_stmts.borrow().len();
         let cache = if op != AssignOp::Assign { IndexCache::NonTrivial } else { IndexCache::None };
         let place = self.resolve_raw_storage_place_with(lhs, cache)?;
-        if matches!(place.ty, Type::Array { .. }) {
+        if matches!(place.ty, Type::Array { .. }) || self.reject_f16_storage(&place.ty) {
             self.hoisted_stmts.borrow_mut().truncate(saved_hoisted);
             return None;
         }

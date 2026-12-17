@@ -263,7 +263,7 @@ impl<'a> HlslWriter<'a> {
                 if a.len() >= 4
                     && let Some(kind) = self.hlsl_texture_kind(args.get(1))
                 {
-                    let method = match self.module.eval_const_u32(&args[0]) {
+                    let method = match self.eval_const_u32_scoped(&args[0]) {
                         Some(0) => "GatherRed",
                         Some(1) => "GatherGreen",
                         Some(2) => "GatherBlue",

@@ -19,7 +19,7 @@ use crate::wgsl::spv::{
     OP_F_ORD_LESS_THAN_EQUAL, OP_F_REM, OP_F_SUB, OP_F_UNORD_NOT_EQUAL, OP_I_ADD, OP_I_EQUAL,
     OP_I_MUL, OP_I_NOT_EQUAL, OP_I_SUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_S_DIV,
     OP_S_GREATER_THAN, OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL, OP_S_REM,
-    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_U_DIV,
+    OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_U_DIV,
     OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, OP_U_MOD,
     OP_VECTOR_SHUFFLE, SC_FUNCTION, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER, SC_UNIFORM,
     SC_UNIFORM_CONSTANT, SpvType, StructLayoutMode, Val, push_inst, resolve_ast_type,
@@ -328,16 +328,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         id
     }
 
-    fn emit_bitcast_if_needed(
-        &mut self,
-        id: u32,
-        from: Scalar,
-        to: Scalar,
-        dst_spv: SpvType,
-    ) -> Result<u32, WgslError> {
-        if from == to {
-            return Ok(id);
-        }
+    fn emit_bitcast_if_needed(&mut self, id: u32, from: Scalar, to: Scalar, dst_spv: SpvType) -> Result<u32, WgslError> {
+        if from == to { return Ok(id); }
         let tid = self.b.intern_type(dst_spv)?;
         let out = self.b.alloc_id();
         push_inst(&mut self.body, OP_BITCAST, &[tid, out, id]);
@@ -389,21 +381,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let hi_u = self.emit_ext(u32_tid, GLSL_PACK_HALF_2X16, &[hi_f]);
                 let v2u_tid = self.b.intern_type(SpvType::Vec(2, Scalar::U32))?;
                 let packed = self.emit_composite(v2u_tid, &[lo_u, hi_u]);
-                let id = self.emit_bitcast_if_needed(
-                    packed,
-                    Scalar::U32,
-                    *dst_s,
-                    SpvType::Vec(2, *dst_s),
-                )?;
+                let id = self.emit_bitcast_if_needed(packed, Scalar::U32, *dst_s, SpvType::Vec(2, *dst_s))?;
                 return Ok(Val { id, ty: target });
             }
             (Type::Vec(2, src_s), Type::Vec(4, Scalar::F16)) if is_32_bit_numeric(*src_s) => {
-                let bits = self.emit_bitcast_if_needed(
-                    v.id,
-                    *src_s,
-                    Scalar::U32,
-                    SpvType::Vec(2, Scalar::U32),
-                )?;
+                let bits = self.emit_bitcast_if_needed(v.id, *src_s, Scalar::U32, SpvType::Vec(2, Scalar::U32))?;
                 let u32_tid = self.b.intern_type(SpvType::U32)?;
                 let (lo_u, hi_u) = (self.b.alloc_id(), self.b.alloc_id());
                 push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[u32_tid, lo_u, bits, 0]);
@@ -436,32 +418,59 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Val { id, ty: target })
     }
 
-    pub(in crate::wgsl::spv) fn emit_binary_vals(
-        &mut self,
-        op: BinOp,
-        l: Val,
-        r: Val,
-    ) -> Result<Val, WgslError> {
+    fn emit_bin_op(&mut self, op: u16, tid: u32, a: u32, b: u32) -> u32 {
+        let id = self.b.alloc_id();
+        push_inst(&mut self.body, op, &[tid, id, a, b]);
+        id
+    }
+
+    fn splat_int(&mut self, ty: &Type, s: Scalar, id: u32) -> Result<u32, WgslError> {
+        Ok(self.splat_or_coerce(Val { id, ty: Type::Scalar(s) }, ty)?.id)
+    }
+
+    fn sanitize_int_divisor(&mut self, ty: &Type, s: Scalar, l: u32, r: u32) -> Result<u32, WgslError> {
+        let tid = self.b.intern_type(self.b.spv_type_for(ty, false)?)?;
+        let btid = self.b.intern_type(self.b.spv_type_for(&with_scalar(ty, Scalar::Bool), false)?)?;
+        let (z, one) = if s == Scalar::U32 {
+            (self.b.intern_const_u32(0)?, self.b.intern_const_u32(1)?)
+        } else {
+            (self.b.intern_const_i32(0)?, self.b.intern_const_i32(1)?)
+        };
+        let (zv, ov) = (self.splat_int(ty, s, z)?, self.splat_int(ty, s, one)?);
+        let mut bad = self.emit_bin_op(OP_I_EQUAL, btid, r, zv);
+        if s == Scalar::I32 {
+            let (min, neg1) = (self.b.intern_const_i32(i32::MIN)?, self.b.intern_const_i32(-1)?);
+            let (minv, neg1v) = (self.splat_int(ty, s, min)?, self.splat_int(ty, s, neg1)?);
+            let is_min = self.emit_bin_op(OP_I_EQUAL, btid, l, minv);
+            let is_neg1 = self.emit_bin_op(OP_I_EQUAL, btid, r, neg1v);
+            let ovf = self.emit_bin_op(OP_LOGICAL_AND, btid, is_min, is_neg1);
+            bad = self.emit_bin_op(OP_LOGICAL_OR, btid, bad, ovf);
+        }
+        let id = self.b.alloc_id();
+        push_inst(&mut self.body, OP_SELECT, &[tid, id, bad, ov, r]);
+        Ok(id)
+    }
+
+    pub(in crate::wgsl::spv) fn emit_binary_vals(&mut self, op: BinOp, l: Val, r: Val) -> Result<Val, WgslError> {
         if matches!(l.ty, Type::Mat(..)) || matches!(r.ty, Type::Mat(..)) {
             return self.emit_matrix_binary(op, l, r);
         }
-        let (l, r) = if matches!(op, BinOp::Shl | BinOp::Shr) {
-            let lty = l.ty.clone();
-            (l, self.coerce(r, &lty)?)
+        let (l, mut r) = if matches!(op, BinOp::Shl | BinOp::Shr) {
+            let u_ty = with_scalar(&l.ty, Scalar::U32);
+            let ru = self.splat_or_coerce(r, &u_ty)?;
+            let c31 = self.b.intern_const_u32(31)?;
+            let mask = self.splat_int(&u_ty, Scalar::U32, c31)?;
+            let u_tid = self.b.intern_type(self.b.spv_type_for(&u_ty, false)?)?;
+            (l, Val { id: self.emit_bin_op(OP_BITWISE_AND, u_tid, ru.id, mask), ty: u_ty })
         } else {
             self.match_vec_pair(l, r)?
         };
         let s = spv_scalar(scalar_of(&l.ty));
-        let is_cmp =
-            matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-        let res_ty = if is_cmp {
-            match l.ty {
-                Type::Vec(n, _) => Type::Vec(n, Scalar::Bool),
-                _ => Type::Scalar(Scalar::Bool),
-            }
-        } else {
-            l.ty.clone()
-        };
+        if matches!(op, BinOp::Div | BinOp::Mod) && matches!(s, Scalar::U32 | Scalar::I32) {
+            r.id = self.sanitize_int_divisor(&l.ty, s, l.id, r.id)?;
+        }
+        let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+        let res_ty = if is_cmp { with_scalar(&l.ty, Scalar::Bool) } else { l.ty.clone() };
         let spv_op = match (op, s) {
             (BinOp::Add, Scalar::F32) => OP_F_ADD,
             (BinOp::Add, _) => OP_I_ADD,
@@ -506,9 +515,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             (BinOp::Ge, _) => OP_S_GREATER_THAN_EQUAL,
         };
         let res_ty_id = self.b.intern_type(self.b.spv_type_for(&res_ty, false)?)?;
-        let id = self.b.alloc_id();
-        push_inst(&mut self.body, spv_op, &[res_ty_id, id, l.id, r.id]);
-        Ok(Val { id, ty: res_ty })
+        Ok(Val { id: self.emit_bin_op(spv_op, res_ty_id, l.id, r.id), ty: res_ty })
     }
 
     pub(in crate::wgsl::spv) fn match_vec_pair(&mut self, l: Val, r: Val) -> Result<(Val, Val), WgslError> {

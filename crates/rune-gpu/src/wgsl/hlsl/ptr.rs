@@ -11,8 +11,8 @@ use super::helpers::{entry_stage, hlsl_type_from_resolved};
 use super::storage::{IndexCache, RawStoragePlace, raw_load_expr, raw_store_stmt, unwrap_addr_of};
 use super::{HlslOptions, HlslWriter, IoKind};
 use crate::wgsl::{WgslError, WgslStage};
-use crate::wgsl::ast::{AccessMode, AddressSpace, Expr, Literal, TemplateArg, TypeExpr, UnOp};
-use crate::wgsl::check::{GlobalBindingInfo, Scalar, Type, ValidatedModule};
+use crate::wgsl::ast::{AccessMode, AddressSpace, BinOp, Expr, Literal, TemplateArg, TypeExpr, UnOp};
+use crate::wgsl::check::{ConstValue, GlobalBindingInfo, Scalar, Type, ValidatedModule};
 
 const CLASS_CBV: u8 = 1 << 0;
 const CLASS_SRV: u8 = 1 << 1;
@@ -198,6 +198,7 @@ pub(super) struct LocalScope {
     arrays: HashMap<String, String>,
     renames: HashMap<String, String>,
     ptrs: HashMap<String, PtrTarget>,
+    consts: HashMap<String, ConstValue>,
 }
 
 fn format_resolved_param_type(ty: &Type) -> (String, String, Option<String>) {
@@ -219,6 +220,7 @@ impl HlslWriter<'_> {
             arrays: self.local_array_elems.clone(),
             renames: self.local_renames.clone(),
             ptrs: self.ptr_lets.clone(),
+            consts: self.local_consts.clone(),
         }
     }
 
@@ -227,6 +229,7 @@ impl HlslWriter<'_> {
         self.local_array_elems = scope.arrays;
         self.local_renames = scope.renames;
         self.ptr_lets = scope.ptrs;
+        self.local_consts = scope.consts;
     }
 
     /// Maps an emitted HLSL struct type name back to its unescaped WGSL struct name, returning
@@ -292,7 +295,7 @@ impl HlslWriter<'_> {
         }
     }
 
-    fn record_emit_error(&self, err: WgslError) {
+    pub(super) fn record_emit_error(&self, err: WgslError) {
         let mut slot = self.emit_error.borrow_mut();
         if slot.is_none() {
             *slot = Some(err);
@@ -523,6 +526,7 @@ impl HlslWriter<'_> {
             self.locals.insert(name.to_owned(), ty);
         }
         self.local_renames.remove(name);
+        self.local_consts.remove(name);
         self.ptr_lets.insert(name.to_owned(), target);
         true
     }
@@ -559,5 +563,214 @@ impl HlslWriter<'_> {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn lookup_scoped_const(&self, name: &str) -> Option<ConstValue> {
+        if let Some(&v) = self.local_consts.get(name) {
+            return Some(v);
+        }
+        if self.locals.contains_key(name)
+            || self.local_array_elems.contains_key(name)
+            || self.ptr_lets.contains_key(name)
+        {
+            return None;
+        }
+        self.module.const_value(name)
+    }
+
+    pub(super) fn eval_const_u32_scoped(&self, expr: &Expr) -> Option<u32> {
+        self.eval_const_scoped(expr, None)?.as_u32()
+    }
+
+    pub(super) fn eval_const_scoped(&self, expr: &Expr, hint: Option<&TypeExpr>) -> Option<ConstValue> {
+        let val = self.eval_const_at(expr, 0)?;
+        Some(apply_const_hint(val, hint))
+    }
+
+    fn eval_const_at(&self, expr: &Expr, depth: u32) -> Option<ConstValue> {
+        const MAX_CONST_EVAL_DEPTH: u32 = 256;
+        if depth > MAX_CONST_EVAL_DEPTH {
+            return None;
+        }
+        match expr {
+            Expr::Lit(Literal::Bool(b)) => Some(ConstValue::Bool(*b)),
+            Expr::Lit(Literal::Int(v, Some('u'))) => Some(ConstValue::U32(*v as u32)),
+            Expr::Lit(Literal::Int(v, Some('i'))) => Some(ConstValue::I32(*v as i32)),
+            Expr::Lit(Literal::Int(v, _)) => Some(ConstValue::AbstractInt(*v)),
+            Expr::Lit(Literal::Float(v, Some('f' | 'h'))) => Some(ConstValue::F32(*v as f32)),
+            Expr::Lit(Literal::Float(v, _)) => Some(ConstValue::AbstractFloat(*v)),
+            Expr::Ident(name) => self.lookup_scoped_const(name),
+            Expr::Unary { op, expr } => eval_local_unary(*op, self.eval_const_at(expr, depth + 1)?),
+            Expr::Binary { op, left, right } => {
+                let l = self.eval_const_at(left, depth + 1)?;
+                let r = self.eval_const_at(right, depth + 1)?;
+                eval_local_bin(*op, l, r)
+            }
+            Expr::Call { callee, template_args, args } if template_args.is_empty() && args.is_empty() => {
+                match callee.as_str() {
+                    "u32" => Some(ConstValue::U32(0)),
+                    "i32" => Some(ConstValue::I32(0)),
+                    "f32" | "f16" => Some(ConstValue::F32(0.0)),
+                    "bool" => Some(ConstValue::Bool(false)),
+                    _ => None,
+                }
+            }
+            Expr::Call { callee, template_args, args } if template_args.is_empty() && args.len() == 1 => {
+                if !matches!(callee.as_str(), "u32" | "i32" | "f32" | "f16" | "bool") {
+                    return None;
+                }
+                eval_local_scalar_cast(callee, self.eval_const_at(&args[0], depth + 1)?)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn apply_const_hint(val: ConstValue, hint: Option<&TypeExpr>) -> ConstValue {
+    match hint {
+        Some(TypeExpr::Named(n)) if n == "u32" => val.as_u32().map_or(val, ConstValue::U32),
+        Some(TypeExpr::Named(n)) if n == "i32" => val.as_i32().map_or(val, ConstValue::I32),
+        Some(TypeExpr::Named(n)) if matches!(n.as_str(), "f32" | "f16") => {
+            val.as_f32().map_or(val, ConstValue::F32)
+        }
+        _ => val,
+    }
+}
+
+fn eval_local_scalar_cast(callee: &str, v: ConstValue) -> Option<ConstValue> {
+    Some(match callee {
+        "u32" => ConstValue::U32(match v {
+            ConstValue::U32(x) => x,
+            ConstValue::I32(x) => x as u32,
+            ConstValue::AbstractInt(x) => u32::try_from(x).ok()?,
+            ConstValue::F32(x) if x.is_finite() => x as u32,
+            ConstValue::AbstractFloat(x) if x.is_finite() => x as u32,
+            ConstValue::Bool(b) => u32::from(b),
+            _ => return None,
+        }),
+        "i32" => ConstValue::I32(match v {
+            ConstValue::I32(x) => x,
+            ConstValue::U32(x) => x as i32,
+            ConstValue::AbstractInt(x) => i32::try_from(x).ok()?,
+            ConstValue::F32(x) if x.is_finite() => x as i32,
+            ConstValue::AbstractFloat(x) if x.is_finite() => x as i32,
+            ConstValue::Bool(b) => i32::from(b),
+            _ => return None,
+        }),
+        "f32" | "f16" => ConstValue::F32(match v {
+            ConstValue::F32(x) => x,
+            ConstValue::AbstractFloat(x) => x as f32,
+            ConstValue::AbstractInt(x) => x as f32,
+            ConstValue::I32(x) => x as f32,
+            ConstValue::U32(x) => x as f32,
+            ConstValue::Bool(b) => if b { 1.0 } else { 0.0 },
+        }),
+        "bool" => ConstValue::Bool(match v {
+            ConstValue::Bool(b) => b,
+            ConstValue::U32(x) => x != 0,
+            ConstValue::I32(x) => x != 0,
+            ConstValue::F32(x) => x != 0.0,
+            ConstValue::AbstractInt(x) => x != 0,
+            ConstValue::AbstractFloat(x) => x != 0.0,
+        }),
+        _ => return None,
+    })
+}
+
+fn eval_local_unary(op: UnOp, v: ConstValue) -> Option<ConstValue> {
+    match (op, v) {
+        (UnOp::Neg, ConstValue::F32(x)) => Some(ConstValue::F32(-x)),
+        (UnOp::Neg, ConstValue::AbstractFloat(x)) => Some(ConstValue::AbstractFloat(-x)),
+        (UnOp::Neg, ConstValue::I32(x)) => x.checked_neg().map(ConstValue::I32),
+        (UnOp::Neg, ConstValue::AbstractInt(x)) => x.checked_neg().map(ConstValue::AbstractInt),
+        (UnOp::Not, ConstValue::Bool(b)) => Some(ConstValue::Bool(!b)),
+        (UnOp::BitNot, ConstValue::U32(x)) => Some(ConstValue::U32(!x)),
+        (UnOp::BitNot, ConstValue::I32(x)) => Some(ConstValue::I32(!x)),
+        (UnOp::BitNot, ConstValue::AbstractInt(x)) => Some(ConstValue::AbstractInt(!x)),
+        _ => None,
+    }
+}
+
+fn eval_local_bin(op: BinOp, l: ConstValue, r: ConstValue) -> Option<ConstValue> {
+    if matches!(l, ConstValue::Bool(_)) || matches!(r, ConstValue::Bool(_)) {
+        let (ConstValue::Bool(a), ConstValue::Bool(b)) = (l, r) else { return None };
+        return Some(ConstValue::Bool(match op {
+            BinOp::LogAnd | BinOp::BitAnd => a && b,
+            BinOp::LogOr | BinOp::BitOr => a || b,
+            BinOp::Eq => a == b,
+            BinOp::Ne => a != b,
+            _ => return None,
+        }));
+    }
+    if matches!(l, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
+        || matches!(r, ConstValue::F32(_) | ConstValue::AbstractFloat(_))
+    {
+        let to_f64 = |v| match v {
+            ConstValue::F32(x) => Some(f64::from(x)),
+            ConstValue::AbstractFloat(x) => Some(x),
+            ConstValue::AbstractInt(x) => Some(x as f64),
+            _ => None,
+        };
+        let (a, b) = (to_f64(l)?, to_f64(r)?);
+        let out = match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            BinOp::Mod => a % b,
+            _ => return None,
+        };
+        return Some(if matches!(l, ConstValue::F32(_)) || matches!(r, ConstValue::F32(_)) {
+            ConstValue::F32(out as f32)
+        } else {
+            ConstValue::AbstractFloat(out)
+        });
+    }
+    let to_i64 = |v| match v {
+        ConstValue::U32(x) => Some(i64::from(x)),
+        ConstValue::I32(x) => Some(i64::from(x)),
+        ConstValue::AbstractInt(x) => Some(x),
+        _ => None,
+    };
+    let (a, b) = (to_i64(l)?, to_i64(r)?);
+    let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
+    if !is_shift
+        && matches!(
+            (l, r),
+            (ConstValue::U32(_), ConstValue::I32(_)) | (ConstValue::I32(_), ConstValue::U32(_))
+        )
+    {
+        return None;
+    }
+    if is_shift && matches!(r, ConstValue::I32(_)) {
+        return None;
+    }
+    let is_u32 = matches!(l, ConstValue::U32(_)) || (!is_shift && matches!(r, ConstValue::U32(_)));
+    let is_i32 = !is_u32
+        && (matches!(l, ConstValue::I32(_)) || (!is_shift && matches!(r, ConstValue::I32(_))));
+    let max_shift: u32 = if is_u32 || is_i32 { 32 } else { 64 };
+    let out = match op {
+        BinOp::Add => a.checked_add(b)?,
+        BinOp::Sub => a.checked_sub(b)?,
+        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Div => a.checked_div(b)?,
+        BinOp::Mod if is_i32 && a == i64::from(i32::MIN) && b == -1 => return None,
+        BinOp::Mod => a.checked_rem(b)?,
+        BinOp::Shl => {
+            let s = u32::try_from(b).ok().filter(|&s| s < max_shift)?;
+            a.checked_shl(s).filter(|&v| v.checked_shr(s) == Some(a))?
+        }
+        BinOp::Shr => a.checked_shr(u32::try_from(b).ok().filter(|&s| s < max_shift)?)?,
+        BinOp::BitAnd => a & b,
+        BinOp::BitOr => a | b,
+        BinOp::BitXor => a ^ b,
+        _ => return None,
+    };
+    if is_u32 {
+        u32::try_from(out).ok().map(ConstValue::U32)
+    } else if is_i32 {
+        i32::try_from(out).ok().map(ConstValue::I32)
+    } else {
+        Some(ConstValue::AbstractInt(out))
     }
 }

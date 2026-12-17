@@ -385,9 +385,9 @@ impl<'a> HlslWriter<'a> {
                 .unwrap_or_else(|| "float".to_owned());
             let val = if let Some(&v) = self.opts.overrides.get(&o.name) {
                 match ty_str.as_str() {
-                    "bool" => if v != 0.0 { "true".to_owned() } else { "false".to_owned() },
-                    "uint" => format!("{}u", v as u32),
-                    "int" => format!("{}", v as i32),
+                    "bool" => if !v.is_nan() && v != 0.0 { "true".to_owned() } else { "false".to_owned() },
+                    "uint" => format!("{}u", if v.is_nan() { 0 } else { v as u32 }),
+                    "int" => format!("{}", if v.is_nan() { 0 } else { v as i32 }),
                     _ => format_hlsl_f32(v),
                 }
             } else if let Some(init) = &o.init {
@@ -477,7 +477,7 @@ impl<'a> HlslWriter<'a> {
             emitted_cbv.insert((sp, reg));
             for g in globals {
                 if g.space == AddressSpace::Immediate && self.reachable.includes_global(&g.name) {
-                    emit_cbuffer_global(&mut self.out, "_Imm", &g.name, &g.ty, reg, sp);
+                    emit_cbuffer_global(&mut self.out, self.module, "_Imm", &g.name, &g.ty, reg, sp)?;
                     emitted_any = true;
                 }
             }
@@ -687,7 +687,7 @@ impl<'a> HlslWriter<'a> {
                 _ if g.space == AddressSpace::Uniform => {
                     let (sp, reg) =
                         claim_reg(explicit, &mut emitted_cbv, &mut cbv, &mut occupied.cbv, 'b')?;
-                    emit_cbuffer_global(&mut self.out, "_U", &g.name, &g.ty, reg, sp);
+                    emit_cbuffer_global(&mut self.out, self.module, "_U", &g.name, &g.ty, reg, sp)?;
                     emitted_any = true;
                 }
                 _ if g.space == AddressSpace::Storage => {

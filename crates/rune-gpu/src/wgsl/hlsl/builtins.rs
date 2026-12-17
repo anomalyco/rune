@@ -326,7 +326,37 @@ impl<'a> HlslWriter<'a> {
     fn resolve_place_type(&self, expr: &Expr) -> Option<Type> {
         match expr {
             Expr::Unary { op: UnOp::AddrOf | UnOp::Deref, expr } => self.resolve_place_type(expr),
-            Expr::Ident(n) => self.module.globals().iter().find(|g| g.name == *n).map(|g| g.ty.clone()),
+            Expr::Ident(n) => {
+                if let Some(PtrTarget::RawStorage(raw)) = self.ptr_lets.get(n) {
+                    return Some(raw.ty.clone());
+                }
+                if self.ptr_lets.contains_key(n) {
+                    if let Some(lt) = self.locals.get(n) {
+                        return match lt.as_str() {
+                            "int" => Some(Type::Atomic(Scalar::I32)),
+                            "uint" => Some(Type::Atomic(Scalar::U32)),
+                            _ => self.raw_struct_name(lt).map(|sn| Type::Struct(sn.to_owned())),
+                        };
+                    }
+                    if let Some(elem) = self.local_array_elems.get(n) {
+                        let base = elem.split('[').next().unwrap_or(elem);
+                        let mut ty = match base {
+                            "int" => Type::Atomic(Scalar::I32),
+                            "uint" => Type::Atomic(Scalar::U32),
+                            _ => Type::Struct(self.raw_struct_name(base)?.to_owned()),
+                        };
+                        for _ in 0..=elem.bytes().filter(|&b| b == b'[').count() {
+                            ty = Type::Array { elem: Box::new(ty), len: None, stride: 4 };
+                        }
+                        return Some(ty);
+                    }
+                    return None;
+                }
+                if self.locals.contains_key(n) || self.local_array_elems.contains_key(n) {
+                    return None;
+                }
+                self.module.globals().iter().find(|g| g.name == *n).map(|g| g.ty.clone())
+            }
             Expr::Member { base, field } => {
                 let Type::Struct(sn) = self.resolve_place_type(base)? else { return None };
                 self.module.struct_layout(&sn)?.fields.iter().find(|f| f.name == *field).map(|f| f.ty.clone())
