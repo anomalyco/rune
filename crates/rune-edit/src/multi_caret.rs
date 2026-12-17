@@ -252,34 +252,45 @@ impl TextEdit {
     }
 
     /// Add a collapsed secondary caret at `byte` (clamped to a char boundary and snapped out of
-    /// pills). Overlapping or duplicate carets merge automatically. No-op on [`secure`](Self::secure)
-    /// fields. Returns `true` if the caret set changed.
+    /// horizontal rules and pills). Overlapping or duplicate carets merge automatically. No-op on
+    /// [`secure`](Self::secure) fields. Returns `true` if the caret set changed.
     pub fn add_caret(&mut self, byte: usize) -> bool {
         self.add_selection(byte, byte)
     }
 
     /// Add a secondary selection `(anchor, focus)` (clamped to char boundaries and snapped out of
-    /// pills). Overlapping carets merge automatically. No-op on [`secure`](Self::secure) fields.
-    /// Returns `true` if the caret set changed.
+    /// horizontal rules and pills). Overlapping carets merge automatically. No-op on
+    /// [`secure`](Self::secure) fields. Returns `true` if the caret set changed.
     pub fn add_selection(&mut self, anchor: usize, focus: usize) -> bool {
         if self.secure {
             return false;
         }
         self.sync_invariants();
         let before = self.carets();
-        let a = Self::clamp_char_boundary(&self.text, anchor);
-        let f = Self::clamp_char_boundary(&self.text, focus);
+        let mut a = Self::clamp_char_boundary(&self.text, anchor);
+        let mut f = Self::clamp_char_boundary(&self.text, focus);
+        if a == f && self.on_rule(f) {
+            let to = self.out_of_rule(f, f >= self.focus);
+            if self.on_rule(to) {
+                return false;
+            }
+            (a, f) = (to, to);
+        }
         self.secondary.push(SecondaryCaret::new(a, f));
         self.normalize_carets();
         self.typing = Typing::Inherited;
         self.carets() != before
     }
 
-    /// Replace the primary and secondary carets at once, clamping to char boundaries and merging
-    /// overlaps. On [`secure`](Self::secure) fields, secondary carets are ignored.
+    /// Replace the primary and secondary carets at once, clamping to char boundaries, snapping off
+    /// horizontal rules and pills, and merging overlaps. On [`secure`](Self::secure) fields,
+    /// secondary carets are ignored.
     pub fn set_carets(&mut self, primary: Caret, secondary: impl IntoIterator<Item = Caret>) {
+        let prev_focus = self.focus;
+        self.sync_invariants();
         self.anchor = Self::clamp_char_boundary(&self.text, primary.anchor);
         self.focus = Self::clamp_char_boundary(&self.text, primary.focus);
+        let forward = self.focus >= prev_focus;
         self.secondary.clear();
         if !self.secure {
             for c in secondary {
@@ -291,7 +302,7 @@ impl TextEdit {
         self.typing = Typing::Inherited;
         self.column = Column::Free;
         self.affinity = Affinity::Downstream;
-        self.normalize_carets();
+        self.normalize_carets_with_rule_dir(forward);
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
@@ -482,11 +493,24 @@ impl TextEdit {
             }
         }
         let target = if let Some(l) = layout && !self.is_masked() {
-            let disp = self.display_index(edge_focus);
-            l.move_line(disp, down, edge_col.goal()).and_then(|(j, x)| {
+            let mut cur_disp = self.display_index(edge_focus);
+            let mut cur_goal = edge_col.goal();
+            loop {
+                let Some((j, x)) = l.move_line(cur_disp, down, cur_goal) else {
+                    break None;
+                };
+                if (down && j <= cur_disp) || (!down && j >= cur_disp) {
+                    break None;
+                }
                 let m = self.model_index(j);
-                (m != edge_focus).then_some((m, Column::Kept(x)))
-            })
+                let col = if x.is_finite() { Column::Kept(x) } else { Column::Free };
+                if self.on_rule(m) {
+                    cur_disp = j;
+                    cur_goal = col.goal();
+                    continue;
+                }
+                break (m != edge_focus).then_some((m, col));
+            }
         } else {
             self.logical_vertical_step(edge_focus, down).map(|m| (m, Column::Free))
         };
@@ -507,21 +531,26 @@ impl TextEdit {
         let at = input::snap_mid_crlf(bytes, Self::clamp_char_boundary(&self.text, byte));
         let strip_cr = |nl: usize| if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
         let cur_start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let cur_nl = self.text[at..].find('\n').map(|i| at + i);
+        let mut cur_nl = self.text[at..].find('\n').map(|i| at + i);
         let cur_end = cur_nl.map_or(bytes.len(), strip_cr);
-        let (target_start, target_end) = if down {
-            let nl = cur_nl?;
-            let start = nl + 1;
-            let end = self.text[start..]
-                .find('\n')
-                .map_or(bytes.len(), |i| strip_cr(start + i));
-            (start, end)
-        } else {
-            let prev_nl = cur_start.checked_sub(1)?;
-            let start = self.text[..prev_nl].rfind('\n').map_or(0, |i| i + 1);
-            (start, strip_cr(prev_nl))
-        };
         let char_col = self.text[cur_start..at.clamp(cur_start, cur_end)].chars().count();
+        let mut line_start = cur_start;
+        let (target_start, target_end) = loop {
+            let (start, end) = if down {
+                let nl = cur_nl?;
+                let start = nl + 1;
+                cur_nl = self.text[start..].find('\n').map(|i| start + i);
+                (start, cur_nl.map_or(bytes.len(), strip_cr))
+            } else {
+                let prev_nl = line_start.checked_sub(1)?;
+                let start = self.text[..prev_nl].rfind('\n').map_or(0, |i| i + 1);
+                line_start = start;
+                (start, strip_cr(prev_nl))
+            };
+            if !self.on_rule(start) {
+                break (start, end);
+            }
+        };
         let target_slice = &self.text[target_start..target_end];
         let offset = target_slice
             .char_indices()
@@ -609,3 +638,5 @@ impl TextEdit {
 #[cfg(test)]
 #[path = "multi_caret_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod rule_tests;
