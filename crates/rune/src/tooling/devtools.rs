@@ -26,6 +26,13 @@ pub(crate) mod playground {
     /// Uninhabited zero-sized placeholder for `App::playground` when `devtools` is off.
     pub(crate) use crate::app::tooling_hooks::Playground;
 
+    // Keep `lib.rs`'s `crate::Playground` and `crate::playground` re-exports consumed in lean
+    // builds without touching `lib.rs` ahead of the `rune-devtools` extraction.
+    const _: () = {
+        assert!(std::mem::size_of::<crate::Playground<()>>() == 0);
+        assert!(std::mem::size_of::<crate::playground::Playground<()>>() == 0);
+    };
+
     /// Uninhabited placeholder for `RuntimeHooks::playground` when `devtools` is off.
     /// `Option<Box<Live<S>>>` stays pointer-sized (8 B on 64-bit) and always `None` (never
     /// allocated), while `TxCold::playground` retains an empty `Vec<Request>` of zero-sized
