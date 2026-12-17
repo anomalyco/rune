@@ -219,10 +219,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Cargo's explicit `--doc` overrides `[lib] doctest = false` in `crates/rune-{cpu-boot,el,runtime}/Cargo.toml`.
-          # Their moved `rune` doc examples reference the top-level `rune` facade crate (which
-          # cannot be added as a dependency without a cycle); exclude it until a follow-up converts them.
-          pkgs=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] not in ("rune-cpu-boot", "rune-el", "rune-runtime"))))')
+          # Cargo's explicit `--doc` overrides `[lib] doctest = false` on extracted crates whose doc
+          # examples reference a facade crate. Honor each target's `doctest` flag from Cargo metadata.
+          pkgs=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and any(t.get("doctest", False) for t in p.get("targets", [])))))')
           if [ -z "$pkgs" ]; then
             echo "error: doc-test package filter returned no packages" >&2
             exit 1
