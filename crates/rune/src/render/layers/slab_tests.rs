@@ -551,6 +551,7 @@ fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_target
         assert_eq!(t.slab_gen, gen_after, "surviving target must rebind to shrunk slab");
     }
     assert!(renderer.residency().check_invariants());
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -693,6 +694,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
         "oversized spare above 1 MiB must be dropped by trim_unused",
     );
     assert!(renderer2.residency().check_invariants());
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -770,6 +772,7 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
         assert_eq!(t.slab_gen, slab_gen);
     }
     assert!(renderer2.residency().check_invariants());
+    device.poll(rune_gpu::PollType::wait_indefinitely()).expect("drain before drop");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
