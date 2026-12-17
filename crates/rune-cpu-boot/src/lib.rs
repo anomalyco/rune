@@ -253,6 +253,22 @@ impl<'a> Scene<'a> {
         Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false }
     }
 
+    /// Target dimensions in device pixels (test helper).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Overrides the recorded glyph atlas reset counter (test helper).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_atlas_resets(&mut self, resets: u64) {
+        self.atlas_resets = resets;
+    }
+
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`).
     pub fn fade_stops(mut self, stops: [f32; 2]) -> Self {
         self.fade_stops = stops;

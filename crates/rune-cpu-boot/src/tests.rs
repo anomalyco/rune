@@ -336,7 +336,7 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
 
 #[test]
 fn damage_hashes_rehash_and_scope_marks_match_across_nested_layers_and_flats() {
-    use super::bin::{BinsScratch, plan_layers};
+    use super::bin::{Bins, BinsScratch, Show, plan_layers};
     use super::damage::{Flat, hashes, rehash};
     use super::image_stamps::ImageStamps;
     use super::raster::Spawn;

@@ -149,7 +149,8 @@ pub struct CpuEffectTarget<'a> {
 }
 
 impl<'a> CpuEffectTarget<'a> {
-    pub(crate) fn new(pixels: &'a mut [u8], stride: usize, scissor: [u32; 4]) -> Self {
+    #[doc(hidden)]
+    pub fn new(pixels: &'a mut [u8], stride: usize, scissor: [u32; 4]) -> Self {
         let [sx, sy, sw, sh] = scissor;
         if sw == 0 || sh == 0 {
             return Self {

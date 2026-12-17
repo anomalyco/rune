@@ -9,7 +9,8 @@ mod shadow;
 
 pub(super) use clip::Clip;
 #[cfg(any(test, feature = "test-hooks"))]
-pub(crate) use image::image;
+#[doc(hidden)]
+pub use image::image;
 pub(super) use image_sample::{
     ImageRow, PreparedImage, is_span_opaque, swizzle_opaque_rgba_to_bgra,
 };

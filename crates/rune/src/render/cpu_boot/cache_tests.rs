@@ -45,7 +45,7 @@ fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
 }
 
 fn reference_paint(scene: &Scene<'_>) -> Vec<u8> {
-    let (w, h) = scene.size;
+    let (w, h) = scene.size();
     let mut out = vec![0u8; w as usize * h as usize * 4];
     let _report = paint(scene, &mut Target::new(&mut out, w, h), 1).expect("reference paint");
     out
@@ -726,7 +726,7 @@ fn elided_cache_hit_survives_dirty_image_degraded_atlas_reset_and_fade_stops() {
         let mut scene = Scene::new(&elided, &text.atlas, &images, (64, 64), clear)
             .degraded(degraded)
             .fade_stops(stops);
-        scene.atlas_resets = resets;
+        scene.set_atlas_resets(resets);
         painter.paint(&scene, &mut Target::new(&mut buf, 64, 64)).unwrap();
         let ix = (12 + dx as usize) * 4 + 12 * 64 * 4;
         let rx = (32 + dx as usize) * 4 + 12 * 64 * 4;
