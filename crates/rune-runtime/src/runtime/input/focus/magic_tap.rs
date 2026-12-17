@@ -6,7 +6,7 @@
 //! handler handled the gesture so UIKit runs its system default when unhandled.
 
 use super::*;
-use crate::a11y::tree::{ANNOUNCER, ROOT, TOOLTIP, split_id};
+use crate::runtime::semantic::hooks::{self as a11y_hooks, A11yNodeId};
 
 impl RuntimeCore {
     /// Dispatches an iOS VoiceOver Magic Tap starting from the currently focused element (if any),
@@ -26,18 +26,15 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn perform_magic_tap_node(
         &mut self,
         app: &mut dyn AppDriver,
-        target: crate::a11y::NodeId,
+        target: A11yNodeId,
     ) -> bool {
         self.perform_magic_tap_target(app, Some(target))
     }
 
-    fn resolve_magic_tap_start(&self, target: Option<crate::a11y::NodeId>) -> Option<usize> {
+    fn resolve_magic_tap_start(&self, target: Option<A11yNodeId>) -> Option<usize> {
         let idx = match target {
             Some(ak_id) => {
-                if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
-                    return None;
-                }
-                let (id, _) = split_id(ak_id);
+                let id = a11y_hooks::resolve_target_node_id(ak_id)?;
                 self.tree.index_of_id(id)?
             }
             None => self.focused_index()?,
@@ -49,7 +46,7 @@ impl RuntimeCore {
     fn perform_magic_tap_target(
         &mut self,
         app: &mut dyn AppDriver,
-        target: Option<crate::a11y::NodeId>,
+        target: Option<A11yNodeId>,
     ) -> bool {
         if self.kbd.in_magic_tap || self.is_panicked() {
             return false;
@@ -76,7 +73,7 @@ impl RuntimeCore {
     fn dispatch_magic_tap_inner(
         &mut self,
         app: &mut dyn AppDriver,
-        target: Option<crate::a11y::NodeId>,
+        target: Option<A11yNodeId>,
     ) -> bool {
         let candidates: Vec<(usize, crate::el::MagicTapFn)> =
             match self.resolve_magic_tap_start(target) {

@@ -279,7 +279,7 @@ impl<'a> SemanticView<'a> {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn last_semantic_revision(self) -> crate::a11y::semantic::SemanticRevision {
+    #[doc(hidden)] pub fn last_semantic_revision(self) -> super::SemanticRevision {
         self.core.host.a11y_revision()
     }
 

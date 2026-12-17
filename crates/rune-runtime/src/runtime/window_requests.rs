@@ -6,6 +6,7 @@ use super::*;
 #[doc(hidden)] pub mod presentation;
 use presentation::FitHold;
 #[doc(hidden)] pub use presentation::{FitWindow, Latched, Title};
+#[doc(hidden)] pub use semantic::A11yTreeSlot;
 
 /// Window/host boundary state owned by [`RuntimeCore`]: system settings, zoom, titlebar, window
 /// frame/title/fit/minimize requests, popups, file dialogs, open-URL requests, accessibility and
@@ -305,14 +306,14 @@ use presentation::FitHold;
     /// `Tx::haptic` requests waiting for `Runtime::take_haptics`.
     #[doc(hidden)] pub haptics: crate::haptics::Haptics,
     /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
-    #[doc(hidden)] pub a11y: Option<Box<crate::a11y::tree::A11yTree>>,
+    #[doc(hidden)] pub a11y: Option<Box<dyn A11yTreeSlot>>,
     /// Monotonic counter feeding `SemanticRevision` across deactivate/reactivate cycles.
     #[doc(hidden)] pub a11y_revision: u64,
     /// Whether the OS currently reports an active screen reader (defaults to `false` in
     /// `Runtime::new` so headless tests stay deterministic).
     #[doc(hidden)] pub system_screen_reader: bool,
-    /// Covered-window screen-reader refresh pacer (`a11y/covered.rs`).
-    #[doc(hidden)] pub covered_a11y: crate::a11y::covered::State,
+    /// Covered-window screen-reader refresh pacer (`semantic::hooks::covered`).
+    #[doc(hidden)] pub covered_a11y: semantic::hooks::covered::State,
     /// `CommitState::commits` snapshot when `covered_a11y` was armed; any intervening commit
     /// (such as uncovering and drawing a visible frame) invalidates the stale deadline.
     #[doc(hidden)] pub covered_a11y_commit: u64,
@@ -513,7 +514,7 @@ impl HostState {
             a11y: None,
             a11y_revision: 0,
             system_screen_reader: false,
-            covered_a11y: crate::a11y::covered::State::Idle,
+            covered_a11y: semantic::hooks::covered::State::Idle,
             covered_a11y_commit: 0,
             page: None,
             wm_state: crate::WindowManagerState::default(),
@@ -694,18 +695,18 @@ impl HostState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn a11y(&self) -> Option<&crate::a11y::tree::A11yTree> {
+    #[doc(hidden)] pub fn a11y_slot(&self) -> Option<&dyn A11yTreeSlot> {
         self.a11y.as_deref()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn a11y_mut(&mut self) -> Option<&mut crate::a11y::tree::A11yTree> {
+    #[doc(hidden)] pub fn a11y_slot_mut(&mut self) -> Option<&mut dyn A11yTreeSlot> {
         self.a11y.as_deref_mut()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn a11y_or_insert(&mut self) -> &mut crate::a11y::tree::A11yTree {
-        self.a11y.get_or_insert_with(Default::default)
+    #[doc(hidden)] pub fn a11y_slot_or_insert_with(&mut self, make: impl FnOnce() -> Box<dyn A11yTreeSlot>) -> &mut dyn A11yTreeSlot {
+        &mut **self.a11y.get_or_insert_with(make)
     }
 
     #[inline]
@@ -716,14 +717,14 @@ impl HostState {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
-    #[doc(hidden)] pub fn a11y_revision(&self) -> crate::a11y::SemanticRevision {
-        crate::a11y::SemanticRevision::new(self.a11y_revision)
+    #[doc(hidden)] pub fn a11y_revision(&self) -> semantic::SemanticRevision {
+        semantic::SemanticRevision::new(self.a11y_revision)
     }
 
     #[inline]
-    #[doc(hidden)] pub fn next_a11y_revision(&mut self) -> crate::a11y::SemanticRevision {
+    #[doc(hidden)] pub fn next_a11y_revision(&mut self) -> semantic::SemanticRevision {
         self.a11y_revision = self.a11y_revision.saturating_add(1);
-        crate::a11y::SemanticRevision::new(self.a11y_revision)
+        semantic::SemanticRevision::new(self.a11y_revision)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

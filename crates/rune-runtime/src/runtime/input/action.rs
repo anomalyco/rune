@@ -191,7 +191,7 @@ use queue::{handler_name_for, stall_path};
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     HostBlur(Option<crate::FocusExit>),
     /// What assistive technology asked of an element (`a11y/actions.rs`).
-    A11y(String, crate::a11y::actions::A11yAct),
+    A11y(String, crate::runtime::semantic::A11yAct),
 }
 
 /// Boxed payload for [`Action::SecondaryRepost`].

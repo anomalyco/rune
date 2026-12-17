@@ -19,8 +19,12 @@
 #[cfg_attr(not(feature = "text-edit"), allow(dead_code))]
 #[doc(hidden)] pub mod runtime;
 
+#[cfg(feature = "text-edit")]
+use std::sync::OnceLock;
+
 #[doc(hidden)] pub use a11y::{
-    InputPrepFlags, input_prep_flags, placeholder_measure_key, prepare_secure_input_text,
+    EditA11yHooks, InputPrepFlags, input_prep_flags, placeholder_measure_key,
+    prepare_secure_input_text, register_edit_a11y, register_edit_a11y_bootstrap,
 };
 #[doc(hidden)] pub use a11y::{
     a11y_field_display_selection, a11y_field_select_bytes, a11y_field_selection,
@@ -32,12 +36,19 @@
 
 use super::{HookSlot, register_selection};
 use crate::KeyEvent;
-use crate::a11y::text::runs::Line;
 use crate::edit::EditOutcome;
 use crate::el::{EditFn, InputSpec, Tx};
-use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::app_ime::{KeyboardEdit, KeyboardTarget};
+use crate::runtime::semantic::hooks::Line;
+use crate::runtime::semantic::{SemanticHost, SemanticView};
 use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection};
+
+/// Paint sub-table for text-field rendering registered before `EDIT_HOOK` is published.
+#[doc(hidden)]
+pub struct EditPaintHooks {
+    #[doc(hidden)]
+    pub paint_text_field: fn(&mut RuntimeCore, &mut paint::content::TextLeaf),
+}
 
 /// Dispatch table for text-field editing, spellcheck, IME, field context menus, and field paint.
 #[allow(clippy::type_complexity)]
@@ -177,70 +188,68 @@ use crate::runtime::{AppDriver, RuntimeCore, field_menu, frame, paint, selection
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub key_commands_from_macos_selectors: fn(&[String]) -> crate::edit::KeyCommands,
-    #[doc(hidden)] pub a11y_edit_set_value: fn(
-        &mut SemanticHost<'_>,
-        &mut dyn AppDriver,
-        String,
-        rune_core::zeroize::Zeroizing<String>,
-        &mut Tx,
-    ) -> bool,
-    #[doc(hidden)] pub a11y_edit_replace: fn(
-        &mut SemanticHost<'_>,
-        &mut dyn AppDriver,
-        String,
-        rune_core::zeroize::Zeroizing<String>,
-        &mut Tx,
-    ) -> bool,
-    #[doc(hidden)] pub a11y_edit_select:
-        fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, usize, usize, &mut Tx) -> bool,
-    #[doc(hidden)] pub a11y_field_display_misspelled:
-        fn(SemanticView<'_>, usize, &str) -> Vec<(usize, usize)>,
-    #[doc(hidden)] pub a11y_field_display_misspelled_in_bands:
-        fn(SemanticView<'_>, usize, &str, &[(usize, usize)]) -> Vec<(usize, usize)>,
-    #[doc(hidden)] pub a11y_split_lines_for_spelling:
-        fn(&str, Vec<Line>, &[(usize, usize)], usize) -> Vec<Line>,
-    #[doc(hidden)] pub a11y_split_lines_for_spelling_with:
-        fn(Option<&str>, Vec<Line>, &[(usize, usize)], usize, bool) -> Vec<Line>,
-    #[doc(hidden)] pub a11y_field_select_bytes: fn(&InputSpec, usize, usize) -> (usize, usize),
-    #[doc(hidden)] pub a11y_hash_input_node_print: fn(
-        SemanticView<'_>,
-        usize,
-        &InputSpec,
-        bool,
-        bool,
-        bool,
-        &mut rune_core::fx::FxHasher,
-        &mut u64,
-    ),
-    #[doc(hidden)] pub a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
-    #[doc(hidden)] pub a11y_field_selection:
-        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<crate::a11y::TextSelection>,
-    #[doc(hidden)] pub a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
-    #[doc(hidden)] pub a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> std::borrow::Cow<'a, str>,
-    #[doc(hidden)] pub a11y_input_drawn_len:
-        fn(Option<&crate::el::TextSpec>, &InputSpec) -> Option<usize>,
-    #[doc(hidden)] pub a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut crate::a11y::Node),
-    #[doc(hidden)] pub a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
-    #[doc(hidden)] pub a11y_long_field_lines_box_print:
-        fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
-    #[doc(hidden)] pub a11y_long_field_build_lines_box:
-        fn(
-            SemanticView<'_>,
-            usize,
-            &crate::a11y::tree::Walk,
-        ) -> Vec<(crate::a11y::NodeId, crate::a11y::Node)>,
-    #[doc(hidden)] pub a11y_hash_input_line_cache:
-        fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
-    #[doc(hidden)] pub a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
-    #[doc(hidden)] pub a11y_input_focus_hash:
-        fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
     #[doc(hidden)] pub input_prep_flags: fn(&InputSpec) -> InputPrepFlags,
     #[doc(hidden)] pub prepare_secure_input_text: fn(&mut crate::el::TextSpec, &InputSpec),
     #[doc(hidden)] pub placeholder_measure_key: fn(&InputSpec, &crate::el::TextSpec, f32) -> u64,
 }
 
 #[cfg(feature = "text-edit")]
+static EDIT_PAINT_HOOK: OnceLock<EditPaintHooks> = OnceLock::new();
+#[cfg(feature = "text-edit")]
+static EDIT_PAINT_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+#[cfg(feature = "text-edit")]
 static EDIT_HOOK: HookSlot<EditHooks> = HookSlot::new();
+
+/// Registers the text-field paint sub-table; the first registration wins.
+#[inline]
+#[doc(hidden)]
+pub fn register_edit_paint(hooks: EditPaintHooks) {
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_PAINT_HOOK.set(hooks).ok();
+    }
+    #[cfg(not(feature = "text-edit"))]
+    let _ = hooks;
+}
+
+/// Registers the lazy bootstrap populating `EDIT_PAINT_HOOK` when editing initializes; the first
+/// registration wins.
+#[inline]
+#[doc(hidden)]
+pub fn register_edit_paint_bootstrap(boot: fn()) {
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_PAINT_BOOTSTRAP.set(boot).ok();
+    }
+    #[cfg(not(feature = "text-edit"))]
+    let _ = boot;
+}
+
+#[cfg(feature = "text-edit")]
+#[cold]
+#[inline(never)]
+fn ensure_edit_paint() {
+    if EDIT_PAINT_HOOK.get().is_some() {
+        return;
+    }
+    if let Some(boot) = EDIT_PAINT_BOOTSTRAP.get() {
+        boot();
+        if EDIT_PAINT_HOOK.get().is_some() {
+            return;
+        }
+    }
+    // Temporary default bootstrap until `rune-runtime-paint` is extracted into its own crate.
+    register_edit_paint(EditPaintHooks {
+        paint_text_field: RuntimeCore::paint_text_field_impl,
+    });
+}
+
+#[cfg(feature = "text-edit")]
+fn paint_text_field_dispatch(core: &mut RuntimeCore, leaf: &mut paint::content::TextLeaf) {
+    if let Some(h) = EDIT_PAINT_HOOK.get() {
+        (h.paint_text_field)(core, leaf);
+    }
+}
 
 #[cfg(all(feature = "text-edit", not(any(target_os = "ios", target_os = "android"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -283,6 +292,10 @@ fn register_edit_cold() {
     crate::runtime::host_hooks::register_popup_menu();
     crate::runtime::host_hooks::register_drag_out();
     rune_transfer::clipboard::register_html_pill_extractor(extract_html_pills_impl);
+    // Publish companion sub-tables before `EDIT_HOOK` so any concurrent reader observing
+    // `EDIT_HOOK` also observes both paint and accessibility handlers.
+    ensure_edit_paint();
+    a11y::ensure_edit_a11y();
     EDIT_HOOK.register(EditHooks {
         with_focused_state_dyn: RuntimeCore::with_focused_state_dyn_impl,
         copy_or_cut_focused: RuntimeCore::copy_or_cut_focused_impl,
@@ -314,7 +327,7 @@ fn register_edit_cold() {
         finish_text_drag_on_release: RuntimeCore::finish_text_drag_on_release_impl,
         run_text_drag_drop: RuntimeCore::run_text_drag_drop_impl,
         run_text_drag_os_end: RuntimeCore::run_text_drag_os_end_impl,
-        paint_text_field: RuntimeCore::paint_text_field_impl,
+        paint_text_field: paint_text_field_dispatch,
         single_line_scroll: crate::runtime::commit::text_layout::single_line_scroll,
         spell_pause_tick: crate::spell::pause::tick,
         spell_pause_waiting_for: crate::spell::pause::waiting_for,
@@ -325,27 +338,6 @@ fn register_edit_cold() {
         spell_misspelled_at: crate::spell::misspelled_at,
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         key_commands_from_macos_selectors: key_commands_from_macos_selectors_impl,
-        a11y_edit_set_value: crate::a11y::actions::edit_set_value,
-        a11y_edit_replace: crate::a11y::actions::edit_replace,
-        a11y_edit_select: crate::a11y::actions::edit_select,
-        a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
-        a11y_field_display_misspelled_in_bands: crate::a11y::text::field_display_misspelled_in_bands,
-        a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
-        a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
-        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
-        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
-        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
-        a11y_field_selection: crate::a11y::text::field_selection_impl,
-        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
-        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
-        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
-        a11y_input_props: crate::a11y::text::input_props_impl,
-        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
-        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
-        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
-        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
-        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
-        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
         input_prep_flags: a11y::input_prep_flags_impl,
         prepare_secure_input_text: a11y::prepare_secure_input_text_impl,
         placeholder_measure_key: a11y::placeholder_measure_key_impl,
@@ -472,7 +464,7 @@ fn register_edit_cold() {
     value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return false;
     };
     (h.a11y_edit_set_value)(host, app, path, value, tx)
@@ -486,7 +478,7 @@ fn register_edit_cold() {
     value: rune_core::zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return false;
     };
     (h.a11y_edit_replace)(host, app, path, value, tx)
@@ -501,7 +493,7 @@ fn register_edit_cold() {
     b: usize,
     tx: &mut Tx,
 ) -> bool {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return false;
     };
     (h.a11y_edit_select)(host, app, path, a, b, tx)
@@ -513,7 +505,7 @@ fn register_edit_cold() {
     i: usize,
     content: &str,
 ) -> Vec<(usize, usize)> {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return Vec::new();
     };
     (h.a11y_field_display_misspelled)(view, i, content)
@@ -526,7 +518,7 @@ fn register_edit_cold() {
     content: &str,
     bands: &[(usize, usize)],
 ) -> Vec<(usize, usize)> {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return Vec::new();
     };
     (h.a11y_field_display_misspelled_in_bands)(view, i, content, bands)
@@ -539,7 +531,7 @@ fn register_edit_cold() {
     misspelled: &[(usize, usize)],
     max_runs: usize,
 ) -> Vec<Line> {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return lines;
     };
     (h.a11y_split_lines_for_spelling)(content, lines, misspelled, max_runs)
@@ -553,7 +545,7 @@ fn register_edit_cold() {
     max_runs: usize,
     rtl_from_right: bool,
 ) -> Vec<Line> {
-    let Some(h) = edit() else {
+    let Some(h) = a11y::edit_a11y() else {
         return lines;
     };
     (h.a11y_split_lines_for_spelling_with)(content, lines, misspelled, max_runs, rtl_from_right)

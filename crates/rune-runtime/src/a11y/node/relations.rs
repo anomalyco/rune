@@ -12,20 +12,8 @@ use crate::runtime::semantic::SemanticView;
 /// Text named from an element's content stops here.
 const NAME_MAX: usize = 400;
 
-/// Which nodes stay visible in the accessibility tree and web mirror while an `El::modal` is
-/// open. Active modal members and (for anchored popup modals such as `menu` or `listbox`)
-/// their anchor trigger subtrees are in `included`; `outer_modal` marks enclosing outer modals
-/// that contain a kept trigger; `ancestor` marks all strict ancestors of `included` nodes.
-#[doc(hidden)] pub struct A11yModalMask {
-    #[doc(hidden)] pub included: Vec<bool>,
-    #[doc(hidden)] pub outer_modal: Vec<bool>,
-    #[doc(hidden)] pub ancestor: Vec<bool>,
-}
-
-impl A11yModalMask {
-    #[inline]
-    #[doc(hidden)] pub fn visible(&self, i: usize) -> bool { self.included[i] || self.ancestor[i] }
-}
+#[doc(hidden)]
+pub use crate::runtime::semantic::hooks::A11yModalMask;
 
 /// First descendant of `scope` in pre-order satisfying `pred`.
 fn find_in_scope(nodes: &[Node], scope: usize, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {

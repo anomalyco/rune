@@ -61,23 +61,9 @@ const F_SUB_MASK: u16 = F_SUB_WATCH_OR_DYN
     | F_SUB_CARET
     | F_SUB_VIRTUAL;
 
-/// Deterministic walk counters for unit tests verifying clean-subtree skipping.
 #[cfg(any(test, feature = "test-helpers"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[doc(hidden)] pub struct A11yWalkStats {
-    /// Nodes whose `spoken_text` / `label` own-content hash was recomputed.
-    #[doc(hidden)] pub content_hashed: usize,
-    /// Nodes whose geometry hash (`node_geom_hash`) was evaluated during Step 1.
-    #[doc(hidden)] pub geom_hashed: usize,
-    /// Nodes evaluated via `a11y_visit_node` (not skipped inside a clean subtree).
-    #[doc(hidden)] pub nodes_visited: usize,
-    /// Nodes skipped inside reused clean subtrees.
-    #[doc(hidden)] pub nodes_skipped: usize,
-    /// Maximal clean subtrees reused without walking their descendants.
-    #[doc(hidden)] pub subtrees_skipped: usize,
-    /// Whether the update took the focus-only fast path skipping the full `a11y_walk`.
-    #[doc(hidden)] pub focus_only: bool,
-}
+#[doc(hidden)]
+pub use crate::runtime::semantic::hooks::A11yWalkStats;
 
 #[doc(hidden)] pub struct A11yWalkOutcome {
     #[doc(hidden)] pub relations_dirty: bool,
