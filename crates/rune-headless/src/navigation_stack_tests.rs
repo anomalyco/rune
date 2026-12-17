@@ -301,3 +301,26 @@ fn focus_generation_tracks_active_page_changes_only() {
     assert!(commit_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
     assert_eq!(nav.focus_generation(), 3);
 }
+
+#[test]
+fn navigation_stack_overflowing_deadline_settles_without_wedging() {
+    let mut nav = NavigationStackState::new(Route::Home).with_transition_duration(f64::MAX);
+    let push_eff = collect(nav.push_at(Route::List, f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert!(!push_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+
+    drop(nav.begin_swipe(400.0, f64::MAX));
+    drop(nav.update_swipe(40.0, 400.0, f64::MAX));
+    let cancel_eff = collect(nav.end_swipe(Some(0.0), false, f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert!(!cancel_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+
+    let pop_eff = collect(nav.pop_at(f64::MAX));
+    assert!(nav.phase().is_idle());
+    assert!(!pop_eff.iter().any(|e| matches!(e, NavigationEffect::WakeAt { .. })));
+
+    let attempt = nav.seq.next();
+    nav.phase = NavigationPhase::Pushing { from: Route::Home, attempt, due: f64::INFINITY };
+    assert!(nav.poll(0.0));
+    assert!(nav.phase().is_idle());
+}

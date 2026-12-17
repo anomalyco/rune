@@ -214,6 +214,9 @@ fn rect_contains(rect: [f32; 4], pt: [f32; 2]) -> bool {
 
 #[inline]
 fn rect_distance_sq(rect: [f32; 4], pt: [f32; 2]) -> f32 {
+    if !pt[0].is_finite() || !pt[1].is_finite() || !rect.iter().all(|v| v.is_finite()) {
+        return f32::INFINITY;
+    }
     let w = rect[2].max(0.0);
     let h = rect[3].max(0.0);
     let dx = if pt[0] < rect[0] {
@@ -334,12 +337,19 @@ pub fn resolve_sortable_target_in_groups(
         let mut best_group: Option<&Option<String>> = None;
         let mut best_cross_dist = f32::INFINITY;
         let p_cross = axis.cross(pointer);
+        if !p_cross.is_finite() {
+            return None;
+        }
 
         for it in items {
-            let (c_start, c_len) = match axis {
-                SortableAxis::Vertical => (it.rect[0], it.rect[2].max(0.0)),
-                SortableAxis::Horizontal => (it.rect[1], it.rect[3].max(0.0)),
+            let (c_start, raw_len) = match axis {
+                SortableAxis::Vertical => (it.rect[0], it.rect[2]),
+                SortableAxis::Horizontal => (it.rect[1], it.rect[3]),
             };
+            if !c_start.is_finite() || !raw_len.is_finite() {
+                continue;
+            }
+            let c_len = raw_len.max(0.0);
             let c_dist = if p_cross < c_start {
                 c_start - p_cross
             } else if p_cross > c_start + c_len {

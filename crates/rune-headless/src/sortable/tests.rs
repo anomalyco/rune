@@ -948,3 +948,26 @@ fn sortable_pointer_and_auto_scroll_guard_non_finite_and_negative_inputs() {
     let fx: Vec<_> = tick(&mut st, 1.05).into_iter().collect();
     assert!(matches!(fx.as_slice(), [SortableEffect::ScrollTo(off)] if off.is_finite() && *off > 0.0));
 }
+
+#[test]
+fn sortable_distance_skips_nan_rects_in_grouped_and_ungrouped_targets() {
+    let groups = vec![
+        SortableGroupBounds::new("bad", 0).header_rect([f32::NAN, 0.0, 100.0, 20.0]),
+        SortableGroupBounds::new("ok", 0).body_rect([200.0, 200.0, 100.0, 40.0]),
+    ];
+    let dragged = vec!["x".to_owned()];
+    assert_eq!(
+        resolve_sortable_target_in_groups(&[], &groups, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0, None),
+        Some(SortableTarget::gap(Some("ok".into()), 0)),
+    );
+    let items = vec![
+        SortableItemBounds::new("n", 0, [f32::NAN, 0.0, 100.0, 40.0]).group("bad"),
+        SortableItemBounds::new("a", 0, [200.0, 0.0, 100.0, 40.0]).group("ok"),
+    ];
+    assert_eq!(
+        resolve_sortable_target(&items, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0),
+        Some(SortableTarget::gap(Some("ok".into()), 0)),
+    );
+    let only_nan = vec![SortableItemBounds::new("n", 0, [0.0, 0.0, f32::NAN, 40.0]).group("bad")];
+    assert_eq!(resolve_sortable_target(&only_nan, &dragged, [10.0, 10.0], SortableAxis::Vertical, 0.0), None);
+}

@@ -546,3 +546,36 @@ fn runtime_end_to_end_drag_wire_nudge_delete_and_a11y() {
     assert_eq!(rt.state.graph.nodes().len(), 1);
     assert!(rt.state.graph.edges().is_empty());
 }
+
+#[test]
+fn node_graph_bounds_skips_non_finite_rects_and_clamps_span() {
+    let mut g = NodeGraphState::new();
+    assert_eq!(g.graph_bounds(), None);
+    assert_eq!(g.selection_bounds(), None);
+
+    let mut nan_node = sample_node("nan", "NaN", [0.0, 0.0]);
+    nan_node.position = [f32::NAN, 0.0];
+    g.add_node(nan_node);
+    let mut inf_node = sample_node("inf", "Inf", [0.0, 0.0]);
+    inf_node.size = [f32::INFINITY, 40.0];
+    g.add_node(inf_node);
+    assert_eq!(g.graph_bounds(), None);
+    g.select_node(&"nan".into(), false);
+    assert_eq!(g.selection_bounds(), None);
+
+    g.add_node(sample_node("ok", "Ok", [10.0, 20.0]));
+    assert_eq!(g.graph_bounds(), Some([10.0, 20.0, 160.0, 80.0]));
+    g.select_node(&"ok".into(), true);
+    assert_eq!(g.selection_bounds(), Some([10.0, 20.0, 160.0, 80.0]));
+
+    let mut wide = sample_node("wide", "Wide", [0.0, 0.0]);
+    wide.position = [f32::MAX, 0.0];
+    wide.size = [0.0, 10.0];
+    g.add_node(wide);
+    let mut neg = sample_node("neg", "Neg", [0.0, 0.0]);
+    neg.position = [-f32::MAX, 0.0];
+    neg.size = [0.0, 10.0];
+    g.add_node(neg);
+    let b = g.graph_bounds().expect("finite span");
+    assert!(b.iter().all(|v| v.is_finite()));
+}

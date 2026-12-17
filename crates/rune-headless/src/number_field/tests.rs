@@ -801,3 +801,18 @@ fn headless_number_field_preserve_invalid_draft_f64_codec_and_controlled() {
     assert_eq!(rt.state.nf.text(), "20");
     assert!(!rt.state.nf.is_invalid());
 }
+
+#[test]
+fn scrub_active_ignores_non_finite_moves_without_poisoning_last_x() {
+    let spec = NumberFieldSpec::normalized(Some(0.0), Some(100.0), 1.0, None, Some(1), false, true);
+    let ctx = ScrubContext { spec, rate: DEFAULT_SCRUB_RATE, current_value: Some(10.0), current_text: "10" };
+    let mut st = ScrubState::Idle;
+    assert!(st.step(ScrubEvent::Down { point: [20.0, 10.0] }, ctx).is_empty());
+    let started: Vec<_> = st.step(ScrubEvent::Move { point: [28.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(started, vec![ScrubEffect::Began(10.0), ScrubEffect::Changed(12.0)]);
+    for bad_x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(st.step(ScrubEvent::Move { point: [bad_x, 10.0], shift: false, alt: false }, ctx).is_empty());
+    }
+    let next: Vec<_> = st.step(ScrubEvent::Move { point: [32.0, 10.0], shift: false, alt: false }, ctx).into_iter().collect();
+    assert_eq!(next, vec![ScrubEffect::Changed(13.0)]);
+}

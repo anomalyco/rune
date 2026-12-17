@@ -329,8 +329,14 @@ macro_rules! step_scrub_machine {
                     effects
                 }
                 $State::Active { last_x, grip, $($mfield),+, .. } => {
-                    let _ = grip.moved(point);
+                    if !point[0].is_finite() {
+                        return Effects::none();
+                    }
                     let $mdx = point[0] - *last_x;
+                    if !$mdx.is_finite() {
+                        return Effects::none();
+                    }
+                    let _ = grip.moved(point);
                     *last_x = point[0];
                     let ($mshift, $malt, $rate_m) = (shift, alt, rate);
                     $move_active
