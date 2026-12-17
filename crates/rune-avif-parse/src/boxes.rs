@@ -138,7 +138,7 @@ impl FourCc {
     #[inline]
     #[must_use]
     pub const fn is_derived_image(self) -> bool {
-        matches!(self.0, *b"iden" | *b"grid" | *b"iovl" | *b"tmap")
+        matches!(self, Self::IDEN | Self::GRID | Self::IOVL | Self::TMAP)
     }
 }
 
