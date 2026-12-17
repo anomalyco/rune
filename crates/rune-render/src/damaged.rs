@@ -18,9 +18,7 @@ mod arm;
 pub mod copy_ring;
 pub mod cull;
 mod draw_armed;
-// Temporarily mounted here while #8812 owns `lib.rs`; PR 6 moves `mod hash_bits;` to `lib.rs`.
-#[path = "hash_bits.rs"]
-pub(crate) mod hash_bits;
+pub(crate) use crate::hash_bits;
 pub mod hazards;
 pub mod restore;
 pub mod retained;

@@ -19,7 +19,12 @@ pub mod build_obs;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub mod csd_corners;
+#[cfg(any(feature = "partial-damage", test))]
 #[doc(hidden)]
+pub mod damaged;
+#[cfg(not(any(feature = "partial-damage", test)))]
+#[doc(hidden)]
+#[path = "damaged_stub.rs"]
 pub mod damaged;
 #[doc(hidden)]
 pub mod draw;
@@ -218,6 +223,7 @@ mod frame_profile;
 pub mod gpu_timer;
 #[cfg(test)]
 mod gpu_timer_tests;
+pub(crate) mod hash_bits;
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
@@ -241,7 +247,7 @@ pub mod outlines;
 pub mod pass;
 #[doc(hidden)]
 pub mod pipelines;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "partial-damage", test)))]
 #[doc(hidden)]
 pub mod pixel_check;
 #[doc(hidden)]
@@ -430,7 +436,14 @@ pub const ATLAS_PAGE0_START_ROWS: u32 = ATLAS_START_ROWS;
 /// the process's exit code is 3.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn loop_pixel_check_failed() -> bool {
-    pixel_check::failed()
+    #[cfg(any(feature = "partial-damage", test))]
+    {
+        pixel_check::failed()
+    }
+    #[cfg(not(any(feature = "partial-damage", test)))]
+    {
+        false
+    }
 }
 
 /// The kinds the frame pass has a pipeline of its own for (`regen_dxbc` compiles each).

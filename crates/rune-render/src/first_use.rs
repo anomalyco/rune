@@ -18,9 +18,12 @@ use super::{
         scroll_fade_blur::ScrollFadeBlurPipelines,
     },
 };
+#[cfg(any(feature = "partial-damage", test))]
+use super::damaged::retained::{
+    Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit,
+};
 use super::{
     Renderer,
-    damaged::retained::{Blit as DamageBlit, Clear as DamageClear, OffsetBlit as DamageOffsetBlit},
     draw::compact_glyph::pipeline as compact_glyph,
     pass::blit::BackdropBlit,
     surface_alpha::AlphaSurface,
@@ -188,9 +191,12 @@ impl Renderer {
                 }
             })),
             ("damage_and_blit", ms(|| {
-                drop(DamageBlit::new(device, self.format));
-                drop(DamageOffsetBlit::new(device, self.format));
-                drop(DamageClear::new(device, self.format));
+                #[cfg(any(feature = "partial-damage", test))]
+                {
+                    drop(DamageBlit::new(device, self.format));
+                    drop(DamageOffsetBlit::new(device, self.format));
+                    drop(DamageClear::new(device, self.format));
+                }
                 drop(BackdropBlit::new(device, self.format));
                 #[cfg(not(target_arch = "wasm32"))]
                 drop(CsdCorners::new(device, self.format));
