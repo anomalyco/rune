@@ -1,21 +1,20 @@
 //! Ogg (Vorbis, Opus) and WebM/Matroska audio, which AVFoundation can't read: decoded in Rust
-//! to 16-bit PCM, streamed to a temporary WAV file that AVPlayer then plays. Only the
-//! compressed clip is held in memory while it decodes.
+//! via `rune-audio` to 16-bit PCM, streamed to a temporary WAV file that AVPlayer then plays.
+//! Only the compressed clip is held in memory while it decodes.
 
+use rune_audio::{
+    AudioError, DecodeLimits, EBML_MAGIC, EbmlCodec, EbmlReader, OggCodec, OggPacketReader,
+    OpusDecoder, VorbisDecoder, VorbisError, identify_packet, parse_vorbis_head,
+    parse_xiph_laced_headers,
+};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, DecoderOptions};
-use symphonia::core::errors::Error;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 /// A WAV's sizes are 32-bit: at most this many 16-bit samples (about 6 hours of 48 kHz stereo).
 const MAX_SAMPLES: u64 = (u32::MAX as u64 - 36) / 2;
 const TOO_LONG: &str = "too long to decode (a WAV holds about 6 hours of 48 kHz stereo)";
+const NS_PER_SEC: u128 = 1_000_000_000;
 
 /// What a decode produced.
 struct Format {
@@ -25,123 +24,340 @@ struct Format {
     keep: Option<u64>,
 }
 
+enum Decoder {
+    Vorbis(Box<VorbisDecoder>),
+    Opus(Box<OpusDecoder>),
+}
+
+fn fail(err: AudioError) -> String {
+    format!("can't decode this audio: {err}")
+}
+
 /// An Ogg or EBML (WebM, Matroska) stream, by its first bytes.
 pub(super) fn sniff(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"OggS") || bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+    bytes.starts_with(b"OggS") || bytes.starts_with(&EBML_MAGIC)
 }
 
 /// Decodes the first Vorbis or Opus track, handing `push` interleaved samples as they come.
-fn decode(bytes: Vec<u8>, push: &mut dyn FnMut(&[i16]) -> Result<(), String>) -> Result<Format, String> {
-    let fail = |e: Error| format!("can't decode this audio: {e}");
-    let ogg = bytes.starts_with(b"OggS");
-    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
-    let options = FormatOptions { enable_gapless: true, ..Default::default() };
-    let mut format = symphonia::default::get_probe()
-        .format(&Hint::new(), stream, &options, &MetadataOptions::default())
-        .map_err(fail)?
-        .format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| matches!(t.codec_params.codec, CODEC_TYPE_VORBIS | CODEC_TYPE_OPUS))
-        .ok_or("no Vorbis or Opus audio track")?;
-    let (id, params) = (track.id, track.codec_params.clone());
-    let mut decoder = if params.codec == CODEC_TYPE_OPUS {
-        Decoder::Opus(Box::new(Opus::new(params.extra_data.as_deref().unwrap_or_default())?))
+fn decode(
+    bytes: &[u8],
+    push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+) -> Result<Format, String> {
+    let limits = DecodeLimits::default();
+    if bytes.starts_with(b"OggS") {
+        decode_ogg(bytes, limits, push)
+    } else if bytes.starts_with(&EBML_MAGIC) {
+        decode_ebml(bytes, limits, push)
     } else {
-        Decoder::Vorbis(symphonia::default::get_codecs().make(&params, &DecoderOptions::default()).map_err(fail)?, None)
-    };
-    let mut out = Format { rate: params.sample_rate.unwrap_or(48_000), channels: 0, keep: None };
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(fail(e)),
-        };
-        if packet.track_id() != id {
+        Err(fail(AudioError::UnsupportedFormat))
+    }
+}
+
+fn decode_ogg(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+) -> Result<Format, String> {
+    let mut reader = OggPacketReader::with_limits(bytes, limits);
+    let mut saw_bos = false;
+    let mut bos = None;
+    while let Some(pkt) = reader.next_packet().map_err(fail)? {
+        if !pkt.is_bos {
+            if !saw_bos {
+                return Err(fail(AudioError::InvalidChunk));
+            }
+            break;
+        }
+        saw_bos = true;
+        let codec = identify_packet(&pkt.data);
+        if matches!(codec, OggCodec::Vorbis | OggCodec::Opus) {
+            bos = Some((pkt, codec));
+            break;
+        }
+    }
+    let (bos_pkt, codec) = bos.ok_or_else(|| "no Vorbis or Opus audio track".to_string())?;
+    if bos_pkt.is_eos {
+        return Err(fail(AudioError::MissingData));
+    }
+    let mut pcm_f32 = Vec::new();
+    let mut pcm_i16 = Vec::new();
+    match codec {
+        OggCodec::Opus => decode_ogg_opus(
+            &mut reader,
+            bos_pkt.serial,
+            &bos_pkt.data,
+            limits,
+            &mut pcm_f32,
+            &mut pcm_i16,
+            push,
+        ),
+        OggCodec::Vorbis => decode_ogg_vorbis(
+            &mut reader,
+            bos_pkt.serial,
+            &bos_pkt.data,
+            limits,
+            &mut pcm_f32,
+            &mut pcm_i16,
+            push,
+        ),
+        OggCodec::Flac | OggCodec::Unknown => Err("no Vorbis or Opus audio track".into()),
+    }
+}
+
+fn decode_ogg_opus(
+    reader: &mut OggPacketReader<'_>,
+    serial: u32,
+    head_bytes: &[u8],
+    limits: DecodeLimits,
+    pcm_f32: &mut Vec<f32>,
+    pcm_i16: &mut Vec<i16>,
+    push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+) -> Result<Format, String> {
+    let mut decoder = Box::new(new_opus(head_bytes, limits)?);
+    let rate = decoder.sample_rate();
+    let channels = u16::from(decoder.channels());
+    limits.validate_stream(rate, channels).map_err(fail)?;
+    let mut saw_tags = false;
+    let mut decoded_frames = 0u64;
+    let mut initial_offset: Option<u64> = None;
+    let mut last_granule: Option<u64> = None;
+
+    while let Some(pkt) = reader.next_packet().map_err(fail)? {
+        if pkt.serial != serial {
             continue;
         }
-        match &mut decoder {
-            Decoder::Vorbis(d, buffer) => match d.decode(&packet) {
-                Ok(audio) => {
-                    let spec = *audio.spec();
-                    out.rate = spec.rate;
-                    out.channels = spec.channels.count() as u16;
-                    let buffer = buffer.get_or_insert_with(|| SampleBuffer::new(audio.capacity() as u64, spec));
-                    if buffer.capacity() < audio.capacity() * spec.channels.count() {
-                        *buffer = SampleBuffer::new(audio.capacity() as u64, spec);
+        if !saw_tags {
+            if !pkt.data.starts_with(b"OpusTags") {
+                return Err(fail(AudioError::InvalidHeader));
+            }
+            saw_tags = true;
+            if pkt.is_eos {
+                break;
+            }
+            continue;
+        }
+        pcm_f32.clear();
+        let mut decoded_ok = false;
+        match decoder.decode_packet_with_skip(&pkt.data, pcm_f32) {
+            Ok((written, skipped)) => {
+                decoded_ok = true;
+                decoded_frames = decoded_frames.saturating_add((written + skipped) as u64);
+                if !pcm_f32.is_empty() {
+                    f32_to_i16(pcm_f32, pcm_i16);
+                    push(pcm_i16)?;
+                }
+            }
+            // A damaged packet is skipped, as a player would.
+            Err(AudioError::InvalidData | AudioError::UnexpectedEof) => {}
+            Err(e) => return Err(format!("Opus: {e}")),
+        }
+        if let Some(granule) = pkt.granule_position {
+            if decoded_ok && initial_offset.is_none() {
+                // RFC 7845 §4.5: account for streams starting at a nonzero granule offset.
+                initial_offset = Some(granule.saturating_sub(decoded_frames));
+            }
+            last_granule = Some(granule);
+        }
+        if pkt.is_eos {
+            break;
+        }
+    }
+    if !saw_tags {
+        return Err(fail(AudioError::MissingData));
+    }
+    // Ogg Opus ends at its last granule position, which counts the pre-skip (RFC 7845 §4).
+    let keep = last_granule.map(|end| {
+        let start = initial_offset.unwrap_or(0);
+        end.saturating_sub(start)
+            .saturating_sub(u64::from(decoder.pre_skip()))
+            .saturating_mul(u64::from(channels))
+    });
+    Ok(Format { rate, channels, keep })
+}
+
+fn decode_ogg_vorbis(
+    reader: &mut OggPacketReader<'_>,
+    serial: u32,
+    ident: &[u8],
+    limits: DecodeLimits,
+    pcm_f32: &mut Vec<f32>,
+    pcm_i16: &mut Vec<i16>,
+    push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+) -> Result<Format, String> {
+    let head = parse_vorbis_head(ident).map_err(fail)?;
+    limits.validate_stream(head.sample_rate, u16::from(head.channels)).map_err(fail)?;
+    let mut comment: Option<Vec<u8>> = None;
+    let mut setup: Option<Vec<u8>> = None;
+    let mut headers_ended = false;
+    while let Some(pkt) = reader.next_packet().map_err(fail)? {
+        if pkt.serial != serial {
+            continue;
+        }
+        if comment.is_none() {
+            if pkt.is_eos {
+                return Err(fail(AudioError::MissingData));
+            }
+            comment = Some(pkt.data);
+        } else {
+            headers_ended = pkt.is_eos;
+            setup = Some(pkt.data);
+            break;
+        }
+    }
+    let (Some(comment), Some(setup)) = (comment, setup) else {
+        return Err(fail(AudioError::MissingData));
+    };
+    let mut decoder = VorbisDecoder::from_headers(ident, &comment, &setup)
+        .map_err(|e| fail(AudioError::from(e)))?;
+    let rate = decoder.sample_rate();
+    let channels = u16::from(decoder.channels());
+    let mut last_granule: Option<u64> = None;
+
+    if !headers_ended {
+        while let Some(pkt) = reader.next_packet().map_err(fail)? {
+            if pkt.serial != serial {
+                continue;
+            }
+            pcm_f32.clear();
+            match decoder.decode_packet(&pkt.data, pcm_f32) {
+                Ok(_) => {
+                    if !pcm_f32.is_empty() {
+                        f32_to_i16(pcm_f32, pcm_i16);
+                        push(pcm_i16)?;
                     }
-                    buffer.copy_interleaved_ref(audio);
-                    push(buffer.samples())?;
                 }
                 // A damaged packet is skipped, as a player would.
-                Err(Error::DecodeError(_)) => {}
-                Err(e) => return Err(fail(e)),
-            },
-            Decoder::Opus(o) => {
-                out.rate = 48_000;
-                out.channels = o.channels as u16;
-                push(o.decode(&packet.data)?)?;
+                Err(VorbisError::InvalidPacket) => {}
+                Err(e) => return Err(fail(AudioError::from(e))),
+            }
+            if pkt.granule_position.is_some() {
+                last_granule = pkt.granule_position;
+            }
+            if pkt.is_eos {
+                break;
             }
         }
     }
-    // Ogg Opus ends at its last granule position, which counts the pre-skip (RFC 7845 §4).
-    if let (Decoder::Opus(o), Some(end), true) = (&decoder, params.n_frames, ogg) {
-        out.keep = Some(end.saturating_sub(o.pre_skip as u64) * o.channels as u64).filter(|&keep| keep > 0);
-    }
-    Ok(out)
+    let keep = last_granule.filter(|&g| g > 0).map(|g| g.saturating_mul(u64::from(channels)));
+    Ok(Format { rate, channels, keep })
 }
 
-enum Decoder {
-    Vorbis(Box<dyn symphonia::core::codecs::Decoder>, Option<SampleBuffer<i16>>),
-    Opus(Box<Opus>),
-}
-
-struct Opus {
-    decoder: opuscule::Decoder,
-    channels: usize,
-    pre_skip: usize,
-    /// Decoded frames still to drop for the pre-skip.
-    skip: usize,
-    gain: f32,
-    buffer: Vec<f32>,
-    out: Vec<i16>,
-}
-
-impl Opus {
-    /// From the `OpusHead` identification header (RFC 7845 §5.1).
-    fn new(head: &[u8]) -> Result<Self, String> {
-        if head.len() < 19 || &head[..8] != b"OpusHead" {
-            return Err("Opus track without an OpusHead header".into());
+fn decode_ebml(
+    bytes: &[u8],
+    limits: DecodeLimits,
+    push: &mut dyn FnMut(&[i16]) -> Result<(), String>,
+) -> Result<Format, String> {
+    let mut reader = EbmlReader::with_limits(bytes, limits).map_err(fail)?;
+    let is_supported = |codec: EbmlCodec| matches!(codec, EbmlCodec::Vorbis | EbmlCodec::Opus);
+    let track = reader
+        .tracks()
+        .iter()
+        .find(|t| t.is_default && is_supported(t.codec))
+        .or_else(|| reader.tracks().iter().find(|t| is_supported(t.codec)))
+        .copied()
+        .ok_or_else(|| "no Vorbis or Opus audio track".to_string())?;
+    let (mut decoder, rate, channels, mut leading_skip) = match track.codec {
+        EbmlCodec::Opus => {
+            let dec = new_opus(track.codec_private, limits)?;
+            let rate = dec.sample_rate();
+            let channels = u16::from(dec.channels());
+            limits.validate_stream(rate, channels).map_err(fail)?;
+            let skip = if track.codec_delay > 0 {
+                ns_to_frames(track.codec_delay, rate)
+            } else {
+                u64::from(dec.pre_skip())
+            };
+            (Decoder::Opus(Box::new(dec)), rate, channels, skip)
         }
-        let channels = head[9] as usize;
-        if head[18] != 0 || !(1..=2).contains(&channels) {
-            return Err(format!("Opus with {channels} channels isn't supported (mono and stereo are)"));
+        EbmlCodec::Vorbis => {
+            let headers = parse_xiph_laced_headers(track.codec_private).map_err(fail)?;
+            if headers.len() != 3 {
+                return Err(fail(AudioError::InvalidHeader));
+            }
+            let dec = VorbisDecoder::from_headers(headers[0], headers[1], headers[2])
+                .map_err(|e| fail(AudioError::from(e)))?;
+            let rate = dec.sample_rate();
+            let channels = u16::from(dec.channels());
+            limits.validate_stream(rate, channels).map_err(fail)?;
+            (Decoder::Vorbis(Box::new(dec)), rate, channels, ns_to_frames(track.codec_delay, rate))
         }
-        let pre_skip = u16::from_le_bytes([head[10], head[11]]) as usize;
-        let gain_db = i16::from_le_bytes([head[16], head[17]]) as f32 / 256.0;
-        let layout = if channels == 1 { opuscule::Channels::Mono } else { opuscule::Channels::Stereo };
-        let decoder = opuscule::Decoder::new(opuscule::SampleRate::Hz48000, layout);
-        // 120 ms, the longest packet.
-        let buffer = vec![0.0; 5760 * channels];
-        Ok(Self { decoder, channels, pre_skip, skip: pre_skip, gain: 10f32.powf(gain_db / 20.0), buffer, out: Vec::new() })
-    }
-
-    fn decode(&mut self, packet: &[u8]) -> Result<&[i16], String> {
-        self.out.clear();
-        let frames = match self.decoder.decode(Some(packet), &mut self.buffer, false) {
-            Ok(frames) => frames,
-            // A damaged packet is skipped, as a player would.
-            Err(opuscule::Error::InvalidPacket) => return Ok(&self.out),
-            Err(e) => return Err(format!("Opus: {e}")),
+        EbmlCodec::Flac
+        | EbmlCodec::PcmIntLit
+        | EbmlCodec::PcmFloatIeee
+        | EbmlCodec::Unknown => return Err("no Vorbis or Opus audio track".into()),
+    };
+    let ch = usize::from(channels);
+    let mut pcm_f32 = Vec::new();
+    let mut pcm_i16 = Vec::new();
+    while let Some(pkt) = reader.next_packet().map_err(fail)? {
+        if pkt.track_number != track.track_number {
+            continue;
+        }
+        pcm_f32.clear();
+        let frames = match &mut decoder {
+            Decoder::Opus(d) => match d.decode_packet(pkt.data, &mut pcm_f32) {
+                Ok(n) => n,
+                // A damaged packet is skipped, as a player would.
+                Err(AudioError::InvalidData | AudioError::UnexpectedEof) => continue,
+                Err(e) => return Err(format!("Opus: {e}")),
+            },
+            Decoder::Vorbis(d) => match d.decode_packet(pkt.data, &mut pcm_f32) {
+                Ok(n) => n,
+                // A damaged packet is skipped, as a player would.
+                Err(VorbisError::InvalidPacket) => continue,
+                Err(e) => return Err(fail(AudioError::from(e))),
+            },
         };
-        let start = self.skip.min(frames);
-        self.skip -= start;
-        let gain = self.gain;
-        let samples = &self.buffer[start * self.channels..frames * self.channels];
-        self.out.extend(samples.iter().map(|s| ((s * gain).clamp(-1.0, 1.0) * 32767.0) as i16));
-        Ok(&self.out)
+        let (mut start, mut end) = (0usize, frames);
+        let skip_codec = usize::try_from(leading_skip).unwrap_or(usize::MAX).min(end - start);
+        start += skip_codec;
+        leading_skip -= skip_codec as u64;
+        if let Some(dp) = pkt.discard_padding {
+            if dp < 0 {
+                let skip_neg = usize::try_from(ns_to_frames(dp.unsigned_abs(), rate))
+                    .unwrap_or(usize::MAX)
+                    .min(end - start);
+                start += skip_neg;
+            } else if dp > 0 {
+                let drop_pos = usize::try_from(ns_to_frames(dp as u64, rate))
+                    .unwrap_or(usize::MAX)
+                    .min(end - start);
+                end -= drop_pos;
+            }
+        }
+        let slice = &pcm_f32[start * ch..end * ch];
+        if !slice.is_empty() {
+            f32_to_i16(slice, &mut pcm_i16);
+            push(&pcm_i16)?;
+        }
     }
+    Ok(Format { rate, channels, keep: None })
+}
+
+/// Initializes a 48 kHz mono or stereo Opus decoder from an `OpusHead` header (RFC 7845 §5.1).
+fn new_opus(head_bytes: &[u8], limits: DecodeLimits) -> Result<OpusDecoder, String> {
+    if head_bytes.len() < 19 || &head_bytes[..8] != b"OpusHead" {
+        return Err("Opus track without an OpusHead header".into());
+    }
+    let channels = head_bytes[9];
+    if head_bytes[18] != 0 || !(1..=2).contains(&channels) {
+        return Err(format!("Opus with {channels} channels isn't supported (mono and stereo are)"));
+    }
+    limits.check_bytes(OpusDecoder::scratch_bytes(channels)).map_err(fail)?;
+    OpusDecoder::from_opus_head(head_bytes).map_err(|e| format!("Opus: {e}"))
+}
+
+fn f32_to_i16(src: &[f32], dst: &mut Vec<i16>) {
+    dst.clear();
+    dst.extend(src.iter().map(|&s| {
+        let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+        (clamped * 32_767.0) as i16
+    }));
+}
+
+fn ns_to_frames(ns: u64, rate: u32) -> u64 {
+    let num = u128::from(ns) * u128::from(rate) + NS_PER_SEC / 2;
+    (num / NS_PER_SEC).min(u128::from(u64::MAX)) as u64
 }
 
 /// The 44-byte header of a 16-bit PCM WAV holding `samples` interleaved samples.
@@ -192,7 +408,7 @@ impl Wav {
         let mut out = BufWriter::new(std::fs::File::create(&wav.0).map_err(io)?);
         out.write_all(&[0; 44]).map_err(io)?;
         let (mut samples, mut bytes_out) = (0u64, Vec::new());
-        let format = decode(bytes, &mut |chunk| {
+        let format = decode(&bytes, &mut |chunk| {
             samples += chunk.len() as u64;
             if samples > MAX_SAMPLES {
                 return Err(TOO_LONG.into());

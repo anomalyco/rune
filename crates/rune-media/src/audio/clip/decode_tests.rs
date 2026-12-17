@@ -1,3 +1,5 @@
+#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
+use super::AudioTrim;
 use super::trim::{ContainerTrim, apply_container_trim, parse_itunsmpb, parse_mp4_raw_trim};
 use super::{AudioClip, AudioClipError};
 use std::path::Path;
@@ -302,6 +304,15 @@ fn decodes_m4a_fixture_and_trims_elst_priming_delay() {
 fn non_wav_fails_clearly_when_decoders_disabled() {
     assert!(matches!(
         AudioClip::decode(fixture("sine-opus.ogg")),
+        Err(AudioClipError::Unsupported(_))
+    ));
+}
+
+#[cfg(all(feature = "ogg-audio", not(feature = "audio-decode")))]
+#[test]
+fn ogg_audio_only_rejects_non_ogg_and_non_ebml() {
+    assert!(matches!(
+        AudioClip::decode_with_hint(fixture("silence.m4a"), Some("m4a"), AudioTrim::Auto),
         Err(AudioClipError::Unsupported(_))
     ));
 }

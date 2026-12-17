@@ -2,12 +2,13 @@
 //!
 //! - Uncompressed `RIFF`/`WAVE` (`u8`, `i16`, `i24`, `i32` PCM, `f32`/`f64` IEEE float, and
 //!   `WAVE_FORMAT_EXTENSIBLE`) is decoded unconditionally in pure Rust with zero external crates.
-//! - With the opt-in `audio-decode` or `ogg-audio` feature, compressed containers are decoded in pure Rust
-//!   via `symphonia` (`enable_gapless: true` for MP3 LAME/Xing/Info and Ogg Vorbis) and `opuscule`
-//!   (Ogg/WebM Opus with `OpusHead` `pre_skip` and Ogg end-granule trimming).
-//! - For ISO BMFF (`m4a`/`mp4` AAC), `iTunSMPB` freeform tags (preferred) and single-entry audio
-//!   `elst` edit lists are parsed so leading encoder priming delay and trailing padding are trimmed
-//!   automatically when [`AudioTrim::Auto`] is selected.
+//! - With the opt-in `audio-decode` feature, compressed containers (MP3, AAC-LC/ADTS, MP4/M4A,
+//!   Ogg Vorbis/Opus/FLAC, WebM/Matroska, FLAC, and AIFF) are decoded in pure Rust via
+//!   `rune-audio` with automatic container gapless trimming when [`AudioTrim::Auto`] is selected;
+//!   unsupported codecs (such as ALAC and HE-AAC) fall back to the host OS decoder on Apple
+//!   (`ExtAudioFile`) and Windows (`IMFSourceReader`, when `windows-media` is enabled).
+//! - With only `ogg-audio` enabled, compressed decoding is restricted to Ogg and WebM/Matroska
+//!   containers via `rune-audio`.
 
 use super::{AudioClipError, AudioTrim, MAX_CLIP_SAMPLES};
 use crate::audio::{MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS, MIN_SAMPLE_RATE};
@@ -32,11 +33,11 @@ pub(crate) fn decode_bytes(
     }
     #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
     {
-        decode_symphonia(bytes, extension, trim)
+        decode_compressed(&bytes, extension, trim)
     }
     #[cfg(not(any(feature = "audio-decode", feature = "ogg-audio")))]
     {
-        let _ = (bytes, extension, trim);
+        let _ = (extension, trim);
         Err(AudioClipError::Unsupported(
             "compressed audio decoding requires the `audio-decode` (or `ogg-audio`) feature; \
              uncompressed WAV and raw PCM are always supported"
@@ -270,271 +271,119 @@ fn wav_bit_depth_err_cold(bits_per_sample: u16) -> AudioClipError {
     AudioClipError::Unsupported(format!("unsupported WAV bit depth {bits_per_sample}"))
 }
 
-/// `{what}: {err}` decode failures, outlined off the per-packet demux/decode loops.
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-#[cold]
-#[inline(never)]
-fn decode_err_cold(what: &str, err: &dyn std::fmt::Display) -> AudioClipError {
-    AudioClipError::Decode(format!("{what}: {err}"))
-}
-
-#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-use super::trim::{ContainerTrim, apply_container_trim, parse_itunsmpb, parse_mp4_raw_trim};
-
-#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-fn decode_symphonia(
-    bytes: Vec<u8>,
+fn decode_compressed(
+    bytes: &[u8],
     extension: Option<&str>,
     trim: AudioTrim,
 ) -> Result<DecodedPcm, AudioClipError> {
-    use symphonia::core::audio::SampleBuffer;
-    use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions};
-    use symphonia::core::errors::Error;
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::{MetadataOptions, MetadataRevision, Value};
-    use symphonia::core::probe::Hint;
+    #[cfg(not(feature = "audio-decode"))]
+    {
+        let _ = extension;
+        if !matches!(
+            rune_audio::probe(bytes),
+            rune_audio::AudioFormat::Ogg | rune_audio::AudioFormat::Ebml
+        ) {
+            return Err(AudioClipError::Unsupported(
+                "compressed audio format requires the `audio-decode` feature; \
+                 `ogg-audio` only enables Ogg and WebM/Matroska"
+                    .into(),
+            ));
+        }
+    }
 
-    fn find_itunsmpb_tag(rev: &MetadataRevision) -> Option<ContainerTrim> {
-        const SUFFIX: &[u8] = b":itunsmpb";
-        for tag in rev.tags() {
-            let key_bytes = tag.key.as_bytes();
-            let matches_key = tag.key.eq_ignore_ascii_case("iTunSMPB")
-                || (key_bytes.len() >= SUFFIX.len()
-                    && key_bytes[key_bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX));
-            if matches_key
-                && let Value::String(ref s) = tag.value
-                && let Some(parsed) = parse_itunsmpb(s)
+    let limits = rune_audio::DecodeLimits {
+        max_frames: MAX_CLIP_SAMPLES as u64,
+        max_channels: MAX_CHANNELS,
+        max_sample_rate: MAX_SAMPLE_RATE,
+        max_bytes: MAX_CLIP_SAMPLES.saturating_mul(std::mem::size_of::<f32>()),
+    };
+
+    let result = match trim {
+        AudioTrim::Auto => rune_audio::decode_trimmed_with_limits(bytes, &limits)
+            .map(|trimmed| (trimmed.audio, trimmed.leading_trimmed, trimmed.trailing_trimmed)),
+        AudioTrim::None => {
+            rune_audio::decode_with_limits(bytes, &limits).map(|audio| (audio, 0, 0))
+        }
+    };
+
+    let (decoded, trimmed_leading_frames, trimmed_trailing_frames) = match result {
+        Ok(parts) => parts,
+        Err(err) => {
+            #[cfg(feature = "audio-decode")]
+            if err == rune_audio::AudioError::UnsupportedFormat
+                && let Some(native) = super::native_decode::decode_native(bytes, extension)
             {
-                return Some(parsed);
+                return match native {
+                    // `ExtAudioFile` (Apple) and `IMFSourceReader` (Windows) handle container
+                    // edit lists internally, so keep their decoded PCM without double-trimming.
+                    Ok(pcm) => Ok(DecodedPcm {
+                        sample_rate: pcm.sample_rate,
+                        channels: pcm.channels,
+                        samples: pcm.samples,
+                        trimmed_leading_frames: 0,
+                        trimmed_trailing_frames: 0,
+                    }),
+                    Err(msg) => Err(map_native_err(msg)),
+                };
             }
+            return Err(map_audio_err(err));
         }
-        None
-    }
+    };
 
-    let is_ogg = bytes.starts_with(b"OggS");
-    let mp4_raw_trim = (trim == AudioTrim::Auto).then(|| parse_mp4_raw_trim(&bytes)).flatten();
-    let enable_gapless = trim == AudioTrim::Auto;
-
-    let mut hint = Hint::new();
-    if let Some(ext) = extension {
-        let cleaned = ext.trim().trim_start_matches('.');
-        if !cleaned.is_empty() {
-            hint.with_extension(cleaned);
-        }
-    }
-
-    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
-    let format_opts = FormatOptions { enable_gapless, ..Default::default() };
-    let mut probed = symphonia::default::get_probe()
-        .format(&hint, stream, &format_opts, &MetadataOptions::default())
-        .map_err(|e| match e {
-            Error::Unsupported(msg) => AudioClipError::Unsupported(msg.to_string()),
-            other => AudioClipError::Decode(format!("can't probe audio container: {other}")),
-        })?;
-
-    let probed_itun =
-        probed.metadata.get().and_then(|m| m.current().and_then(find_itunsmpb_tag));
-    let mut format = probed.format;
-    let format_itun = format.metadata().current().and_then(find_itunsmpb_tag);
-
-    let track = format
-        .default_track()
-        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .or_else(|| format.tracks().iter().find(|t| t.codec_params.codec != CODEC_TYPE_NULL))
-        .ok_or_else(|| AudioClipError::Decode("no supported audio track found".into()))?;
-    let (track_id, params) = (track.id, track.codec_params.clone());
-
-    let mut samples = Vec::<f32>::new();
-    let mut sample_rate = params.sample_rate.unwrap_or(0);
-    let mut channels = params.channels.map_or(0u16, |c| c.count() as u16);
-    let mut trimmed_leading = 0u64;
-    let mut trimmed_trailing = 0u64;
-
-    if params.codec == CODEC_TYPE_OPUS {
-        let mut opus = OpusDecoder::new(
-            params.extra_data.as_deref().unwrap_or_default(),
-            enable_gapless,
-        )?;
-        sample_rate = 48_000;
-        channels = opus.channels as u16;
-        loop {
-            let packet = match format.next_packet() {
-                Ok(p) => p,
-                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(decode_err_cold("audio demux error", &e)),
-            };
-            if packet.track_id() != track_id {
-                continue;
-            }
-            let (chunk, dropped) = opus.decode(&packet.data)?;
-            trimmed_leading = trimmed_leading.saturating_add(dropped as u64);
-            append_samples(&mut samples, chunk)?;
-        }
-        // Ogg Opus ends at its last granule position, which includes `pre_skip` (RFC 7845 §4).
-        if enable_gapless && is_ogg && let Some(end_granule) = params.n_frames {
-            let keep_frames = end_granule.saturating_sub(opus.pre_skip as u64);
-            let ch = opus.channels;
-            let decoded_frames = (samples.len() / ch) as u64;
-            if keep_frames > 0 && keep_frames < decoded_frames {
-                trimmed_trailing = decoded_frames - keep_frames;
-                samples.truncate((keep_frames as usize) * ch);
-            }
-        }
-    } else {
-        let mut decoder = symphonia::default::get_codecs()
-            .make(&params, &DecoderOptions::default())
-            .map_err(|e| match e {
-                Error::Unsupported(msg) => AudioClipError::Unsupported(msg.to_string()),
-                other => AudioClipError::Decode(format!("can't initialize audio decoder: {other}")),
-            })?;
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
-
-        loop {
-            let packet = match format.next_packet() {
-                Ok(p) => p,
-                Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(decode_err_cold("audio demux error", &e)),
-            };
-            if packet.track_id() != track_id {
-                continue;
-            }
-            let pkt_trim_start = u64::from(packet.trim_start());
-            let pkt_trim_end = u64::from(packet.trim_end());
-            match decoder.decode(&packet) {
-                Ok(audio) => {
-                    let spec = *audio.spec();
-                    sample_rate = spec.rate;
-                    channels = spec.channels.count() as u16;
-                    if enable_gapless {
-                        trimmed_leading = trimmed_leading.saturating_add(pkt_trim_start);
-                        trimmed_trailing = trimmed_trailing.saturating_add(pkt_trim_end);
-                    }
-                    let buf = sample_buf
-                        .get_or_insert_with(|| SampleBuffer::new(audio.capacity() as u64, spec));
-                    if buf.capacity() < audio.capacity() * spec.channels.count() {
-                        *buf = SampleBuffer::new(audio.capacity() as u64, spec);
-                    }
-                    buf.copy_interleaved_ref(audio);
-                    append_samples(&mut samples, buf.samples())?;
-                }
-                // Skip damaged packets cleanly, matching `video::foreign`.
-                Err(Error::DecodeError(_)) => {}
-                Err(Error::ResetRequired) => decoder.reset(),
-                Err(e) => return Err(decode_err_cold("audio decode error", &e)),
-            }
-        }
-
-        // Apply container-level `iTunSMPB` or ISO BMFF `elst` priming/padding trim when symphonia
-        // itself did not already perform packet-level gapless trimming (avoid double-trimming).
-        if enable_gapless && trimmed_leading == 0 && trimmed_trailing == 0 && channels > 0 {
-            let container_trim = mp4_raw_trim
-                .and_then(|raw| raw.resolve(sample_rate))
-                .or(format_itun)
-                .or(probed_itun);
-            if let Some(ct) = container_trim {
-                let (lead, trail) = apply_container_trim(&mut samples, usize::from(channels), ct);
-                trimmed_leading = lead;
-                trimmed_trailing = trail;
-            }
-        }
-    }
-
+    let sample_rate = decoded.sample_rate();
+    let channels = decoded.channels();
+    let mut samples = decoded.samples;
     if samples.is_empty() || channels == 0 || sample_rate == 0 {
         return Err(AudioClipError::Decode("no audio frames decoded".into()));
+    }
+    for sample in &mut samples {
+        if !sample.is_finite() {
+            *sample = 0.0;
+        }
     }
 
     Ok(DecodedPcm {
         sample_rate,
         channels,
         samples,
-        trimmed_leading_frames: trimmed_leading,
-        trimmed_trailing_frames: trimmed_trailing,
+        trimmed_leading_frames,
+        trimmed_trailing_frames,
     })
-}
-
-#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-fn append_samples(dst: &mut Vec<f32>, src: &[f32]) -> Result<(), AudioClipError> {
-    let next_len = dst
-        .len()
-        .checked_add(src.len())
-        .ok_or_else(|| AudioClipError::TooLarge("decoded sample count overflow".into()))?;
-    if next_len > MAX_CLIP_SAMPLES {
-        return Err(decoded_too_large_err_cold());
-    }
-    dst.extend(src.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
-    Ok(())
 }
 
 #[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
 #[cold]
 #[inline(never)]
-fn decoded_too_large_err_cold() -> AudioClipError {
-    AudioClipError::TooLarge(format!(
-        "decoded audio exceeds cap of {MAX_CLIP_SAMPLES} samples (256 MiB)"
-    ))
-}
-
-#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-struct OpusDecoder {
-    decoder: opuscule::Decoder,
-    channels: usize,
-    pre_skip: usize,
-    skip_remaining: usize,
-    gain: f32,
-    buffer: Vec<f32>,
-    out: Vec<f32>,
-}
-
-#[cfg(any(feature = "audio-decode", feature = "ogg-audio"))]
-impl OpusDecoder {
-    /// Initializes an Opus decoder from an RFC 7845 §5.1 `OpusHead` header.
-    fn new(head: &[u8], apply_pre_skip: bool) -> Result<Self, AudioClipError> {
-        if head.len() < 19 || &head[..8] != b"OpusHead" {
-            return Err(AudioClipError::Decode("Opus track missing OpusHead header".into()));
+fn map_audio_err(err: rune_audio::AudioError) -> AudioClipError {
+    use rune_audio::AudioError;
+    match err {
+        AudioError::SampleRateExceeded { .. } | AudioError::ChannelsExceeded { .. } => {
+            AudioClipError::InvalidFormat(err.to_string())
         }
-        let channels = usize::from(head[9]);
-        if head[18] != 0 || !(1..=2).contains(&channels) {
-            return Err(AudioClipError::Unsupported(format!(
-                "Opus with {channels} channels isn't supported (mono and stereo are)"
-            )));
-        }
-        let pre_skip = usize::from(u16::from_le_bytes([head[10], head[11]]));
-        let gain_db = f32::from(i16::from_le_bytes([head[16], head[17]])) / 256.0;
-        let layout = if channels == 1 {
-            opuscule::Channels::Mono
-        } else {
-            opuscule::Channels::Stereo
-        };
-        let decoder = opuscule::Decoder::new(opuscule::SampleRate::Hz48000, layout);
-        // 120 ms at 48 kHz: maximum Opus packet duration.
-        let buffer = vec![0.0f32; 5_760 * channels];
-        Ok(Self {
-            decoder,
-            channels,
-            pre_skip,
-            skip_remaining: if apply_pre_skip { pre_skip } else { 0 },
-            gain: 10.0f32.powf(gain_db / 20.0),
-            buffer,
-            out: Vec::new(),
-        })
+        AudioError::FramesExceeded { .. }
+        | AudioError::MemoryLimitExceeded { .. }
+        | AudioError::OutOfMemory => AudioClipError::TooLarge(err.to_string()),
+        AudioError::UnsupportedFormat => AudioClipError::Unsupported(err.to_string()),
+        AudioError::UnexpectedEof
+        | AudioError::InvalidSignature
+        | AudioError::InvalidHeader
+        | AudioError::InvalidChunk
+        | AudioError::InvalidData
+        | AudioError::MissingData
+        | AudioError::ChecksumMismatch => AudioClipError::Decode(err.to_string()),
     }
+}
 
-    fn decode(&mut self, packet: &[u8]) -> Result<(&[f32], usize), AudioClipError> {
-        self.out.clear();
-        let frames = match self.decoder.decode(Some(packet), &mut self.buffer, false) {
-            Ok(frames) => frames,
-            Err(opuscule::Error::InvalidPacket) => return Ok((&self.out, 0)),
-            Err(e) => return Err(decode_err_cold("Opus decode error", &e)),
-        };
-        let dropped = self.skip_remaining.min(frames);
-        self.skip_remaining -= dropped;
-        let gain = self.gain;
-        let active = &self.buffer[dropped * self.channels..frames * self.channels];
-        self.out.extend(active.iter().map(|&s| {
-            let scaled = s * gain;
-            if scaled.is_finite() { scaled.clamp(-1.0, 1.0) } else { 0.0 }
-        }));
-        Ok((&self.out, dropped))
+#[cfg(feature = "audio-decode")]
+#[cold]
+#[inline(never)]
+fn map_native_err(msg: String) -> AudioClipError {
+    if msg == "exceeds 256 MiB cap" || msg == "OOM" {
+        AudioClipError::TooLarge(msg)
+    } else if msg == "invalid audio format" {
+        AudioClipError::InvalidFormat(msg)
+    } else {
+        AudioClipError::Decode(msg)
     }
 }

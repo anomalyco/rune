@@ -8,22 +8,10 @@ description = "Video and audio playback, zero-copy native surfaces (IOSurface, D
 [features]
 default = ["ios-media", "macos-media", "metal-backend", "web-video", "wgsl-compiler", "windows-media", "rune-gpu/default"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
-# WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
-# windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
-audio-decode = [
-    "dep:symphonia",
-    "dep:opuscule",
-    "symphonia?/aac",
-    "symphonia?/aiff",
-    "symphonia?/flac",
-    "symphonia?/isomp4",
-    "symphonia?/mkv",
-    "symphonia?/mp3",
-    "symphonia?/ogg",
-    "symphonia?/pcm",
-    "symphonia?/vorbis",
-    "symphonia?/wav",
-]
+# WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio` (with OS-native fallback for ALAC and
+# HE-AAC on Apple and Windows). Off by default so minimal windows avoid compiling the audio codec
+# crate; uncompressed WAV and raw PCM stay available.
+audio-decode = ["dep:rune-audio"]
 # iOS: video playback (`Player`), media probing (`probe_media`), and thumbnail extraction
 # (`Thumbnails`) via AVFoundation and CoreMedia. Off, those operations report unsupported
 # (like platforms without a native media backend). Shares `rune-objc`'s opt-in `av-foundation`
@@ -40,10 +28,10 @@ macos-media = ["rune-objc/av-foundation", "rune-objc/core-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
 # Opt-in macOS and iOS support for playing Ogg (Vorbis, Opus) and WebM/Matroska audio, which
-# AVFoundation can't read, by decoding it in Rust (symphonia, opuscule) and handing AVPlayer the
-# PCM. Off by default so minimal builds avoid compiling symphonia and opuscule; those clips fail
-# at once with a clear message until enabled.
-ogg-audio = ["ios-media", "macos-media", "dep:symphonia", "dep:opuscule"]
+# AVFoundation can't read, by decoding it in Rust (`rune-audio`) and handing AVPlayer the PCM.
+# Off by default so minimal builds avoid compiling `rune-audio`; those clips fail at once with a
+# clear message until enabled.
+ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
@@ -64,13 +52,11 @@ windows-media = []
 
 [dependencies]
 bytemuck = { workspace = true }
+rune-audio = { workspace = true, optional = true }
 rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
 rune-staging = { workspace = true }
-# Pure-Rust audio demuxers and decoders (`audio-decode` / `ogg-audio`).
-symphonia = { version = "0.5.5", optional = true, default-features = false, features = ["ogg", "vorbis", "mkv"] }
-opuscule = { version = "0.2.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 

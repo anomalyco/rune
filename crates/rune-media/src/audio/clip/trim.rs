@@ -1,7 +1,6 @@
 //! Container-level encoder priming/padding metadata parsers (`iTunSMPB` and ISO BMFF `elst`).
 
 /// Container-level priming/padding trim metadata resolved to decoded PCM frame counts.
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ContainerTrim {
     /// Apple/iTunes/FFmpeg `iTunSMPB` gapless tag (`delay`, `padding`, `num_samples`).
@@ -11,7 +10,6 @@ pub(crate) enum ContainerTrim {
 }
 
 /// Parses an `iTunSMPB` value string (`" 00000000 <delay_hex> <padding_hex> <count_hex> ..."`).
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 pub(crate) fn parse_itunsmpb(value: &str) -> Option<ContainerTrim> {
     let mut parts = value.split_whitespace();
     let _reserved = u64::from_str_radix(parts.next()?, 16).ok()?;
@@ -25,7 +23,6 @@ pub(crate) fn parse_itunsmpb(value: &str) -> Option<ContainerTrim> {
 }
 
 /// Unscaled MP4/M4A gapless trim extracted directly from ISO BMFF atoms before decoding.
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mp4RawTrim {
     ItunSmpb {
@@ -41,7 +38,6 @@ pub(crate) enum Mp4RawTrim {
     },
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 impl Mp4RawTrim {
     pub(crate) fn resolve(self, sample_rate: u32) -> Option<ContainerTrim> {
         match self {
@@ -61,7 +57,6 @@ impl Mp4RawTrim {
     }
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn scale_ticks(ticks: u64, sample_rate: u32, timescale: u32) -> u64 {
     let ts = u128::from(timescale);
     let num = u128::from(ticks).saturating_mul(u128::from(sample_rate)).saturating_add(ts / 2);
@@ -70,7 +65,6 @@ fn scale_ticks(ticks: u64, sample_rate: u32, timescale: u32) -> u64 {
 
 /// Extracts `iTunSMPB` (preferred) or a single-entry normal-rate `soun` track `elst` edit list
 /// from an ISO BMFF (`m4a`/`mp4`) buffer.
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 pub(crate) fn parse_mp4_raw_trim(bytes: &[u8]) -> Option<Mp4RawTrim> {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return None;
@@ -98,7 +92,6 @@ pub(crate) fn parse_mp4_raw_trim(bytes: &[u8]) -> Option<Mp4RawTrim> {
     Some(Mp4RawTrim::EditList { media_time, media_timescale, segment_duration, movie_timescale })
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn iter_atoms(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
@@ -136,12 +129,10 @@ fn iter_atoms(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
     })
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn find_atom<'a>(data: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
     iter_atoms(data).find(|(k, _)| k == target).map(|(_, p)| p)
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn parse_mvhd_or_mdhd_timescale(payload: &[u8]) -> Option<u32> {
     let version = *payload.first()?;
     let off = match version {
@@ -153,7 +144,6 @@ fn parse_mvhd_or_mdhd_timescale(payload: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn find_itunsmpb_in_udta(udta: &[u8]) -> Option<Mp4RawTrim> {
     let meta = find_atom(udta, b"meta")?;
     // `meta` is an ISO FullBox (4-byte version + flags header before child boxes).
@@ -188,7 +178,6 @@ fn find_itunsmpb_in_udta(udta: &[u8]) -> Option<Mp4RawTrim> {
     None
 }
 
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 fn parse_sound_trak_elst(trak: &[u8]) -> Option<(u64, u32, u64)> {
     let mdia = find_atom(trak, b"mdia")?;
     let hdlr = find_atom(mdia, b"hdlr")?;
@@ -248,7 +237,6 @@ fn parse_sound_trak_elst(trak: &[u8]) -> Option<(u64, u32, u64)> {
 
 /// Applies `trim` in place to interleaved `samples`, returning `(leading_trimmed, trailing_trimmed)`
 /// in frames. Ignores bogus metadata that would discard the entire clip.
-#[cfg_attr(not(any(feature = "audio-decode", feature = "ogg-audio", test)), allow(dead_code))]
 pub(crate) fn apply_container_trim(
     samples: &mut Vec<f32>,
     channels: usize,

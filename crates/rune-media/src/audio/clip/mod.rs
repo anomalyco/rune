@@ -13,6 +13,7 @@ mod gain;
 mod native_decode;
 mod player;
 mod rate;
+#[cfg(test)]
 mod trim;
 
 pub use bounds::AudioLoopBounds;
