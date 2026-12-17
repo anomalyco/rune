@@ -138,11 +138,11 @@ impl El {
         /// Return `true` from `handler` to rebuild the view (matching [`El::on_at_bottom`]), or
         /// `false` to skip rebuilding when no view-visible state changed (matching
         /// [`El::on_at_bottom_if`]).
-        [handlers] on_at_bottom_handler(handler: ScrollBoolHandler) => on_at_bottom;
+        [@iso handlers] on_at_bottom_handler(handler: ScrollBoolHandler) => on_at_bottom;
 
         /// [`El::on_scroll_snap`] / [`El::on_scroll_snap_if`] accepting a pre-erased
         /// [`ScrollSnapHandler`] without an extra `Rc` allocation.
-        [handlers] on_scroll_snap_handler(handler: ScrollSnapHandler) => on_scroll_snap;
+        [@iso handlers] on_scroll_snap_handler(handler: ScrollSnapHandler) => on_scroll_snap;
 
         /// [`El::on_screen_layout`] accepting a pre-erased [`LayoutHandler`] without an extra `Rc`
         /// allocation.
@@ -157,22 +157,22 @@ impl El {
 
         /// [`El::on_rotate`] accepting a pre-erased [`RotateHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(gestures)] on_rotate_handler(handler: RotateHandler) => rotate;
+        [@iso boxed(gestures)] on_rotate_handler(handler: RotateHandler) => rotate;
 
         /// [`El::on_smart_magnify`] accepting a pre-erased [`SmartMagnifyHandler`] without an extra
         /// `Rc` allocation.
-        [boxed(gestures)] on_smart_magnify_handler(handler: SmartMagnifyHandler) => smart_magnify;
+        [@iso boxed(gestures)] on_smart_magnify_handler(handler: SmartMagnifyHandler) => smart_magnify;
 
         /// [`El::on_button`] accepting a pre-erased [`ButtonHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(gestures)] on_button_handler(handler: ButtonHandler) => button;
+        [@iso boxed(gestures)] on_button_handler(handler: ButtonHandler) => button;
 
         /// [`El::on_touch`] accepting a pre-erased [`TouchHandler`] without an extra `Rc` allocation.
-        [boxed(gestures)] on_touch_handler(handler: TouchHandler) => touch;
+        [@iso boxed(gestures)] on_touch_handler(handler: TouchHandler) => touch;
 
         /// Composable [`El::on_touch_handler`]: zero-allocation move when empty; otherwise runs the
         /// previous handler first, short-circuiting on `true` (retracting declined flags).
-        [chain_boxed(gestures, chain_touch_fn)] chain_on_touch_handler(handler: TouchHandler) => touch;
+        [@iso chain_boxed(gestures, chain_touch_fn)] chain_on_touch_handler(handler: TouchHandler) => touch;
 
         /// [`El::on_drag_end`] accepting a pre-erased [`DragEndHandler`] without an extra `Rc`
         /// allocation.
@@ -196,7 +196,7 @@ impl El {
 
         /// [`El::on_spellcheck_languages`] accepting a pre-erased [`SpellcheckLanguagesHandler`]
         /// without an extra `Rc` allocation.
-        [handlers] on_spellcheck_languages_handler(handler: SpellcheckLanguagesHandler) => on_spellcheck_languages;
+        [@iso handlers] on_spellcheck_languages_handler(handler: SpellcheckLanguagesHandler) => on_spellcheck_languages;
     }
 
     /// [`El::on_far_from_bottom`] accepting a pre-erased [`ScrollBoolHandler`] without an extra
@@ -227,6 +227,7 @@ impl El {
         frame: Option<&str>,
         handler: ScrollBoolHandler,
     ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         let basis = frame.map_or(FarFromBottomBasis::Viewport, |k| {
             FarFromBottomBasis::Frame(Rc::from(k))
         });
@@ -241,6 +242,7 @@ impl El {
     /// view, or `false` to skip rebuilding (matching [`El::on_scroll_tail_gap_if`]).
     #[inline]
     pub fn on_scroll_tail_gap_handler(mut self, margin: f32, handler: ScrollBoolHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_far_from_bottom =
             Some((margin.max(0.0), FarFromBottomBasis::Fixed, handler.0));
         self
@@ -253,6 +255,7 @@ impl El {
     /// view, or `false` to skip rebuilding (matching [`El::on_near_top_if`]).
     #[inline]
     pub fn on_near_top_handler(mut self, threshold: f32, handler: ScrollBoolHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_near_top = Some((threshold.max(0.0), handler.0));
         self
     }
@@ -354,6 +357,7 @@ impl El {
         setup: impl Fn(&mut GestureArena) + 'static,
         handler: GestureArenaHandler,
     ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.gestures.get_or_insert_default().gesture_arena =
             Some(Box::new(GestureArenaSpec {
                 setup: Rc::new(setup),

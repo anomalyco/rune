@@ -243,6 +243,7 @@ impl El {
         if id.is_empty() {
             return self;
         }
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.keymap.get_or_insert_with(Default::default).set_action(id, handler.0);
         self
     }

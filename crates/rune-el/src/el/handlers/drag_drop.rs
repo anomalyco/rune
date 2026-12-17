@@ -94,15 +94,15 @@ impl El {
     el_handler_setters! {
         /// [`El::on_drop_files`] accepting a pre-erased [`DropFilesHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(drop)] on_drop_files_handler(handler: DropFilesHandler) => on_drop;
+        [@iso boxed(drop)] on_drop_files_handler(handler: DropFilesHandler) => on_drop;
 
         /// [`El::on_drop_file_handles`] accepting a pre-erased [`DropFileHandlesHandler`] without an
         /// extra `Rc` allocation.
-        [boxed(drop)] on_drop_file_handles_handler(handler: DropFileHandlesHandler) => on_drop_handles;
+        [@iso boxed(drop)] on_drop_file_handles_handler(handler: DropFileHandlesHandler) => on_drop_handles;
 
         /// [`El::on_drop_text`] accepting a pre-erased [`DropTextHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(drop)] on_drop_text_handler(handler: DropTextHandler) => on_drop_text;
+        [@iso boxed(drop)] on_drop_text_handler(handler: DropTextHandler) => on_drop_text;
 
         /// [`El::on_drop_rejected`] accepting a pre-erased [`DropFilesHandler`] without an extra `Rc`
         /// allocation.

@@ -35,6 +35,7 @@ impl El {
     /// [`El::on_long_press`] accepting a pre-erased [`PointerHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_long_press_handler(mut self, handler: PointerHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)
@@ -141,6 +142,7 @@ impl El {
     /// [`El::on_long_press_drag`] accepting a pre-erased [`DragHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_long_press_drag_handler(mut self, handler: DragHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers
             .long_press
             .get_or_insert_with(Default::default)
