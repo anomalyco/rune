@@ -598,13 +598,8 @@ impl CompiledSvg {
         let [iw, ih] = self.intrinsic;
         let (w, h) = match render_opts.target_px {
             [0, 0] => {
-                let longest = iw.max(ih);
-                let px = (longest * 2.0).ceil().clamp(1.0, MAX_SVG_SIDE as f32) as u32;
-                let k = px as f32 / longest;
-                (
-                    ((iw * k).round() as u32).clamp(1, px),
-                    ((ih * k).round() as u32).clamp(1, px),
-                )
+                let (w, h, _) = crate::fitted_svg_dimensions(iw, ih, 0)?;
+                (w, h)
             }
             [tw, th] => {
                 if tw == 0 || th == 0 || tw > MAX_SVG_SIDE || th > MAX_SVG_SIDE {
@@ -628,8 +623,13 @@ impl CompiledSvg {
         } else if let Some(vb) = self.root_view_box {
             view_box_transform(vb, 0.0, 0.0, w as f32, h as f32, self.root_par)
         } else {
-            let sx = w as f32 / iw.max(1e-6);
-            let sy = h as f32 / ih.max(1e-6);
+            let sx = (f64::from(w) / f64::from(iw.max(1e-6))) as f32;
+            let sy = (f64::from(h) / f64::from(ih.max(1e-6))) as f32;
+            if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0
+                || !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0
+            {
+                return Err(SvgError::new("SVG has invalid or zero dimensions"));
+            }
             Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
         };
         Ok((w, h, vb_tf))

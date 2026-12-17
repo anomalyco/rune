@@ -152,8 +152,8 @@ pub(super) fn flatten_commands(
     out: &mut Vec<[f32; 4]>,
     bounds: &mut BoundsAcc,
 ) -> bool {
-    let mut start = Point::ZERO;
-    let mut cur = Point::ZERO;
+    let mut start = map_pt(Point::ZERO, tf);
+    let mut cur = start;
     let mut open = false;
     for &cmd in cmds {
         match cmd {
@@ -221,8 +221,8 @@ pub(super) fn flatten_path_buf(
     out: &mut Vec<[f32; 4]>,
     bounds: &mut BoundsAcc,
 ) -> bool {
-    let mut start = Point::ZERO;
-    let mut cur = Point::ZERO;
+    let mut start = map_pt(Point::ZERO, tf);
+    let mut cur = start;
     let mut open = false;
     for seg in path.segments() {
         match seg {

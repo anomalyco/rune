@@ -721,3 +721,47 @@ fn dash_rejects_negative_non_finite_zero_sum_and_bounds_offsets_and_repeats() {
     assert!(len_hi.is_some());
     assert_eq!(len_hi, measure_contours(&curve, 1e30, &mut b_huge, &mut scratch));
 }
+
+#[test]
+fn push_path_builder_updates_contour_state_and_ignores_empty() {
+    let mut from_empty = PathBuilder::new();
+    let mut open_src = PathBuilder::new();
+    open_src.move_to(10.0, 20.0);
+    open_src.line_to(30.0, 40.0);
+    from_empty.push_path_builder(&open_src);
+    assert_eq!(from_empty.last_move_to_index, 0);
+    assert!(!from_empty.move_to_required);
+    from_empty.line_to(50.0, 60.0);
+    assert_eq!(from_empty.verbs, vec![Verb::Move, Verb::Line, Verb::Line]);
+
+    let mut dst = PathBuilder::new();
+    dst.move_to(1.0, 2.0);
+    dst.line_to(3.0, 4.0);
+    let mut closed_src = PathBuilder::new();
+    closed_src.move_to(10.0, 20.0);
+    closed_src.line_to(30.0, 40.0);
+    closed_src.move_to(50.0, 60.0);
+    closed_src.line_to(70.0, 80.0);
+    closed_src.close();
+    dst.push_path_builder(&closed_src);
+    assert_eq!(dst.last_move_to_index, 4);
+    assert!(dst.move_to_required);
+    dst.line_to(90.0, 100.0);
+    let path = dst.finish().unwrap();
+    let segs: Vec<Segment> = path.segments().collect();
+    assert_eq!(segs[segs.len() - 2], Segment::MoveTo(Point::new(50.0, 60.0)));
+    assert_eq!(segs[segs.len() - 1], Segment::LineTo(Point::new(90.0, 100.0)));
+
+    let mut keep = PathBuilder::new();
+    keep.move_to(1.0, 2.0);
+    keep.line_to(3.0, 4.0);
+    keep.move_to(5.0, 6.0);
+    keep.line_to(7.0, 8.0);
+    keep.push_path_builder(&PathBuilder::new());
+    assert_eq!(keep.last_move_to_index, 2);
+    assert!(!keep.move_to_required);
+    keep.close();
+    keep.push_path_builder(&PathBuilder::new());
+    assert_eq!(keep.last_move_to_index, 2);
+    assert!(keep.move_to_required);
+}

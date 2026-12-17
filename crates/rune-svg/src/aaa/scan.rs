@@ -6,6 +6,8 @@ use rune_core::sort::{f32_sort_key, small_sort_unstable_by};
 use crate::geom::{Fill, Format, Origin, Placement};
 /// Cap on distinct Y-crossing events per pixel row to bound pathological self-intersections.
 const MAX_ROW_Y_EVENTS: usize = 64;
+/// Cap on backward active-edge crossing probes per pixel row to bound worst-case `O(n^2)` scans.
+const MAX_ROW_CROSSING_PROBES: usize = 4_096;
 
 pub(super) struct RenderPlan {
     pub(super) placement: Placement,
@@ -357,11 +359,19 @@ pub(super) fn rasterize_segments(
 
         let mut max_x1 = f32::NEG_INFINITY;
         let mut crossing_events = 0usize;
+        let mut probes = 0usize;
         for j in 0..scan.row_edges.len() {
+            if crossing_events >= MAX_ROW_Y_EVENTS || probes >= MAX_ROW_CROSSING_PROBES {
+                break;
+            }
             let rj = scan.row_edges[j];
-            if rj.x1 < max_x1 && crossing_events < MAX_ROW_Y_EVENTS {
+            if rj.x1 < max_x1 {
                 let ej = scan.edges[rj.edge_idx as usize];
                 for i in (0..j).rev() {
+                    if probes >= MAX_ROW_CROSSING_PROBES {
+                        break;
+                    }
+                    probes += 1;
                     let ri = scan.row_edges[i];
                     if ri.x1 <= rj.x1 {
                         continue;
@@ -385,9 +395,8 @@ pub(super) fn rasterize_segments(
                         }
                     }
                 }
-            } else {
-                max_x1 = rj.x1;
             }
+            max_x1 = max_x1.max(rj.x1);
         }
 
         small_sort_unstable_by(&mut scan.slab_ys, |&a, &b| {

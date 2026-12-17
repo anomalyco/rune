@@ -197,6 +197,7 @@ pub(crate) fn marker_transform(
         }
         MarkerOrient::AngleDeg(deg) => deg.to_radians(),
     };
+    let angle = if angle.is_finite() { angle } else { 0.0 };
     let (s, c) = angle.sin_cos();
 
     let vb: Option<ViewBox> = doc.attr(marker_node, "viewBox").and_then(parse_view_box);
@@ -250,34 +251,33 @@ fn parse_orient(raw: Option<&str>) -> MarkerOrient {
     if s == "auto-start-reverse" {
         return MarkerOrient::AutoStartReverse;
     }
-    if let Some(n) = s.strip_suffix("rad") {
-        if let Ok(v) = n.trim().parse::<f32>() {
-            return MarkerOrient::AngleDeg(v.to_degrees());
-        }
+    let deg = if let Some(n) = s.strip_suffix("rad") {
+        n.trim().parse::<f32>().ok().map(f32::to_degrees)
     } else if let Some(n) = s.strip_suffix("grad") {
-        if let Ok(v) = n.trim().parse::<f32>() {
-            return MarkerOrient::AngleDeg(v * 0.9);
-        }
+        n.trim().parse::<f32>().ok().map(|v| v * 0.9)
     } else if let Some(n) = s.strip_suffix("turn") {
-        if let Ok(v) = n.trim().parse::<f32>() {
-            return MarkerOrient::AngleDeg(v * 360.0);
-        }
-    } else if let Ok(v) = s.strip_suffix("deg").unwrap_or(s).trim().parse::<f32>() {
-        return MarkerOrient::AngleDeg(v);
-    }
-    MarkerOrient::AngleDeg(0.0)
+        n.trim().parse::<f32>().ok().map(|v| v * 360.0)
+    } else {
+        s.strip_suffix("deg").unwrap_or(s).trim().parse::<f32>().ok()
+    };
+    MarkerOrient::AngleDeg(deg.filter(|a| a.is_finite()).unwrap_or(0.0))
 }
 
 #[inline]
-fn dist_sq(a: Point, b: Point) -> f32 {
-    let dx = a.x - b.x;
-    let dy = a.y - b.y;
-    dx * dx + dy * dy
+fn dist_sq(a: Point, b: Point) -> f64 {
+    let d = f64::hypot(f64::from(a.x) - f64::from(b.x), f64::from(a.y) - f64::from(b.y));
+    d * d
 }
 
 #[inline]
-fn dir_len_sq(d: Point) -> f32 {
-    d.x * d.x + d.y * d.y
+fn dir_len(d: Point) -> f64 {
+    f64::hypot(f64::from(d.x), f64::from(d.y))
+}
+
+#[inline]
+fn dir_len_sq(d: Point) -> f64 {
+    let l = dir_len(d);
+    l * l
 }
 
 #[inline]
@@ -291,27 +291,29 @@ fn non_zero_dir(a: Point, b: Point, fallback: Point) -> Point {
 
 #[inline]
 fn dir_angle(d: Point) -> f32 {
-    if dir_len_sq(d) <= 1e-12 {
+    let len = dir_len(d);
+    if !len.is_finite() || len <= 1e-6 {
         0.0
     } else {
-        d.y.atan2(d.x)
+        f64::from(d.y).atan2(f64::from(d.x)) as f32
     }
 }
 
 fn bisect_angle(din: Point, dout: Point) -> f32 {
-    let li = dir_len_sq(din).sqrt();
-    let lo = dir_len_sq(dout).sqrt();
-    if li <= 1e-6 {
+    let li = dir_len(din);
+    let lo = dir_len(dout);
+    if !li.is_finite() || li <= 1e-6 {
         return dir_angle(dout);
     }
-    if lo <= 1e-6 {
+    if !lo.is_finite() || lo <= 1e-6 {
         return dir_angle(din);
     }
-    let nx = din.x / li + dout.x / lo;
-    let ny = din.y / li + dout.y / lo;
-    if nx * nx + ny * ny <= 1e-10 {
+    let nx = f64::from(din.x) / li + f64::from(dout.x) / lo;
+    let ny = f64::from(din.y) / li + f64::from(dout.y) / lo;
+    let nl = f64::hypot(nx, ny);
+    if !nl.is_finite() || nl <= 1e-5 {
         dir_angle(dout)
     } else {
-        ny.atan2(nx)
+        ny.atan2(nx) as f32
     }
 }
