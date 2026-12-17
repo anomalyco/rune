@@ -65,7 +65,8 @@ impl PrewarmEffects {
 
     /// Whether any planned effect compiles pipelines from the uber `ShaderModule`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) const fn needs_uber_shader(self) -> bool {
+    #[doc(hidden)]
+    pub const fn needs_uber_shader(self) -> bool {
         self.contains(Self::ISOLATION) || self.contains(Self::PLUS_LIGHTER)
     }
 }
@@ -73,7 +74,7 @@ impl PrewarmEffects {
 impl From<bool> for PrewarmEffects {
     fn from(all: bool) -> Self {
         if all {
-            crate::effect_warm::hooks::register_effect_warm();
+            super::fx_hooks::register_effect_warm();
             Self::ALL
         } else {
             Self::NONE

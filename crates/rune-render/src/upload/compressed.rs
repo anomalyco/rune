@@ -55,7 +55,8 @@ impl PartialEq<rune_gpu::Texture> for ImageSlotTexture {
 ///
 /// Multiple `ImageAtlas` pages viewing different mip levels of the same image bind different
 /// `base_mip_level` views of this single `wgpu::Texture` so the GPU stores each mip chain once.
-pub(crate) struct BlockGpuTexture {
+#[doc(hidden)]
+pub struct BlockGpuTexture {
     pub(crate) texture: rune_staging::OwnedTexture,
     pub(crate) generation: u64,
     pub(crate) alloc_id: u64,
@@ -75,8 +76,10 @@ pub(crate) enum PageTexKind {
 }
 
 /// Per-renderer block-compressed, standalone multi-mip, and O(changed) dirty-sync image state.
-pub(crate) struct BlockImageState {
-    pub(crate) mip_levels: Vec<u32>,
+#[doc(hidden)]
+pub struct BlockImageState {
+    #[doc(hidden)]
+    pub mip_levels: Vec<u32>,
     pub(crate) keys: Vec<Option<(u64, u32, u64, u64)>>,
     pub(crate) page_kinds: Vec<Option<PageTexKind>>,
     pub(crate) page_rings: Vec<Option<crate::upload::page_ring::PageTextureRing>>,
@@ -84,7 +87,8 @@ pub(crate) struct BlockImageState {
     /// lazily rebuild obsolete bind groups on rotation instead of restoring stale atlas/outline binds.
     pub(crate) bind_gen: u64,
     pub(crate) textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
-    pub(crate) standalone_textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
+    #[doc(hidden)]
+    pub standalone_textures: rune_core::fx::FxHashMap<u64, BlockGpuTexture>,
     /// Shared residency control groups for single-mip owned block heads keyed by `(source_id, generation)`.
     pub(crate) owned_head_groups:
         rune_core::fx::FxHashMap<(u64, u64), (Arc<OwnedMipGroupControl>, Arc<OwnedMipGroupLease>)>,
@@ -388,7 +392,8 @@ impl Renderer {
     /// Calls `f(page_index, texture)` once per distinct underlying GPU image texture in O(M) time
     /// (deduplicating shared multi-mip block/standalone textures only when a slot still binds the
     /// live map entry's exact `(kind, source_id, generation, alloc_id)` and texture handle).
-    pub(crate) fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &rune_gpu::Texture)) {
+    #[doc(hidden)]
+    pub fn for_each_unique_image_texture(&self, mut f: impl FnMut(usize, &rune_gpu::Texture)) {
         let blocks = &self.uploads.block_images;
         if blocks.textures.is_empty() && blocks.standalone_textures.is_empty() {
             for (idx, slot) in self.images.iter().enumerate() {

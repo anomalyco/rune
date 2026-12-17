@@ -868,11 +868,11 @@ fn wgsl_sources_have_lf_endings_and_match_embedded() {
         ("glyph_lcd_atlas.wgsl", crate::uber_wgsl::GLYPH_LCD_ATLAS, wgsl.glyph_lcd_atlas.as_str()),
     ];
     let fx_files = [
-        ("layer_blur.wgsl", crate::uber_wgsl::fx_wgsl::LAYER_BLUR, crate::uber_wgsl::LAYER_BLUR, wgsl.layer_blur.as_str()),
-        ("blur_atlas.wgsl", crate::uber_wgsl::fx_wgsl::BLUR_ATLAS, crate::uber_wgsl::BLUR_ATLAS, wgsl.blur_atlas.as_str()),
-        ("blur_atlas_composite.wgsl", crate::uber_wgsl::fx_wgsl::BLUR_ATLAS_COMPOSITE, crate::uber_wgsl::BLUR_ATLAS_COMPOSITE, wgsl.blur_atlas_composite.as_str()),
-        ("backdrop_blur.wgsl", crate::uber_wgsl::fx_wgsl::BACKDROP_BLUR, crate::uber_wgsl::BACKDROP_BLUR, wgsl.backdrop_blur.as_str()),
-        ("backdrop_composite.wgsl", crate::uber_wgsl::fx_wgsl::BACKDROP_COMPOSITE, crate::uber_wgsl::BACKDROP_COMPOSITE, wgsl.backdrop_composite.as_str()),
+        ("layer_blur.wgsl", crate::fx_wgsl::LAYER_BLUR, wgsl.layer_blur.as_str()),
+        ("blur_atlas.wgsl", crate::fx_wgsl::BLUR_ATLAS, wgsl.blur_atlas.as_str()),
+        ("blur_atlas_composite.wgsl", crate::fx_wgsl::BLUR_ATLAS_COMPOSITE, wgsl.blur_atlas_composite.as_str()),
+        ("backdrop_blur.wgsl", crate::fx_wgsl::BACKDROP_BLUR, wgsl.backdrop_blur.as_str()),
+        ("backdrop_composite.wgsl", crate::fx_wgsl::BACKDROP_COMPOSITE, wgsl.backdrop_composite.as_str()),
     ];
     let check_file = |name: &str, embedded: &str, normalized: &str| {
         let raw = std::fs::read(root.join("src/shaders").join(name))
@@ -886,18 +886,17 @@ fn wgsl_sources_have_lf_endings_and_match_embedded() {
     for (name, embedded, normalized) in core_files {
         check_file(name, embedded, normalized);
     }
-    for (idx, (name, fx_embedded, reexported, normalized)) in fx_files.into_iter().enumerate() {
+    for (idx, (name, fx_embedded, normalized)) in fx_files.into_iter().enumerate() {
         check_file(name, fx_embedded, normalized);
-        assert_eq!(fx_embedded, reexported, "fx_wgsl {name} diverged from uber_wgsl re-export");
         assert_eq!(
-            crate::uber_wgsl::fx_wgsl::SHADER_SOURCES[idx], fx_embedded,
+            crate::fx_wgsl::SHADER_SOURCES[idx], fx_embedded,
             "fx_wgsl::SHADER_SOURCES[{idx}] must match {name}"
         );
     }
-    assert_eq!(crate::uber_wgsl::blur_atlas(), crate::uber_wgsl::fx_wgsl::blur_atlas());
+    assert_eq!(crate::uber_wgsl::blur_atlas(), crate::fx_wgsl::blur_atlas());
     assert_eq!(
         crate::uber_wgsl::blur_atlas_composite(),
-        crate::uber_wgsl::fx_wgsl::blur_atlas_composite()
+        crate::fx_wgsl::blur_atlas_composite()
     );
     assert_eq!(crate::uber_wgsl::CLASSIC_BLAKE3, uber.classic_hash);
     assert_eq!(crate::uber_wgsl::WINDFOIL_BLAKE3, uber.windfoil_hash);

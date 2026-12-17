@@ -5,13 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use rune_core::{Blend, BlendMode};
-pub(crate) use rune_image::pixels::ImageAtlas;
-pub(crate) use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
+#[doc(hidden)]
+pub use rune_image::pixels::ImageAtlas;
+#[doc(hidden)]
+pub use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
 
 #[doc(hidden)]
 pub mod backdrop_blur;
 mod blend;
-mod pod;
+#[doc(hidden)]
+pub mod pod;
 #[doc(hidden)]
 pub mod breaker;
 #[doc(hidden)]
@@ -31,6 +34,10 @@ pub mod draw;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod dxbc;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+#[path = "dxbc/fx_passes.rs"]
+pub mod fx_passes;
 #[cfg(not(target_os = "windows"))]
 #[doc(hidden)]
 #[path = "dxbc/stub.rs"]
@@ -76,7 +83,8 @@ mod frame_profile;
 pub mod gpu_timer;
 #[cfg(test)]
 mod gpu_timer_tests;
-pub(crate) mod hash_bits;
+#[doc(hidden)]
+pub mod hash_bits;
 #[doc(hidden)]
 pub mod host;
 #[doc(hidden)]
@@ -125,6 +133,8 @@ pub mod surface_alpha;
 #[doc(hidden)]
 pub mod surface_hooks;
 #[doc(hidden)]
+pub mod fx_wgsl;
+#[doc(hidden)]
 pub mod uber_wgsl;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,12 +164,14 @@ use uber_wgsl_gen_tests::{
 mod owned_residency_tests;
 
 
-use draw::RunKind;
+#[doc(hidden)]
+pub use draw::RunKind;
 #[cfg(feature = "frame-profile")]
 pub(crate) use frame_profile::{
     PINNED_DRAWN, glyph_pack_env_enabled, pinned_forced, record_glyph_pack_report,
 };
-use pass::{ActivePass, Backdrop};
+#[doc(hidden)]
+pub use pass::{ActivePass, Backdrop};
 
 pub use Renderer as RendererCore;
 pub use backdrop_blur::{BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, MAX_BACKDROP_BLURS};
@@ -385,91 +397,155 @@ pub enum BatchBind {
 }
 
 macro_rules! def_renderer {
-    ($vis:vis) => {
+    ($_vis:vis) => {
         pub struct Renderer {
-            $vis effect_warm: layers_core::EffectWarmSlot,
-            $vis pinned_building: variant::PinnedState,
-            $vis element_shader_worker: element_shader::CompileWorker,
-            $vis lcd: variant::Lcd,
+            #[doc(hidden)]
+            pub effect_warm: layers_core::EffectWarmSlot,
+            #[doc(hidden)]
+            pub pinned_building: variant::PinnedState,
+            #[doc(hidden)]
+            pub element_shader_worker: element_shader::CompileWorker,
+            #[doc(hidden)]
+            pub lcd: variant::Lcd,
             #[cfg(not(target_arch = "wasm32"))]
-            $vis lcd_draining: draw::compact_glyph::WorkerDrain,
-            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
+            #[doc(hidden)]
+            pub lcd_draining: draw::compact_glyph::WorkerDrain,
+            #[doc(hidden)]
+            pub compact_glyphs: draw::compact_glyph::CompactGlyphState,
             #[cfg(not(target_arch = "wasm32"))]
-            $vis compact_glyph_draining: draw::compact_glyph::WorkerDrain,
-            $vis first_frame_submitted: AtomicBool,
+            #[doc(hidden)]
+            pub compact_glyph_draining: draw::compact_glyph::WorkerDrain,
+            #[doc(hidden)]
+            pub first_frame_submitted: AtomicBool,
             #[cfg(feature = "media")]
-            $vis surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,
+            #[doc(hidden)]
+            pub surfaces: Option<Box<dyn surface_hooks::SurfaceRendererBackend>>,
             #[cfg(feature = "media")]
-            $vis surface_importer: Option<Box<dyn surface_hooks::SurfaceImporterBackend>>,
+            #[doc(hidden)]
+            pub surface_importer: Option<Box<dyn surface_hooks::SurfaceImporterBackend>>,
             #[cfg(feature = "media")]
-            $vis surfaces_building: Option<Box<dyn surface_hooks::SurfaceBuildingBackend>>,
+            #[doc(hidden)]
+            pub surfaces_building: Option<Box<dyn surface_hooks::SurfaceBuildingBackend>>,
             #[cfg(feature = "media")]
-            $vis surface_content_gen: u64,
-            $vis pipeline: rune_gpu::RenderPipeline,
-            $vis format: rune_gpu::TextureFormat,
-            $vis shader: Option<dxbc::Shaders>,
-            $vis layout: rune_gpu::PipelineLayout,
-            $vis vertex_entry: &'static str,
-            $vis uber_key: pipelines::cache::UberKey,
+            #[doc(hidden)]
+            pub surface_content_gen: u64,
+            #[doc(hidden)]
+            pub pipeline: rune_gpu::RenderPipeline,
+            #[doc(hidden)]
+            pub format: rune_gpu::TextureFormat,
+            #[doc(hidden)]
+            pub shader: Option<dxbc::Shaders>,
+            #[doc(hidden)]
+            pub layout: rune_gpu::PipelineLayout,
+            #[doc(hidden)]
+            pub vertex_entry: &'static str,
+            #[doc(hidden)]
+            pub uber_key: pipelines::cache::UberKey,
             #[cfg(not(target_arch = "wasm32"))]
-            $vis pipeline_cache: Option<pipelines::cache::WeakCache>,
-            $vis extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
-            $vis bind_group: rune_gpu::BindGroup,
-            $vis bind_layout: rune_gpu::BindGroupLayout,
-            $vis globals: rune_staging::OwnedBuffer,
-            $vis atlas: rune_staging::OwnedTexture,
-            $vis uber: variant::Uber,
-            $vis pinned: Option<Vec<Option<rune_gpu::RenderPipeline>>>,
-            $vis pinned_extra: Vec<(rune_gpu::TextureFormat, Vec<Option<rune_gpu::RenderPipeline>>)>,
-            $vis kinds: Vec<RunKind>,
-            $vis lcd_frame: bool,
-            $vis frame_wake: Option<Arc<rune_core::live::Wake>>,
-            $vis stand_in: rune_staging::OwnedTexture,
-            $vis image_sampler: rune_gpu::Sampler,
-            $vis atlas_pages: Vec<(rune_staging::OwnedTexture, rune_gpu::BindGroup)>,
-            $vis images: Vec<Option<(upload::ImageSlotTexture, rune_gpu::BindGroup)>>,
-            $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
-            $vis instances: rune_staging::GrowBuffer,
+            #[doc(hidden)]
+            pub pipeline_cache: Option<pipelines::cache::WeakCache>,
+            #[doc(hidden)]
+            pub extra: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
+            #[doc(hidden)]
+            pub bind_group: rune_gpu::BindGroup,
+            #[doc(hidden)]
+            pub bind_layout: rune_gpu::BindGroupLayout,
+            #[doc(hidden)]
+            pub globals: rune_staging::OwnedBuffer,
+            #[doc(hidden)]
+            pub atlas: rune_staging::OwnedTexture,
+            #[doc(hidden)]
+            pub uber: variant::Uber,
+            #[doc(hidden)]
+            pub pinned: Option<Vec<Option<rune_gpu::RenderPipeline>>>,
+            #[doc(hidden)]
+            pub pinned_extra: Vec<(rune_gpu::TextureFormat, Vec<Option<rune_gpu::RenderPipeline>>)>,
+            #[doc(hidden)]
+            pub kinds: Vec<RunKind>,
+            #[doc(hidden)]
+            pub lcd_frame: bool,
+            #[doc(hidden)]
+            pub frame_wake: Option<Arc<rune_core::live::Wake>>,
+            #[doc(hidden)]
+            pub stand_in: rune_staging::OwnedTexture,
+            #[doc(hidden)]
+            pub image_sampler: rune_gpu::Sampler,
+            #[doc(hidden)]
+            pub atlas_pages: Vec<(rune_staging::OwnedTexture, rune_gpu::BindGroup)>,
+            #[doc(hidden)]
+            pub images: Vec<Option<(upload::ImageSlotTexture, rune_gpu::BindGroup)>>,
+            #[doc(hidden)]
+            pub image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
+            #[doc(hidden)]
+            pub instances: rune_staging::GrowBuffer,
             #[cfg(any(test, feature = "test-hooks"))]
-            $vis compact_glyphs_enabled: bool,
-            $vis count: u32,
-            $vis span_run_policy: draw::SpanRunPolicy,
-            $vis ground: Option<draw::ground::GroundFill>,
-            $vis layers: layers_core::LayersCore,
-            $vis srgb_blend: bool,
-            $vis fade_stops: [f32; 2],
-            $vis effects: Vec<(u32, Instance)>,
-            $vis backdrops: Vec<Backdrop>,
-            $vis backdrop_used: bool,
-            $vis backdrop_blur: Option<Box<dyn layers_core::BackdropBlurBackend>>,
-            $vis breakers: breaker::Breakers,
-            $vis uber_check: shader_check::UberCheck,
-            $vis uber_check_seq: rune_core::machine::Seq,
+            #[doc(hidden)]
+            pub compact_glyphs_enabled: bool,
+            #[doc(hidden)]
+            pub count: u32,
+            #[doc(hidden)]
+            pub span_run_policy: draw::SpanRunPolicy,
+            #[doc(hidden)]
+            pub ground: Option<draw::ground::GroundFill>,
+            #[doc(hidden)]
+            pub layers: layers_core::LayersCore,
+            #[doc(hidden)]
+            pub srgb_blend: bool,
+            #[doc(hidden)]
+            pub fade_stops: [f32; 2],
+            #[doc(hidden)]
+            pub effects: Vec<(u32, Instance)>,
+            #[doc(hidden)]
+            pub backdrops: Vec<Backdrop>,
+            #[doc(hidden)]
+            pub backdrop_used: bool,
+            #[doc(hidden)]
+            pub backdrop_blur: Option<Box<dyn layers_core::BackdropBlurBackend>>,
+            #[doc(hidden)]
+            pub breakers: breaker::Breakers,
+            #[doc(hidden)]
+            pub uber_check: shader_check::UberCheck,
+            #[doc(hidden)]
+            pub uber_check_seq: rune_core::machine::Seq,
             #[cfg(target_arch = "wasm32")]
-            $vis uber_check_wake: shader_check::WakeSlot,
-            $vis uploads: upload::Uploads,
-            $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
-            $vis device_key: DeviceKey,
-            $vis is_software_adapter: bool,
-            $vis cpu_atlas_fills: bool,
-            $vis allow_atlas_t2t_copy: bool,
-            $vis prefer_backdrop_blit: bool,
-            $vis supports_first_instance: bool,
-            $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
-            $vis max_texture_dim: u32,
-            $vis clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
-            $vis damage: std::sync::Mutex<damaged::DamageState>,
-            $vis pose: Option<Box<pose::PoseGpuState>>,
-            $vis layer_encode_passes: std::sync::atomic::AtomicU64,
-            $vis gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
-            $vis frame_draw_counters: gpu_timer::FrameDrawCounters,
+            #[doc(hidden)]
+            pub uber_check_wake: shader_check::WakeSlot,
+            #[doc(hidden)]
+            pub uploads: upload::Uploads,
+            #[doc(hidden)]
+            pub fills: std::sync::Mutex<Option<fill::PendingFills>>,
+            #[doc(hidden)]
+            pub device_key: DeviceKey,
+            #[doc(hidden)]
+            pub is_software_adapter: bool,
+            #[doc(hidden)]
+            pub cpu_atlas_fills: bool,
+            #[doc(hidden)]
+            pub allow_atlas_t2t_copy: bool,
+            #[doc(hidden)]
+            pub prefer_backdrop_blit: bool,
+            #[doc(hidden)]
+            pub supports_first_instance: bool,
+            #[doc(hidden)]
+            pub host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
+            #[doc(hidden)]
+            pub max_texture_dim: u32,
+            #[doc(hidden)]
+            pub clear_quad: std::sync::OnceLock<rune_staging::OwnedBuffer>,
+            #[doc(hidden)]
+            pub damage: std::sync::Mutex<damaged::DamageState>,
+            #[doc(hidden)]
+            pub pose: Option<Box<pose::PoseGpuState>>,
+            #[doc(hidden)]
+            pub layer_encode_passes: std::sync::atomic::AtomicU64,
+            #[doc(hidden)]
+            pub gpu_timer: Option<Box<gpu_timer::GpuTimestampRing>>,
+            #[doc(hidden)]
+            pub frame_draw_counters: gpu_timer::FrameDrawCounters,
         }
     };
 }
 
-#[cfg(not(any(test, feature = "test-hooks")))]
-def_renderer!(pub(crate));
-#[cfg(any(test, feature = "test-hooks"))]
 def_renderer!(pub);
 
 impl Renderer {
@@ -638,6 +714,34 @@ impl Renderer {
         self.effect_warm.state_or_init()
     }
 
+    // Transitional E2 shims returning/accepting concrete FX types until `crates/rune` repoints
+    // `render/facade.rs:target_bytes` and `platform/web/*:web_effect_warm_context` to `rune-render-fx`.
+    #[inline(always)]
+    pub fn target_bytes(t: &layers::Target) -> u64 {
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            <Self as layers::fx_ext::LayersFxExt>::target_bytes(t)
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        {
+            let _ = t;
+            0
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn web_effect_warm_context(&self) -> effect_warm::WebEffectWarmContext {
+        #[cfg(any(feature = "layer-effects", test))]
+        {
+            <Self as layers::fx_ext::EffectWarmWebFxExt>::web_effect_warm_context(self)
+        }
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        {
+            effect_warm::WebEffectWarmContext
+        }
+    }
+
     #[doc(hidden)]
     #[inline]
     pub fn set_host_hooks(&mut self, hooks: Option<Arc<dyn host::HostDeviceHooks>>) {
@@ -645,8 +749,9 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn is_host_lost_or_terminal_failed(&self) -> bool {
+    pub fn is_host_lost_or_terminal_failed(&self) -> bool {
         self.host_hooks
             .as_ref()
             .is_some_and(|h| h.is_lost_or_terminal_failed())
@@ -684,7 +789,7 @@ impl Renderer {
         if self.layers.secondary_hdr {
             rune_gpu::TextureFormat::Rgba16Float
         } else {
-            layers::format_for(self.format, self.srgb_blend)
+            layers_core::policy::format_for(self.format, self.srgb_blend)
         }
     }
 
@@ -945,8 +1050,9 @@ pub(crate) fn ensure_fx_bootstrap() {
 
 /// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).
 /// Cached once in a `OnceLock` so disabled runs pay zero overhead on the hot path.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn gpu_log_enabled() -> bool {
+pub fn gpu_log_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
 }
@@ -968,9 +1074,10 @@ fn gpu_log_claim(fingerprint: u64) -> bool {
 /// Emits a `RUNE_GPU_LOG` diagnostic line to stderr at most once per distinct `key`
 /// (up to a bounded cap of distinct keys), so steady-state animation frames do not flood
 /// stderr with repeated identical fallback warnings.
+#[doc(hidden)]
 #[cold]
 #[inline(never)]
-pub(crate) fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> String) {
+pub fn gpu_log_fallback_once(key: impl std::hash::Hash, msg: impl FnOnce() -> String) {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::Hasher;
 

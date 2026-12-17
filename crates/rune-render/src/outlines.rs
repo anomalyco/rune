@@ -393,7 +393,8 @@ impl Renderer {
 
     /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
     /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
-    pub(crate) fn shrink_idle_text_textures(&mut self) {
+    #[doc(hidden)]
+    pub fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
         #[cfg(not(target_arch = "wasm32"))]

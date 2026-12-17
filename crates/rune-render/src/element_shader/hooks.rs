@@ -11,18 +11,19 @@ use super::{Cache, CompileWorker, Scratch};
 use crate::Renderer;
 
 /// Dispatch table for custom element-shader rendering and worker operations.
-pub(crate) struct ElementShaderRenderHooks {
-    pub(crate) warm_element_shaders: fn(&mut Renderer, &rune_gpu::Device),
+#[doc(hidden)]
+pub struct ElementShaderRenderHooks {
+    pub warm_element_shaders: fn(&mut Renderer, &rune_gpu::Device),
     #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
-    pub(crate) check_layer_shaders: fn(&mut Renderer, &rune_gpu::Device),
+    pub check_layer_shaders: fn(&mut Renderer, &rune_gpu::Device),
     #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
-    pub(crate) prepare_layer_shader:
+    pub prepare_layer_shader:
         fn(&mut Renderer, &rune_gpu::Device, &rune_staging::Staging, usize, usize, [f32; 4]),
     #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
-    pub(crate) encode_layer_shader:
+    pub encode_layer_shader:
         fn(&Cache, &mut rune_gpu::CommandEncoder, &Scratch, &rune_gpu::TextureView),
-    pub(crate) cancel_worker_pending: fn(&mut CompileWorker),
-    pub(crate) detach_shared_watchers: fn(&mut CompileWorker),
+    pub cancel_worker_pending: fn(&mut CompileWorker),
+    pub detach_shared_watchers: fn(&mut CompileWorker),
 }
 
 static ELEMENT_SHADER_RENDER_HOOK: OnceLock<ElementShaderRenderHooks> = OnceLock::new();
@@ -55,7 +56,8 @@ fn register_element_shader_render_cold() {
 /// `rune_core::render_used::element_shader_used` is latched, or `None` when no shader entrypoint
 /// has run.
 #[inline(always)]
-pub(crate) fn get() -> Option<&'static ElementShaderRenderHooks> {
+#[doc(hidden)]
+pub fn get() -> Option<&'static ElementShaderRenderHooks> {
     if let Some(h) = ELEMENT_SHADER_RENDER_HOOK.get() {
         return Some(h);
     }

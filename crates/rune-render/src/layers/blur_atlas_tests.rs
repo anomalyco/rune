@@ -1,3 +1,4 @@
+use super::plan::LayersBlurAtlasPlanFxExt as _;
 use super::rebind::LayersBlurAtlasRebindSuperFxExt as _;
 use std::mem::size_of;
 

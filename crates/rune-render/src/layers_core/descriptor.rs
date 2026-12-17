@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::{Instance, Renderer};
 
-pub(crate) use registry::{
+#[doc(hidden)]
+pub use registry::{
+    OutstandingEncoderGuard, ParkedGuard, ParkedGuards, ParkedGuardsIter,
     TrackedDescriptorRegistry, confirm_tracked_encoder, drop_tracked_encoder,
     register_tracked_encoder,
 };
@@ -131,7 +133,8 @@ impl Drop for PendingBatch {
 
 static NEXT_RENDERER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub(crate) type TrackedDescriptorTable =
+#[doc(hidden)]
+pub type TrackedDescriptorTable =
     Arc<Mutex<TrackedDescriptorRegistry<crate::layers_core::encode_tracker::EncoderKey>>>;
 
 /// Per-renderer batch tracker for staged layer descriptor writes.
@@ -168,14 +171,16 @@ impl Default for DescriptorCommit {
 impl DescriptorCommit {
     /// Process-unique monotonic identity of the `Renderer` owning this descriptor commit tracker.
     #[inline]
-    pub(crate) fn renderer_id(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn renderer_id(&self) -> u64 {
         self.renderer_id
     }
 
     /// Returns this renderer's isolated tracked-encoder descriptor table, creating it lazily on
     /// first use so independent `wgpu::Instance`s / renderers can never collide on `EncoderKey`.
     #[inline]
-    pub(crate) fn tracked_table(&self) -> TrackedDescriptorTable {
+    #[doc(hidden)]
+    pub fn tracked_table(&self) -> TrackedDescriptorTable {
         Arc::clone(
             self.tracked
                 .get_or_init(|| Arc::new(Mutex::new(TrackedDescriptorRegistry::default()))),
@@ -350,7 +355,8 @@ impl Renderer {
 
     /// Lock-free descriptor validity context sampled from `&self` during draw/encode.
     #[inline]
-    pub(crate) fn live_descriptor_ctx(&self) -> DescriptorCtx {
+    #[doc(hidden)]
+    pub fn live_descriptor_ctx(&self) -> DescriptorCtx {
         let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
         match &self.host_hooks {
             Some(hooks) => DescriptorCtx {
@@ -368,7 +374,8 @@ impl Renderer {
 
     /// Residency check tuple `(lost_gen, error_gen, device_lost)` for partial-damage blur reuse.
     #[inline]
-    pub(crate) fn partial_blur_residency_ctx(&self) -> (u64, u64, bool) {
+    #[doc(hidden)]
+    pub fn partial_blur_residency_ctx(&self) -> (u64, u64, bool) {
         let lost_gen = self.uploads.staging.as_ref().map_or(0, rune_staging::Staging::lost);
         match &self.host_hooks {
             Some(hooks) => (lost_gen, hooks.error_gen(), hooks.is_lost()),

@@ -13,19 +13,19 @@ enum EntryKind {
 
 /// RAII guard incremented when `flush_uploads` records into an encoder and decremented once
 /// that encoder submits (`submit_tracked` / `submit` / `on_submitted_work_done`) or drops.
-pub(crate) struct OutstandingEncoderGuard {
+pub struct OutstandingEncoderGuard {
     counter: Option<Arc<AtomicUsize>>,
 }
 
 impl OutstandingEncoderGuard {
     #[inline]
-    pub(crate) fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+    pub fn acquire(counter: &Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::AcqRel);
         Self { counter: Some(Arc::clone(counter)) }
     }
 
     #[inline]
-    pub(crate) fn release(&mut self) {
+    pub fn release(&mut self) {
         if let Some(counter) = self.counter.take() {
             counter.fetch_sub(1, Ordering::AcqRel);
         }
@@ -39,7 +39,7 @@ impl Drop for OutstandingEncoderGuard {
     }
 }
 
-pub(crate) enum ParkedGuard {
+pub enum ParkedGuard {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Owned(BatchGuard),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -50,7 +50,7 @@ pub(crate) enum ParkedGuard {
 
 impl ParkedGuard {
     #[inline]
-    pub(crate) fn complete(&mut self) {
+    pub fn complete(&mut self) {
         match self {
             Self::Owned(guard) => guard.complete(),
             Self::Shared(weak) => {
@@ -81,7 +81,7 @@ impl ParkedGuard {
 /// inline (covering the steady-state `Outstanding` + optional `BatchGuard` path with zero heap
 /// allocations) and spills larger batches into a recycled overflow `Vec`.
 #[derive(Default)]
-pub(crate) struct ParkedGuards {
+pub struct ParkedGuards {
     inline: [Option<ParkedGuard>; 2],
     overflow: Vec<ParkedGuard>,
 }
@@ -143,7 +143,7 @@ impl ParkedGuards {
     }
 
     #[inline]
-    pub(crate) fn complete_all(&mut self) {
+    pub fn complete_all(&mut self) {
         for slot in &mut self.inline {
             if let Some(mut guard) = slot.take() {
                 guard.complete();
@@ -155,24 +155,24 @@ impl ParkedGuards {
     }
 
     #[inline]
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.inline = [None, None];
         self.overflow.clear();
     }
 
     #[inline]
-    pub(crate) fn into_overflow(self) -> Vec<ParkedGuard> {
+    pub fn into_overflow(self) -> Vec<ParkedGuard> {
         self.overflow
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn overflow_capacity(&self) -> usize {
+    pub fn overflow_capacity(&self) -> usize {
         self.overflow.capacity()
     }
 }
 
-pub(crate) struct ParkedGuardsIter {
+pub struct ParkedGuardsIter {
     inline: std::array::IntoIter<Option<ParkedGuard>, 2>,
     overflow: std::vec::IntoIter<ParkedGuard>,
 }
@@ -204,7 +204,7 @@ impl IntoIterator for ParkedGuards {
 /// unregistered raw `wgpu::CommandEncoder`s) so `Renderer::submit_tracked` / `Renderer::submit`
 /// confirms them synchronously after `Queue::submit` (and `TrackedEncoder::drop` or raw encoder
 /// drop settles them immediately on unwind or abandonment).
-pub(crate) struct TrackedDescriptorRegistry<K> {
+pub struct TrackedDescriptorRegistry<K> {
     entries: Vec<(K, EntryKind, ParkedGuards)>,
     spare_overflow: Vec<Vec<ParkedGuard>>,
 }
@@ -221,7 +221,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     const MAX_RECYCLED_CAP: usize = 64;
 
     #[inline]
-    pub(crate) fn recycle_overflow(&mut self, mut buf: Vec<ParkedGuard>) {
+    pub fn recycle_overflow(&mut self, mut buf: Vec<ParkedGuard>) {
         buf.clear();
         if buf.capacity() > 0
             && buf.capacity() <= Self::MAX_RECYCLED_CAP
@@ -247,7 +247,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     }
 
     #[inline]
-    pub(crate) fn register(&mut self, key: K) {
+    pub fn register(&mut self, key: K) {
         self.prune_dead_raw();
         if let Some((_, kind, _)) = self.entries.iter_mut().find(|(k, _, _)| *k == key) {
             *kind = EntryKind::Tracked;
@@ -258,7 +258,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(crate) fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
+    pub fn try_park(&mut self, key: &K, guard: BatchGuard) -> Result<(), BatchGuard> {
         let spare = &mut self.spare_overflow;
         if let Some((_, EntryKind::Tracked, guards)) =
             self.entries.iter_mut().find(|(k, _, _)| k == key)
@@ -272,7 +272,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    pub(crate) fn park_raw(&mut self, key: K, guard: BatchGuard) -> Arc<Mutex<BatchGuard>> {
+    pub fn park_raw(&mut self, key: K, guard: BatchGuard) -> Arc<Mutex<BatchGuard>> {
         self.prune_dead_raw();
         let arc = Arc::new(Mutex::new(guard));
         let weak = Arc::downgrade(&arc);
@@ -286,7 +286,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     }
 
     #[inline]
-    pub(crate) fn try_park_outstanding(&mut self, key: &K, counter: &Arc<AtomicUsize>) -> bool {
+    pub fn try_park_outstanding(&mut self, key: &K, counter: &Arc<AtomicUsize>) -> bool {
         let spare = &mut self.spare_overflow;
         if let Some((_, EntryKind::Tracked, guards)) =
             self.entries.iter_mut().find(|(k, _, _)| k == key)
@@ -307,7 +307,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     }
 
     #[inline]
-    pub(crate) fn park_raw_outstanding(
+    pub fn park_raw_outstanding(
         &mut self,
         key: K,
         counter: &Arc<AtomicUsize>,
@@ -334,7 +334,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     }
 
     #[inline]
-    pub(crate) fn take(&mut self, key: &K) -> ParkedGuards {
+    pub fn take(&mut self, key: &K) -> ParkedGuards {
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == key) {
             self.entries.swap_remove(pos).2
         } else {
@@ -344,19 +344,19 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn spare_overflow_len(&self) -> usize {
+    pub fn spare_overflow_len(&self) -> usize {
         self.spare_overflow.len()
     }
 }
 
 #[inline]
-pub(crate) fn register_tracked_encoder(
+pub fn register_tracked_encoder(
     table: &TrackedDescriptorTable,
     key: crate::layers_core::encode_tracker::EncoderKey,
 ) {
@@ -365,7 +365,7 @@ pub(crate) fn register_tracked_encoder(
 }
 
 #[inline]
-pub(crate) fn confirm_tracked_encoder(
+pub fn confirm_tracked_encoder(
     table: &TrackedDescriptorTable,
     key: &crate::layers_core::encode_tracker::EncoderKey,
 ) {
@@ -381,7 +381,7 @@ pub(crate) fn confirm_tracked_encoder(
 }
 
 #[inline]
-pub(crate) fn drop_tracked_encoder(
+pub fn drop_tracked_encoder(
     table: &TrackedDescriptorTable,
     key: &crate::layers_core::encode_tracker::EncoderKey,
 ) {

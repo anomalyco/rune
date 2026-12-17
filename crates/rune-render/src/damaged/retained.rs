@@ -61,7 +61,7 @@ const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
 const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
 
 /// Tracks the clear-quad `Instance` bytes confirmed resident in `Renderer::clear_quad` via
-/// [`crate::layers::descriptor::SlotMeta`] + [`crate::layers::descriptor::DescriptorCommit`].
+/// [`crate::layers_core::descriptor::SlotMeta`] + [`crate::layers_core::descriptor::DescriptorCommit`].
 ///
 /// Staged writes stay pending until the flushing `CommandEncoder` finishes on the GPU
 /// (`on_submitted_work_done`), so held unsubmitted encoders, dropped encoders (`Staging::lost()`),
@@ -70,7 +70,7 @@ const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES)
 pub struct ClearQuadCache {
     fills: [crate::Instance; super::MAX_RECTS],
     len: u8,
-    meta: crate::layers::descriptor::SlotMeta,
+    meta: crate::layers_core::descriptor::SlotMeta,
 }
 
 impl Default for ClearQuadCache {
@@ -79,7 +79,7 @@ impl Default for ClearQuadCache {
         Self {
             fills: [bytemuck::Zeroable::zeroed(); super::MAX_RECTS],
             len: 0,
-            meta: crate::layers::descriptor::SlotMeta::new(),
+            meta: crate::layers_core::descriptor::SlotMeta::new(),
         }
     }
 }
@@ -93,7 +93,7 @@ impl ClearQuadCache {
 
     /// Returns `true` when `fills` must be uploaded into `Renderer::clear_quad`.
     #[inline]
-    pub fn needs_upload(&self, fills: &[crate::Instance], ctx: crate::layers::descriptor::DescriptorCtx) -> bool {
+    pub fn needs_upload(&self, fills: &[crate::Instance], ctx: crate::layers_core::descriptor::DescriptorCtx) -> bool {
         if fills.is_empty() { return false; }
         if ctx.device_lost || self.len == 0 || usize::from(self.len) < fills.len() || !self.meta.is_confirmed_for(ctx) {
             return true;
@@ -108,8 +108,8 @@ impl ClearQuadCache {
     pub fn record_upload(
         &mut self,
         fills: &[crate::Instance],
-        ctx: crate::layers::descriptor::DescriptorCtx,
-        commit: &mut crate::layers::descriptor::DescriptorCommit,
+        ctx: crate::layers_core::descriptor::DescriptorCtx,
+        commit: &mut crate::layers_core::descriptor::DescriptorCommit,
     ) {
         if ctx.device_lost || fills.is_empty() || fills.len() > super::MAX_RECTS {
             self.len = 0;

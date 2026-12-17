@@ -12,7 +12,10 @@ use super::{
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use crate::layers::LayersPrivFxExt as _;
+use crate::layers::fx_ext::LayersBindingsRebindFxExt as _;
 use crate::{BlendMode, Instance, Kind, LayerSpec};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.

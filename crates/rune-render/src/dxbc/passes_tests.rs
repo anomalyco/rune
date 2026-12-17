@@ -1,6 +1,7 @@
 //! Unit tests for precompiled DX12 layer pass bytecode lookup, magic headers, and freshness guards.
 
 use super::*;
+use crate::fx_passes::*;
 
 #[test]
 fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {

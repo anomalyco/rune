@@ -64,7 +64,8 @@ pub fn bind_group(
 /// texture created by `Renderer::image_texture` or `Renderer::block_image_texture`, never a layer target.
 #[cfg_attr(not(any(feature = "layer-effects", test)), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn image_bind_group_mip(
+#[doc(hidden)]
+pub fn image_bind_group_mip(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,

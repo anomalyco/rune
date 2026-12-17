@@ -2,6 +2,9 @@
 //! image and secondary glyph bind group refresh against recorded `needed_*` pages.
 
 use super::super::*;
+use super::super::fx_ext::{
+    LayersBlurAtlasRebindFxExt as _, LayersScrollFadeBlurGpuFxExt as _, LayersTilesGpuFxExt as _,
+};
 use super::{drop_stale_slots, rebind_target};
 
 impl LayersBindingsRebindFxExt for crate::Renderer {

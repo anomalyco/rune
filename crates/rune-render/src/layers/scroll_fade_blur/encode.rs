@@ -2,6 +2,7 @@
 //! (interior + Pass 2 cross-axis blur & fade + exempt sticky subtrees).
 
 use crate::layers::drop_shadow::encode::LayersDropShadowEncodeLayerFxExt as _;
+use crate::layers::fx_ext::LayersCutoutFxExt as _;
 use std::ops::Range;
 use std::sync::Arc;
 

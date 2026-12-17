@@ -1,4 +1,9 @@
 use super::drop_shadow::encode::LayersDropShadowEncodeLayerFxExt as _;
+use super::fx_ext::{
+    LayersBlurAtlasEncodeFxExt as _, LayersCutoutFxExt as _, LayersDropShadowEncodeFxExt as _,
+    LayersMaskFxExt as _, LayersMotionBlurGpuFxExt as _, LayersScrollFadeBlurEncodeFxExt as _,
+    LayersTilesGpuDrawFxExt as _,
+};
 use std::ops::Range;
 use std::sync::Arc;
 

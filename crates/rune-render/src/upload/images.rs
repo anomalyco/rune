@@ -358,7 +358,8 @@ impl Renderer {
 
     /// Returns a live `wgpu::Device` handle safe to use during `trim_unused` / `give_back`
     /// (returning `None` when attached host hooks report device loss or terminal failure).
-    pub(crate) fn live_device_for_trim(&self) -> Option<rune_gpu::Device> {
+    #[doc(hidden)]
+    pub fn live_device_for_trim(&self) -> Option<rune_gpu::Device> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.is_host_lost_or_terminal_failed() {
@@ -399,7 +400,8 @@ impl Renderer {
     ///
     /// Shared by [`Self::clear_images`] and hidden-window `give_back(true)` under an active GPU
     /// image residency budget (where live `ImageAtlas` textures stay pruned rather than wiped).
-    pub(crate) fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
+    #[doc(hidden)]
+    pub fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
         self.count = 0;
         self.reset_compact_glyphs_to_inactive();
         crate::outlines::clear_last_fill_instances(self);

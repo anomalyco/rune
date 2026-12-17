@@ -36,7 +36,8 @@ pub const fn format_for(
 /// storing 12-byte `#[repr(C)] wgpu::TextureFormat` inside per-target render signatures and plan
 /// guards).
 #[inline]
-pub(crate) const fn layer_format_tag(f: rune_gpu::TextureFormat) -> u8 {
+#[doc(hidden)]
+pub const fn layer_format_tag(f: rune_gpu::TextureFormat) -> u8 {
     use rune_gpu::TextureFormat as F;
     match f {
         F::Rgba8Unorm => 0,
@@ -252,7 +253,8 @@ pub fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp: u64) 
 
 /// Clamps a layer opacity to `[0.0, 1.0]`, mapping `NaN`, non-finite, and `<= 0.0` values to `0.0`.
 #[inline]
-pub(crate) fn sanitize_layer_opacity(v: f32) -> f32 {
+#[doc(hidden)]
+pub fn sanitize_layer_opacity(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 {
         v.min(1.0)
     } else {

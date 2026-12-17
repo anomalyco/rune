@@ -159,7 +159,8 @@ enum ShaderEvent {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ShaderEffect {
+#[doc(hidden)]
+pub enum ShaderEffect {
     Keep,
     // Another window may have drained the shared cache before this renderer trimmed.
     DropLocal,
@@ -189,7 +190,8 @@ impl ShaderCachePurge {
 /// DX12 writes shader blobs *during* create_render_pipeline, before the caller
 /// can publish its pipeline. Share the build gate until the cooldown is reset.
 #[inline]
-pub(crate) fn create_render_pipeline(device: &rune_gpu::Device, desc: &rune_gpu::RenderPipelineDescriptor<'_>) -> rune_gpu::RenderPipeline {
+#[doc(hidden)]
+pub fn create_render_pipeline(device: &rune_gpu::Device, desc: &rune_gpu::RenderPipelineDescriptor<'_>) -> rune_gpu::RenderPipeline {
     create_render_pipeline_with_meta(device, desc, false)
 }
 
@@ -382,7 +384,8 @@ pub struct DevicePipelineCache {
     shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>,
     fill_coordinator: fill_coord::FillPipelineCoordinator,
-    pub(crate) windfoil_coordinator: crate::variant::windfoil_warm::WindfoilWarmCoordinator,
+    #[doc(hidden)]
+    pub windfoil_coordinator: crate::variant::windfoil_warm::WindfoilWarmCoordinator,
     #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
     save_coordinators: std::sync::OnceLock<super::vulkan_cache::SaveCoordinators>,
     #[cfg(target_os = "macos")]
@@ -568,7 +571,8 @@ impl DevicePipelineCache {
         self.purge_shader_modules(ShaderEvent::Release);
     }
 
-    pub(crate) fn trim_shader_modules(&self, now: Instant, apply: impl FnOnce(ShaderEffect)) {
+    #[doc(hidden)]
+    pub fn trim_shader_modules(&self, now: Instant, apply: impl FnOnce(ShaderEffect)) {
         // Try once, never wait on a worker. Hold the gate across both the cooldown
         // decision and the HAL clear, but release the Store lock before dropping handles.
         #[cfg(target_os = "windows")]

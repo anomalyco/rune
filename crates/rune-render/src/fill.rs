@@ -11,7 +11,7 @@ use super::*;
 use rune_paint::atlas::QueuedFill;
 
 /// Byte size of one packed `FillPass` `vec4<f32>` projection uniform (`[0, 0, ATLAS_SIZE, h]`).
-pub(crate) const FILL_PROJECTION_BYTES: u64 = crate::layers::slab::PROJ_BYTES;
+pub(crate) const FILL_PROJECTION_BYTES: u64 = crate::layers_core::slab_bind::PROJ_BYTES;
 
 /// Floor item capacity when shrinking `FillPass::instances` (`64` instances = `8 KiB`).
 pub(crate) const FILL_INSTANCE_FLOOR: usize = 64;
@@ -31,7 +31,7 @@ pub(crate) const fn fill_projection_slot_count() -> usize {
 /// Aligned byte stride between consecutive packed `FillPass` projection uniform slots.
 #[inline]
 pub(crate) const fn fill_projection_stride(min_uniform_align: u32) -> u64 {
-    crate::layers::slab::align_projection_stride(min_uniform_align)
+    crate::layers_core::slab_bind::align_projection_stride(min_uniform_align)
 }
 
 /// Byte offset of `slot` inside the packed `FillPass::projections` uniform buffer.
@@ -185,7 +185,7 @@ impl FillPass {
     }
 
     fn bind(device: &rune_gpu::Device, b: &FillBindings<'_>, projections: &rune_gpu::Buffer, offset: u64) -> rune_gpu::BindGroup {
-        crate::layers::slab::bind_group(
+        crate::layers_core::slab_bind::bind_group(
             device,
             b.layout,
             b.globals,

@@ -13,6 +13,8 @@ use super::EffectWarm;
 #[cfg(not(target_arch = "wasm32"))]
 use super::EffectWarmSlotFxExt as _;
 #[cfg(not(target_arch = "wasm32"))]
+use super::worker::EffectWarmWorkerFxExt as _;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::layers::LayersFxSlotExt as _;
 use super::PrewarmEffects;
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,11 +164,13 @@ impl DevicePipelineCacheFxExt for crate::pipelines::cache::DevicePipelineCache {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn fx_windfoil_warm_hooks_table() -> crate::layers_core::fx_hooks::FxWindfoilWarmHooks {
+    #[allow(clippy::needless_update)]
     crate::layers_core::fx_hooks::FxWindfoilWarmHooks {
         #[cfg(any(target_os = "android", test))]
         run_chained: run_chained_effect_warm_impl,
         can_harvest: can_harvest_chained_effects,
         install_retained: install_retained_effects_for_renderer,
+        ..crate::layers_core::fx_hooks::DEFAULT_FX_WINDFOIL_WARM_HOOKS
     }
 }
 

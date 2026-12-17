@@ -261,7 +261,8 @@ fn is_opaque_flat_rect_tail(inst: &Instance) -> bool {
 
 /// Whether `kinds[span]` contains any glyph instance (`Kind::Glyph`).
 #[inline]
-pub(crate) fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> bool {
+#[doc(hidden)]
+pub fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> bool {
     kinds
         .get(span.start as usize..span.end as usize)
         .is_some_and(|ks| ks.iter().any(|k| k.is_glyph()))
@@ -272,7 +273,8 @@ pub(crate) fn span_has_glyph(kinds: &[RunKind], span: std::ops::Range<u32>) -> b
 /// batch do not sample the glyph atlas), or emits a `debug_assert!` and returns `None` so callers
 /// skip a stale glyph batch instead of silently binding page 0.
 #[inline]
-pub(crate) fn resolve_glyph_bind<'a>(
+#[doc(hidden)]
+pub fn resolve_glyph_bind<'a>(
     bound: Option<&'a rune_gpu::BindGroup>,
     base: &'a rune_gpu::BindGroup,
     has_glyph: bool,

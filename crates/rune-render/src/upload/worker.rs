@@ -29,7 +29,8 @@ use crate::pipelines::cache::DeviceId;
 #[cfg(not(target_arch = "wasm32"))]
 pub use guard::evict_image_uploader_by_key;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use guard::{evict_stale_for_device, touch_active_for_device};
+#[doc(hidden)]
+pub use guard::{evict_stale_for_device, touch_active_for_device};
 pub use guard::ImageUploadGuard;
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -70,7 +71,8 @@ const DEFAULT_MAX_RESIDENT_BYTES: u64 = 96 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_MAX_RESIDENT_ENTRIES: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const REST_EVICT_STALE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+#[doc(hidden)]
+pub const REST_EVICT_STALE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_UPLOAD_WORKERS: usize = 2;
 #[cfg(not(target_arch = "wasm32"))]

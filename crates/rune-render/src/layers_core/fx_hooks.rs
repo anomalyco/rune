@@ -8,8 +8,22 @@
 
 #![forbid(unsafe_code)]
 
+mod defaults;
+mod renderer;
+
 use std::any::Any;
 use std::sync::OnceLock;
+
+#[doc(hidden)]
+pub use defaults::{
+    DEFAULT_FX_BOOTSTRAP, DEFAULT_FX_BREAKER_HOOKS, DEFAULT_FX_MAKE_HOOKS,
+    DEFAULT_RENDERER_FX_HOOKS,
+};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use defaults::DEFAULT_FX_WINDFOIL_WARM_HOOKS;
+#[doc(hidden)]
+pub use renderer::RendererFxHooks;
 
 use super::prewarm::PrewarmEffects;
 
@@ -382,9 +396,12 @@ pub struct FxMakeHooks {
     #[cfg(any(
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         all(test, not(target_arch = "wasm32")),
     ))]
     pub fx_shader_sources: fn() -> &'static [&'static str],
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub init_test_fx_slots: fn(&mut EffectWarmSlot, &mut super::LayersCore),
 }
 
 /// Companion hook table bridging `breaker` to optional FX layer-blur and blur-atlas pipeline
@@ -437,6 +454,7 @@ static FX_MAKE_HOOKS: OnceLock<FxMakeHooks> = OnceLock::new();
 static FX_BREAKER_HOOKS: OnceLock<FxBreakerHooks> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static FX_WINDFOIL_WARM_HOOKS: OnceLock<FxWindfoilWarmHooks> = OnceLock::new();
+static FX_RENDERER_HOOKS: OnceLock<RendererFxHooks> = OnceLock::new();
 static FX_BOOTSTRAP: OnceLock<FxBootstrap> = OnceLock::new();
 
 /// Publishes the companion [`FxMakeHooks`] table (first caller wins).
@@ -489,6 +507,83 @@ pub fn fx_breaker_hooks() -> Option<&'static FxBreakerHooks> {
 #[inline]
 pub fn fx_windfoil_warm_hooks() -> Option<&'static FxWindfoilWarmHooks> {
     FX_WINDFOIL_WARM_HOOKS.get()
+}
+
+/// Publishes the companion [`RendererFxHooks`] table (first caller wins). Always call before
+/// publishing the primary [`FxBootstrap`] handle.
+#[doc(hidden)]
+#[inline]
+pub fn register_fx_renderer_hooks(hooks: RendererFxHooks) {
+    FX_RENDERER_HOOKS.set(hooks).ok();
+}
+
+/// Returns the registered [`RendererFxHooks`] table, lazily invoking
+/// [`crate::ensure_fx_bootstrap`] on the cold path without poisoning the `OnceLock` on a miss,
+/// and falling back to [`DEFAULT_RENDERER_FX_HOOKS`] when unregistered (or `layer-effects` is off).
+#[doc(hidden)]
+#[inline(always)]
+pub fn renderer_hooks() -> &'static RendererFxHooks {
+    if let Some(h) = FX_RENDERER_HOOKS.get() {
+        return h;
+    }
+    renderer_hooks_cold()
+}
+
+#[cold]
+#[inline(never)]
+fn renderer_hooks_cold() -> &'static RendererFxHooks {
+    crate::ensure_fx_bootstrap();
+    FX_RENDERER_HOOKS
+        .get()
+        .unwrap_or(&defaults::DEFAULT_RENDERER_FX_HOOKS_REF)
+}
+
+/// Returns whether the lazy backdrop-blur hook is active without eagerly registering it.
+#[inline(always)]
+pub(crate) fn backdrop_blur_active() -> bool {
+    (renderer_hooks().backdrop_blur_active)()
+}
+
+/// Returns whether the lazy shader-backed layer-effects hook is active without eagerly registering it.
+#[inline(always)]
+pub(crate) fn layer_shader_effects_active() -> bool {
+    (renderer_hooks().layer_shader_effects_active)()
+}
+
+/// Lazily registers isolation-only offscreen layer hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_layer_isolation() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_layer_isolation)();
+    }
+}
+
+/// Lazily registers isolation and shader-backed layer-effect hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_layer_shader_effects() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_layer_shader_effects)();
+    }
+}
+
+/// Lazily registers backdrop-blur hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_backdrop_blur() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_backdrop_blur)();
+    }
+}
+
+/// Lazily registers background effect-warm hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_effect_warm() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_effect_warm)();
+    }
 }
 
 /// Returns the registered primary [`FxBootstrap`] handle, if installed.

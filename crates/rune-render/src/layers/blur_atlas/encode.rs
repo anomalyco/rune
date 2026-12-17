@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::encode::TargetEncodeSync;
+use super::super::fx_ext::{
+    LayersCutoutFxExt as _, LayersDropShadowEncodeFxExt as _, LayersMaskFxExt as _,
+    LayersMotionBlurGpuFxExt as _,
+};
 use super::super::*;
 use super::{ATLAS_PARENT_ID, BlurAtlasQuad, BlurCompositeSource, CaptureCmd, PageCaptureMode};
 
