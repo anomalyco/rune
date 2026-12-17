@@ -352,7 +352,7 @@ mod live_helpers {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use serde_json::json;
+    use rune_json::json;
 
     use crate::frame::capture::{CaptureKind, CapturedData};
     use crate::runtime::RuntimeCore;
@@ -402,7 +402,7 @@ mod live_helpers {
             window: &str,
             width: f32,
             height: f32,
-        ) -> serde_json::Value {
+        ) -> rune_json::Value {
             json!({ "frame": frame, "window": window, "width": width, "height": height, "presented": false })
         }
 

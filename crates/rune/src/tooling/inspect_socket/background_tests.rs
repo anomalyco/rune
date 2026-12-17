@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use rune_json::json;
 
 use super::protocol::{
     ERR_INVALID_PARAMS, Method, ParseOutcome, SUPPORTED_METHODS, WaitCondition,
@@ -497,7 +497,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
 
     // 2. `tree` omits text, value, label, help, description, selection, caret, text metrics,
     //    open secure tooltips, and secure `tree["accessibility"]` text across the entire JSON.
-    let tree = tree_json_core(rt.core(), 0.0);
+    let tree = rune_json::parse_owned(&tree_json_core(rt.core(), 0.0).to_string()).unwrap_or(rune_json::Value::Null);
     assert!(tree.get("tooltip").is_none(), "open tooltip on secure descendant must be omitted");
     let tree_els = tree["elements"].as_array().expect("tree elements array");
     let find_tree_el = |key: &str| {
@@ -520,7 +520,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
         "links under a secure container must not emit synthetic #link- elements"
     );
 
-    let full_tree_json = serde_json::to_string(&tree).expect("serialize full tree");
+    let full_tree_json = rune_json::to_string(&tree).expect("serialize full tree");
     for secret in SECRETS {
         assert!(!full_tree_json.contains(secret), "full tree leaked {secret:?}: {full_tree_json}");
     }
@@ -585,7 +585,7 @@ fn secure_node_and_container_descendants_redact_tree_find_wait_and_semantic() {
     assert_eq!(public_el["label"], "PUBLIC_LABEL");
     assert_eq!(public_el["help"], "PUBLIC_HELP");
     assert_eq!(public_el["description"], "PUBLIC_DESCRIPTION");
-    let a11y_json = serde_json::to_string(&tree["accessibility"]).expect("serialize a11y");
+    let a11y_json = rune_json::to_string(&tree["accessibility"]).expect("serialize a11y");
     assert!(a11y_json.contains("PUBLIC_LABEL") && a11y_json.contains("PUBLIC_DESCRIPTION"));
     assert!(a11y_json.contains("\"public-ref-secret\""));
 

@@ -167,7 +167,7 @@ mod native {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use serde_json::Value;
+    use rune_json::Value;
 
     use super::{LoopbackEndpoint, is_strict_loopback};
     use crate::tooling::inspect_socket::MAX_CLIENTS;

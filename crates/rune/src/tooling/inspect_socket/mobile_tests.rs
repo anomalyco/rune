@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::el::El;
 use crate::platform::android::stack::PageStack;
@@ -298,7 +298,7 @@ fn send_rpc_line(
     let mut resp = String::new();
     let n = reader.read_line(&mut resp).expect("read reply");
     assert!(n > 0, "expected JSON-RPC reply line before EOF");
-    serde_json::from_str(&resp).unwrap_or_else(|e| panic!("invalid JSON reply {resp:?}: {e}"))
+    rune_json::parse_owned(&resp).unwrap_or_else(|e| panic!("invalid JSON reply {resp:?}: {e}"))
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn loopback_tcp_roundtrip_matches_desktop_vocabulary_and_enforces_size_cap() {
         let mut resp = String::new();
         let n = reader.read_line(&mut resp).expect("read oversized reply");
         assert!(n > 0, "expected -32600 reply before disconnect");
-        let too_big: Value = serde_json::from_str(&resp).expect("parse oversized reply");
+        let too_big: Value = rune_json::parse_owned(&resp).expect("parse oversized reply");
         assert_eq!(too_big["error"]["code"], ERR_INVALID_REQUEST);
 
     });
@@ -785,7 +785,7 @@ fn abstract_unix_socket_roundtrips_and_shuts_down_cleanly() {
         writer.flush().expect("flush");
         let mut line = String::new();
         reader.read_line(&mut line).expect("read");
-        let resp: Value = serde_json::from_str(&line).expect("json");
+        let resp: Value = rune_json::parse_owned(&line).expect("json");
         assert_eq!(resp["result"]["transport"], "unix-abstract");
     });
 

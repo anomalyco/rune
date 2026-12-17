@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 mod path_guard;
 #[cfg(not(target_arch = "wasm32"))]
@@ -196,7 +196,7 @@ pub(crate) struct RecordStopSummary {
 impl RecordStopSummary {
     pub(crate) fn to_json(&self) -> Value {
         json!({
-            "window": self.window,
+            "window": &self.window,
             "path": self.path.to_string_lossy(),
             "format": self.format.as_str(),
             "width": self.width,

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::MAX_INPUT_EVENTS;
 use super::protocol::{ERR_INVALID_PARAMS, Method, ParseOutcome, parse_line};
@@ -454,7 +454,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         let mut line = String::new();
         reader.read_line(&mut line).expect("read hello 1");
-        let r1: Value = serde_json::from_str(&line).expect("json 1");
+        let r1: Value = rune_json::parse_owned(&line).expect("json 1");
         assert_eq!(r1["id"], 1);
         assert_eq!(r1["result"]["ok"], true);
 
@@ -471,7 +471,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         line.clear();
         reader.read_line(&mut line).expect("read overload");
-        let r2: Value = serde_json::from_str(&line).expect("json 2");
+        let r2: Value = rune_json::parse_owned(&line).expect("json 2");
         assert_eq!(r2["id"], 2);
         assert_eq!(r2["error"]["code"], ERR_OVERLOADED);
 
@@ -486,7 +486,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
         writer.flush().ok();
         line.clear();
         reader.read_line(&mut line).expect("read hello 3");
-        let r3: Value = serde_json::from_str(&line).expect("json 3");
+        let r3: Value = rune_json::parse_owned(&line).expect("json 3");
         assert_eq!(r3["id"], 3);
         assert_eq!(r3["result"]["ok"], true);
     });
