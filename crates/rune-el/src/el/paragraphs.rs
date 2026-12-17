@@ -1,7 +1,7 @@
 //! `El::dir_by_paragraph`: each paragraph of a text in the direction of its own words, as CSS's
 //! `unicode-bidi: plaintext` lays a block's paragraphs out.
 use super::*;
-use rune_text::paragraph_ranges as paragraphs;
+use rune_text_types::paragraph_ranges as paragraphs;
 
 impl El {
     /// Lays out each newline-ended line as its own `Layout`, reusing

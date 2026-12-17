@@ -4,7 +4,7 @@
 //! go by the text's order; Up and Down keep the column they started in.
 
 use rune_core::Affinity;
-use rune_text::BrokenParagraph;
+use rune_text_types::{BoundingBox, EditFlow, EditFlowRef, EditParagraph, EditPiece, Flow};
 
 
 use super::{TextEdit, next_char, prev_char};
@@ -59,7 +59,7 @@ pub(crate) fn take_line_runs_stats() -> (usize, usize) {
 
 /// A word back and forward in the text's order, as Chromium steps on each platform: words by
 /// Unicode's word boundaries with the platform's dictionaries (`日本語` is one word) and
-/// Chromium's tailoring (`rune_text::segmenter::word_ends`: `foo.bar` is `foo`, `.`, `bar`), a run
+/// Chromium's tailoring (`rune_text_types::segmenter::word_ends`: `foo.bar` is `foo`, `.`, `bar`), a run
 /// of punctuation is a stop of its own (`src/util/format.ts` stops at `src`, `/`, `util`, `/`,
 /// `format`, `.` and `ts`), and spaces are stepped over. A word back goes to the start of the
 /// word or punctuation before the caret. A word forward goes to its end on macOS; elsewhere past
@@ -320,7 +320,7 @@ fn push_segmented_chunk(chunk: &str, base: usize, out: &mut Vec<(usize, usize, R
     }
     record_segmented_bytes(chunk.len());
     let mut start = 0;
-    for end in rune_text::segmenter::word_ends(chunk) {
+    for end in rune_text_types::segmenter::word_ends(chunk) {
         let seg = &chunk[start..end];
         let run = if seg.chars().all(char::is_whitespace) {
             Run::Space
@@ -384,12 +384,47 @@ pub(super) enum CaretMotion {
 }
 
 impl CaretMotion {
-    pub(super) fn of(layout: &BrokenParagraph, hidden: bool) -> CaretMotion {
+    pub(super) fn of(layout: &dyn EditParagraph, hidden: bool) -> CaretMotion {
         if hidden {
             return CaretMotion::Logical;
         }
-        let bidi = layout.is_rtl() || layout.shaped().runs.iter().any(|r| r.bidi_level.is_rtl());
+        let bidi = layout.is_rtl() || layout.has_rtl_runs();
         if bidi { CaretMotion::Visual } else { CaretMotion::Logical }
+    }
+}
+
+/// Single-paragraph adapter matching `TextFlow::Single` over an erased [`EditParagraph`].
+pub(crate) struct SingleFlow<'a>(pub(crate) &'a dyn EditParagraph);
+
+impl EditFlow for SingleFlow<'_> {
+    #[inline]
+    fn is_custom(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn piece_at(&self, _at: usize) -> Option<EditPiece<'_>> {
+        Some(EditPiece::whole(self.0, Flow::of_layout(self.0)))
+    }
+
+    #[inline]
+    fn caret(&self, at: usize, side: Affinity, size: f32) -> BoundingBox {
+        self.0.caret(at, side, size)
+    }
+
+    #[inline]
+    fn line_edge(&self, at: usize, end: bool) -> usize {
+        self.0.line_edge_with_affinity(at, Affinity::Downstream, end).0
+    }
+
+    #[inline]
+    fn line_edge_with_affinity(&self, at: usize, side: Affinity, end: bool) -> (usize, Affinity) {
+        self.0.line_edge_with_affinity(at, side, end)
+    }
+
+    #[inline]
+    fn move_line(&self, at: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
+        self.0.move_line(at, down, goal)
     }
 }
 
@@ -513,15 +548,16 @@ pub fn classify_caret_key_on(ev: &super::KeyEvent, platform: super::KeyPlatform,
 /// Arabic line goes to its logical end), else the end the arrow steps toward in the focus's
 /// paragraph direction. Shared by `TextEdit::collapse_to` and caret browsing.
 #[doc(hidden)]
-pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
+pub fn collapse_edge(layout: Option<EditFlowRef<'_>>, a: usize, b: usize, focus: usize, right: bool) -> usize {
     let Some(l) = layout else { return if right { b } else { a } };
     let (ca, cb) = (l.caret(a, Affinity::Downstream, 0.0), l.caret(b, Affinity::Upstream, 0.0));
     if (ca.y0 - cb.y0).abs() < 1.0 {
         return if (ca.x0 <= cb.x0) != right { a } else { b };
     }
-    let is_ltr = match l {
-        rune_text::TextFlow::Custom(_) => true,
-        _ => l.piece_at(focus).flow == rune_text::Flow::Ltr,
+    let is_ltr = if l.is_custom() {
+        true
+    } else {
+        l.piece_at(focus).is_none_or(|p| p.flow == Flow::Ltr)
     };
     let forward = right == is_ltr;
     if forward { b } else { a }
@@ -532,11 +568,11 @@ pub fn collapse_edge(layout: Option<rune_text::TextFlow<'_>>, a: usize, b: usize
 /// paragraph of only left-to-right runs, or a `hidden` secret). A pill's isolate marks are
 /// stops of their own that leave the caret on the same byte, so it steps on past them.
 #[doc(hidden)]
-pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, rune_text::Flow)> {
-    if matches!(text, rune_text::TextFlow::Custom(_)) {
+pub fn visual_in(text: EditFlowRef<'_>, at: usize, side: Affinity, arrow: Arrow, hidden: bool) -> Option<(Landing, Flow)> {
+    if text.is_custom() {
         return None;
     }
-    let p = text.piece_at(at);
+    let p = text.piece_at(at)?;
     if CaretMotion::of(p.layout, hidden) == CaretMotion::Logical {
         return None;
     }
@@ -548,7 +584,7 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
     };
     let (mut from, mut side) = (p.shaped(at), side);
     for _ in 0..4 {
-        match rune_text::visual_step(p.layout, from, side, right, word) {
+        match p.layout.visual_step(from, side, right, word) {
             Some((j, s)) if p.content(j) == at && j != from => (from, side) = (j, s),
             Some((j, s)) => return Some((Landing::At(p.content(j), s), p.flow)),
             None => return Some((Landing::Edge, p.flow)),
@@ -561,12 +597,12 @@ pub fn visual_in(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, arrow
 /// of it) is a space the text runs on into that way: in a left-to-right run to the right, in a
 /// right-to-left run to the left. A word forward goes on past it off macOS.
 #[doc(hidden)]
-pub fn space_ahead(text: rune_text::TextFlow<'_>, at: usize, side: Affinity, right: bool) -> bool {
-    if matches!(text, rune_text::TextFlow::Custom(_)) {
+pub fn space_ahead(text: EditFlowRef<'_>, at: usize, side: Affinity, right: bool) -> bool {
+    if text.is_custom() {
         return false;
     }
-    let p = text.piece_at(at);
-    rune_text::space_ahead(p.layout, p.shaped(at), side, right)
+    let Some(p) = text.piece_at(at) else { return false };
+    p.layout.space_ahead(p.shaped(at), side, right)
 }
 
 #[cfg(test)]

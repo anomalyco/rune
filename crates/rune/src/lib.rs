@@ -1091,6 +1091,11 @@ fn init_rune_el_hooks_cold() {
         memo_id_reused: |id, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_id_reused(id, site); #[cfg(not(debug_assertions))] let _ = (id, site); },
     });
     rune_el::hooks::register_write_png(render::write_png);
+    rune_el::hooks::register_text(rune_el::hooks::TextHooks {
+        primary_extents: crate::text::primary_extents,
+        add_font_checked: crate::text::full_faces::add_font_checked,
+        add_static_font_checked: crate::text::full_faces::add_static_font_checked,
+    });
     #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
     #[cfg(target_arch = "wasm32")]

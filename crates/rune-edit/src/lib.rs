@@ -13,7 +13,7 @@ use std::sync::Arc;
 use rune_core::color::Color;
 #[cfg(feature = "json")]
 use rune_core::zeroize::Zeroizing;
-use rune_text::Link;
+use rune_text_types::Link;
 
 mod amend;
 mod blocks;

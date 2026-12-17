@@ -31,8 +31,7 @@ mod string;
 
 use std::fmt;
 
-use rune_text::BrokenParagraph;
-use rune_text::{TextFlow};
+use rune_text_types::{EditFlowRef, EditParagraph};
 
 use crate::budget::EditOrigin;
 use crate::history::EditKind;
@@ -380,12 +379,12 @@ impl SecretInput {
     }
 
     /// Routes a keyboard event through secure editing (no undo, copy, cut, or formatting).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&dyn EditParagraph>) -> EditOutcome {
         self.inner.key(ev, layout)
     }
 
-    /// Routes a keyboard event with a generic [`TextFlow`] layout.
-    pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>) -> EditOutcome {
+    /// Routes a keyboard event with a generic [`EditFlowRef`] layout.
+    pub fn key_in(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>) -> EditOutcome {
         self.inner.key_in(ev, layout)
     }
 

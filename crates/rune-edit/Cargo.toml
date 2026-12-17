@@ -13,14 +13,14 @@ json = ["dep:serde_json"]
 
 [dependencies]
 rune-core = { workspace = true }
-rune-text = { workspace = true, features = ["text-full"] }
+rune-text-types = { workspace = true }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
 
 [dev-dependencies]
-rune-text = { workspace = true, features = ["embedded-fonts"] }
+rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 
 [lints]
 workspace = true

@@ -940,6 +940,7 @@ include!("rich_tests.rs");
 /// the stops in characters, the right-hand ones on macOS, then elsewhere.
 #[test]
 fn word_moves_stop_where_chromium_stops() {
+    rune_text_types::segmenter::register_words_hook(rune_text::segmenter::words);
     type WordMoveCase<'a> = (&'a str, &'a [usize], &'a [usize], &'a [usize]);
     let mut cases: Vec<WordMoveCase<'_>> = vec![
         ("foo.bar_baz qux", &[12, 4, 3, 0], &[3, 4, 11, 15], &[3, 4, 12, 15]),

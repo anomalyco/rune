@@ -7,7 +7,7 @@ impl TextEdit {
     /// text moves visually (`CaretMotion`): across the line as it's drawn, and at the line's
     /// edge on the way its paragraph runs, so Left leaves a right-to-left line forward. `None`
     /// when it moves by the logical order.
-    pub(super) fn visual_step_on(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, Affinity)> {
+    pub(super) fn visual_step_on(&self, layout: Option<EditFlowRef<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, Affinity)> {
         use crate::caret_motion::{Arrow, Landing, visual_in};
         let arrow = match (right, word) {
             (false, false) => Arrow::Left,
@@ -51,7 +51,7 @@ impl TextEdit {
     /// when `line_home_end` is enabled and neither Cmd nor Ctrl is held.
     pub(crate) fn home_end_target_with_affinity(
         &self,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         end: bool,
         m: Mods,
         macos: bool,
@@ -64,17 +64,17 @@ impl TextEdit {
     }
 
     #[cfg(test)]
-    pub(crate) fn home_end_target(&self, layout: Option<TextFlow<'_>>, end: bool, m: Mods, macos: bool) -> usize {
+    pub(crate) fn home_end_target(&self, layout: Option<EditFlowRef<'_>>, end: bool, m: Mods, macos: bool) -> usize {
         self.home_end_target_with_affinity(layout, end, m, macos).0
     }
 
-    pub(crate) fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
+    pub(crate) fn line_edge(&self, layout: Option<EditFlowRef<'_>>, end: bool) -> usize {
         self.line_edge_with_affinity(layout, end).0
     }
 
     pub(crate) fn line_edge_with_affinity(
         &self,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         end: bool,
     ) -> (usize, Affinity) {
         if self.is_masked() {

@@ -1,7 +1,7 @@
 //! Configurable text-length budgets ([`InputBudget`], [`LengthUnit`], [`BudgetScope`]) for
 //! single- and multi-caret edits on [`TextEdit`].
 
-use rune_text::segmenter::grapheme_indices;
+use rune_text_types::segmenter::grapheme_indices;
 
 use super::TextEdit;
 

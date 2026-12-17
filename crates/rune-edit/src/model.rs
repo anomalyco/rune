@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use rune_core::color::{Color, oklch, oklcha};
 
-pub use rune_text::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
+pub use rune_text_types::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
 
 /// An inline formatting mark stored alongside [`TextEdit::text`](super::TextEdit::text). More
 /// marks may come, so a `match` needs a `_` arm.
@@ -162,7 +162,7 @@ impl Default for RichStyle {
 /// horizontal indent, 2 pt painted vertical overhang, and zero outer margin).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodeBlockStyle {
-    layout: rune_text::CodeBlockLayout,
+    layout: rune_text_types::CodeBlockLayout,
     line_number_color: Option<Color>,
     gutter_divider: Option<Color>,
 }
@@ -173,7 +173,7 @@ const fn nonneg_pt(v: f32) -> f32 {
 
 impl CodeBlockStyle {
     pub const DEFAULT: Self = Self {
-        layout: rune_text::CodeBlockLayout::DEFAULT,
+        layout: rune_text_types::CodeBlockLayout::DEFAULT,
         line_number_color: None,
         gutter_divider: None,
     };
@@ -253,7 +253,7 @@ impl CodeBlockStyle {
     }
 
     #[doc(hidden)]
-    pub const fn layout(self) -> rune_text::CodeBlockLayout {
+    pub const fn layout(self) -> rune_text_types::CodeBlockLayout {
         self.layout
     }
 }

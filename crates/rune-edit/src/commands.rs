@@ -3,7 +3,7 @@
 
 mod selectors;
 
-use rune_text::TextFlow;
+use rune_text_types::EditFlowRef;
 
 use super::*;
 
@@ -27,7 +27,7 @@ impl TextEdit {
     pub fn apply_commands(
         &mut self,
         cmds: &[EditCmd],
-        mut layout: Option<TextFlow<'_>>,
+        mut layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         mut kill_buffer: Option<&mut String>,
         page_lines: usize,
@@ -53,7 +53,7 @@ impl TextEdit {
     pub fn apply_command(
         &mut self,
         cmd: EditCmd,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         mut kill_buffer: Option<&mut String>,
         page_lines: usize,
@@ -71,7 +71,7 @@ impl TextEdit {
         self.apply_command_single(cmd, layout, read_only, column, &mut kill_buffer, page_lines)
     }
 
-    fn multi_apply_move(&mut self, cmd: EditCmd, layout: Option<TextFlow<'_>>, primary_col: Column, page_lines: usize) {
+    fn multi_apply_move(&mut self, cmd: EditCmd, layout: Option<EditFlowRef<'_>>, primary_col: Column, page_lines: usize) {
         let mut secondary = std::mem::take(&mut self.secondary);
         let mut no_kill = None;
         let _outcome = self.apply_command_single(cmd, layout, true, primary_col, &mut no_kill, page_lines);
@@ -86,7 +86,7 @@ impl TextEdit {
         self.normalize_carets();
     }
 
-    fn cmd_key(&mut self, key: Key, mods: Mods, layout: Option<TextFlow<'_>>, read_only: bool) -> EditOutcome {
+    fn cmd_key(&mut self, key: Key, mods: Mods, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner(&KeyEvent { key, mods }, layout, read_only)
     }
 
@@ -141,7 +141,7 @@ impl TextEdit {
     fn apply_command_single(
         &mut self,
         cmd: EditCmd,
-        layout: Option<TextFlow<'_>>,
+        layout: Option<EditFlowRef<'_>>,
         read_only: bool,
         column: Column,
         kill_buffer: &mut Option<&mut String>,
@@ -355,7 +355,7 @@ impl TextEdit {
             return pill.start..pill.end;
         }
         let mut prev: Option<Range<usize>> = None;
-        for (i, w) in rune_text::segmenter::split_word_bound_indices(&self.text) {
+        for (i, w) in rune_text_types::segmenter::split_word_bound_indices(&self.text) {
             let r = i..i + w.len();
             if r.start <= at && at < r.end {
                 if w.trim().is_empty()
@@ -391,7 +391,7 @@ impl TextEdit {
         range
     }
 
-    fn page_move(&mut self, layout: Option<TextFlow<'_>>, down: bool, extend: bool, column: Column, page_lines: usize) {
+    fn page_move(&mut self, layout: Option<EditFlowRef<'_>>, down: bool, extend: bool, column: Column, page_lines: usize) {
         let steps = page_lines.max(1);
         let n = self.text.len();
         let mut kept = column.goal();

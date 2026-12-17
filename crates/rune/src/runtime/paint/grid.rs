@@ -16,7 +16,7 @@
 use std::rc::Rc;
 
 use super::*;
-use crate::el::grid::{DrawnRow, Grid, GridCell, GridRow, LaidRow};
+use crate::el::grid::{DrawnRow, ErasedLaidRow, Grid, GridCell, GridRow};
 
 impl state::PaintState {
     /// Paints node `node`'s grid inside its snapped box `r` (exact `r_exact`, device px edges).
@@ -194,7 +194,13 @@ impl state::PaintState {
     fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
         let epoch = text.text_epoch();
         let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits() && l.epoch == epoch && l.flow == flow;
-        if let Some(l) = row.laid.borrow().as_ref().filter(|l| fits(l)) {
+        if let Some(l) = row
+            .laid
+            .borrow()
+            .as_deref()
+            .and_then(|l| l.as_any().downcast_ref::<LaidRow>())
+            .filter(|l| fits(l))
+        {
             return LaidRowRef { line: l.line.clone(), cells: l.cells.clone(), cached: true };
         }
         *row.laid.borrow_mut() = None;
@@ -220,14 +226,14 @@ impl state::PaintState {
             .collect();
         let cached = text.text_epoch() == line_epoch;
         if cached {
-            *row.laid.borrow_mut() = Some(LaidRow {
+            *row.laid.borrow_mut() = Some(Box::new(LaidRow {
                 scale: s.to_bits(),
                 width: width_pt.to_bits(),
                 epoch: line_epoch,
                 flow,
                 line: line.clone(),
                 cells: cells.clone(),
-            });
+            }));
         }
         LaidRowRef { line, cells, cached }
     }
@@ -504,6 +510,28 @@ fn replay_drawn_row(
             inst.clip[3] = clip[3];
         }
         instances.push(inst);
+    }
+}
+
+/// Cached shaped line and cells stored type-erased inside [`GridRow::laid`].
+pub(in crate::runtime) struct LaidRow {
+    pub(in crate::runtime) scale: u32,
+    pub(in crate::runtime) width: u32,
+    pub(in crate::runtime) epoch: u64,
+    pub(in crate::runtime) flow: crate::el::Flow,
+    pub(in crate::runtime) line: Rc<crate::text::BrokenParagraph>,
+    pub(in crate::runtime) cells: Vec<Rc<crate::text::BrokenParagraph>>,
+}
+
+impl ErasedLaidRow for LaidRow {
+    fn retained_vec_bytes(&self) -> usize {
+        self.cells
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Rc<crate::text::BrokenParagraph>>())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 

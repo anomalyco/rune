@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use rune_text::{Direction, Flow};
+use rune_text_types::{Direction, Flow};
 
 use super::{HtmlImage, ListKind, escape_html, escape_html_attr, is_safe_img_src};
 use crate::{Block, Mark, MarkRange, ParagraphInfo, TextEdit};

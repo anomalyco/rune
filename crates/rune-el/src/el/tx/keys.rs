@@ -414,7 +414,7 @@ impl Tx {
 
 #[derive(Clone)]
 #[doc(hidden)] pub enum InputVisualSource {
-    Layout(crate::text::TextLayout),
+    Layout(std::rc::Rc<dyn crate::text::VisualLineLayout>),
     Computed(usize, usize),
 }
 
@@ -444,14 +444,14 @@ impl InputVisualSnapshot {
 
     #[doc(hidden)] pub fn visual_line(&self) -> (usize, usize) {
         match &self.source {
-            InputVisualSource::Layout(laid) => laid.view().visual_line(self.caret, self.affinity),
+            InputVisualSource::Layout(laid) => laid.visual_line(self.caret, self.affinity),
             InputVisualSource::Computed(line, total) => (*line, *total),
         }
     }
 
     #[doc(hidden)] pub fn at_visual_edge(&self, top: bool) -> bool {
         match &self.source {
-            InputVisualSource::Layout(laid) => laid.view().at_visual_edge(self.caret, self.affinity, top),
+            InputVisualSource::Layout(laid) => laid.at_visual_edge(self.caret, self.affinity, top),
             InputVisualSource::Computed(line, total) => {
                 if top { *line == 0 } else { *line + 1 >= *total }
             }

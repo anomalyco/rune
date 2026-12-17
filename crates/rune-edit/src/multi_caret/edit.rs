@@ -705,7 +705,7 @@ impl TextEdit {
 
     /// Multi-caret kill to end of visual line (`!paragraph`) or hard paragraph (`paragraph`)
     /// as one atomic undo step.
-    pub(crate) fn multi_delete_to_end(&mut self, layout: Option<TextFlow<'_>>, paragraph: bool) {
+    pub(crate) fn multi_delete_to_end(&mut self, layout: Option<EditFlowRef<'_>>, paragraph: bool) {
         self.multi_erase(EditKind::DeleteRun, |this, a| {
             if a >= this.text.len() {
                 return (a, a);
@@ -748,7 +748,7 @@ impl TextEdit {
     /// Runs a navigation key (`Left`, `Right`, `Up`, `Down`, `Home`, `End`) independently on
     /// primary and every secondary caret, preserving each caret's vertical `column` goal, then
     /// merges any colliding carets.
-    pub(crate) fn multi_navigate_on(&mut self, ev: &KeyEvent, layout: Option<TextFlow<'_>>, primary_col: Column, platform: KeyPlatform) {
+    pub(crate) fn multi_navigate_on(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, primary_col: Column, platform: KeyPlatform) {
         let mut secondary = std::mem::take(&mut self.secondary);
         // Move primary using the single-caret read-only navigation path (never mutates text).
         self.column = primary_col;

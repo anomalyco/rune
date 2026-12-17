@@ -112,7 +112,7 @@ impl TextFlags {
     }
 }
 
-#[doc(hidden)] pub use rune_text::TextDir;
+#[doc(hidden)] pub use rune_text_types::TextDir;
 
 /// What moves a text's [`TextDir`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

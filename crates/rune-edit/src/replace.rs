@@ -6,7 +6,7 @@ use super::*;
 /// tone whole.
 #[doc(hidden)]
 pub fn prev_char(s: &str, i: usize) -> usize {
-    rune_text::segmenter::prev_grapheme_boundary(s, i)
+    rune_text_types::segmenter::prev_grapheme_boundary(s, i)
 }
 
 /// Where Backspace deletes back to from `i`, as Chromium's `BackspaceStateMachine` and native
@@ -29,7 +29,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
     let start = prev_char(s, i);
     let cluster = &s[start..i];
     let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
-        || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
+        || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text_types::is_pictographic));
     if cluster == "\r\n" || emoji {
         return start;
     }
@@ -38,7 +38,7 @@ pub fn prev_backspace(s: &str, i: usize) -> usize {
 
 #[doc(hidden)]
 pub fn next_char(s: &str, i: usize) -> usize {
-    rune_text::segmenter::next_grapheme_boundary(s, i)
+    rune_text_types::segmenter::next_grapheme_boundary(s, i)
 }
 
 /// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
@@ -517,7 +517,7 @@ mod fast_path_tests {
         let start = prev_char(s, i);
         let cluster = &s[start..i];
         let emoji = cluster.chars().any(|c| matches!(c as u32, 0xFE0F | 0x20E3 | 0x1F3FB..=0x1F3FF | 0x1F1E6..=0x1F1FF | 0xE0020..=0xE007F))
-            || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text::is_pictographic));
+            || (cluster.contains('\u{200D}') && cluster.chars().any(rune_text_types::is_pictographic));
         if cluster == "\r\n" || emoji {
             return start;
         }

@@ -603,7 +603,8 @@ fn preedit_layout_navigation_and_kill_never_slice_mid_utf8_or_misfire_replacemen
         },
         1.0,
     );
-    let flow = TextFlow::Custom(&custom);
+    let raw_flow = TextFlow::Custom(&custom);
+    let flow = rune_text_types::EditFlowRef(&raw_flow);
 
     // Ctrl-K on macOS kills the first '🌍' (1..5) instead of panicking at mid-UTF-8 byte 6.
     let mut kill = TextEdit::new("a🌍🌍");

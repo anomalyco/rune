@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rune_core::keys::KeyEvent;
 use rune_core::wipe::{ct_eq_bytes, wipe, wipe_bytes};
-use rune_text::{BrokenParagraph, TextFlow};
+use rune_text_types::{EditFlowRef, EditParagraph};
 
 use super::text_edit::TextEdit;
 use super::types::{EditOutcome, Ime, InputBudget, MULTILINE_SECURE_MASK, Masking};
@@ -398,8 +398,8 @@ impl SecretInput {
 
     pub fn conceal(&mut self) { self.inner.conceal(); }
     pub fn insert(&mut self, _s: &str) {}
-    pub fn key(&mut self, _ev: &KeyEvent, _layout: Option<&BrokenParagraph>) -> EditOutcome { EditOutcome::default() }
-    pub fn key_in(&mut self, _ev: &KeyEvent, _layout: Option<TextFlow<'_>>) -> EditOutcome { EditOutcome::default() }
+    pub fn key(&mut self, _ev: &KeyEvent, _layout: Option<&dyn EditParagraph>) -> EditOutcome { EditOutcome::default() }
+    pub fn key_in(&mut self, _ev: &KeyEvent, _layout: Option<EditFlowRef<'_>>) -> EditOutcome { EditOutcome::default() }
     pub fn paste(&mut self, _s: &str) -> EditOutcome { EditOutcome::default() }
     pub fn ime(&mut self, _ev: &Ime) -> EditOutcome { EditOutcome::default() }
     pub fn as_secure_edit(&self) -> &TextEdit { &self.inner }

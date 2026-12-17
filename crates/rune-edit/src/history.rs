@@ -403,11 +403,11 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
 /// bytes of each follow before what they share at the end.
 pub(super) fn diff(a: &str, b: &str) -> (usize, usize, usize) {
     let (x, y) = (a.as_bytes(), b.as_bytes());
-    let mut pre = rune_text::common_start(x, y);
+    let mut pre = rune_text_types::common_start(x, y);
     while !a.is_char_boundary(pre) || !b.is_char_boundary(pre) {
         pre -= 1;
     }
-    let mut suf = rune_text::common_end(&x[pre..], &y[pre..]);
+    let mut suf = rune_text_types::common_end(&x[pre..], &y[pre..]);
     while !a.is_char_boundary(x.len() - suf) || !b.is_char_boundary(y.len() - suf) {
         suf -= 1;
     }

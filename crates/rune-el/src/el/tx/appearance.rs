@@ -178,7 +178,7 @@ impl Tx {
     /// }
     /// ```
     pub fn add_font(&mut self, bytes: impl Into<std::sync::Arc<[u8]>>) -> Vec<String> {
-        let (families, added) = crate::text::full_faces::add_font_checked(bytes.into());
+        let (families, added) = crate::hooks::add_font_checked(bytes.into());
         if added { self.cold_mut().fonts_added = true; }
         families
     }
@@ -192,7 +192,7 @@ impl Tx {
     /// when WOFF2 support is enabled. Duplicate slices deduplicate without rehashing raw SFNT
     /// bytes, invalidating layouts, or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
     pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
-        let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
+        let (families, added) = crate::hooks::add_static_font_checked(bytes);
         if added { self.cold_mut().fonts_added = true; }
         families
     }

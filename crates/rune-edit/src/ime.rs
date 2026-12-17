@@ -94,7 +94,7 @@ impl ImeText {
     /// `at..at` when `at` does not fall inside a non-whitespace word (for reconversion with an
     /// empty selection).
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        rune_text::segmenter::split_word_bound_indices(&self.text)
+        rune_text_types::segmenter::split_word_bound_indices(&self.text)
             .map(|(i, w)| i..i + w.len())
             .find(|r| r.start <= at && at < r.end && !self.text[r.clone()].trim().is_empty())
             .unwrap_or(at..at)
