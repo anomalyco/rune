@@ -19,8 +19,8 @@ const REG_MULTI_SZ: u32 = 7;
 /// Opaque snapshot of a URL scheme's previous handler captured right before
 /// [`AppHandle::claim_url_scheme`](crate::AppHandle::claim_url_scheme) claims the scheme.
 ///
-/// Persist the token as a string via [`Self::as_str`] / [`fmt::Display`] (or via `serde` when
-/// Rune's `json` feature is enabled), reload it with [`FromStr`], and pass it to
+/// Persist the token as a string via [`Self::as_str`] / [`fmt::Display`], reload it with
+/// [`FromStr`], and pass it to
 /// [`AppHandle::restore_url_scheme`](crate::AppHandle::restore_url_scheme) to hand the scheme
 /// back if this app is still the active default.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -149,43 +149,6 @@ impl FromStr for UrlSchemeRestoreToken {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         parse_raw(s)?;
         Ok(Self { raw: s.to_owned() })
-    }
-}
-
-#[cfg(feature = "json")]
-impl serde::Serialize for UrlSchemeRestoreToken {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.raw)
-    }
-}
-
-#[cfg(feature = "json")]
-impl<'de> serde::Deserialize<'de> for UrlSchemeRestoreToken {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct TokenVisitor;
-
-        impl serde::de::Visitor<'_> for TokenVisitor {
-            type Value = UrlSchemeRestoreToken;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a Rune URL scheme restore token string")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                UrlSchemeRestoreToken::from_str(v).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(TokenVisitor)
     }
 }
 

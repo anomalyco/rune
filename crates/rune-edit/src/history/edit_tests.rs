@@ -367,11 +367,12 @@ mod disjoint_hunk_tests {
         single.set_caret(5);
         single.insert("!");
         let single_json = single.history_json(8, 1 << 20).expect("single json");
-        let single_step = single_json["undo"][0].as_object().expect("step object");
-        assert!(!single_step.contains_key("h"));
-        assert!(single_step.contains_key("at"));
-        assert!(single_step.contains_key("r"));
-        assert!(single_step.contains_key("i"));
+        let single_step = &single_json["undo"][0];
+        assert!(single_step.is_object(), "step object");
+        assert!(single_step.get("h").is_none());
+        assert!(single_step.get("at").is_some());
+        assert!(single_step.get("r").is_some());
+        assert!(single_step.get("i").is_some());
 
         let orig = "a [hide] mid [rep] z\nline2";
         let orig_marks = vec![MarkRange { start: 9, end: 12, mark: Mark::Bold }];
@@ -387,8 +388,9 @@ mod disjoint_hunk_tests {
         let after_marks = e.marks().to_vec();
         let after_blocks = e.blocks().to_vec();
         let undo_json = e.history_json(8, 1 << 20).expect("multi-hunk json");
-        let step_obj = undo_json["undo"][0].as_object().expect("step object");
-        assert!(!step_obj.contains_key("at"));
+        let step_obj = &undo_json["undo"][0];
+        assert!(step_obj.is_object(), "step object");
+        assert!(step_obj.get("at").is_none());
         assert_eq!(step_obj["h"].as_array().expect("hunks").len(), 2);
 
         let mut restored =
@@ -428,7 +430,7 @@ mod disjoint_hunk_tests {
     #[cfg(feature = "json")]
     #[test]
     fn history_json_rejects_malformed_hunks() {
-        use serde_json::json;
+        use rune_json::json;
 
         let mut e = TextEdit::new("abcdef");
         e.set_selection(4, 5);
@@ -455,7 +457,8 @@ mod disjoint_hunk_tests {
         ];
         for h in bad_hunks {
             let mut v = base.clone();
-            v["undo"][0].as_object_mut().expect("obj").insert("h".into(), h.clone());
+            assert!(v["undo"][0].is_object(), "obj");
+            v["undo"][0]["h"] = h.clone();
             let mut target = TextEdit::new("AbcdEf");
             assert!(!target.restore_history_json(&v), "must reject malformed h={h}");
             assert_eq!(target.history_len(), (0, 0));
@@ -463,14 +466,16 @@ mod disjoint_hunk_tests {
 
         // Mixed `"h"` and single-hunk `"at"` keys.
         let mut mixed = base.clone();
-        mixed["undo"][0].as_object_mut().expect("obj").insert("at".into(), json!(0));
+        assert!(mixed["undo"][0].is_object(), "obj");
+        mixed["undo"][0]["at"] = json!(0);
         let mut target = TextEdit::new("AbcdEf");
         assert!(!target.restore_history_json(&mixed));
         assert_eq!(target.history_len(), (0, 0));
 
         // Mismatched `"al"`.
         let mut bad_len = base;
-        bad_len["undo"][0].as_object_mut().expect("obj").insert("al".into(), json!(7));
+        assert!(bad_len["undo"][0].is_object(), "obj");
+        bad_len["undo"][0]["al"] = json!(7);
         let mut target = TextEdit::new("AbcdEf");
         assert!(!target.restore_history_json(&bad_len));
         assert_eq!(target.history_len(), (0, 0));
@@ -481,10 +486,8 @@ mod disjoint_hunk_tests {
         utf8.insert("é");
         utf8.amend_text("èxé");
         let mut utf8_json = utf8.history_json(8, 1 << 20).expect("utf8 json");
-        utf8_json["undo"][0]
-            .as_object_mut()
-            .expect("obj")
-            .insert("h".into(), json!([[1, "x", "y"], [3, "è", "é"]]));
+        assert!(utf8_json["undo"][0].is_object(), "obj");
+        utf8_json["undo"][0]["h"] = json!([[1, "x", "y"], [3, "è", "é"]]);
         let mut target = TextEdit::new("èxé");
         assert!(!target.restore_history_json(&utf8_json));
         assert_eq!(target.history_len(), (0, 0));

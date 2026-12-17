@@ -406,7 +406,7 @@ mod tests {
         let trace = std::fs::read_to_string(dir_empty.join("trace.jsonl")).unwrap();
         let lines: Vec<&str> = trace.lines().collect();
         assert_eq!(lines.len(), 1);
-        let header: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let header = rune_json::parse_owned(lines[0]).unwrap();
         assert_eq!(header["width"].as_f64(), Some(0.0));
         assert_eq!(header["height"].as_f64(), Some(0.0));
         assert_eq!(header["hz"].as_f64(), Some(60.0));
@@ -430,7 +430,7 @@ mod tests {
         let dir_nan = temp_bundle_dir("nan");
         let b_nan = clip.write_bundle(&dir_nan, 0..clip.len(), "nan").unwrap();
         let trace_nan = std::fs::read_to_string(dir_nan.join("trace.jsonl")).unwrap();
-        let hdr_nan: serde_json::Value = serde_json::from_str(trace_nan.lines().next().unwrap()).unwrap();
+        let hdr_nan = rune_json::parse_owned(trace_nan.lines().next().unwrap()).unwrap();
         assert_eq!(hdr_nan["width"].as_f64(), Some(0.0));
         assert_eq!(hdr_nan["height"].as_f64(), Some(0.0));
         assert!(!b_nan.summary().contains("NaN") && !b_nan.summary().contains("inf"));
@@ -460,9 +460,9 @@ mod tests {
         assert_eq!(ts_lines.len(), 3);
         for line in &ts_lines {
             assert!(!line.contains("inf") && !line.contains("NaN"), "{line}");
-            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+            rune_json::parse_owned(line).unwrap();
         }
-        let frame1: serde_json::Value = serde_json::from_str(ts_lines[2]).unwrap();
+        let frame1 = rune_json::parse_owned(ts_lines[2]).unwrap();
         assert_eq!(frame1["t"].as_f64(), Some(0.0));
         std::fs::remove_dir_all(&dir_ts).ok();
     }

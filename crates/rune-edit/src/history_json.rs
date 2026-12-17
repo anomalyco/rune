@@ -2,7 +2,7 @@
 //! `restore_history_json`, `restore_history_json_str`). Version 2 stores each step's text diff
 //! and metadata; version 1 stored full document snapshots and is still accepted on restore.
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::*;
 use crate::history::{Change, History, Hunk, Meta, Snapshot, shared, shift_offset, update_delta};
@@ -142,7 +142,7 @@ impl TextEdit {
     /// without altering the field's history when `json` is not valid JSON or is rejected by
     /// [`TextEdit::restore_history_json`].
     pub fn restore_history_json_str(&mut self, json: &str) -> bool {
-        serde_json::from_str::<Value>(json)
+        rune_json::parse_owned(json)
             .ok()
             .is_some_and(|v| self.restore_history_json(&v))
     }
@@ -254,12 +254,14 @@ fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> Value {
 }
 
 fn change_from(v: &Value) -> Option<Step> {
-    let obj = v.as_object()?;
+    if !v.is_object() {
+        return None;
+    }
     let (before, before_k_len) = meta_from(&v["b"])?;
     let (after, after_k_len) = meta_from(&v["a"])?;
     let lens = [index(&v["bl"])?, index(&v["al"])?];
-    let (at, removed, inserted, extra) = if let Some(raw_hunks) = obj.get("h") {
-        if obj.contains_key("at") || obj.contains_key("r") || obj.contains_key("i") {
+    let (at, removed, inserted, extra) = if let Some(raw_hunks) = v.get("h") {
+        if v.get("at").is_some() || v.get("r").is_some() || v.get("i").is_some() {
             return None;
         }
         let items = raw_hunks.as_array()?;
@@ -342,7 +344,7 @@ fn meta_json(m: &Meta, lines: usize) -> Value {
     let s = m.soft_breaks.as_slice();
     let mut out = json!({ "a": m.anchor, "f": m.focus, "m": marks, "k": blocks, "s": s });
     if !m.secondary.is_empty() {
-        out["sc"] = json!(m.secondary.as_slice());
+        out["sc"] = Value::Array(m.secondary.iter().map(|&(a, f)| json!([a, f])).collect());
     }
     out
 }
@@ -365,7 +367,7 @@ fn meta_from(v: &Value) -> Option<(Meta, Option<usize>)> {
         };
         Some(MarkRange { start, end, mark })
     })?;
-    let k_len = v["k"].as_array().map(Vec::len).filter(|&n| n > 0);
+    let k_len = v["k"].as_array().map(<[Value]>::len).filter(|&n| n > 0);
     let list = |l: u64| (l as u8).min(MAX_LIST_LEVEL);
     let blocks_dense = each(&v["k"], |b| {
         match (b.as_str(), b[0].as_str(), b[1].as_u64()) {

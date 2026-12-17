@@ -351,9 +351,9 @@ impl TextEdit {
     pub const fn history_capacity(&self) -> usize { 0 }
     pub fn history_len(&self) -> (usize, usize) { (0, 0) }
     #[cfg(feature = "json")]
-    pub fn history_json(&self, _max_steps: usize, _max_bytes: usize) -> Option<serde_json::Value> { None }
+    pub fn history_json(&self, _max_steps: usize, _max_bytes: usize) -> Option<rune_json::Value> { None }
     #[cfg(feature = "json")]
-    pub fn restore_history_json(&mut self, _v: &serde_json::Value) -> bool { false }
+    pub fn restore_history_json(&mut self, _v: &rune_json::Value) -> bool { false }
     #[cfg(feature = "json")]
     pub fn restore_history_json_str(&mut self, _json: &str) -> bool { false }
 
