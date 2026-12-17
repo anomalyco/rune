@@ -140,8 +140,11 @@ pub fn read_keymap_fd_at(
         }
     }
     let _guard = MunmapGuard { ptr: raw, len };
-    // SAFETY: `raw` is a valid read-only mapping of `len` bytes (`<= isize::MAX`, disjoint from
-    // `buf`) that stays mapped until `_guard` drops.
+    if raw.is_null() {
+        return Err(std::io::Error::other("mmap returned null pointer"));
+    }
+    // SAFETY: `raw` is a non-null, valid read-only mapping of `len` bytes (`<= isize::MAX`,
+    // disjoint from `buf`) that stays mapped until `_guard` drops.
     let mapped = unsafe { std::slice::from_raw_parts(raw.cast::<u8>(), len) };
     buf.copy_from_slice(mapped);
     Ok(())

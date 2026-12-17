@@ -53,11 +53,11 @@ impl KeyboardState {
         let xkb = match xkb::KeyboardContext::new() {
             Ok(xkb) => xkb,
             Err(err) => {
-                crate::diag_log!(warn, "Wayland keyboard disabled: {err}");
+                crate::diag_log!(warn, "Wayland keyboard disabled: {err:?}");
                 static WARNED: Once = Once::new();
                 WARNED.call_once(|| {
                     eprintln!(
-                        "[rune-window warn] Wayland keyboard disabled: {err} \
+                        "[rune-window warn] Wayland keyboard disabled: {err:?} \
                          (install libxkbcommon.so.0 / Debian package libxkbcommon0)"
                     );
                 });
@@ -197,7 +197,15 @@ impl Dispatch<WlKeyboard, KeyboardData> for WaylandState {
                     warn,
                     "Wayland compositor sent KeymapFormat::NoKeymap; loading default XKB keymap"
                 );
-                let _ = kb.xkb.set_default_keymap();
+                if !kb.xkb.set_default_keymap() {
+                    static WARNED_NO_KEYMAP: Once = Once::new();
+                    WARNED_NO_KEYMAP.call_once(|| {
+                        eprintln!(
+                            "[rune-window warn] Wayland compositor sent KeymapFormat::NoKeymap \
+                             and compiling the default XKB keymap failed; keyboard input may be unavailable"
+                        );
+                    });
+                }
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.serial_tracker.lock().unwrap().on_keyboard_enter(seat_global, surface.id().protocol_id());
