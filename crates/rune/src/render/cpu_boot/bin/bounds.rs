@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune_paint::{
-    EffectBackdropInput, Kind, LayerStep, plan_effect_backdrop_batches, slot_scissor,
-};
+use rune_paint::{EffectBackdropInput, Kind, slot_scissor};
+#[cfg(any(feature = "layer-effects", test))]
+use rune_paint::{LayerStep, plan_effect_backdrop_batches};
 
 use super::super::effect::{EffectMember, rect_tiles};
 use super::super::{Scene, backdrop, raster};
@@ -135,6 +135,7 @@ pub(super) fn effect_slot_bounds(
     }
 }
 
+#[cfg(any(feature = "layer-effects", test))]
 fn layer_step_at(
     layers: &[Layer],
     scope: &ScopeMarks,
@@ -611,9 +612,20 @@ fn plan_barriers(
     consumed.clear();
     consumed.resize(candidates.len(), false);
     if inputs.len() >= 2 {
+        #[cfg(any(feature = "layer-effects", test))]
         let groups = plan_effect_backdrop_batches(inputs.as_slice(), scene.instances, &[], |begin| {
             layer_step_at(layers, scope, begin)
         });
+        #[cfg(not(any(feature = "layer-effects", test)))]
+        let groups: Vec<Vec<usize>> = {
+            // Match `rune_render::effect_backdrop`'s singleton fallback when `layer-effects` is off.
+            let _ = scope;
+            let mut order: Vec<usize> = (0..inputs.len()).collect();
+            rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| {
+                (inputs[a].at, a) < (inputs[b].at, b)
+            });
+            order.into_iter().map(|i| vec![i]).collect()
+        };
         for group in groups {
             if group.is_empty() {
                 continue;
