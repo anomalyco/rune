@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::{ACTION, Action, Click, DeliveredNotification, Notification, Permission, TOKEN, Urgency};
@@ -26,10 +27,12 @@ pub(crate) const PORTAL_KEEP: usize = 256;
 /// Maximum FDO notifications kept in memory to pair signals and `replaces_id` lookups with user
 /// info when a daemon omits `NotificationClosed`.
 pub(crate) const FDO_KEEP: usize = 256;
-/// Prefix applied to portal button ids starting with `app.` (which the portal routes to
-/// `org.freedesktop.Application.ActivateAction` instead of `ActionInvoked`) or with this prefix
-/// itself so [`portal_action_wire`] and [`portal_action_unwire`] stay strictly injective.
+/// Prefix escaping `default`, `app.*`, and `rune.action.*` portal button ids injectively.
 const PORTAL_ACTION_PREFIX: &str = "rune.action.";
+/// Wire-id prefixes separating untagged (`""`) portal posts from user-tagged ids.
+const PORTAL_ANON_ID_PREFIX: &str = "rune-anon:";
+const PORTAL_TAG_ID_PREFIX: &str = "rune-id:";
+static PORTAL_ANON_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Maximum byte length accepted for a freedesktop themed icon name (POSIX filename cap).
 const MAX_ICON_NAME_LEN: usize = 255;
 /// Maximum byte length accepted for an absolute icon file path or `file:///` URI.
@@ -465,20 +468,30 @@ pub(crate) fn portal_category(version: u32, group: Option<&str>) -> Option<&str>
     group.filter(|g| !g.is_empty())
 }
 
-/// Wire action name for a portal button: prefixes `app.*` ids (so the portal emits
-/// `ActionInvoked` instead of D-Bus activating `org.freedesktop.Application`) and ids already
-/// starting with `rune.action.` so [`portal_action_unwire`] round-trips every id losslessly.
+/// Wire action name for a portal button: prefixes `default`, `app.*`, and `rune.action.*` ids so
+/// body clicks stay distinct, `app.*` never D-Bus-activates the app, and decoding is injective.
 pub(crate) fn portal_action_wire(id: &str) -> Cow<'_, str> {
-    if id.starts_with("app.") || id.starts_with(PORTAL_ACTION_PREFIX) {
-        Cow::Owned([PORTAL_ACTION_PREFIX, id].concat())
-    } else {
-        Cow::Borrowed(id)
-    }
+    if id == DEFAULT_ACTION || id.starts_with("app.") || id.starts_with(PORTAL_ACTION_PREFIX) { Cow::Owned([PORTAL_ACTION_PREFIX, id].concat()) } else { Cow::Borrowed(id) }
 }
 
-/// Restores the Rune button id from a portal `ActionInvoked` action name.
-pub(crate) fn portal_action_unwire(wire: &str) -> &str {
-    wire.strip_prefix(PORTAL_ACTION_PREFIX).unwrap_or(wire)
+/// Restores the Rune button id from a portal `ActionInvoked` action, or `None` for body clicks.
+pub(crate) fn portal_action_unwire(wire: &str) -> Option<&str> {
+    (wire != DEFAULT_ACTION).then(|| wire.strip_prefix(PORTAL_ACTION_PREFIX).unwrap_or(wire))
+}
+
+/// Encodes a non-empty user notification id into an injective portal wire id.
+pub(crate) fn portal_id_wire(id: &str) -> Cow<'_, str> {
+    if id.starts_with(PORTAL_ANON_ID_PREFIX) || id.starts_with(PORTAL_TAG_ID_PREFIX) { Cow::Owned([PORTAL_TAG_ID_PREFIX, id].concat()) } else { Cow::Borrowed(id) }
+}
+
+/// Returns the portal wire id to send for `id`, allocating a unique `rune-anon:<seq>` for `""`.
+pub(crate) fn portal_alloc_wire_id(id: &str) -> String {
+    if id.is_empty() { format!("{PORTAL_ANON_ID_PREFIX}{}", PORTAL_ANON_SEQ.fetch_add(1, Ordering::Relaxed)) } else { portal_id_wire(id).into_owned() }
+}
+
+/// Restores the original user notification id (`""` for anonymous posts) from a portal wire id.
+pub(crate) fn portal_id_unwire(wire: &str) -> &str {
+    if wire.starts_with(PORTAL_ANON_ID_PREFIX) { "" } else { wire.strip_prefix(PORTAL_TAG_ID_PREFIX).unwrap_or(wire) }
 }
 
 /// One serialized button in `org.freedesktop.portal.Notification.AddNotification`.
@@ -562,100 +575,77 @@ pub(crate) fn body_for(body: &str, caps: Caps) -> String {
     out
 }
 
-/// The click for action `key` on notification `id`: its user info, plus the button and the
-/// activation token when there are any.
-pub(crate) fn click_for(id: &str, info: &[(String, String)], key: &str, token: Option<String>) -> Click {
-    // Room for the button and the token up front, so neither push reallocates.
+/// Builds a [`Click`] for `id` with its user info, optional button `action`, and optional `token`.
+pub(crate) fn click_with_action(id: &str, info: &[(String, String)], action: Option<&str>, token: Option<String>) -> Click {
     let mut out = Vec::with_capacity(info.len() + 2);
     out.extend_from_slice(info);
-    if key != DEFAULT_ACTION {
-        out.push((ACTION.to_owned(), key.to_owned()));
-    }
-    if let Some(token) = token {
-        out.push((TOKEN.to_owned(), token));
-    }
+    if let Some(action) = action { out.push((ACTION.to_owned(), action.to_owned())); }
+    if let Some(token) = token { out.push((TOKEN.to_owned(), token)); }
     Click { id: id.to_owned(), info: out }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PortalShownEntry {
-    id: String,
-    group: Option<String>,
-    title: String,
-    info: Vec<(String, String)>,
+/// The click for FDO action `key` on notification `id`, mapping `DEFAULT_ACTION` to `None`.
+pub(crate) fn click_for(id: &str, info: &[(String, String)], key: &str, token: Option<String>) -> Click {
+    click_with_action(id, info, (key != DEFAULT_ACTION).then_some(key), token)
 }
 
-/// Bounded map from posted portal notification id to its metadata and user info. The portal has no
-/// `NotificationClosed` signal, so entries are capped to prevent unbounded growth.
+#[derive(Debug, PartialEq, Eq)]
+struct PortalShownEntry { wire_id: String, id: String, group: Option<String>, title: String, info: Vec<(String, String)> }
+
+/// Bounded map keyed by injective portal `wire_id` holding original metadata and user info.
+/// The portal has no `NotificationClosed` signal, so entries are capped to prevent unbounded growth.
 #[derive(Debug)]
-pub(crate) struct PortalShown {
-    entries: VecDeque<PortalShownEntry>,
-    cap: usize,
-}
+pub(crate) struct PortalShown { entries: VecDeque<PortalShownEntry>, cap: usize }
 
 impl PortalShown {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn new() -> Self {
-        Self::with_cap(PORTAL_KEEP)
-    }
+    pub(crate) fn new() -> Self { Self::with_cap(PORTAL_KEEP) }
+    pub(crate) fn with_cap(cap: usize) -> Self { Self { entries: VecDeque::new(), cap } }
 
-    pub(crate) fn with_cap(cap: usize) -> Self {
-        Self { entries: VecDeque::new(), cap }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record(&mut self, id: String, info: Vec<(String, String)>) -> String {
+        self.record_with_meta(id, None, String::new(), info)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn record(&mut self, id: String, info: Vec<(String, String)>) {
-        self.record_with_meta(id, None, String::new(), info);
+    pub(crate) fn record_with_meta(&mut self, id: String, group: Option<String>, title: String, info: Vec<(String, String)>) -> String {
+        let wire_id = portal_alloc_wire_id(&id);
+        self.record_wire(wire_id.clone(), id, group, title, info);
+        wire_id
     }
 
-    pub(crate) fn record_with_meta(
-        &mut self,
-        id: String,
-        group: Option<String>,
-        title: String,
-        info: Vec<(String, String)>,
-    ) {
-        if self.cap == 0 {
-            return;
-        }
-        if !id.is_empty() { self.entries.retain(|e| e.id != id); }
-        if self.entries.len() >= self.cap {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(PortalShownEntry { id, group, title, info });
+    /// Records a posted portal notification under its already-allocated `wire_id`.
+    pub(crate) fn record_wire(&mut self, wire_id: String, id: String, group: Option<String>, title: String, info: Vec<(String, String)>) {
+        if self.cap == 0 { return; }
+        self.entries.retain(|e| e.wire_id != wire_id);
+        if self.entries.len() >= self.cap { self.entries.pop_front(); }
+        self.entries.push_back(PortalShownEntry { wire_id, id, group, title, info });
     }
 
-    pub(crate) fn remove(&mut self, id: &str) {
-        if !id.is_empty() { self.entries.retain(|e| e.id != id); }
-    }
+    pub(crate) fn remove(&mut self, wire_id: &str) { self.entries.retain(|e| e.wire_id != wire_id); }
 
-    /// Returns the ids of all tracked tagged notifications belonging to `group` without removing
-    /// them (callers remove each id via [`Self::remove`] only after the portal confirms removal).
+    /// Wire ids of tracked notifications in `group` (callers remove each after portal confirms).
     pub(crate) fn group_ids(&self, group: &str) -> Vec<String> {
-        self.entries
-            .iter()
-            .filter(|e| !e.id.is_empty() && e.group.as_deref() == Some(group))
-            .map(|e| e.id.clone())
-            .collect()
+        self.entries.iter().filter(|e| e.group.as_deref() == Some(group)).map(|e| e.wire_id.clone()).collect()
     }
 
-    /// Lists currently tracked active portal notifications.
+    /// Lists currently tracked active portal notifications using their original user ids.
     pub(crate) fn delivered(&self) -> Vec<DeliveredNotification> {
-        self.entries
-            .iter()
-            .map(|e| DeliveredNotification {
-                id: e.id.clone(),
-                group: e.group.clone(),
-                title: e.title.clone(),
-            })
-            .collect()
+        self.entries.iter().map(|e| DeliveredNotification { id: e.id.clone(), group: e.group.clone(), title: e.title.clone() }).collect()
     }
 
-    pub(crate) fn info(&self, id: &str) -> &[(String, String)] {
-        if id.is_empty() {
-            return &[];
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn info(&self, wire_id: &str) -> &[(String, String)] {
+        self.entries.iter().rev().find(|e| e.wire_id == wire_id).map_or(&[], |e| e.info.as_slice())
+    }
+
+    /// Builds a [`Click`] for `ActionInvoked(wire_id, ...)`, removing the tracked entry if present.
+    pub(crate) fn take_click(&mut self, wire_id: &str, action: Option<&str>, token: Option<String>) -> Click {
+        let pos = self.entries.iter().rposition(|e| e.wire_id == wire_id);
+        match pos.and_then(|i| self.entries.remove(i)) {
+            Some(e) => click_with_action(&e.id, &e.info, action, token),
+            None => click_with_action(portal_id_unwire(wire_id), &[], action, token),
         }
-        self.entries.iter().rev().find(|e| e.id == id).map_or(&[], |e| e.info.as_slice())
     }
 }
 

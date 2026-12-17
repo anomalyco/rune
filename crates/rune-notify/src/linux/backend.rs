@@ -7,7 +7,8 @@ use super::{
 use crate::caught;
 use crate::linux_format::{
     BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, ProbeOutcome,
-    actions_for, body_for, combine_sandboxed_probe, fdo_expire_timeout, portal_probe_fallback,
+    actions_for, body_for, combine_sandboxed_probe, fdo_expire_timeout, portal_alloc_wire_id,
+    portal_id_wire, portal_probe_fallback,
 };
 use rune_dbus::{Connection, Error, MatchRule, SubscriptionId};
 use std::time::Duration;
@@ -219,8 +220,9 @@ pub(super) fn handle_post(
     let outcome = match active {
         ActiveBackend::None => return,
         ActiveBackend::Portal { version, shown, .. } => {
+            let wire_id = portal_alloc_wire_id(&post.n.id);
             let notification = portal_notification(&post.n, *version);
-            let args = (post.n.id.as_str(), notification);
+            let args = (wire_id.as_str(), notification);
             match conn.call::<_, ()>(
                 Some(PORTAL_NAME),
                 PORTAL_PATH,
@@ -230,7 +232,13 @@ pub(super) fn handle_post(
                 RPC_TIMEOUT,
             ) {
                 Ok(()) => {
-                    shown.record_with_meta(post.n.id, post.n.group, post.n.title, post.n.info);
+                    shown.record_wire(
+                        wire_id,
+                        post.n.id,
+                        post.n.group,
+                        post.n.title,
+                        post.n.info,
+                    );
                     Some(Ok(()))
                 }
                 Err(Error::TimedOut) => None,
@@ -309,13 +317,18 @@ pub(super) fn handle_remove(
         ActiveBackend::None => return,
         ActiveBackend::Portal { shown, .. } => {
             for id in ids {
-                shown.remove(&id);
+                if id.is_empty() {
+                    continue;
+                }
+                let wire = portal_id_wire(&id);
+                let wire_id: &str = &wire;
+                shown.remove(wire_id);
                 if let Err(err) = conn.call::<_, ()>(
                     Some(PORTAL_NAME),
                     PORTAL_PATH,
                     Some(PORTAL_INTERFACE),
                     "RemoveNotification",
-                    &(id.as_str(),),
+                    &(wire_id,),
                     RPC_TIMEOUT,
                 ) && !matches!(err, Error::TimedOut)
                 {
