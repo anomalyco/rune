@@ -77,18 +77,36 @@ fn smooth(res: f32) -> f32 {
     k * k * (3.0 - 2.0 * k)
 }
 
+const MAX_BLOCKED_STEPS: usize = 4096;
+
+/// Unit direction and Euclidean distance from `from` to `to`, computed in `f64` so large or
+/// subnormal `f32` deltas never overflow or underflow; returns `None` if zero or non-finite.
+fn ray_to(from: [f32; 3], to: [f32; 3]) -> Option<([f32; 3], f64)> {
+    let dx = f64::from(to[0]) - f64::from(from[0]);
+    let dy = f64::from(to[1]) - f64::from(from[1]);
+    let dz = f64::from(to[2]) - f64::from(from[2]);
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !dist.is_finite() || dist == 0.0 {
+        return None;
+    }
+    Some(([(dx / dist) as f32, (dy / dist) as f32, (dz / dist) as f32], dist))
+}
+
 /// The shader's estimator (shadow.wgsl `trace`) with the field evaluated exactly.
 pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
     let l = [light.pos[0], light.pos[1], light.pos[2]];
-    let radius = light.pos[3] * light.extra[3];
-    let d = [l[0] - p[0], l[1] - p[1], l[2] - p[2]];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let rd = [d[0] / dist, d[1] / dist, d[2] / dist];
-    let theta = (radius / dist).max(1e-3);
+    let radius = f64::from(light.pos[3]) * f64::from(light.extra[3]);
+    let Some((rd, dist)) = ray_to(p, l) else {
+        return 1.0;
+    };
+    if !radius.is_finite() {
+        return 1.0;
+    }
+    let theta = ((radius / dist) as f32).max(1e-3);
     let zmax = prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0).fold(0.0f32, |m, p| m.max(p.z[1])) + 0.5;
     let (mut t, mut res, mut ph) = (0.75f32, 1.0f32, 1e10f32);
     for _ in 0..64 {
-        if t >= dist - radius {
+        if !t.is_finite() || f64::from(t) >= dist - radius {
             break;
         }
         let q = [p[0] + rd[0] * t, p[1] + rd[1] * t, p[2] + rd[2] * t];
@@ -96,6 +114,12 @@ pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
             break;
         }
         let h = slab(field(prims, [q[0], q[1]]), q[2]);
+        if !h.is_finite() {
+            if h < 0.0 {
+                res = -1.0;
+            }
+            break;
+        }
         if h <= 0.0 {
             res = res.min(h / (t * theta));
         } else {
@@ -107,39 +131,59 @@ pub fn estimate(prims: &[Prim], light: &Light, p: [f32; 3]) -> f32 {
         if res <= -1.0 {
             break;
         }
-        t += h.abs().clamp(0.6 + t * 0.012, 96.0);
+        let next_t = t + h.abs().clamp(0.6 + t * 0.012, 96.0);
+        if !next_t.is_finite() || next_t <= t {
+            break;
+        }
+        t = next_t;
     }
     smooth(res)
 }
 
 fn blocked(prims: &[Prim], p: [f32; 3], target: [f32; 3]) -> bool {
-    let d = [target[0] - p[0], target[1] - p[1], target[2] - p[2]];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let rd = [d[0] / dist, d[1] / dist, d[2] / dist];
-    let mut t = 0.05;
-    while t < dist {
+    let Some((rd, dist)) = ray_to(p, target) else {
+        return false;
+    };
+    let mut t = 0.05f32;
+    for _ in 0..MAX_BLOCKED_STEPS {
+        if !t.is_finite() || f64::from(t) >= dist {
+            break;
+        }
         let q = [p[0] + rd[0] * t, p[1] + rd[1] * t, p[2] + rd[2] * t];
         let h = scene_sd(prims, q);
         if h < 0.01 {
             return true;
         }
-        t += h.max(0.02);
+        if !h.is_finite() {
+            break;
+        }
+        let next_t = t + h.max(0.02);
+        if !next_t.is_finite() || next_t <= t {
+            break;
+        }
+        t = next_t;
     }
     false
 }
 
 /// Unblocked share of the source's disc (as seen from p), `n`×`n` stratified samples.
 pub fn ground_truth(prims: &[Prim], light: &Light, p: [f32; 3], n: u32) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
     let c = [light.pos[0], light.pos[1], light.pos[2]];
     let r = light.pos[3] * light.extra[3];
-    let w = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
-    let wl = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
-    let w = [w[0] / wl, w[1] / wl, w[2] / wl];
+    let Some((w, _)) = ray_to(p, c) else {
+        return 1.0;
+    };
+    if !r.is_finite() {
+        return 1.0;
+    }
     let up = if w[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
     let cross = |a: [f32; 3], b: [f32; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    let u = cross(w, up);
-    let ul = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
-    let u = [u[0] / ul, u[1] / ul, u[2] / ul];
+    let Some((u, _)) = ray_to([0.0; 3], cross(w, up)) else {
+        return 1.0;
+    };
     let v = cross(w, u);
     let (mut lit, mut total) = (0u32, 0u32);
     for i in 0..n {
@@ -161,3 +205,7 @@ pub fn ground_truth(prims: &[Prim], light: &Light, p: [f32; 3], n: u32) -> f32 {
     }
     lit as f32 / total.max(1) as f32
 }
+
+#[cfg(test)]
+#[path = "cpu_tests.rs"]
+mod tests;

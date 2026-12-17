@@ -174,26 +174,31 @@ impl Light {
     /// Linear colour; intensity is separate.
     pub fn color(mut self, rgb: [f32; 3]) -> Light {
         let i = self.intensity_of();
-        self.color[..3].copy_from_slice(&rgb);
+        self.color[0] = sanitize_nonneg(rgb[0]);
+        self.color[1] = sanitize_nonneg(rgb[1]);
+        self.color[2] = sanitize_nonneg(rgb[2]);
         self.intensity(i)
     }
 
     /// Irradiance 1.0 at 200 device px from the source (before n·l).
     pub fn intensity(mut self, i: f32) -> Light {
-        let cur = self.intensity_of();
-        let s = if cur > 0.0 { i / cur } else { 0.0 };
-        if cur > 0.0 {
-            for c in &mut self.color[..3] {
-                *c *= s;
-            }
+        let target = f64::from(sanitize_nonneg(i));
+        let r = f64::from(sanitize_nonneg(self.color[0]));
+        let g = f64::from(sanitize_nonneg(self.color[1]));
+        let b = f64::from(sanitize_nonneg(self.color[2]));
+        let cur = r.max(g).max(b);
+        if cur > 0.0 && target > 0.0 {
+            self.color[0] = ((r / cur) * target) as f32;
+            self.color[1] = ((g / cur) * target) as f32;
+            self.color[2] = ((b / cur) * target) as f32;
         } else {
-            self.color[..3].copy_from_slice(&[i, i, i]);
+            self.color[..3].copy_from_slice(&[0.0; 3]);
         }
         self
     }
 
     fn intensity_of(&self) -> f32 {
-        self.color[0].max(self.color[1]).max(self.color[2])
+        sanitize_nonneg(self.color[0]).max(sanitize_nonneg(self.color[1])).max(sanitize_nonneg(self.color[2]))
     }
 
     /// Source radius: bigger sources throw softer, wider penumbrae and broader highlights.
@@ -210,8 +215,16 @@ impl Light {
 
     /// Aim a torch-profile cone (Arcade's Outbreak beam) along `axis` with `half_angle` radians.
     pub fn spot(mut self, axis: [f32; 3], half_angle: f32) -> Light {
-        let l = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt().max(1e-6);
-        self.axis = [axis[0] / l, axis[1] / l, axis[2] / l, half_angle];
+        let x = f64::from(axis[0]);
+        let y = f64::from(axis[1]);
+        let z = f64::from(axis[2]);
+        let len = (x * x + y * y + z * z).sqrt();
+        let dir = if len.is_finite() && len > 0.0 {
+            [(x / len) as f32, (y / len) as f32, (z / len) as f32]
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        self.axis = [dir[0], dir[1], dir[2], half_angle];
         self
     }
 
@@ -248,3 +261,11 @@ impl Light {
         self
     }
 }
+
+fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+#[cfg(test)]
+#[path = "prim_tests.rs"]
+mod tests;
