@@ -685,9 +685,10 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 17] = [
-    "ansi", "ascii", "logs", "math", "no-highlight", "nohighlight", "none", "off", "output",
-    "plain", "plaintext", "raw", "stderr", "stdout", "terminal", "text", "txt",
+pub(super) const PLAIN_TAGS: [&str; 21] = [
+    "adoc", "ansi", "ascii", "asciidoc", "logs", "math", "no-highlight", "nohighlight", "none",
+    "off", "output", "plain", "plaintext", "raw", "restructuredtext", "rst", "stderr", "stdout",
+    "terminal", "text", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [

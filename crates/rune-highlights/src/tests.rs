@@ -3,7 +3,7 @@ use super::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
-    let w = Wasm::new();
+    let w = Wasm::new_patched();
     assert_eq!(w.input_ptr() as u32 as usize, INPUT);
     assert!(w.mem[INPUT..].iter().all(|&b| b == 0));
 }
@@ -146,7 +146,8 @@ fn auto_tables_are_strictly_sorted() {
 fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     assert_eq!(Lang::AUTO.name(), "auto");
     assert_ne!(Lang::AUTO, Lang::PLAIN);
-    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 190 Highlights lexers");
+    assert_eq!(Lang::all().count(), 188, "Lang::all() lists only the 188 active Highlights lexers");
+    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 188 active Highlights lexers");
     assert!(!Lang::aliases().any(|(_, l)| l == Lang::AUTO));
     assert_eq!(Lang::from_name("blood"), None);
     assert_eq!(Lang::from_name("auto"), None);
@@ -156,7 +157,7 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         "rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol",
         "twig", "bsl", "1c", "jinja", "liquid", "blade", "hbs", "haml", "pug",
         "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl", "ron", "wit",
-        "luau", "move", "raku", "templ", "log", "csv", "tsv", "rst", "org", "asciidoc",
+        "luau", "move", "raku", "templ", "log", "csv", "tsv", "org",
     ] {
         let expected = Lang::from_name(dedicated).unwrap();
         assert_ne!(expected, Lang::PLAIN);
@@ -168,7 +169,8 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     for plain in [
         "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "logs",
         "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
-        "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL",
+        "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL", "rst", "RST",
+        "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
     }
@@ -812,4 +814,99 @@ fn generated_highlights_matches_vendored_wasm_and_translator() {
         EXPECTED_GENERATED_INC_SHA256,
         "src/generated_highlights.rs.inc digest changed; regenerate from vendor/highlights.wasm (see header comment) and update EXPECTED_GENERATED_INC_SHA256"
     );
+}
+
+#[test]
+fn disabled_rst_and_asciidoc_are_plain_and_do_not_stall() {
+    for tag in ["rst", "RST", "restructuredtext", "RESTRUCTUREDTEXT", "asciidoc", "ASCIIDOC", "adoc", "ADOC"] {
+        assert_eq!(Lang::from_name(tag), None, "from_name({tag:?})");
+        assert_eq!(Lang::from_name_or_auto(tag), Lang::PLAIN, "from_name_or_auto({tag:?})");
+    }
+    assert!(!Lang::all().any(|l| l.is_disabled()));
+    assert!(!Lang::aliases().any(|(_, l)| l.is_disabled()));
+
+    // Direct session/highlighter calls with disabled IDs normalize to PLAIN without allocating Wasm.
+    let mut h = Highlighter::new();
+    for id in DISABLED_LANG_IDS {
+        let disabled = Lang(id);
+        assert!(h.highlight(disabled, "\x0c\n\x0b\n").is_empty());
+        assert_eq!(h.highlight_checked(disabled, "title\n=====\n"), (Vec::new(), false));
+        let mut s = HighlightSession::new(disabled, "\x0c\n");
+        assert_eq!(s.lang(), Lang::PLAIN);
+        s.flush();
+        let mut s2 = HighlightSession::with_config_ungauged(disabled, "\x0b\n", SessionConfig::default());
+        assert_eq!(s2.lang(), Lang::PLAIN);
+        s2.set_lang(disabled);
+        assert_eq!(s2.lang(), Lang::PLAIN);
+        s2.reset_with_lang(disabled, "\x0c\n");
+        assert_eq!(s2.lang(), Lang::PLAIN);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        assert_eq!(h.heap_bytes(), 0);
+        assert!(!rt::disable_embedded_aliases(&mut []));
+        // Intentionally construct a raw unpatched Wasm instance to test alias-table patching.
+        let mut raw = Wasm::new();
+        let baseline = raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN].to_vec();
+        // Tampering with a tag, adding an extra disabled entry, or corrupting a bucket header must
+        // fail closed without mutating any byte.
+        let tampers: [fn(&mut [u8]); 4] = [
+            |m| m[7307] = b'x',       // "rst" -> "rsx"
+            |m| m[7016] = 9,          // extra disabled ID in len-1 bucket
+            |m| m[6976 + 38] ^= 0xff, // corrupt trailing header offset
+            |m| m[6976 + 4] = 57,     // unaligned len-1 bucket end
+        ];
+        for tamper in tampers {
+            let mut bad = raw.mem.clone();
+            tamper(&mut bad);
+            let before = bad.clone();
+            assert!(!rt::disable_embedded_aliases(&mut bad));
+            assert_eq!(bad, before, "failed alias-table patch must not mutate memory");
+        }
+        assert_eq!(&raw.mem[rt::ALIAS_TABLE_OFFSET..rt::ALIAS_TABLE_OFFSET + rt::ALIAS_TABLE_LEN], baseline.as_slice());
+        assert!(rt::disable_embedded_aliases(&mut raw.mem));
+        assert!(!rt::disable_embedded_aliases(&mut raw.mem));
+        let patched = Wasm::new_patched();
+        for addr in [7304, 7890, 8788, 9620] {
+            assert_eq!(patched.mem[addr], 0, "alias slot {addr} must be zeroed");
+        }
+    }
+
+    // Nested fences inside markdown, mdx, and org finish cleanly without stalling.
+    let md = Lang::from_name("markdown").unwrap();
+    let mdx = Lang::from_name("mdx").unwrap();
+    let org = Lang::from_name("org").unwrap();
+    for (lang, src) in [
+        (md, "```rst\n\x0c\n```\n"),
+        (md, "```rst\n\x0b\n```\n"),
+        (md, "```asciidoc\n\x0c\n```\n"),
+        (md, "```adoc\n\x0b\n```\n"),
+        (md, "```restructuredtext\n\x0c\n```\n"),
+        (mdx, "```rst\n\x0c\n```\n"),
+        (org, "#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n"),
+        (org, "#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n"),
+    ] {
+        let _ = h.highlight(lang, src);
+        let mut s = HighlightSession::new(lang, src);
+        s.flush();
+    }
+
+    // Unrelated nested fences in markdown still highlight normally.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let md_rust = "```rust\nfn x(){}\n```\n";
+        let runs = h.highlight(md, md_rust);
+        assert!(
+            runs.iter().any(|(r, t)| md_rust[r.clone()].trim() == "fn" && t.name() == "keyword.declaration"),
+            "expected nested Rust keyword token in markdown, got {runs:?}"
+        );
+    }
+
+    // Every remaining active lexer finishes cleanly on VT/FF inputs.
+    for lang in Lang::all() {
+        for src in ["\x0c", "\x0b", "\x0ca\n", "\x0ba\n"] {
+            let _ = h.highlight(lang, src);
+        }
+    }
 }

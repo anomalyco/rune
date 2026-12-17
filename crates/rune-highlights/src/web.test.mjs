@@ -5,6 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    DISABLED_LANG_IDS,
     ERR_OVER_MEMORY,
     ERR_REJECTED,
     ERR_TRAPPED,
@@ -18,6 +19,7 @@ import {
     WORKER_MAX_MEMORY_BYTES,
     WORKER_RECYCLE_MEMORY_BYTES,
     buildHighlightsWorkerScript,
+    disableEmbeddedAliases,
     isIdContinueBytes,
     isIdStartBytes,
     postHighlightsWorkerRequest,
@@ -459,4 +461,136 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 1
     });
 
     assert.equal(ERR_TRAPPED, 2);
+});
+
+test('disableEmbeddedAliases patches only rst/asciidoc entries and prevents worker stalls', async () => {
+    const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
+    const mod = await WebAssembly.compile(wasmBytes);
+    assert.equal(disableEmbeddedAliases(new Uint8Array(0)), false);
+    assert.equal(disableEmbeddedAliases(new Uint8Array(128)), false);
+
+    const inst = await WebAssembly.instantiate(mod, {
+        env: { is_id_start: () => 0, is_id_continue: () => 0, fence_language: () => 0, fence_lex: () => 0, lex_line: () => 0 },
+    });
+    const mem = new Uint8Array(inst.exports.memory.buffer);
+    // Tampered tables must return false without mutating a single byte.
+    for (const tamper of [
+        (b) => { b[7307] = 'x'.charCodeAt(0); }, // "rst" -> "rsx"
+        (b) => { b[7016] = 9; },                 // extra disabled ID
+        (b) => { b[6976 + 38] ^= 0xff; },        // corrupt header end offset
+        (b) => { b[6976 + 4] = 57; },            // unaligned bucket
+    ]) {
+        const copy = new Uint8Array(mem);
+        tamper(copy);
+        const snap = new Uint8Array(copy);
+        assert.equal(disableEmbeddedAliases(copy), false);
+        assert.deepEqual(copy, snap, 'failed patch must leave memory untouched');
+    }
+    assert.equal(disableEmbeddedAliases(mem), true);
+    assert.equal(disableEmbeddedAliases(mem), false);
+    for (const addr of [7304, 7890, 8788, 9620]) {
+        assert.equal(mem[addr], 0, `expected alias slot ${addr} zeroed`);
+    }
+
+    // Verify all 188 remaining active lexers complete on real VT/FF inputs, plus nested fences.
+    const ex = inst.exports;
+    const input = Number(ex.inputPtr.value);
+    const runHl = (lang, src) => {
+        const b = Buffer.from(src, 'utf8');
+        const u8 = new Uint8Array(ex.memory.buffer);
+        u8.set(b, input);
+        u8[input + b.length] = 0;
+        u8[0] = lang;
+        u8[1] = 3;
+        new DataView(ex.memory.buffer).setUint32(2, b.length, true);
+        ex.highlight();
+        return new DataView(ex.memory.buffer).getUint32(10, true);
+    };
+    const bt = '```';
+    const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
+    const md = parseLangId(langsRs, 'markdown');
+    const mdx = parseLangId(langsRs, 'mdx');
+    const org = parseLangId(langsRs, 'org');
+    for (const [id, src] of [
+        [md, `${bt}rst\n\x0c\n${bt}\n`],
+        [md, `${bt}rst\n\x0b\n${bt}\n`],
+        [md, `${bt}asciidoc\n\x0c\n${bt}\n`],
+        [md, `${bt}adoc\n\x0b\n${bt}\n`],
+        [md, `${bt}restructuredtext\n\x0c\n${bt}\n`],
+        [mdx, `${bt}rst\n\x0c\n${bt}\n`],
+        [org, `#+BEGIN_SRC rst\n\x0c\n#+END_SRC\n`],
+        [org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`],
+    ]) {
+        assert.ok(runHl(id, src) >= 0);
+    }
+    assert.ok(runHl(md, `${bt}rust\nfn x(){}\n${bt}\n`) > 0);
+    for (let id = 1; id <= 190; id++) {
+        if (DISABLED_LANG_IDS.includes(id)) continue;
+        for (const s of ['\x0c', '\x0b', '\x0ca\n', '\x0ba\n']) runHl(id, s);
+    }
+
+    // Verify worker script rejects disabled IDs and patches instances for nested fences.
+    const script = buildHighlightsWorkerScript();
+    const replies = new Map();
+    let readyResolve;
+    const ready = new Promise((r) => { readyResolve = r; });
+    const workerSelf = {
+        onmessage: null,
+        postMessage(msg) {
+            if (msg && msg.kind === 'ready') readyResolve();
+            else if (msg && msg.kind === 'res') {
+                const f = new Uint8Array(msg.frame);
+                const dv = new DataView(f.buffer, f.byteOffset, f.byteLength);
+                replies.get(dv.getUint32(8, true))?.({ kind: f[5], fatal: msg.fatal, code: f[16] });
+            }
+        },
+    };
+    new Function('self', script)(workerSelf);
+    workerSelf.onmessage({ data: { kind: 'init', module: mod } });
+    await ready;
+    const call = (reqId, op, lang, src) => new Promise((resolve) => {
+        replies.set(reqId, resolve);
+        const bytes = Buffer.from(src, 'utf8');
+        const body = new Uint8Array(8 + bytes.length);
+        body[0] = op; body[1] = lang;
+        new DataView(body.buffer).setUint32(4, bytes.length, true);
+        body.set(bytes, 8);
+        workerSelf.onmessage({ data: { kind: 'req', frame: makeRw01Request(reqId, body).buffer } });
+    });
+    for (const bad of DISABLED_LANG_IDS) {
+        const r1 = await call(100 + bad, OP_HIGHLIGHT, bad, '\x0c');
+        assert.deepEqual(r1, { kind: WIRE_KIND_REPLY_ERR, fatal: false, code: ERR_REJECTED });
+        const r2 = await call(300 + bad, OP_HIGHLIGHT_LINES, bad, '\x0b');
+        assert.deepEqual(r2, { kind: WIRE_KIND_REPLY_ERR, fatal: false, code: ERR_REJECTED });
+    }
+    const rMd = await call(501, OP_HIGHLIGHT, md, `${bt}rst\n\x0c\n${bt}\n`);
+    assert.equal(rMd.kind, WIRE_KIND_REPLY_OK);
+    const rOrg = await call(502, OP_HIGHLIGHT_LINES, org, `#+BEGIN_SRC asciidoc\n\x0b\n#+END_SRC\n`);
+    assert.equal(rOrg.kind, WIRE_KIND_REPLY_OK);
+    const rRust = await call(503, OP_HIGHLIGHT, md, `${bt}rust\nfn x(){}\n${bt}\n`);
+    assert.equal(rRust.kind, WIRE_KIND_REPLY_OK);
+
+    // Worker must fail closed (init_err, never ready) when alias-table validation fails.
+    const origInst = WebAssembly.instantiate;
+    try {
+        WebAssembly.instantiate = async (m, imp) => {
+            const res = await origInst.call(WebAssembly, m, imp);
+            const e = res && res.exports ? res.exports : res.instance.exports;
+            new Uint8Array(e.memory.buffer)[7307] = 'x'.charCodeAt(0);
+            return res;
+        };
+        let initKind = null;
+        const done = new Promise((r) => {
+            const ws = {
+                onmessage: null,
+                postMessage(msg) { initKind = msg.kind; r(); },
+            };
+            new Function('self', script)(ws);
+            ws.onmessage({ data: { kind: 'init', module: mod } });
+        });
+        await done;
+        assert.equal(initKind, 'init_err');
+    } finally {
+        WebAssembly.instantiate = origInst;
+    }
 });
