@@ -171,12 +171,11 @@ fn fixed_or_auto_lpa(d: crate::length::LengthPercentageAuto) -> Option<Option<f3
 }
 
 #[inline]
-fn resolve_child_fixed(
+fn resolve_child_fixed_vertical(
     cs: &crate::style::LayoutStyle,
-    inner_w: f32,
-    align_items: AlignItems,
+    inner_w: Option<f32>,
     whole_rows: bool,
-) -> Option<(f32, f32, Rect<f32>, Rect<f32>, Rect<f32>, AlignItems)> {
+) -> Option<(f32, Rect<f32>, Rect<f32>, Rect<f32>, f32)> {
     let pos = cs.position();
     let ins = cs.inset();
     let inset_all_auto = ins.left.is_auto() && ins.right.is_auto() && ins.top.is_auto() && ins.bottom.is_auto();
@@ -197,7 +196,12 @@ fn resolve_child_fixed(
     if rm.left.is_auto() || rm.right.is_auto() || rm.top.is_auto() || rm.bottom.is_auto() {
         return None;
     }
-    let margin = rm.resolve_or_zero(Some(inner_w));
+    // CSS percentage vertical margins resolve against the containing block's width; fail closed
+    // when probing vertical size with no known width.
+    if inner_w.is_none() && (!rm.top.into_raw().is_length() || !rm.bottom.into_raw().is_length()) {
+        return None;
+    }
+    let margin = rm.resolve_or_zero(inner_w);
     let margin_h = margin.horizontal_axis_sum();
     let margin_v = margin.vertical_axis_sum();
     if !is_finite_rect(margin) || !margin_h.is_finite() || !margin_v.is_finite() {
@@ -222,15 +226,32 @@ fn resolve_child_fixed(
     }
     let min_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.min_size().height) } else { cs.min_size().height })?;
     let max_h = fixed_or_auto_lpa(if whole_rows { round_lpa(cs.max_size().height) } else { cs.max_size().height })?;
-    if v < pb.height || min_h.is_some_and(|mn| mn > v) || max_h.is_some_and(|mx| mx < v) {
+    if v < pb.height
+        || min_h.is_some_and(|mn| mn > v)
+        || max_h.is_some_and(|mx| mx < v)
+        || !(v + margin_v).is_finite()
+    {
         return None;
     }
+    Some((v, pad, border, margin, pb.width))
+}
+
+#[inline]
+fn resolve_child_fixed(
+    cs: &crate::style::LayoutStyle,
+    inner_w: f32,
+    align_items: AlignItems,
+    whole_rows: bool,
+) -> Option<(f32, f32, Rect<f32>, Rect<f32>, Rect<f32>, AlignItems)> {
+    let (v, pad, border, margin, pb_w) = resolve_child_fixed_vertical(cs, Some(inner_w), whole_rows)?;
+    let margin_h = margin.horizontal_axis_sum();
+    let sz = cs.size();
     let aself = resolve_normal_alignment(cs.align_self().unwrap_or(align_items))
         .resolve_self_relative(Direction::Ltr, Direction::Ltr, true);
     let w = match sz.width.maybe_resolve(Some(inner_w)) {
         Some(w) if w.is_finite() => w,
         None if sz.width.is_auto() && aself.keyword == AlignItemsKeyword::Stretch => {
-            (inner_w - margin.horizontal_axis_sum()).max(0.0)
+            (inner_w - margin_h).max(0.0)
         }
         _ => return None,
     };
@@ -239,8 +260,8 @@ fn resolve_child_fixed(
     if !opt_is_finite(min_w) || !opt_is_finite(max_w) {
         return None;
     }
-    let cw = w.maybe_clamp(min_w, max_w).max(pb.width);
-    if !cw.is_finite() || !(cw + margin_h).is_finite() || !(v + margin_v).is_finite() {
+    let cw = w.maybe_clamp(min_w, max_w).max(pb_w);
+    if !cw.is_finite() || !(cw + margin_h).is_finite() {
         return None;
     }
     Some((cw, v, pad, border, margin, aself))
@@ -300,8 +321,26 @@ pub(super) fn try_enter_culled_column(
     if !size_opt_is_finite(known) {
         return None;
     }
-    let outer_w = known.width?;
-    if outer_w < inset_sum.width || known.height.is_some_and(|h| h < inset_sum.height) {
+    let vertical_only = known.width.is_none()
+        && inputs.run_mode == RunMode::ComputeSize
+        && inputs.axis == RequestedAxis::Vertical;
+    let outer_w_opt = match known.width {
+        Some(w) if w >= inset_sum.width => Some(w),
+        None if vertical_only => None,
+        _ => return None,
+    };
+    if vertical_only {
+        let raw_pad = st.padding();
+        let raw_border = st.border();
+        if !raw_pad.top.into_raw().is_length()
+            || !raw_pad.bottom.into_raw().is_length()
+            || !raw_border.top.into_raw().is_length()
+            || !raw_border.bottom.into_raw().is_length()
+        {
+            return None;
+        }
+    }
+    if known.height.is_some_and(|h| h < inset_sum.height) {
         return None;
     }
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
@@ -313,7 +352,7 @@ pub(super) fn try_enter_culled_column(
     if !list_margin_top.is_finite() {
         return None;
     }
-    let inner_w = (outer_w - inset_sum.width).max(0.0);
+    let inner_w_opt = outer_w_opt.map(|w| (w - inset_sum.width).max(0.0));
     let align_items = resolve_normal_alignment(st.align_items());
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
@@ -322,10 +361,16 @@ pub(super) fn try_enter_culled_column(
     let mut cur_y = inset.top;
     for k in 0..count {
         let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        let (cw, ch, _, _, margin, aself) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
-        if !cross_pos_is_finite(inset.left, inner_w, cw, margin.left, margin.right, aself) {
-            return None;
-        }
+        let (ch, margin) = if let Some(inner_w) = inner_w_opt {
+            let (cw, ch, _, _, margin, aself) = resolve_child_fixed(cs, inner_w, align_items, whole_rows)?;
+            if !cross_pos_is_finite(inset.left, inner_w, cw, margin.left, margin.right, aself) {
+                return None;
+            }
+            (ch, margin)
+        } else {
+            let (ch, _, _, margin, _) = resolve_child_fixed_vertical(cs, None, whole_rows)?;
+            (ch, margin)
+        };
         let gap_before = if k == 0 { 0.0 } else { gap };
         let row_y = cur_y + gap_before + margin.top;
         let row_end = row_y + ch;
@@ -352,8 +397,18 @@ pub(super) fn try_enter_culled_column(
         return None;
     }
     if inputs.run_mode == RunMode::ComputeSize {
-        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
+        // `CompactCache` encodes `RequestedAxis` in `SIGN_BIT_1 | SIGN_BIT_2` (`cache::key`), so
+        // returning `width: 0.0` for `RequestedAxis::Vertical` matches `flex::enter_flex` and is
+        // never served to a `Horizontal` or `Both` probe.
+        return Some((
+            None,
+            StepOutcome::Done(LayoutOutput::from_outer_size(Size {
+                width: outer_w_opt.unwrap_or(0.0),
+                height: outer_h,
+            })),
+        ));
     }
+    let (outer_w, inner_w) = (outer_w_opt?, inner_w_opt?);
 
     let t = &solver.store.scroll_cull_targets[target_idx];
     let is_direct = t.vp_slot == t.list_slot;
@@ -559,4 +614,111 @@ pub(super) fn step_culled_column(
         offset: Point { x: s.border.left, y: s.border.top },
     });
     StepOutcome::Done(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+    use crate::solver::leaf::compute_leaf_layout;
+
+    fn add_node(st: &mut LayoutStore, key: u64, idx: u32, s: LayoutStyle, kids: &[SlotId]) -> SlotId {
+        let m = st.begin_children();
+        for &k in kids {
+            st.push_child(k);
+        }
+        st.sync_node(key, idx, s, None, false, m, false).0
+    }
+
+    fn probe(
+        mut list_mut: impl FnMut(&mut LayoutStyle),
+        mut row0_mut: impl FnMut(&mut LayoutStyle),
+        run_mode: RunMode,
+        axis: RequestedAxis,
+        sizing_mode: SizingMode,
+    ) -> (Option<Size<f32>>, usize) {
+        let count = MIN_SCROLL_CULL_ROWS as u32;
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut rows = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+            rs.set_height(length(20.0));
+            if i == 0 {
+                row0_mut(&mut rs);
+            }
+            rows.push(add_node(&mut st, 100 + i as u64, 1 + i, rs, &[]));
+        }
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+        ls.set_width(percent(1.0));
+        ls.set_gap(0.0, 4.0);
+        list_mut(&mut ls);
+        let list = add_node(&mut st, 1, 0, ls, &rows);
+        st.finish_flatten();
+        st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, list, 0.0, 1.0, false, vec![])]);
+        let mut calls = 0usize;
+        let mut measure = |inp: LayoutInput, _ctx: Option<usize>, s: &LayoutStyle| {
+            calls += 1;
+            compute_leaf_layout(inp, s, |_, _| Size::new(80.0, 12.0))
+        };
+        let mut solver = LayoutSolver {
+            store: &mut st,
+            measure: &mut measure,
+            leaf_parent_independent: false,
+            computed_nodes: 0,
+            completed: true,
+        };
+        let inp = LayoutInput {
+            run_mode,
+            sizing_mode,
+            axis,
+            known_dimensions: Size::NONE,
+            known_dimensions_are_definite: Size { width: false, height: false },
+            parent_size: Size::NONE,
+            available_space: Size::MAX_CONTENT,
+            vertical_margins_are_collapsible: Line::FALSE,
+        };
+        let res = try_enter_culled_column(&mut solver, list, inp, 0, false);
+        drop(solver);
+        let size = match res {
+            Some((None, StepOutcome::Done(out))) => Some(out.size),
+            None => None,
+            _ => panic!("expected synchronous Done or None"),
+        };
+        (size, calls)
+    }
+
+    #[test]
+    fn vertical_compute_size_without_width_answers_and_fails_closed() {
+        let count = MIN_SCROLL_CULL_ROWS as f32;
+        let expected_h = count * 20.0 + (count - 1.0) * 4.0;
+        for mode in [SizingMode::ContentSize, SizingMode::InherentSize] {
+            let (sz, calls) = probe(|_| {}, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, mode);
+            assert_eq!(sz, Some(Size::new(0.0, expected_h)));
+            assert_eq!(calls, 0);
+        }
+        // Horizontal, Both, and PerformLayout with unknown width must still fail closed.
+        for (rm, ax) in [
+            (RunMode::ComputeSize, RequestedAxis::Horizontal),
+            (RunMode::ComputeSize, RequestedAxis::Both),
+            (RunMode::PerformLayout, RequestedAxis::Both),
+        ] {
+            assert_eq!(probe(|_| {}, |_| {}, rm, ax, SizingMode::ContentSize).0, None);
+        }
+        // Fixed container vertical padding and border add directly to outer_h with zero leaf calls.
+        assert_eq!(
+            probe(|ls| { ls.set_pad_top(6.0); ls.set_pad_bottom(4.0); ls.set_border([2.0, 0.0, 3.0, 0.0]); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::InherentSize),
+            (Some(Size::new(0.0, expected_h + 15.0)), 0),
+        );
+        // Fail-closed counterexamples when width is unknown.
+        assert_eq!(probe(|ls| { let mut r = ls.to_style(); r.padding.top = percent(0.1); *ls = LayoutStyle::from_style(r); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| { let mut r = ls.to_style(); r.border.bottom = percent(0.1); *ls = LayoutStyle::from_style(r); }, |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_gap_size(Size { width: length(0.0), height: percent(0.1) }), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin(Rect { left: length(0.0), right: length(0.0), top: percent(0.1), bottom: length(0.0) }), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| { let mut r = rs.to_style(); r.min_size.height = percent(0.1); *rs = LayoutStyle::from_style(r); }, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_aspect_ratio(Some(2.0)), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_display(Display::None), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_position(Position::Absolute), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_height(auto()), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+    }
 }
