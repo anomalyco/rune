@@ -602,6 +602,162 @@ required-features = ["virtual-list"]
 name = "virtual_items_bench"
 required-features = ["virtual-list"]
 
+[[example]]
+name = "canvas_input"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "cpu_vs_software_gpu_bench"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "custom_titlebar"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "dock_menu_probe"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "effect_damage_cost"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "effect_warm_bench"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "embed_cost"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "embed_window"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "expressive_press"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "gradient_triangle_parity"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "hold_layout"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "independent_present"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "interaction_cost"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "live_resize_check"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "matched_zoom"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "material_check"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "menu_probe"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "menu_repeat_profile"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "one_snap"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "one_snap_proof"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "overlay_hud_cost"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "pacing"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "pacing_overlay"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "popup_menu"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "scroll_anchor"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "scroll_keys"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "shortcut_probe"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "slow_click"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "spaces_probe"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "split_lazy"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "sticky"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "text_coverage"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "text_glide"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "text_gpu"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "text_quality"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "window-panel"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "window_resize"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "window_scroll_cost"
+required-features = ["full-runtime"]
+
+[[example]]
+name = "zoom_sweep"
+required-features = ["full-runtime"]
+
 [[test]]
 name = "integration"
 required-features = ["devtools", "desktop-shell", "text-selection", "virtual-list"]

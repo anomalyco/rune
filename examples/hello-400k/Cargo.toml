@@ -25,5 +25,8 @@ rune = { workspace = true, default-features = false, features = ["direct-vulkan"
 # Temporary until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`.
 rune = { workspace = true, default-features = false, features = ["direct-metal", "uber-shaders"] }
 
+[target.'cfg(not(any(target_os = "linux", windows, target_os = "android", target_vendor = "apple")))'.dependencies]
+rune = { workspace = true, default-features = false, features = ["full-runtime"] }
+
 [lints]
 workspace = true
