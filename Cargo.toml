@@ -14,6 +14,7 @@ members = [
     "crates/rune-cpu-boot",
     "crates/rune-dbus",
     "crates/rune-deflate",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-embed",
@@ -153,6 +154,7 @@ default-members = [
     "crates/rune-core",
     "crates/rune-cpu-boot",
     "crates/rune-dbus",
+    "crates/rune-devtools",
     "crates/rune-edit",
     "crates/rune-el",
     "crates/rune-gpu",
@@ -222,6 +224,7 @@ rune-core = { path = "crates/rune-core", default-features = false }
 rune-cpu-boot = { path = "crates/rune-cpu-boot" }
 rune-dbus = { path = "crates/rune-dbus" }
 rune-deflate = { path = "crates/rune-deflate" }
+rune-devtools = { path = "crates/rune-devtools", default-features = false }
 rune-edit = { path = "crates/rune-edit", default-features = false }
 rune-el = { path = "crates/rune-el", default-features = false }
 rune-embed = { path = "crates/rune-embed" }
@@ -384,6 +387,9 @@ opt-level = 0
 [profile.test.package.rune-shell]
 opt-level = 0
 
+[profile.test.package.rune-devtools]
+opt-level = 0
+
 [profile.test.package.rune-kit-core]
 opt-level = 0
 
@@ -440,6 +446,9 @@ opt-level = 0
 [profile.test-quick.package.rune-shell]
 opt-level = 0
 
+[profile.test-quick.package.rune-devtools]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -471,6 +480,9 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-shell]
+codegen-units = 16
+
+[profile.release.package.rune-devtools]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -569,6 +581,8 @@ codegen-units = 1
 [profile.release-lean.package.rune-host]
 codegen-units = 1
 [profile.release-lean.package.rune-shell]
+codegen-units = 1
+[profile.release-lean.package.rune-devtools]
 codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1

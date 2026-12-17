@@ -28,7 +28,7 @@ const MAX_SCRIPT_SECS: f64 = 86_400.0;
 pub(crate) const MAX_WAIT_TIMEOUT_S: f64 = 300.0;
 
 /// Platform `sockaddr_un.sun_path` byte limit (excluding trailing NUL), mirroring
-/// `crates/rune/src/tooling/inspect_socket/transport.rs`.
+/// `crates/rune-devtools/src/tooling/inspect_socket/transport.rs`.
 pub const UNIX_SUN_PATH_MAX: usize = if cfg!(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -78,7 +78,7 @@ pub fn rpc_read_timeout(request: &Value) -> Duration {
 }
 
 /// Validates and normalizes a Windows local named-pipe path (`\\.\pipe\<name>`), mirroring
-/// `crates/rune/src/tooling/inspect_socket.rs::normalize_windows_pipe_name`.
+/// `crates/rune-devtools/src/tooling/inspect_socket.rs::normalize_windows_pipe_name`.
 pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("Windows named pipe path must not be empty".into());

@@ -113,7 +113,7 @@ export const principles: Entry[] = [
     ),
     spec: [{ label: "Render", values: [<code>--snap out.png --at 0.25</code>], mono: true }],
     code: [
-      at("crates/rune/src/tooling.rs", "--snap, --scene, --script, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--snap, --scene, --script, --trace"),
     ],
   },
   {
@@ -157,7 +157,7 @@ export const principles: Entry[] = [
     ),
     code: [
       at("crates/rune-motion/src/trace.rs", "motion traces"),
-      at("crates/rune/src/tooling.rs", "--tree, --trace"),
+      at("crates/rune-devtools/src/tooling.rs", "--tree, --trace"),
     ],
   },
   {
@@ -183,7 +183,7 @@ export const principles: Entry[] = [
         mono: true,
       },
     ],
-    code: [at("crates/rune/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
+    code: [at("crates/rune-devtools/src/hot.rs", "live Rust hot-patching"), at("research/08-spike-hot-patch.md", "989 ms median")],
   },
   {
     slug: "budgets",
@@ -386,7 +386,7 @@ export const layers: Entry[] = [
       </p>
     ),
     code: [
-      at("crates/rune/src/tooling.rs", "scenes and flags"),
+      at("crates/rune-devtools/src/tooling.rs", "scenes and flags"),
       at("crates/rune-motion/src/trace.rs", "motion traces"),
     ],
   },
@@ -402,7 +402,7 @@ export const layers: Entry[] = [
         timed steps running on the logical clock, the same every time.
       </p>
     ),
-    code: [at("crates/rune/src/playground.rs", "stories, triggers and replay")],
+    code: [at("crates/rune-devtools/src/playground.rs", "stories, triggers and replay")],
   },
 ]
 

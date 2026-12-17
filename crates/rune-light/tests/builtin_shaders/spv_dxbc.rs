@@ -290,11 +290,11 @@ fn extract_escaped_wgsl(rs_src: &str, marker: &str) -> String {
 
 fn extra_archived_shaders() -> Vec<(&'static str, String)> {
     let dmabuf = include_str!("../../../rune-media-surface/src/native_surface/dmabuf_format.rs");
-    let hdr = include_str!("../../../rune/src/tooling/headless/hdr_encode.rs");
-    let vd = include_str!("../../../rune/src/tooling/virtual_desktop/composite.rs");
+    let hdr = include_str!("../../../rune-devtools/src/tooling/headless/hdr_encode.rs");
+    let vd = include_str!("../../../rune-devtools/src/tooling/virtual_desktop/composite.rs");
     vec![
-        ("rune/hdr_encode", extract_raw_wgsl(hdr, "pub(super) const WGSL: &str = r#\"")),
-        ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub(super) const SHADER: &str = r#\"")),
+        ("rune/hdr_encode", extract_raw_wgsl(hdr, "pub const WGSL: &str = r#\"")),
+        ("rune/virtual_desktop_composite", extract_raw_wgsl(vd, "pub const SHADER: &str = r#\"")),
         ("rune-media/dmabuf_alpha_fill", extract_escaped_wgsl(dmabuf, "pub(crate) const ALPHA_FILL_WGSL: &str = \"")),
         ("rune-media/dmabuf_swap_rb", extract_escaped_wgsl(dmabuf, "pub(crate) const SWAP_RB_WGSL: &str = \"")),
         ("rune-media/grade_single.wgsl", include_str!("../../../rune-media-av/src/grade/pass_single.wgsl").to_owned()),

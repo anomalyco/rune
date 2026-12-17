@@ -30,6 +30,11 @@ on:
       - "crates/rune-shell/src/share/**"
       - "crates/rune-shell/src/shortcuts/**"
       - "crates/rune-shell/src/desktop_shell_stubs/**"
+      - "crates/rune-devtools/Cargo.toml"
+      - "crates/rune-devtools/src/lib.rs"
+      - "crates/rune-devtools/src/tooling*"
+      - "crates/rune-devtools/src/tooling/**"
+      - "crates/rune-devtools/src/hot.rs"
       - ".github/workflows/android.yml"
   schedule:
     - cron: "0 */2 * * *"

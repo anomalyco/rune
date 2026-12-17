@@ -38,7 +38,7 @@ fn raster_codec_features_are_default_on_and_opt_out_cleanly_across_manifests() {
 
     assert!(
         rune_manifest.contains(
-            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png"]"#
+            r#"png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png", "rune-devtools/png"]"#
         ),
         "rune `png` feature must forward to text-full, rune-image, rune-text, rune-transfer, and optional dep:rune-codecs"
     );

@@ -1,0 +1,144 @@
+[package]
+name = "rune-devtools"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Headless tooling, virtual desktop compositing, live inspect socket, interaction telemetry, performance warnings, rewind capture/viewer, motion-lint gate, playground storybook, and hot-reload runtime support for Rune."
+
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which `rune-devtools`
+# cannot depend on without a cycle. CI doc-test filters honor Cargo target `doctest` flags
+# directly (#9167).
+doctest = false
+
+[features]
+default = [
+    "cpu-boot",
+    "devtools",
+    "headless",
+    "json",
+    "media",
+    "png",
+]
+cpu-boot = ["rune-host/cpu-boot"]
+devtools = [
+    "dep:rune-preview",
+    "headless",
+    "json",
+    "rune-el/devtools",
+    "rune-runtime/devtools",
+    "rune-runtime-a11y/devtools",
+    "rune-runtime-paint/devtools",
+    "rune-host/devtools",
+]
+frame-profile = [
+    "tooling",
+    "rune-el/frame-profile",
+    "rune-runtime/frame-profile",
+    "rune-runtime-paint/frame-profile",
+    "rune-host/frame-profile",
+]
+headless = [
+    "rune-el/headless",
+    "rune-runtime/headless",
+    "rune-runtime-a11y/headless",
+    "rune-runtime-paint/headless",
+    "rune-host/headless",
+]
+hot = [
+    "dep:subsecond",
+    "devtools",
+    "rune-preview/hot",
+    "rune-runtime/hot",
+    "rune-runtime-paint/hot",
+    "rune-host/hot",
+]
+json = [
+    "dep:rune-json",
+    "rune-core/json",
+    "rune-el/json",
+    "rune-image/json",
+    "rune-runtime/json",
+    "rune-runtime-a11y/json",
+    "rune-runtime-paint/json",
+    "rune-host/json",
+]
+media = [
+    "dep:rune-media-av",
+    "rune-el/media",
+    "rune-runtime/media",
+    "rune-runtime-paint/media",
+    "rune-host/media",
+]
+png = [
+    "dep:rune-codecs",
+    "rune-image/png",
+    "rune-transfer/png",
+    "rune-host/png",
+]
+# Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
+test-hooks = [
+    "dep:rune-json",
+    "rune-el/test-helpers",
+    "rune-runtime/test-helpers",
+    "rune-runtime-a11y/test-helpers",
+    "rune-runtime-paint/test-helpers",
+    "rune-host/test-hooks",
+]
+tooling = [
+    "devtools",
+    "headless",
+    "rune-el/tooling",
+    "rune-runtime/tooling",
+    "rune-runtime-a11y/tooling",
+    "rune-runtime-paint/tooling",
+    "rune-host/tooling",
+]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-gpu = { workspace = true }
+rune-host = { workspace = true }
+rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
+rune-media-av = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-preview = { workspace = true, optional = true }
+rune-runtime = { workspace = true }
+rune-runtime-a11y = { workspace = true }
+rune-runtime-paint = { workspace = true }
+rune-staging = { workspace = true }
+rune-transfer = { workspace = true }
+subsecond = { version = "=0.7.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune-json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-window = { workspace = true, features = ["macos"] }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+rune-unix = { workspace = true }
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+rune-window = { workspace = true, features = ["windows"] }
+
+[dev-dependencies]
+rune-el = { workspace = true, features = ["test-helpers"] }
+rune-host = { workspace = true, features = ["test-hooks"] }
+rune-json = { workspace = true }
+rune-runtime = { workspace = true, features = ["test-helpers"] }
+rune-runtime-a11y = { workspace = true, features = ["test-helpers"] }
+rune-runtime-paint = { workspace = true, features = ["test-helpers"] }
+
+[lints]
+workspace = true

@@ -27,7 +27,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     .expect("read crates/rune-render-fx/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]"#),
+        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media", "rune-devtools/media"]"#),
         "rune must define media feature enabling full-runtime, dep:rune-media-surface, dep:rune-media-av, rune-render-core/media, rune-render-fx?/media, rune-el/media, and rune-runtime/media"
     );
 
