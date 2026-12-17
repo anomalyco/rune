@@ -98,12 +98,21 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<DecodedPcm, AudioClipError> {
             bytes[pos + 7],
         ]) as usize;
         let payload_start = pos + 8;
-        let Some(payload_end) = payload_start.checked_add(size) else {
-            return Err(AudioClipError::Decode("WAV chunk size overflow".into()));
+        let (payload_end, pad) = if id == b"data" {
+            // Unfinalized recordings and streaming WAV writers (`0xFFFF_FFFF`) can declare a
+            // `data` chunk larger than EOF; clamp without overflowing 32-bit `usize` and decode
+            // all complete frames present.
+            let readable = size.min(bytes.len().saturating_sub(payload_start));
+            (payload_start + readable, readable & 1)
+        } else {
+            let Some(payload_end) = payload_start.checked_add(size) else {
+                return Err(AudioClipError::Decode("WAV chunk size overflow".into()));
+            };
+            if payload_end > bytes.len() {
+                return Err(AudioClipError::Decode("truncated WAV chunk".into()));
+            }
+            (payload_end, size & 1)
         };
-        if payload_end > bytes.len() {
-            return Err(AudioClipError::Decode("truncated WAV chunk".into()));
-        }
         let payload = &bytes[payload_start..payload_end];
         if id == b"fmt " {
             fmt = Some(parse_wav_fmt(payload)?);
@@ -114,7 +123,7 @@ pub(crate) fn decode_wav(bytes: &[u8]) -> Result<DecodedPcm, AudioClipError> {
             }
         }
         // RIFF chunks are padded to an even byte boundary.
-        pos = payload_end.saturating_add(size & 1);
+        pos = payload_end.saturating_add(pad);
     }
 
     let fmt = fmt.ok_or_else(|| AudioClipError::Decode("WAV missing `fmt ` chunk".into()))?;

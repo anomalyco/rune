@@ -1,0 +1,1 @@
+- **Tolerate truncated and streaming WAV `data` chunks (`rune-media-av`):** clamped `data` chunk payloads in `decode_wav` to the available bytes without overflowing 32-bit `usize` on `0xFFFF_FFFF` streaming lengths, decoding all complete `block_align` frames present while still rejecting truncated `fmt `/non-`data` chunks and zero-frame payloads (`audio/clip/decode.rs`).

@@ -164,15 +164,78 @@ fn wav_decoder_supports_pcm_float_extensible_and_odd_chunks() {
 }
 
 #[test]
+fn wav_decoder_tolerates_truncated_and_streaming_data_chunks() {
+    // 16-bit stereo PCM (`block_align = 4`) declaring 3 frames (12 bytes), truncated to 9 bytes
+    // (2 complete frames + 1 trailing partial-frame byte).
+    let mut data16 = Vec::new();
+    for s in [i16::MIN, 0i16, 16_384i16, -16_384i16, 8_192i16, -8_192i16] {
+        data16.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut truncated = build_wav(&[(b"fmt ", &fmt_chunk(1, 2, 48_000, 16)), (b"data", &data16)]);
+    truncated.truncate(truncated.len() - 3);
+    let clip = AudioClip::from_wav_bytes(&truncated).unwrap();
+    assert_eq!((clip.sample_rate(), clip.channels(), clip.total_frames()), (48_000, 2, 2));
+    assert_eq!(clip.samples(), &[-1.0, 0.0, 0.5, -0.5]);
+
+    let decoded = AudioClip::decode(truncated).unwrap();
+    assert_eq!(decoded.total_frames(), 2);
+    assert_eq!(decoded.samples(), &[-1.0, 0.0, 0.5, -0.5]);
+
+    // Streaming WAV writer with `0xFFFF_FFFF` for both outer `RIFF` size and `data` chunk size
+    // (also avoids `payload_start + size` overflow on 32-bit targets like `wasm32`).
+    let fmt_mono = fmt_chunk(1, 1, 44_100, 16);
+    let mut streaming = Vec::new();
+    streaming.extend_from_slice(b"RIFF");
+    streaming.extend_from_slice(&u32::MAX.to_le_bytes());
+    streaming.extend_from_slice(b"WAVE");
+    streaming.extend_from_slice(b"fmt ");
+    streaming.extend_from_slice(&(fmt_mono.len() as u32).to_le_bytes());
+    streaming.extend_from_slice(&fmt_mono);
+    streaming.extend_from_slice(b"data");
+    streaming.extend_from_slice(&u32::MAX.to_le_bytes());
+    streaming.extend_from_slice(&16_384i16.to_le_bytes());
+    streaming.extend_from_slice(&(-8_192i16).to_le_bytes());
+    streaming.push(0xAA); // partial trailing frame byte ignored
+    let stream_clip = AudioClip::from_wav_bytes(&streaming).unwrap();
+    assert_eq!(
+        (stream_clip.sample_rate(), stream_clip.channels(), stream_clip.total_frames()),
+        (44_100, 1, 2)
+    );
+    assert_eq!(stream_clip.samples(), &[0.5, -0.25]);
+
+    // Unpatched header-only `RIFF` size (`36`) with `0xFFFF_FFFF` `data` length.
+    streaming[4..8].copy_from_slice(&36u32.to_le_bytes());
+    let unpatched_clip = AudioClip::from_wav_bytes(&streaming).unwrap();
+    assert_eq!(unpatched_clip.total_frames(), 2);
+    assert_eq!(unpatched_clip.samples(), &[0.5, -0.25]);
+}
+
+#[test]
 fn wav_decoder_rejects_malformed_inputs() {
     assert!(matches!(AudioClip::from_wav_bytes(b"not wav"), Err(AudioClipError::Decode(_))));
     let no_data = build_wav(&[(b"fmt ", &fmt_chunk(1, 1, 48_000, 16))]);
     assert!(matches!(AudioClip::from_wav_bytes(&no_data), Err(AudioClipError::Decode(_))));
     let empty_data = build_wav(&[(b"fmt ", &fmt_chunk(1, 1, 48_000, 16)), (b"data", &[])]);
     assert!(matches!(AudioClip::from_wav_bytes(&empty_data), Err(AudioClipError::Decode(_))));
-    let mut truncated = build_wav(&[(b"fmt ", &fmt_chunk(1, 1, 48_000, 16)), (b"data", &[0; 8])]);
-    truncated.truncate(truncated.len() - 3);
-    assert!(matches!(AudioClip::from_wav_bytes(&truncated), Err(AudioClipError::Decode(_))));
+    // Truncated `data` chunk with fewer than one complete frame remaining still fails.
+    let mut sub_frame = build_wav(&[(b"fmt ", &fmt_chunk(1, 2, 48_000, 16)), (b"data", &[0; 8])]);
+    sub_frame.truncate(sub_frame.len() - 5); // 3 bytes left for 4-byte stereo frame
+    assert!(matches!(AudioClip::from_wav_bytes(&sub_frame), Err(AudioClipError::Decode(_))));
+    // Truncated `fmt ` chunk still fails.
+    let mut truncated_fmt = build_wav(&[(b"fmt ", &fmt_chunk(1, 1, 48_000, 16))]);
+    truncated_fmt.truncate(truncated_fmt.len() - 4);
+    assert!(matches!(AudioClip::from_wav_bytes(&truncated_fmt), Err(AudioClipError::Decode(_))));
+    // Truncated non-`data` chunk before `data` still fails.
+    let mut truncated_junk = build_wav(&[
+        (b"fmt ", &fmt_chunk(1, 1, 48_000, 16)),
+        (b"JUNK", &[0; 8]),
+    ]);
+    truncated_junk.truncate(truncated_junk.len() - 3);
+    assert!(matches!(AudioClip::from_wav_bytes(&truncated_junk), Err(AudioClipError::Decode(_))));
+    // Truncated `data` before `fmt ` still fails (missing `fmt `).
+    let mut data_first = build_wav(&[(b"data", &[0; 8]), (b"fmt ", &fmt_chunk(1, 1, 48_000, 16))]);
+    data_first.truncate(20 + 4); // stops mid-`data`, before `fmt `
+    assert!(matches!(AudioClip::from_wav_bytes(&data_first), Err(AudioClipError::Decode(_))));
     let unsupported = build_wav(&[(b"fmt ", &fmt_chunk(6, 1, 8_000, 8)), (b"data", &[0; 4])]);
     assert!(matches!(AudioClip::from_wav_bytes(&unsupported), Err(AudioClipError::Unsupported(_))));
 }
