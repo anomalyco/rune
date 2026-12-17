@@ -320,3 +320,77 @@ fn sortable_clamp_drag_to_viewport_math_and_runtime_ghost_and_lift() {
     assert!(ghost_rect[3] <= 100.5, "ghost height capped to vh=100: {ghost_rect:?}");
     assert!(ghost_rect[1] >= -0.5 && ghost_rect[1] + ghost_rect[3] <= 100.5, "ghost clamped inside viewport: {ghost_rect:?}");
 }
+
+#[test]
+fn ghost_and_lift_clamp_sanitize_non_finite_inputs_and_avoid_f32_overflow() {
+    let unclamped = GhostOptions { lock_x: false, clamp_to_viewport: false };
+    let clamped = GhostOptions { lock_x: false, clamp_to_viewport: true };
+    let locked = GhostOptions { lock_x: true, clamp_to_viewport: true };
+
+    // 1. Non-finite raw coordinates sanitize to 0.0 before optional clamping / locking.
+    assert_eq!(
+        clamp_ghost_window_pos_with_grab([f32::NAN, f32::INFINITY], None, None, None, None, [50.0, 20.0], unclamped),
+        [0.0, 0.0],
+    );
+    assert_eq!(
+        clamp_ghost_window_pos_with_grab(
+            [f32::NEG_INFINITY, f32::NAN],
+            None,
+            None,
+            Some(f32::NAN),
+            Some([10.0, 20.0, 200.0, 100.0]),
+            [50.0, 20.0],
+            locked,
+        ),
+        [10.0, 20.0],
+    );
+
+    // 2. Extreme finite bounds where `bx + bw` overflows f32 still clamp accurately in f64.
+    let overflow_pos = clamp_ghost_window_pos_with_grab(
+        [2.0e38, 2.0e38],
+        None,
+        None,
+        None,
+        Some([1.0e38, 1.0e38, 3.0e38, 3.0e38]),
+        [3.0e38, 3.0e38],
+        clamped,
+    );
+    assert_eq!(overflow_pos, [1.0e38, 1.0e38]);
+
+    let max_pos = clamp_ghost_window_pos_with_grab(
+        [f32::MAX, f32::MAX],
+        Some([f32::MAX, f32::MAX]),
+        Some([0.0, 0.0]),
+        None,
+        Some([2.0e38, 2.0e38, 2.0e38, 2.0e38]),
+        [0.0, 0.0],
+        clamped,
+    );
+    assert!(max_pos[0].is_finite() && max_pos[1].is_finite());
+
+    // 3. `clamp_lift_shift` sanitizes non-finite raw_shift on early return and clamps in f64.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(clamp_lift_shift(bad, None, 0.0, None), (0.0, None));
+        assert_eq!(
+            clamp_lift_shift(bad, Some([0.0, f32::NAN, 100.0, 40.0]), 0.0, Some([0.0, 0.0, 100.0, 100.0])),
+            (0.0, None),
+        );
+        let (shift, vh) = clamp_lift_shift(bad, Some([0.0, 10.0, 100.0, 40.0]), 0.0, Some([0.0, 50.0, 100.0, 120.0]));
+        assert_eq!((shift, vh), (40.0, Some(120.0)));
+    }
+    let (ov_shift, ov_vh) = clamp_lift_shift(
+        1.0e38,
+        Some([0.0, 1.0e38, 100.0, 3.0e38]),
+        0.0,
+        Some([0.0, 1.0e38, 100.0, 3.0e38]),
+    );
+    assert_eq!((ov_shift, ov_vh), (0.0, Some(3.0e38)));
+
+    let (huge_delta_shift, _) = clamp_lift_shift(
+        0.0,
+        Some([0.0, f32::MAX, 100.0, 40.0]),
+        -f32::MAX,
+        Some([0.0, 0.0, 100.0, 100.0]),
+    );
+    assert_eq!(huge_delta_shift, f32::MIN);
+}

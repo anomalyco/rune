@@ -6,7 +6,7 @@ use std::rc::Rc;
 use rune::{El, LayoutHandler, MotionIntent, ScrollSpec, Transition, col, el, text};
 
 use super::items::{DEFAULT_GHOST_OPACITY, drag_count_badge_key, drag_ghost_key, scroll_viewport_key};
-use super::machine::SortableState;
+use super::machine::{SortableState, finite_or_zero};
 use super::measure::{SortableMeasure, watch_scroll_inner};
 use crate::Kit;
 
@@ -115,12 +115,14 @@ pub(crate) fn clamp_ghost_window_pos_with_grab(
     ghost_size: [f32; 2],
     opts: GhostOptions,
 ) -> [f32; 2] {
-    let mut gx = if opts.lock_x {
-        locked_x.filter(|x| x.is_finite()).unwrap_or(raw[0])
+    let raw_x = finite_or_zero(raw[0]);
+    let raw_y = finite_or_zero(raw[1]);
+    let mut gx = f64::from(if opts.lock_x {
+        locked_x.filter(|x| x.is_finite()).unwrap_or(raw_x)
     } else {
-        raw[0]
-    };
-    let mut gy = raw[1];
+        raw_x
+    });
+    let mut gy = f64::from(raw_y);
     if opts.clamp_to_viewport
         && let Some([bx, by, bw, bh]) = clamp_bounds
         && bx.is_finite()
@@ -130,22 +132,29 @@ pub(crate) fn clamp_ghost_window_pos_with_grab(
         && bw > 0.0
         && bh > 0.0
     {
-        let gw = if ghost_size[0].is_finite() { ghost_size[0].max(0.0) } else { 0.0 };
-        let raw_gh = if ghost_size[1].is_finite() { ghost_size[1].max(0.0) } else { 0.0 };
+        let (bx, by, bw, bh) = (f64::from(bx), f64::from(by), f64::from(bw), f64::from(bh));
+        let gw = if ghost_size[0].is_finite() { f64::from(ghost_size[0].max(0.0)) } else { 0.0 };
+        let raw_gh = if ghost_size[1].is_finite() { f64::from(ghost_size[1].max(0.0)) } else { 0.0 };
         let capped_h = raw_gh.min(bh);
         if let (Some(pt), Some(grab)) = (pointer, grab_offset)
             && pt[1].is_finite()
             && grab[1].is_finite()
         {
-            let clamped_grab_y = if capped_h > 0.0 { grab[1].clamp(0.0, capped_h) } else { grab[1].max(0.0) };
-            gy = pt[1] - clamped_grab_y;
+            let grab_y = f64::from(grab[1]);
+            let clamped_grab_y = if capped_h > 0.0 { grab_y.clamp(0.0, capped_h) } else { grab_y.max(0.0) };
+            gy = f64::from(pt[1]) - clamped_grab_y;
         }
         let max_x = (bx + bw - gw).max(bx);
         let max_y = (by + bh - capped_h).max(by);
         gx = gx.clamp(bx, max_x);
         gy = gy.clamp(by, max_y);
     }
-    [gx, gy]
+    [clamp_f32(gx), clamp_f32(gy)]
+}
+
+#[inline]
+fn clamp_f32(v: f64) -> f32 {
+    v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
 }
 
 /// Clamps a `Lift`-mode item's vertical offset so its inner card stays inside
@@ -157,6 +166,7 @@ pub(crate) fn clamp_lift_shift(
     scroll_delta: f32,
     clamp_bounds: Option<[f32; 4]>,
 ) -> (f32, Option<f32>) {
+    let raw_shift = finite_or_zero(raw_shift);
     let (Some([_, start_y, _, dragged_h]), Some([_, vy, _, vh])) = (dragged_rect, clamp_bounds) else {
         return (raw_shift, None);
     };
@@ -169,12 +179,14 @@ pub(crate) fn clamp_lift_shift(
     {
         return (raw_shift, None);
     }
-    let delta = if scroll_delta.is_finite() { scroll_delta } else { 0.0 };
-    let slot_y = start_y - delta;
-    let card_h = dragged_h.min(vh);
-    let max_y = (vy + vh - card_h).max(vy);
-    let clamped_y = (slot_y + raw_shift).clamp(vy, max_y);
-    (clamped_y - slot_y, Some(vh))
+    let delta = f64::from(finite_or_zero(scroll_delta));
+    let slot_y = f64::from(start_y) - delta;
+    let vy_f64 = f64::from(vy);
+    let vh_f64 = f64::from(vh);
+    let card_h = f64::from(dragged_h).min(vh_f64);
+    let max_y = (vy_f64 + vh_f64 - card_h).max(vy_f64);
+    let clamped_y = (slot_y + f64::from(raw_shift)).clamp(vy_f64, max_y);
+    (clamp_f32(clamped_y - slot_y), Some(vh))
 }
 
 /// Builds the host-level floating copy used by [`SortableDragPresentation::Ghost`](super::SortableDragPresentation::Ghost)

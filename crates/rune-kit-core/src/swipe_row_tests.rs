@@ -475,3 +475,145 @@ fn swipe_row_inside_sortable_list_hands_off_vertical_mouse_drag_from_row_backgro
     assert_eq!(rt.state.sortable.dragging_id(), None);
     assert_eq!(rt.state.swipe.open_row(), Some((&"b".to_string(), SwipeSide::Leading)));
 }
+
+#[test]
+fn escape_without_context_menu_rest_pruning_and_action_width_sanitization() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rune::el;
+
+    use super::{DEFAULT_ACTION_WIDTH, LiveSwipeSlot, SwipeSlotMap, rest_swipe_slots};
+
+    struct GuardApp {
+        swipe: SwipeState<usize>,
+        probe: Rc<RefCell<Option<Rc<RefCell<SwipeSlotMap>>>>>,
+    }
+
+    fn settle_guard(rt: &mut Runtime<GuardApp>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+
+    fn guard_view(s: &GuardApp, _: &mut Cx<GuardApp>) -> El {
+        let k = Kit::neutral(true);
+        let child = el().key("guard-focus").w_full().h(48.0).focusable(true);
+        let row_el = SwipeRow::new("guard-row", 0usize, &s.swipe, child)
+            .reduced_motion(true)
+            .context_menu(false)
+            .action_width(f32::NAN)
+            .leading(SwipeAction::new("pin", "Pin").on_trigger(|_: &mut GuardApp| {}))
+            .bind(|st: &mut GuardApp| &mut st.swipe)
+            .build(&k);
+        if s.probe.borrow().is_none() {
+            // Query without replacing the callback bound by `SwipeRow::build`'s `live_slot`.
+            *s.probe.borrow_mut() = Some(rune::runtime_slot(SwipeSlotMap::default, None));
+        }
+        col().w_full().h_full().child(row_el)
+    }
+
+    let probe: Rc<RefCell<Option<Rc<RefCell<SwipeSlotMap>>>>> = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::new(
+        GuardApp { swipe: SwipeState::new(), probe: Rc::clone(&probe) },
+        guard_view,
+        (360.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    settle_guard(&mut rt);
+
+    // 1. Non-finite and non-positive `SwipeConfig::action_width` fall back to `DEFAULT_ACTION_WIDTH`.
+    let pin_key = swipe_action_key("guard-row", "pin");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -12.0] {
+        rt.update(|s, _| s.swipe.config_mut().action_width = bad);
+        rt.frame(1.0 / 60.0);
+        let w = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(pin_key.as_str()))
+            .expect("pin button")
+            .rect[2];
+        assert!((w - DEFAULT_ACTION_WIDTH).abs() < 0.5, "bad={bad}: expected {DEFAULT_ACTION_WIDTH}, got {w}");
+    }
+    rt.update(|s, _| s.swipe.config_mut().action_width = 92.0);
+    rt.frame(1.0 / 60.0);
+    let custom_w = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(pin_key.as_str()))
+        .expect("pin button")
+        .rect[2];
+    assert!((custom_w - 92.0).abs() < 0.5, "valid config action_width must pass through: {custom_w}");
+    rt.update(|s, _| s.swipe.config_mut().action_width = DEFAULT_ACTION_WIDTH);
+    settle_guard(&mut rt);
+
+    // 2. With `context_menu(false)`, menu triggers stay suppressed while bare Escape still closes.
+    rt.touch(1, TouchPhase::Started, 20.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 80.0, 24.0, 0.2);
+    rt.touch(1, TouchPhase::Ended, 80.0, 24.0, 0.4);
+    settle_guard(&mut rt);
+    assert!(rt.state.swipe.is_open(&0), "row should be open after leading touch swipe");
+
+    rt.secondary_down(120.0, 24.0);
+    rt.secondary_up(120.0, 24.0);
+    settle_guard(&mut rt);
+    assert!(rt.state.swipe.context_menu().is_none(), "secondary press must stay disabled");
+
+    rt.update(|_, tx| tx.focus("guard-focus", true));
+    settle_guard(&mut rt);
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods { shift: true, ..Mods::NONE } });
+    rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::NONE });
+    settle_guard(&mut rt);
+    assert!(rt.state.swipe.context_menu().is_none(), "context-menu keys must stay disabled");
+
+    for mods in [
+        Mods { ctrl: true, ..Mods::NONE },
+        Mods { shift: true, ..Mods::NONE },
+        Mods { alt: true, ..Mods::NONE },
+        Mods { cmd: true, ..Mods::NONE },
+    ] {
+        rt.key(KeyEvent { key: Key::Escape, mods });
+        settle_guard(&mut rt);
+        assert!(rt.state.swipe.is_open(&0), "modified Escape must not close open row");
+    }
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    settle_guard(&mut rt);
+    assert!(!rt.state.swipe.is_open(&0), "bare Escape must close open row even with context_menu(false)");
+
+    // 3. `live_slot` registers `rest_swipe_slots`, retaining held/active slots and shrinking when empty.
+    let slots = probe.borrow().as_ref().expect("captured swipe slot map").clone();
+    let held = Rc::new(LiveSwipeSlot::new());
+    let dragging = Rc::new(LiveSwipeSlot::new());
+    dragging.drag_active.set(true);
+    {
+        let mut map = slots.borrow_mut();
+        map.0.insert("orphan".to_owned(), Rc::new(LiveSwipeSlot::new()));
+        map.0.insert("held".to_owned(), Rc::clone(&held));
+        map.0.insert("dragging".to_owned(), Rc::clone(&dragging));
+    }
+    rt.rest();
+    {
+        let map = slots.borrow();
+        assert!(!map.0.contains_key("orphan"), "rt.rest() must prune unreferenced idle slots");
+        assert!(map.0.contains_key("held"), "rt.rest() must retain slots with strong_count > 1");
+        assert!(map.0.contains_key("dragging"), "rt.rest() must retain drag-active slots");
+        assert!(map.0.contains_key("guard-row"), "rt.rest() must retain mounted row slot");
+    }
+    drop(dragging);
+    rt.rest();
+    assert!(slots.borrow().0.contains_key("dragging"), "drag-active slot survives with strong_count == 1");
+    slots.borrow().0["dragging"].drag_active.set(false);
+    drop(held);
+    rt.rest();
+    assert!(!slots.borrow().0.contains_key("dragging"));
+    assert!(!slots.borrow().0.contains_key("held"));
+
+    let mut standalone = SwipeSlotMap::default();
+    standalone.0.insert("idle".to_owned(), Rc::new(LiveSwipeSlot::new()));
+    rest_swipe_slots(&mut standalone, 0);
+    assert!(standalone.0.is_empty() && standalone.0.capacity() == 0, "empty slot map must shrink_to_fit");
+}

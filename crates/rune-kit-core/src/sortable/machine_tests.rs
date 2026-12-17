@@ -602,3 +602,177 @@ fn auto_scroll_velocity_matches_drag_auto_scroll_ramp_and_bounds() {
     assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 0.0, 50.0, 300.0), None);
     assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 200.0, 50.0, 0.0), None);
 }
+
+#[test]
+fn pointer_down_cancel_x_and_slop_guard_non_finite_coordinates() {
+    let mut layout = mixed_height_flat_layout();
+    let mut state = SortableState::new().cancel_outside_x(80.0);
+
+    // 1. Non-finite PointerDown coordinates are ignored while idle.
+    for bad_pt in [
+        [f32::NAN, 12.0],
+        [50.0, f32::NAN],
+        [f32::INFINITY, 12.0],
+        [50.0, f32::NEG_INFINITY],
+    ] {
+        state.step(
+            SortableEvent::PointerDown {
+                item_id: "a".into(),
+                item_label: "Short".into(),
+                group: None,
+                index: 0,
+                point: bad_pt,
+                grab_offset: [10.0, 10.0],
+            },
+            &layout,
+        );
+        assert_eq!(state.phase(), &SortablePhase::Idle, "bad point {bad_pt:?} must not enter Pressed");
+        assert!(!state.is_held());
+    }
+
+    // 2. Finite PointerDown sanitizes non-finite grab_offset and scroll_offset to 0.0.
+    layout.scroll_offset = f32::NAN;
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "a".into(),
+            item_label: "Short".into(),
+            group: None,
+            index: 0,
+            point: [50.0, 12.0],
+            grab_offset: [f32::NAN, f32::INFINITY],
+        },
+        &layout,
+    );
+    assert_eq!(state.start_scroll_offset(), 0.0);
+    assert_eq!(state.current_scroll_offset(), 0.0);
+    assert!(matches!(state.phase(), SortablePhase::Pressed { grab_offset, .. } if *grab_offset == [0.0, 0.0]));
+
+    // Subsequent non-finite PointerDown does not overwrite the valid Pressed state.
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "b".into(),
+            item_label: "Tall card".into(),
+            group: None,
+            index: 1,
+            point: [f32::NAN, 40.0],
+            grab_offset: [5.0, 5.0],
+        },
+        &layout,
+    );
+    assert!(matches!(state.phase(), SortablePhase::Pressed { item_id, .. } if item_id == "a"));
+
+    // 3. is_outside_cancel_x treats non-finite pointer_x or start_x as outside.
+    assert!(state.is_outside_cancel_x(f32::NAN, Some([0.0, 200.0])));
+    assert!(state.is_outside_cancel_x(f32::INFINITY, Some([0.0, 200.0])));
+    assert!(!state.is_outside_cancel_x(60.0, Some([0.0, 200.0])));
+
+    let mut bounds_state = SortableState::new().cancel_outside_bounds_x(20.0);
+    bounds_state.begin_pointer_down(
+        "a".into(),
+        "Short".into(),
+        None,
+        0,
+        [50.0, 12.0],
+        [0.0, 0.0],
+        None,
+        f32::NEG_INFINITY,
+    );
+    assert_eq!(bounds_state.start_scroll_offset(), 0.0);
+    assert!(bounds_state.is_outside_cancel_x(f32::NAN, Some([0.0, 200.0])));
+    assert!(bounds_state.is_outside_cancel_x(f32::NAN, None));
+    assert!(!bounds_state.is_outside_cancel_x(50.0, Some([0.0, 200.0])));
+
+    // 4. Corrupted non-finite start_point in Pressed fails closed in slop check and is_outside_cancel_x.
+    state.phase = SortablePhase::Pressed {
+        item_id: "a".into(),
+        item_label: "Short".into(),
+        from_group: None,
+        from_index: 0,
+        start_point: [f32::NAN, 12.0],
+        grab_offset: [0.0, 0.0],
+    };
+    assert!(state.is_outside_cancel_x(50.0, Some([0.0, 200.0])));
+    layout.scroll_offset = 0.0;
+    state.step(SortableEvent::PointerMove { point: [50.0, 90.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(!state.is_active(), "non-finite start_point must not promote Pressed to PointerDragging");
+
+    // 5. Extreme finite start_point -> point distance avoids f32 overflow and crosses slop.
+    state.phase = SortablePhase::Pressed {
+        item_id: "a".into(),
+        item_label: "Short".into(),
+        from_group: None,
+        from_index: 0,
+        start_point: [-f32::MAX, 0.0],
+        grab_offset: [0.0, 0.0],
+    };
+    state.step(SortableEvent::PointerMove { point: [f32::MAX, 80.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(state.is_active());
+}
+
+#[test]
+fn non_finite_move_or_refresh_clears_target_when_outside_and_preserves_scroll_offset() {
+    use super::machine::LayoutDragSource;
+
+    let mut layout = mixed_height_flat_layout();
+
+    let start_drag = |layout: &mut SortableLayout, cancel_x: Option<f32>| {
+        layout.scroll_offset = 10.0;
+        let mut s = match cancel_x {
+            Some(max) => SortableState::new().cancel_outside_x(max),
+            None => SortableState::new(),
+        };
+        s.step(
+            SortableEvent::PointerDown {
+                item_id: "a".into(),
+                item_label: "Short".into(),
+                group: None,
+                index: 0,
+                point: [50.0, 12.0],
+                grab_offset: [10.0, 10.0],
+            },
+            layout,
+        );
+        layout.scroll_offset = 35.0;
+        s.step(SortableEvent::PointerMove { point: [50.0, 90.0], dt_secs: 0.0, repeat: false }, layout);
+        assert!(s.target().is_some());
+        s
+    };
+
+    // 1. Non-finite PointerMove / refresh_pointer_target with outside x clears stale target and blocks commit.
+    for bad_pt in [[f32::NAN, 90.0], [f32::NAN, f32::NAN], [f32::INFINITY, 90.0], [200.0, f32::NAN]] {
+        let mut s = start_drag(&mut layout, Some(80.0));
+        let fx: Vec<_> = s
+            .step(SortableEvent::PointerMove { point: bad_pt, dt_secs: 0.0, repeat: false }, &layout)
+            .into_iter()
+            .collect();
+        assert!(fx.is_empty());
+        assert_eq!(s.target(), None, "PointerMove {bad_pt:?} must clear stale target");
+        let up: Vec<_> = s.step(SortableEvent::PointerUp { cancelled: false }, &layout).into_iter().collect();
+        assert!(up.is_empty(), "PointerUp after {bad_pt:?} must not commit");
+
+        let mut sr = start_drag(&mut layout, Some(80.0));
+        let src = LayoutDragSource { layout: &layout, drop_onto_flags: &[], allowed_groups: None };
+        sr.refresh_pointer_target(bad_pt, &src);
+        assert_eq!(sr.target(), None, "refresh_pointer_target {bad_pt:?} must clear stale target");
+    }
+
+    // 2. Non-finite x without cancel_outside_x and finite in-bounds x with NaN y keep the prior target.
+    let mut unbounded = start_drag(&mut layout, None);
+    unbounded.step(SortableEvent::PointerMove { point: [f32::NAN, f32::NAN], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(unbounded.target().is_some());
+
+    let mut in_bounds_y_nan = start_drag(&mut layout, Some(80.0));
+    in_bounds_y_nan.step(SortableEvent::PointerMove { point: [50.0, f32::NAN], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(in_bounds_y_nan.target().is_some());
+
+    // 3. Non-finite scroll_offset on subsequent moves keeps the previous finite offset and lift_offset.
+    let mut s = start_drag(&mut layout, Some(80.0));
+    assert_eq!(s.current_scroll_offset(), 35.0);
+    assert_eq!(s.lift_offset(), Some(103.0));
+    for bad_scroll in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        layout.scroll_offset = bad_scroll;
+        s.step(SortableEvent::PointerMove { point: [50.0, 90.0], dt_secs: 0.0, repeat: false }, &layout);
+        assert_eq!(s.current_scroll_offset(), 35.0, "bad scroll {bad_scroll} must not overwrite offset");
+        assert_eq!(s.lift_offset(), Some(103.0), "lift_offset must stay valid on bad scroll {bad_scroll}");
+    }
+}

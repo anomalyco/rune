@@ -8,6 +8,10 @@ use super::{CanvasBounds, WheelMode, ZoomPan, ZoomPanGeom, bind_canvas_with_whee
 
 type Lens<S> = std::rc::Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut ZoomPan>;
 
+fn sanitize_extent(v: f32) -> f32 {
+    if v.is_finite() { v.max(1.0) } else { 1.0 }
+}
+
 enum Body {
     El(El),
     Scaled(Box<dyn FnOnce(f32) -> El>),
@@ -89,7 +93,7 @@ impl<S: 'static> Canvas<S> {
     /// Points a fitted content keeps from the pane's edges, and a panned one can show past its
     /// own. 0 by default.
     pub fn padding(mut self, points: f32) -> Self {
-        self.padding = points.max(0.0);
+        if points.is_finite() { self.padding = points.max(0.0); }
         self
     }
 
@@ -130,12 +134,13 @@ impl<S: 'static> Canvas<S> {
     /// The pane, `size` points (as the app measured it, e.g. with `Cx::layout_size`). It fills
     /// its parent's width and grows in a column.
     pub fn build(self, zoom: &ZoomPan, size: [f32; 2]) -> El {
+        let [cw, ch] = [sanitize_extent(self.content[0]), sanitize_extent(self.content[1])];
         let (scale, [x, y]) = zoom.measure(ZoomPanGeom {
-            content: [self.content[0].max(1.0), self.content[1].max(1.0)],
+            content: [cw, ch],
             viewport: size,
             padding: self.padding,
             min_scale: self.min_scale,
-            max_scale: self.max_scale,
+            max_scale: self.max_scale.max(self.min_scale),
             grows: self.grows,
             bounds: self.bounds,
         });
@@ -143,7 +148,7 @@ impl<S: 'static> Canvas<S> {
             Body::El(e) => e,
             Body::Scaled(f) => f(scale),
         };
-        let content = content.absolute(x, y).size(self.content[0], self.content[1]).origin(0.0, 0.0).scale(scale).live_offset(zoom.pan_live_binding());
+        let content = content.absolute(x, y).size(cw, ch).origin(0.0, 0.0).scale(scale).live_offset(zoom.pan_live_binding());
         let cursor = match (zoom.panning(), zoom.overflows()) {
             (true, _) => Cursor::Grabbing,
             (false, true) => Cursor::Grab,

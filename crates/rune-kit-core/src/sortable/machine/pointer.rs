@@ -11,6 +11,19 @@ use super::{
 };
 
 impl SortableState {
+    fn clear_target_if_outside_x(&mut self, pointer_x: f32, bounds_x: Option<[f32; 2]>) -> bool {
+        if !self.is_outside_cancel_x(pointer_x, bounds_x) {
+            return false;
+        }
+        if let SortablePhase::PointerDragging { target, .. } = &mut self.phase {
+            self.target_noop = true;
+            self.drop_onto = None;
+            *target = None;
+            self.auto_scroll_clock = None;
+        }
+        true
+    }
+
     /// Updates the active pointer drag's landing target (gap or drop-onto) at `point`.
     /// Returns `true` while dragging inside the configured horizontal cancel policy.
     fn update_pointer_drag_target(&mut self, point: [f32; 2], repeat: bool, src: &impl DragSource) -> bool {
@@ -23,23 +36,21 @@ impl SortableState {
                 self.guard.drag_heard(point);
             }
             *pointer = point;
-            self.current_scroll_offset = src.scroll_offset();
+            let scroll_offset = src.scroll_offset();
+            if scroll_offset.is_finite() {
+                self.current_scroll_offset = scroll_offset;
+            }
             if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {
                 self.dragged_rect = src.dragged_rect(from_group.as_deref(), *from_index, item_id);
             }
         }
-        let outside_x = self.is_outside_cancel_x(point[0], src.horizontal_bounds());
+        if self.clear_target_if_outside_x(point[0], src.horizontal_bounds()) {
+            return false;
+        }
         let hit_policy = self.hit_policy;
         let SortablePhase::PointerDragging { item_id, from_group, from_index, target, .. } = &mut self.phase else {
             unreachable!("phase checked above");
         };
-        if outside_x {
-            self.target_noop = true;
-            self.drop_onto = None;
-            *target = None;
-            self.auto_scroll_clock = None;
-            return false;
-        }
         match src.resolve_target(
             from_group.as_deref(),
             *from_index,
@@ -67,6 +78,8 @@ impl SortableState {
     pub(crate) fn refresh_pointer_target(&mut self, point: [f32; 2], src: &impl DragSource) {
         if point[0].is_finite() && point[1].is_finite() {
             let _within_x = self.update_pointer_drag_target(point, false, src);
+        } else {
+            self.clear_target_if_outside_x(point[0], src.horizontal_bounds());
         }
     }
 
@@ -128,15 +141,19 @@ impl SortableState {
         src: &impl DragSource,
     ) -> Effects<SortableEffect> {
         if !point[0].is_finite() || !point[1].is_finite() {
+            self.clear_target_if_outside_x(point[0], src.horizontal_bounds());
             return Effects::none();
         }
         if let SortablePhase::Pressed { item_id, item_label, from_group, from_index, start_point, grab_offset } =
             &mut self.phase
         {
+            if !start_point[0].is_finite() || !start_point[1].is_finite() {
+                return Effects::none();
+            }
             self.guard.drag_heard(point);
-            let dx = point[0] - start_point[0];
-            let dy = point[1] - start_point[1];
-            if dx.hypot(dy) < SLOP {
+            let dx = f64::from(point[0]) - f64::from(start_point[0]);
+            let dy = f64::from(point[1]) - f64::from(start_point[1]);
+            if dx.hypot(dy) < f64::from(SLOP) {
                 return Effects::none();
             }
             if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {

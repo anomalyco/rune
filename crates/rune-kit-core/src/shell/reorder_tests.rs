@@ -344,3 +344,63 @@ fn non_finite_move_after_shrink_validates_bounds_without_poisoning_offset() {
         assert_eq!((idle.held(), idle.dragging(), idle.target(), idle.end(false)), (false, None, None, None));
     }
 }
+
+#[test]
+fn non_finite_gap_cancel_margin_height_and_dx_stay_finite_and_bounded() {
+    // 1. Non-finite gap is ignored; negative finite gap clamps to 0.0.
+    let g = Reorder::new().gap(6.0).gap(f32::NAN).gap(f32::INFINITY).gap(f32::NEG_INFINITY);
+    assert_eq!(g.gap, 6.0);
+    assert_eq!(g.gap(-4.0).gap, 0.0);
+
+    // 2. cancel_outside_x ignores NaN and -Inf, clears to None on +Inf, and clamps finite >= 0.0.
+    let c = Reorder::new().cancel_outside_x(40.0).cancel_outside_x(f32::NAN).cancel_outside_x(f32::NEG_INFINITY);
+    assert_eq!(c.cancel_x, Some(40.0));
+    let cleared = c.cancel_outside_x(f32::INFINITY);
+    assert_eq!(cleared.cancel_x, None);
+    assert_eq!(cleared.cancel_outside_x(f32::NAN).cancel_x, None);
+    assert_eq!(cleared.cancel_outside_x(f32::NEG_INFINITY).cancel_x, None);
+    assert_eq!(cleared.cancel_outside_x(-5.0).cancel_x, Some(0.0));
+
+    // 3. Non-finite / negative row height and f32-overflowing h + gap stay finite in [1.0, f32::MAX].
+    let mut bad_h = Reorder::new().gap(4.0);
+    bad_h.follow(0, 3, 0.0, 20.0, f32::NAN);
+    assert_eq!(bad_h.pitch(), Some(4.0));
+    let mut neg_h = Reorder::new().gap(4.0);
+    neg_h.follow(0, 3, 0.0, 20.0, -10.0);
+    assert_eq!(neg_h.pitch(), Some(4.0));
+    let mut inf_h = Reorder::new().gap(0.0);
+    inf_h.follow(0, 3, 0.0, 20.0, f32::INFINITY);
+    assert_eq!(inf_h.pitch(), Some(1.0));
+    let mut overflow = Reorder::new().gap(f32::MAX);
+    overflow.follow(0, 3, 0.0, 20.0, f32::MAX);
+    assert_eq!(overflow.pitch(), Some(f32::MAX));
+
+    // 4. Non-finite dx counts as outside only when a horizontal cancel margin is configured.
+    for bad_dx in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bounded = Reorder::new().gap(2.0).cancel_outside_x(80.0);
+        bounded.follow(0, 3, 0.0, 39.0, 24.0);
+        assert_eq!(bounded.target(), Some(2));
+        bounded.follow(0, 3, bad_dx, 39.0, 24.0);
+        assert_eq!(bounded.target(), None, "bad_dx={bad_dx} must cancel when cancel_outside_x is set");
+        assert_eq!(bounded.end(false), None);
+
+        let mut unbounded = Reorder::new().gap(2.0);
+        unbounded.follow(0, 3, bad_dx, 39.0, 24.0);
+        assert_eq!(unbounded.target(), Some(2), "bad_dx={bad_dx} must stay inside without cancel_outside_x");
+    }
+
+    // 5. Horizontal cancellation (including non-finite dx) clears a stale target even when dy is non-finite.
+    for bad_dx in [f32::NAN, f32::INFINITY, 200.0] {
+        let mut bounded = Reorder::new().gap(2.0).cancel_outside_x(80.0);
+        bounded.follow(0, 3, 0.0, 39.0, 24.0);
+        assert_eq!(bounded.target(), Some(2));
+        bounded.follow(0, 3, bad_dx, f32::NAN, 24.0);
+        assert_eq!((bounded.dragging(), bounded.target(), bounded.offset()), (Some(0), None, Some(39.0)));
+        assert_eq!(bounded.shift(1), 0.0);
+        assert_eq!(bounded.end(false), None);
+    }
+    let mut unbounded = Reorder::new().gap(2.0);
+    unbounded.follow(0, 3, 0.0, 39.0, 24.0);
+    unbounded.follow(0, 3, f32::NAN, f32::NAN, 24.0);
+    assert_eq!((unbounded.target(), unbounded.offset()), (Some(2), Some(39.0)));
+}
