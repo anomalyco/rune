@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::HlslWriter;
@@ -98,7 +98,14 @@ const RAW_ARRAY_DEPTH_ERR: &str = "HLSL: storage struct array nesting exceeds ma
 /// (and FXC treats legacy `half` as `float`), so `f16` storage blocks cannot be lowered race-free
 /// or with native 16-bit packing (matching SPIR-V 1.3's `F16_BLOCK_ERR`).
 const F16_STORAGE_ERR: &str = "HLSL: f16 in storage buffers is not supported in SM 5.1";
-const RAW_TYPE_DEPTH_ERR: &str = "HLSL: storage buffer type nesting exceeds maximum depth (64)";
+const RAW_TYPE_DEPTH_ERR: &str = "HLSL: packed f16 or overly nested struct in raw storage buffer";
+const RAW_TYPE_CYCLE_ERR: &str = "HLSL: cyclic struct type in raw storage buffer";
+
+#[derive(Clone, Copy)]
+enum Visit {
+    Visiting,
+    Done(usize),
+}
 
 fn raw_array_stride(stride: u32) -> u32 {
     stride.max(1)
@@ -108,40 +115,45 @@ fn check_raw_storage_type<'m>(
     ty: &'m Type,
     module: &'m ValidatedModule,
     depth: usize,
-    visiting: &mut HashSet<&'m str>,
-    visited: &mut HashSet<&'m str>,
-) -> Option<&'static str> {
+    visits: &mut HashMap<&'m str, Visit>,
+) -> Result<usize, &'static str> {
     if depth > MAX_RAW_STORAGE_TYPE_DEPTH {
-        return Some(RAW_TYPE_DEPTH_ERR);
+        return Err(RAW_TYPE_DEPTH_ERR);
     }
     match ty {
         Type::Scalar(Scalar::F16)
         | Type::Vec(_, Scalar::F16)
         | Type::Mat(_, _, Scalar::F16)
-        | Type::Atomic(Scalar::F16) => Some(F16_STORAGE_ERR),
+        | Type::Atomic(Scalar::F16) => Err(F16_STORAGE_ERR),
         Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } => {
-            check_raw_storage_type(elem, module, depth + 1, visiting, visited)
+            Ok(check_raw_storage_type(elem, module, depth + 1, visits)?.saturating_add(1))
         }
         Type::Struct(sn) => {
             let name = sn.as_str();
-            if visited.contains(name) {
-                return None;
+            match visits.get(name).copied() {
+                Some(Visit::Visiting) => return Err(RAW_TYPE_CYCLE_ERR),
+                Some(Visit::Done(height)) => {
+                    return if depth.saturating_add(height) > MAX_RAW_STORAGE_TYPE_DEPTH {
+                        Err(RAW_TYPE_DEPTH_ERR)
+                    } else {
+                        Ok(height)
+                    };
+                }
+                None => {}
             }
-            if !visiting.insert(name) {
-                return Some(RAW_TYPE_DEPTH_ERR);
+            visits.insert(name, Visit::Visiting);
+            let mut max_child = 0usize;
+            if let Some(sl) = module.struct_layout_for(sn, false) {
+                for fl in &sl.fields {
+                    max_child =
+                        max_child.max(check_raw_storage_type(&fl.ty, module, depth + 1, visits)?);
+                }
             }
-            let err = module.struct_layout_for(sn, false).and_then(|sl| {
-                sl.fields.iter().find_map(|fl| {
-                    check_raw_storage_type(&fl.ty, module, depth + 1, visiting, visited)
-                })
-            });
-            visiting.remove(name);
-            if err.is_none() {
-                visited.insert(name);
-            }
-            err
+            let height = max_child.saturating_add(1);
+            visits.insert(name, Visit::Done(height));
+            Ok(height)
         }
-        _ => None,
+        _ => Ok(0),
     }
 }
 
@@ -220,8 +232,8 @@ fn emit_raw_storage_field_store(
 
 impl<'a> HlslWriter<'a> {
     fn reject_f16_storage(&self, ty: &Type) -> bool {
-        let (mut visiting, mut visited) = (HashSet::new(), HashSet::new());
-        if let Some(msg) = check_raw_storage_type(ty, self.module, 0, &mut visiting, &mut visited) {
+        let mut visits = HashMap::new();
+        if let Err(msg) = check_raw_storage_type(ty, self.module, 0, &mut visits) {
             self.record_emit_error(WgslError::msg(msg));
             return true;
         }
