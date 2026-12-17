@@ -24,7 +24,8 @@ impl Level {
     pub const SILENT: Level = Level { peak_db: FLOOR_DB, rms_db: FLOOR_DB };
 
     pub(crate) fn new(peak_db: f32, rms_db: f32) -> Self {
-        Self { peak_db: peak_db.clamp(FLOOR_DB, 0.0), rms_db: rms_db.clamp(FLOOR_DB, 0.0) }
+        let sanitize = |db: f32| if db.is_finite() { db } else { FLOOR_DB }.clamp(FLOOR_DB, 0.0);
+        Self { peak_db: sanitize(peak_db), rms_db: sanitize(rms_db) }
     }
     /// The smoothed peak sample in dBFS (-160 to 0).
     pub fn peak_db(&self) -> f32 {
@@ -40,7 +41,10 @@ impl Level {
     }
 }
 
-fn to_meter(db: f32) -> f32 {
+pub(super) fn to_meter(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 0.0;
+    }
     ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
 }
 
@@ -65,8 +69,8 @@ impl Default for Meter {
 impl Meter {
     /// Folds in one block lasting `dt` seconds: its peak amplitude and mean square.
     pub fn push(&mut self, peak: f64, mean_square: f64, dt: f64) {
-        // False for NaN and for a zero or negative block, so a bad clock reading moves nothing.
-        if dt.is_nan() || dt <= 0.0 {
+        // Ignore non-finite, zero, or negative blocks so a bad clock reading moves nothing.
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         let mean_square = if mean_square.is_finite() { mean_square.max(0.0) } else { 0.0 };
@@ -86,6 +90,9 @@ impl Meter {
 
     /// Folds in a block of samples lasting `samples.len() / rate` seconds.
     pub fn push_samples(&mut self, samples: impl Iterator<Item = f32>, rate: u32) {
+        if rate == 0 {
+            return;
+        }
         let (mut peak, mut sum, mut n) = (0f64, 0f64, 0usize);
         for s in samples {
             let s = if s.is_finite() { s as f64 } else { 0.0 };

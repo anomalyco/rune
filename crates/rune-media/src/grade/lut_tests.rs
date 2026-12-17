@@ -260,3 +260,51 @@ fn lut3d_sample_clamps_non_finite_coordinates_cleanly() {
         );
     }
 }
+
+#[test]
+fn wide_domain_and_extreme_entries_sample_without_f32_overflow() {
+    let mut data = Vec::with_capacity(8);
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                data.push([
+                    if r == 0 { -f32::MAX } else { f32::MAX },
+                    if g == 0 { -f32::MAX } else { f32::MAX },
+                    if b == 0 { -f32::MAX } else { f32::MAX },
+                ]);
+            }
+        }
+    }
+    let lut = Lut3d::from_rgb_data(2, [-f32::MAX; 3], [f32::MAX; 3], data).expect("wide lut");
+    let hi = 0.5 * f32::MAX;
+    let lo = -0.5 * f32::MAX;
+    let mid = 0.0;
+    let simplex_points = [
+        [hi, mid, lo],
+        [hi, lo, mid],
+        [mid, lo, hi],
+        [lo, mid, hi],
+        [lo, hi, mid],
+        [mid, hi, lo],
+    ];
+    let tol = f32::MAX * 1e-6;
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        assert_eq!(lut.sample([-f32::MAX; 3], mode), [-f32::MAX; 3], "min mode={mode:?}");
+        assert_eq!(lut.sample([f32::MAX; 3], mode), [f32::MAX; 3], "max mode={mode:?}");
+        assert_eq!(lut.sample([0.0; 3], mode), [0.0; 3], "zero mode={mode:?}");
+        assert_eq!(
+            lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], mode),
+            [-f32::MAX, f32::MAX, -f32::MAX],
+            "non-finite mode={mode:?}"
+        );
+        for p in simplex_points {
+            let got = lut.sample(p, mode);
+            for c in 0..3 {
+                assert!(
+                    got[c].is_finite() && (got[c] - p[c]).abs() <= tol,
+                    "mode={mode:?} p={p:?} got={got:?}"
+                );
+            }
+        }
+    }
+}

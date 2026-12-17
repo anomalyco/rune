@@ -661,3 +661,39 @@ fn interrupted_with_path_preserves_finalized_blob_url() {
     assert_eq!(saved, Recording { path: blob, duration: 0.75 });
     assert_eq!(rec.recording(), Some(saved));
 }
+
+#[test]
+fn unplug_after_level_and_meter_guard_non_finite_and_zero_rate() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(FakeMicrophone::silence().unplug_after(bad).unplug, None, "bad={bad:?}");
+        assert_eq!(
+            FakeMicrophone::silence().unplug_after(1.5).unplug_after(bad).unplug,
+            Some(1.5),
+            "bad={bad:?}"
+        );
+    }
+    assert_eq!(FakeMicrophone::silence().unplug_after(-2.0).unplug, Some(0.0));
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let l = Level::new(bad, bad);
+        assert_eq!(l.peak_db(), meter::FLOOR_DB, "bad={bad:?}");
+        assert_eq!(l.rms_db(), meter::FLOOR_DB, "bad={bad:?}");
+        assert_eq!(l.meter(), 0.0, "bad={bad:?}");
+        assert_eq!(meter::to_meter(bad), 0.0, "bad={bad:?}");
+    }
+    assert_eq!(meter::to_meter(-60.0), 0.0);
+    assert_eq!(meter::to_meter(0.0), 1.0);
+
+    let mut m = Meter::default();
+    m.push_samples([1.0, -1.0].into_iter(), 0);
+    assert_eq!(m.level(), Level::SILENT);
+
+    m.push(0.5, 0.25, 0.01);
+    let before = m.level();
+    for bad_dt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.01] {
+        m.push(1.0, 1.0, bad_dt);
+        assert_eq!(m.level(), before, "bad_dt={bad_dt:?}");
+    }
+    m.push_samples([1.0, 1.0].into_iter(), 0);
+    assert_eq!(m.level(), before);
+}
