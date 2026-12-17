@@ -399,9 +399,8 @@ impl Shaper {
         let direction = if bidi_level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
         let hb_script = script_to_opentype(script);
         let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
-        build_shaper_features(style, &mut self.features_scratch);
-
         let (blob, face_index, synthesis, is_emoji) = (selected.face.blob().clone(), selected.face.index(), selected.synthesis, selected.is_emoji);
+        build_shaper_features(style, blob.data(), face_index, &mut self.features_scratch);
         let inst_key = InstanceKeyRef {
             blob_id: blob.id(),
             index: face_index,
@@ -643,14 +642,38 @@ fn resolve_metrics_in(
     *val
 }
 
-fn build_shaper_features(style: &SpanInput<'_>, out: &mut Vec<FontFeature>) {
+#[inline]
+fn face_has_stat_trak(blob_data: &[u8], face_index: u32) -> bool {
+    FontRef::from_index(blob_data, face_index).is_ok_and(|f| {
+        f.table_record(tags::STAT).is_some() && f.table_record(Tag::new(*b"trak")).is_some()
+    })
+}
+
+fn build_shaper_features(
+    style: &SpanInput<'_>,
+    blob_data: &[u8],
+    face_index: u32,
+    out: &mut Vec<FontFeature>,
+) {
     out.clear();
     if style.letter_spacing.abs() > 1e-6 {
         for tag in [*b"liga", *b"clig", *b"dlig", *b"hlig"] {
             out.push(FontFeature::new(Tag::new(tag), 0));
         }
     }
+    let mut skip_trak: Option<bool> = None;
     for f in style.features {
+        // `TextSystem` compensates AAT `trak` via `fonts::trak::Trak::spacing` only when a face
+        // carries both `STAT` and `trak` (matching `Trak::of` and HarfRust 0.15.0 `shaper_font.rs`).
+        // On those faces, skip `'trak'` (including entries kept by
+        // `family_features::merge_family_features`) so `rune-font` does not disable it ahead of
+        // `Trak::spacing` and double-cancel tracking; on `trak`-only faces, keep `'trak'` so
+        // callers can still toggle `rune-font`'s standalone `trak` support.
+        if f.tag == *b"trak"
+            && *skip_trak.get_or_insert_with(|| face_has_stat_trak(blob_data, face_index))
+        {
+            continue;
+        }
         out.push(FontFeature::new(Tag::new(f.tag), u32::from(f.value)));
     }
 }

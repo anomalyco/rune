@@ -5,8 +5,9 @@ use common::{
     pi16, pi32, pu16, pu32,
 };
 use rune_font::{
-    Cmap, ComplexShaper, Direction, EmbeddedBitmaps, FontError, FontRef, GlyphId, IndicScript,
-    SFNT_TRUETYPE, ShapeBuffer, ShapePlan, Stat, Tag, glyph_mask, guess_script_direction, tags,
+    BufferClusterLevel, Cmap, ComplexShaper, Direction, EmbeddedBitmaps, FontError, FontRef,
+    GlyphId, IndicScript, SFNT_TRUETYPE, ShapeBuffer, ShapeOptions, ShapePlan, ShaperData, Stat,
+    Tag, UnicodeBuffer, glyph_mask, guess_script_direction, tags,
 };
 
 fn gsub_lig(first: u16, rest: &[u16], lig_gid: u16) -> Vec<u8> {
@@ -411,11 +412,40 @@ fn p4_canonical_compose_and_default_ignorables() {
     plan.shape(&f_miss, "e\u{0301}", &[], &mut buf).unwrap();
     assert_eq!(shape_gids(&buf), vec![2]);
     assert_eq!(buf.glyphs()[0].cluster, 0);
+    // Composing 'e' (0) + U+0301 (3) across U+0323 (1) merges 0..=3 to 0 under MonotoneCharacters
+    // (matching HarfRust `normalize.rs` `merge_out_clusters`), while `Characters` keeps [0, 1].
     plan.shape(&f_miss, "e\u{0323}\u{0301}", &[], &mut buf).unwrap();
     assert_eq!(shape_gids(&buf), vec![2, 3]);
-    assert_eq!(buf.glyphs().iter().map(|g| g.cluster).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(buf.glyphs().iter().map(|g| g.cluster).collect::<Vec<_>>(), vec![0, 0]);
+    let sdata = ShaperData::new(&f_miss);
+    let mut ub = UnicodeBuffer::new();
+    ub.set_script(tags::LATN);
+    ub.set_cluster_level(BufferClusterLevel::Characters);
+    ub.push_str("e\u{0323}\u{0301}");
+    let gb = sdata.shaper(&f_miss).build().shape(ub, ShapeOptions::new());
+    assert_eq!(gb.glyph_infos().iter().map(|i| i.glyph_id).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(gb.glyph_infos().iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![0, 1]);
 
-    // When U+0301 is mapped in cmap (and no ccmp), both glyphs stay separate for mark positioning.
+    // Mark sorting merges only the moved [j..=i] interval (leaving untouched U+0327 at cluster 1),
+    // and leading ZWJ + extended pictograph stays grouped under MonotoneGraphemes forced RTL.
+    let sm = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(8, &[('q', 1), ('\u{0327}', 2), ('\u{0301}', 3), ('\u{0323}', 4), (' ', 5), ('A', 6)], &[]),
+    );
+    let f_sm = FontRef::from_data(&sm).unwrap();
+    let p_sm = ShapePlan::new(&f_sm, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    p_sm.shape(&f_sm, "q\u{0327}\u{0301}\u{0323}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![1, 2, 4, 3]);
+    assert_eq!(shape_clusters(&buf), vec![0, 1, 3, 3]);
+    let mut ub_z = UnicodeBuffer::new();
+    ub_z.set_script(tags::LATN);
+    ub_z.set_direction(Direction::RightToLeft);
+    ub_z.push_str("\u{200D}\u{1F44D}A");
+    let gb_z = ShaperData::new(&f_sm).shaper(&f_sm).build().shape(ub_z, ShapeOptions::new());
+    assert_eq!(gb_z.glyph_infos().iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![7, 0, 0]);
+
+    // When U+0301 and 'é' are both mapped in cmap, canonical normalization composes 'e' + U+0301
+    // -> 'é' (matching HarfRust ComposedDiacritics); without 'é' in cmap, both stay separate.
     let present_mark = build_sfnt(
         SFNT_TRUETYPE,
         base_tables(8, &[('e', 1), ('é', 2), ('\u{0301}', 4)], &[]),
@@ -423,6 +453,11 @@ fn p4_canonical_compose_and_default_ignorables() {
     let f_pres = FontRef::from_data(&present_mark).unwrap();
     let plan_p = ShapePlan::new(&f_pres, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
     plan_p.shape(&f_pres, "e\u{0301}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![2]);
+    let no_comp = build_sfnt(SFNT_TRUETYPE, base_tables(8, &[('e', 1), ('\u{0301}', 4)], &[]));
+    let f_nc = FontRef::from_data(&no_comp).unwrap();
+    let plan_nc = ShapePlan::new(&f_nc, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    plan_nc.shape(&f_nc, "e\u{0301}", &[], &mut buf).unwrap();
     assert_eq!(shape_gids(&buf), vec![1, 4]);
 
     // Default-ignorables: unmapped dropped (no .notdef box/advance); mapped kept with zero advance.

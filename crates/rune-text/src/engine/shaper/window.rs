@@ -126,7 +126,7 @@ impl Shaper {
         else {
             return false;
         };
-        build_shaper_features(style, &mut self.features_scratch);
+        build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
         let inst_key = InstanceKeyRef {
             blob_id,

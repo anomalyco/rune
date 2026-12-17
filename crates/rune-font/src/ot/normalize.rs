@@ -12,6 +12,7 @@ use crate::ot::complex::{
     merge_cluster_range, sort_marks_by_class_with_merge, thai_combining_class,
     tibetan_combining_class,
 };
+use crate::ot::fallback::is_unicode_mark;
 use crate::ot::gpos::Gpos;
 use crate::ot::gsub::{Gsub, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR};
 use crate::ot::layout::GlyphInfo;
@@ -286,7 +287,7 @@ fn decompose_missing_glyphs(
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     max_len: usize,
-) -> Result<bool, FontError> {
+) -> Result<(), FontError> {
     let mut pieces = [('\0', GlyphId::NOTDEF); 8];
     let mut any_decomposed = false;
     let mut extra = 0usize;
@@ -305,7 +306,7 @@ fn decompose_missing_glyphs(
         }
     }
     if !any_decomposed {
-        return Ok(false);
+        return Ok(());
     }
     let out_len = glyphs
         .len()
@@ -337,18 +338,18 @@ fn decompose_missing_glyphs(
     }
     core::mem::swap(glyphs, scratch);
     scratch.clear();
-    Ok(true)
+    Ok(())
 }
 
-/// Normalizes missing precomposed glyphs and missing combining marks in-place.
+/// Normalizes missing precomposed glyphs and canonical combining-mark sequences in-place.
 ///
 /// Unmapped (`.notdef`) glyphs expand to their shortest fully mapped UAX #15 canonical
 /// decomposition (keeping every piece on the source cluster), skipping Hangul syllables and Indic
 /// split matras owned by `complex::preprocess` (plus HarfRust's four Indic letter exclusions).
-/// Whenever any glyph decomposes — or unconditionally for Arabic/Syriac runs (which may arrive
-/// already decomposed) — contiguous combining marks are stably reordered by modified combining
-/// class (merging clusters only when `cluster_level.is_monotone()`, plus UTR #53
-/// modifier-combining-mark promotion for Arabic/Syriac) before unmapped-mark composition runs.
+/// Contiguous non-zero-CCC combining marks are then stably reordered by modified combining class
+/// (matching HarfRust `normalize.rs:447-475`, merging clusters only when
+/// `cluster_level.is_monotone()`, plus UTR #53 modifier-combining-mark promotion for
+/// Arabic/Syriac) before canonical composition runs.
 pub(crate) fn normalize_missing_glyphs(
     cmap: &Cmap<'_>,
     complex: ComplexShaper,
@@ -361,22 +362,21 @@ pub(crate) fn normalize_missing_glyphs(
         .len()
         .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
         .saturating_add(MAX_GSUB_EXPANSION_BASE);
-    let decomposed = decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)?;
-    let is_arabic = matches!(complex, ComplexShaper::Arabic { .. });
-    if decomposed || is_arabic {
-        let merge = cluster_level.is_monotone();
-        let class_of: fn(char) -> u8 = match complex {
-            ComplexShaper::Hebrew => hebrew_combining_class,
-            ComplexShaper::ThaiLao { .. } => thai_combining_class,
-            ComplexShaper::Tibetan => tibetan_combining_class,
-            _ => arabic_modified_combining_class,
-        };
-        sort_marks_by_class_with_merge(glyphs, scratch, class_of, merge)?;
-        if is_arabic {
-            reorder_arabic_modifier_combining_marks(glyphs, merge);
-        }
+    decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)?;
+    let merge = cluster_level.is_monotone();
+    let class_of: fn(char) -> u8 = match complex {
+        ComplexShaper::Hebrew => hebrew_combining_class,
+        ComplexShaper::ThaiLao { .. } => thai_combining_class,
+        ComplexShaper::Tibetan => tibetan_combining_class,
+        _ => arabic_modified_combining_class,
+    };
+    sort_marks_by_class_with_merge(glyphs, scratch, class_of, merge)?;
+    if matches!(complex, ComplexShaper::Arabic { .. }) {
+        reorder_arabic_modifier_combining_marks(glyphs, merge);
     }
-    compose_missing_marks(cmap, glyphs);
+    if should_compose_marks(complex) {
+        compose_canonical_marks(cmap, complex, class_of, merge, glyphs);
+    }
     Ok(())
 }
 
@@ -450,35 +450,57 @@ pub(crate) fn zero_width_default_ignorables(glyphs: &mut [GlyphInfo]) {
     }
 }
 
+/// Returns `true` when `complex` uses HarfRust `ComposedDiacritics` recomposition (skipping
+/// `Hangul` and legacy `Myanmar` `mymr`, which use `NormalizationMode::None`).
+#[inline]
+const fn should_compose_marks(complex: ComplexShaper) -> bool {
+    !matches!(
+        complex,
+        ComplexShaper::Hangul | ComplexShaper::Myanmar { is_v2: false }
+    )
+}
+
 /// Performs in-place font-aware UAX #15 canonical composition (D117) for unblocked combining marks
-/// when the starter or mark is unmapped (`.notdef`) and `cmap` provides the composed glyph.
+/// whenever `cmap` maps the composed glyph, matching HarfRust `normalize.rs`
+/// (`NormalizationMode::ComposedDiacritics`).
 ///
-/// Leaving pairs whose starter and mark are both mapped preserves font-driven `ccmp` / `GPOS`
-/// mark positioning (including when callers explicitly disable `ccmp`). Checking `ccc != 0` skips
-/// Hangul Jamo, which `complex::hangul::preprocess` handles separately.
-fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>) {
+/// Checking `ccc != 0` skips base-to-base pairs (including Hangul Jamo, handled by
+/// `complex::hangul::preprocess`). For `Indic`, `Khmer`, and `Use`, mark starters are skipped so
+/// split matras (such as Sinhala `U+0DD9 + U+0DCA`) do not recompose (matching HarfRust
+/// `ot/shaper/{indic,khmer,use_}.rs::compose`). Cluster merging runs only when `merge` is `true`
+/// (monotone cluster levels), matching HarfRust `Buffer::merge_out_clusters`.
+fn compose_canonical_marks(
+    cmap: &Cmap<'_>,
+    complex: ComplexShaper,
+    class_of: fn(char) -> u8,
+    merge: bool,
+    glyphs: &mut Vec<GlyphInfo>,
+) {
     if glyphs.len() < 2 {
         return;
     }
+    let skip_mark_starter = matches!(
+        complex,
+        ComplexShaper::Indic { .. } | ComplexShaper::Khmer | ComplexShaper::Use
+    );
     let mut starter: Option<usize> = None;
     let mut last_ccc = 0u8;
     let mut write = 0usize;
     for read in 0..glyphs.len() {
         let g = glyphs[read];
-        let ccc = rune_unicode::canonical_combining_class(g.codepoint);
+        let ccc = class_of(g.codepoint);
         if ccc != 0
             && let Some(si) = starter
             && (last_ccc == 0 || last_ccc < ccc)
-            && (glyphs[si].gid == GlyphId::NOTDEF || g.gid == GlyphId::NOTDEF)
+            && (!skip_mark_starter || !is_unicode_mark(glyphs[si].codepoint))
             && let Some(composed) =
                 rune_unicode::compose_canonical(glyphs[si].codepoint, g.codepoint)
-            && let Some(composed_gid) = cmap.map(composed).filter(|&id| id != GlyphId::NOTDEF)
+            && let Some(composed_gid) = mapped_glyph(cmap, composed)
         {
             glyphs[si].codepoint = composed;
             glyphs[si].gid = composed_gid;
-            let min_c = glyphs[si].cluster.min(g.cluster);
-            for slot in &mut glyphs[si..write] {
-                slot.cluster = slot.cluster.min(min_c);
+            if merge {
+                merge_composed_clusters(glyphs, si, write, read, g.cluster);
             }
             continue;
         }
@@ -492,6 +514,54 @@ fn compose_missing_marks(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInfo>) {
         write += 1;
     }
     glyphs.truncate(write);
+}
+
+/// Mirrors HarfRust `Buffer::merge_out_clusters` across `glyphs[si..write]` and the consumed mark
+/// at `read` (extending across contiguous equal-cluster neighbors on both boundaries).
+fn merge_composed_clusters(
+    glyphs: &mut [GlyphInfo],
+    si: usize,
+    write: usize,
+    read: usize,
+    mark_cluster: u32,
+) {
+    let mut min_c = mark_cluster;
+    for slot in &glyphs[si..write] {
+        min_c = min_c.min(slot.cluster);
+    }
+    let start_c = glyphs[si].cluster;
+    let mut ext_start = si;
+    while ext_start > 0 && glyphs[ext_start - 1].cluster == start_c {
+        ext_start -= 1;
+    }
+    for slot in &mut glyphs[ext_start..write] {
+        slot.cluster = min_c;
+    }
+    for slot in &mut glyphs[read + 1..] {
+        if slot.cluster != mark_cluster {
+            break;
+        }
+        slot.cluster = min_c;
+    }
+}
+
+/// Returns the horizontal native shaping direction for an OpenType script tag, matching HarfRust
+/// `Direction::from_script` (`direction.rs:64-152`) for all RTL, directionless (`hung`, `ital`,
+/// `runr`, `tfng`), and LTR scripts (including `zyyy`, `zinh`, and `zzzz`).
+///
+/// Intentional deviation from HarfRust: `DFLT` returns `None` instead of `Some(Direction::Ltr)` so
+/// callers that invoke `ShapePlan::new(..., tags::DFLT, ..., Direction::Rtl, ...)` keep explicit
+/// unflipped RTL shaping (preserving existing `rune-font` `DFLT` RTL cursive/mark-chain tests).
+pub(crate) const fn script_native_direction(script: Tag) -> Option<Direction> {
+    match &script.to_bytes() {
+        b"arab" | b"hebr" | b"syrc" | b"thaa" | b"cprt" | b"khar" | b"phnx" | b"nko " | b"lydi"
+        | b"avst" | b"armi" | b"phli" | b"prti" | b"sarb" | b"orkh" | b"samr" | b"mand"
+        | b"merc" | b"mero" | b"mani" | b"mend" | b"nbat" | b"narb" | b"palm" | b"phlp"
+        | b"hatr" | b"adlm" | b"rohg" | b"sogo" | b"sogd" | b"elym" | b"chrs" | b"yezi"
+        | b"ougr" | b"gara" | b"sidt" => Some(Direction::Rtl),
+        b"DFLT" | b"hung" | b"ital" | b"runr" | b"tfng" => None,
+        _ => Some(Direction::Ltr),
+    }
 }
 
 /// Guesses the primary OpenType script tag and horizontal direction of `text`.

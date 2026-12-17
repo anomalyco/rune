@@ -5,9 +5,9 @@ use common::{
     load_repo, pi16, pu16,
 };
 use rune_font::{
-    BufferClusterLevel, Direction, FeatureSetting, FontRef, GlyphId, GlyphInfo, GlyphPosition,
-    SFNT_TRUETYPE, ShapeBuffer, ShapeOptions, ShapePlan, ShapedGlyph, ShaperData, UnicodeBuffer,
-    glyph_mask, is_default_ignorable, tags,
+    BufferClusterLevel, Direction, Feature, FeatureSetting, FontRef, GlyphId, GlyphInfo,
+    GlyphPosition, SFNT_TRUETYPE, ShapeBuffer, ShapeOptions, ShapePlan, ShapedGlyph, ShaperData,
+    UnicodeBuffer, glyph_mask, is_default_ignorable, tags,
 };
 
 fn gids(buf: &ShapeBuffer) -> Vec<u16> {
@@ -389,7 +389,8 @@ fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
         (0.0, 0.0, 0.0, 0.0)
     );
 
-    // Likewise, `A\u{034F}\u{0301}` keeps acute's MarkToBase offset onto `A` when `ccmp` is off.
+    // Likewise, `b\u{034F}\u{0301}` (no precomposed Unicode code point) keeps acute's MarkToBase
+    // offset onto `b` when `ccmp` is off.
     let no_ccmp = ShapePlan::new(
         &font,
         tags::LATN,
@@ -399,12 +400,12 @@ fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
         &[],
     )
     .unwrap();
-    no_ccmp.shape(&font, "A\u{0301}", &[], &mut buf).unwrap();
+    no_ccmp.shape(&font, "b\u{0301}", &[], &mut buf).unwrap();
     let acute_plain = buf.glyphs()[1];
     assert!(acute_plain.x_offset != 0.0 || acute_plain.y_offset != 0.0);
 
     no_ccmp
-        .shape(&font, "A\u{034F}\u{0301}", &[], &mut buf)
+        .shape(&font, "b\u{034F}\u{0301}", &[], &mut buf)
         .unwrap();
     assert_eq!(buf.len(), 3);
     assert_eq!(buf.glyphs()[1].gid, gid_space);
@@ -431,7 +432,7 @@ fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
     );
 
     no_ccmp
-        .shape(&font, "A\u{FE0F}\u{0301}", &[], &mut buf)
+        .shape(&font, "b\u{FE0F}\u{0301}", &[], &mut buf)
         .unwrap();
     assert_eq!(buf.len(), 3);
     assert_eq!(buf.glyphs()[1].gid, gid_space);
@@ -641,4 +642,109 @@ fn hangul_fillers_not_hidden_and_unmatched_variation_selectors_retained() {
     let vs_plan = ShapePlan::new(&vs_font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
     vs_plan.shape(&vs_font, "a\u{FE0F}", &[], &mut buf).unwrap();
     assert_eq!(gids(&buf), vec![1, 30]);
+}
+
+#[test]
+fn composed_diacritics_and_rlo_latin_match_harfrust_order() {
+    let data = load_repo("crates/rune-text/assets/IBMPlexMono-Regular.ttf");
+    let font = FontRef::from_data(&data).expect("parse IBM Plex Mono");
+    let cmap = font.cmap().unwrap();
+    let gid_a_dia = cmap.map('\u{00E4}').unwrap();
+    let gid_macron = cmap.map('\u{0304}').unwrap();
+    let gid_a = cmap.map('a').unwrap();
+    let gid_b = cmap.map('b').unwrap();
+    let gid_c = cmap.map('c').unwrap();
+
+    // `a + U+0308` composes to `ä` before `ccmp` can ligate `U+0308 + U+0304`, leaving `[ä, 0304]`.
+    let mut buf = ShapeBuffer::new();
+    let p_ltr = ShapePlan::new(&font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    for sample in ["a\u{0308}\u{0304}", "\u{00E4}\u{0304}"] {
+        p_ltr.shape(&font, sample, &[], &mut buf).unwrap();
+        assert_eq!(gids(&buf), vec![gid_a_dia.0, gid_macron.0], "{sample:?}");
+    }
+
+    // Native-LTR `latn` forced RTL (e.g. RLO) flips grapheme groups to LTR while preserving target
+    // `RightToLeft` direction: marks stay after their base (`[ä, 0304]`), clusters stay monotone.
+    let sdata = ShaperData::new(&font);
+    let shaper = sdata.shaper(&font).build();
+    let mut ub = UnicodeBuffer::new();
+    for sample in ["a\u{0308}\u{0304}", "\u{00E4}\u{0304}"] {
+        ub.set_script(tags::LATN);
+        ub.set_direction(Direction::RightToLeft);
+        ub.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
+        ub.push_str(sample);
+        let gb = shaper.shape(ub, ShapeOptions::new());
+        assert_eq!(gb.direction(), Direction::RightToLeft);
+        assert_eq!(
+            gb.glyph_infos()
+                .iter()
+                .map(|i| (i.glyph_id, i.cluster))
+                .collect::<Vec<_>>(),
+            vec![(u32::from(gid_a_dia.0), 0), (u32::from(gid_macron.0), 0)],
+            "{sample:?}"
+        );
+        ub = gb.clear();
+    }
+    ub.set_script(tags::LATN);
+    ub.set_direction(Direction::RightToLeft);
+    ub.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
+    ub.push_str("abc");
+    let gb = shaper.shape(ub, ShapeOptions::new());
+    assert_eq!(
+        gb.glyph_infos()
+            .iter()
+            .map(|i| (i.glyph_id, i.cluster))
+            .collect::<Vec<_>>(),
+        vec![
+            (u32::from(gid_c.0), 2),
+            (u32::from(gid_b.0), 1),
+            (u32::from(gid_a.0), 0),
+        ]
+    );
+
+    // Unsorted marks reorder before composition: `A + U+0302 + U+0323` -> `U+1EAC` (gid 409).
+    p_ltr
+        .shape(&font, "A\u{0302}\u{0323}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![409]);
+
+    // `MonotoneGraphemes` shares emoji-modifier boundaries with `reverse_graphemes` (`[8, 0, 0]`).
+    let mut ub = gb.clear();
+    ub.set_script(tags::LATN);
+    ub.set_direction(Direction::RightToLeft);
+    ub.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
+    ub.push_str("\u{1F44D}\u{1F3FD}A");
+    let gb = shaper.shape(ub, ShapeOptions::new());
+    let emoji_cls: Vec<u32> = gb.glyph_infos().iter().map(|i| i.cluster).collect();
+    assert_eq!(emoji_cls, vec![8, 0, 0]);
+
+    // Ranged `rtla` default follows target RTL direction even when `latn` flips to native LTR.
+    let mut rt = base_tables(32, &[('a', 1), ('b', 2)], &[500; 32]);
+    let rtla_lu = [build_lookup(
+        1,
+        0,
+        None,
+        &[&gsub_single2(&[1, 2], &[10, 20])],
+    )];
+    rt.push((
+        tags::GSUB,
+        build_layout(&[(tags::RTLA, &[0])], &rtla_lu, None),
+    ));
+    let r_bytes = build_sfnt(SFNT_TRUETYPE, rt);
+    let r_font = FontRef::from_data(&r_bytes).unwrap();
+    let r_feats = [Feature::with_range(tags::RTLA, 0, 0, 1)];
+    let mut ub = UnicodeBuffer::new();
+    ub.set_script(tags::LATN);
+    ub.set_direction(Direction::RightToLeft);
+    ub.push_str("ab");
+    let gb = ShaperData::new(&r_font)
+        .shaper(&r_font)
+        .build()
+        .shape(ub, ShapeOptions::new().features(&r_feats));
+    let r_out: Vec<(u32, u32)> = gb
+        .glyph_infos()
+        .iter()
+        .map(|i| (i.glyph_id, i.cluster))
+        .collect();
+    assert_eq!(r_out, vec![(20, 1), (1, 0)]);
 }

@@ -8,8 +8,8 @@ use crate::latin::ShapedGlyph;
 use crate::ot::aat::feat::has_ranged_aat_feature;
 use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, step_budget};
 use crate::ot::buffer::{
-    BufferClusterLevel, DecodedContext, enforce_monotone_clusters, is_non_decreasing_clusters,
-    merge_grapheme_clusters, populate_glyphs, vec_bytes,
+    BufferClusterLevel, DecodedContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
+    is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
 };
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
 use crate::ot::context::{BufEdit, OuterContext};
@@ -593,27 +593,28 @@ impl ShapePlan {
         point_size: Option<f32>,
         buf: &mut ShapeBuffer,
     ) -> Result<(), FontError> {
-        let is_rtl = self.direction.is_rtl();
+        let target_rtl = self.direction.is_rtl();
         let hmtx = tv.hmtx()?;
         let gdef = tv.gdef()?;
         let varied = has_non_zero_coords(coords);
         let hvar = if varied { tv.hvar()? } else { None };
         let ivs = varied.then(|| gdef.as_ref().and_then(Gdef::item_var_store)).flatten();
-        let input_monotone = cluster_level.is_monotone() && is_non_decreasing_clusters(&buf.glyphs);
         if cluster_level == BufferClusterLevel::MonotoneGraphemes {
             merge_grapheme_clusters(&mut buf.glyphs, &mut buf.attach_stack)?;
         }
+        let flipped =
+            flip_rtl_to_native_ltr(self.script, target_rtl, cluster_level, &mut buf.glyphs);
+        let is_rtl = target_rtl && !flipped;
+        let shaping_dir = if is_rtl { Direction::Rtl } else { Direction::Ltr };
+        let input_monotone =
+            !flipped && cluster_level.is_monotone() && is_non_decreasing_clusters(&buf.glyphs);
         normalize_missing_glyphs(
-            cmap,
-            self.complex,
-            self.use_morx,
-            cluster_level,
-            &mut buf.glyphs,
+            cmap, self.complex, self.use_morx, cluster_level, &mut buf.glyphs,
             &mut buf.complex_scratch,
         )?;
-        let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, is_rtl);
+        let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, target_rtl, is_rtl);
 
-        let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, is_rtl);
+        let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, target_rtl);
         let outer = OuterContext {
             pre: &decoded_ctx.pre_gids[..decoded_ctx.pre_len],
             post: &decoded_ctx.post_gids[..decoded_ctx.post_len],
@@ -709,7 +710,7 @@ impl ShapePlan {
                         break;
                     }
                     gpos.apply_lookup(
-                        entry.index, entry.mask, entry.feat_mask, self.direction, gdef.as_ref(),
+                        entry.index, entry.mask, entry.feat_mask, shaping_dir, gdef.as_ref(),
                         outer, ivs, coords, &buf.prev_non_mark, &mut buf.glyphs,
                         &mut buf.attach_stack, &mut gpos_budget,
                     );

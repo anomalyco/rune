@@ -281,18 +281,23 @@ impl RangedPlan {
 
     /// Applies ranged-feature and `U+2044` fraction bits to `glyphs`, returning `true` when at
     /// least one fraction slash received fraction masks.
+    ///
+    /// `target_rtl` selects default directional feature values (`ltra`/`ltrm` vs `rtla`/`rtlm`,
+    /// matching [`RangedPlan::build`]), while `shaping_rtl` selects `numr`/`dnom` fraction-slash
+    /// ordering in the active shaping direction (matching HarfRust `setup_masks_fraction`).
     pub fn apply_masks(
         &self,
         glyphs: &mut [GlyphInfo],
         features: &[Feature],
-        is_rtl: bool,
+        target_rtl: bool,
+        shaping_rtl: bool,
     ) -> bool {
         for g in glyphs.iter_mut() {
             g.feat_mask = 0;
         }
         if !self.ranged_tags.is_empty() {
             for &tag in &self.ranged_tags {
-                let base_val = resolve_feature_value(tag, false, is_rtl, &[]);
+                let base_val = resolve_feature_value(tag, false, target_rtl, &[]);
                 for g in glyphs.iter_mut() {
                     let cluster = g.cluster as usize;
                     let mut val = base_val;
@@ -311,7 +316,7 @@ impl RangedPlan {
             }
         }
         if self.auto_frac {
-            apply_fraction_masks(glyphs, is_rtl)
+            apply_fraction_masks(glyphs, shaping_rtl)
         } else {
             false
         }

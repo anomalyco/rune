@@ -6,9 +6,11 @@ use alloc::vec::Vec;
 use crate::be::{GlyphId, Tag, try_reserve};
 use crate::cmap::{Cmap, VariationGlyph};
 use crate::error::FontError;
+use crate::ot::complex::merge_cluster_range;
 use crate::ot::fallback::is_unicode_mark;
 use crate::ot::lang::Language;
 use crate::ot::layout::GlyphInfo as Slot;
+use crate::ot::normalize::script_native_direction;
 use crate::ot::shape::{Direction, ShapeBuffer};
 
 /// Maximum number of pre- or post-context codepoints retained on a [`UnicodeBuffer`].
@@ -353,7 +355,34 @@ pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(core::mem::size_of::<T>())
 }
 
-/// Merges Unicode combining marks (`Mn`/`Me`/`Mc`) into their preceding base cluster for
+/// Returns the exclusive end index of the grapheme-continuation group starting at `start`,
+/// matching HarfRust `set_unicode_props` (`shape.rs:446-523`) and `grapheme_group`: joins Unicode
+/// marks (`Mn`/`Me`/`Mc`), emoji skin-tone modifiers (`U+1F3FB..=U+1F3FF`), a paired trailing
+/// regional indicator, halfwidth katakana voiced marks (`U+FF9E..=U+FF9F`), tag characters
+/// (`U+E0020..=U+E007F`), and `ZWJ` (`U+200D`, plus a following extended pictographic).
+fn grapheme_group_end(glyphs: &[Slot], start: usize) -> usize {
+    let n = glyphs.len();
+    let mut prev_ri_start = rune_unicode::is_regional_indicator(glyphs[start].codepoint);
+    let mut after_zwj = glyphs[start].codepoint == '\u{200D}';
+    let mut end = start + 1;
+    while end < n {
+        let ch = glyphs[end].codepoint;
+        let cp = ch as u32;
+        let is_cont = is_unicode_mark(ch)
+            || matches!(cp, 0x1F3FB..=0x1F3FF | 0xFF9E..=0xFF9F | 0xE0020..=0xE007F | 0x200D)
+            || (prev_ri_start && rune_unicode::is_regional_indicator(ch))
+            || (after_zwj && rune_unicode::is_extended_pictographic(ch));
+        if !is_cont {
+            break;
+        }
+        prev_ri_start = false;
+        after_zwj = cp == 0x200D;
+        end += 1;
+    }
+    end
+}
+
+/// Merges grapheme-continuation groups (via [`grapheme_group_end`]) into a single cluster for
 /// [`BufferClusterLevel::MonotoneGraphemes`] in strict `O(n)` time (even for decreasing
 /// caller-assigned clusters), reusing `runs` as a `(start, cluster, _)` run stack.
 pub(crate) fn merge_grapheme_clusters(
@@ -370,13 +399,8 @@ pub(crate) fn merge_grapheme_clusters(
     let mut i = 0usize;
     while i < n {
         let start = i;
-        i += 1;
-        if !is_unicode_mark(glyphs[start].codepoint) {
-            while i < n && is_unicode_mark(glyphs[i].codepoint) {
-                i += 1;
-            }
-        }
-        let span_end = i;
+        let span_end = grapheme_group_end(glyphs, start);
+        i = span_end;
         let eff = |k: usize, fe: usize, fc: u32| if k < fe { fc } else { glyphs[k].cluster };
         let first_c = eff(start, fwd_end, fwd_cluster);
         let last_c = eff(span_end - 1, fwd_end, fwd_cluster);
@@ -419,6 +443,45 @@ pub(crate) fn merge_grapheme_clusters(
     }
     runs.clear();
     Ok(())
+}
+
+/// Reverses grapheme groups (via [`grapheme_group_end`]) in `glyphs` while keeping marks and other
+/// continuations in logical order after their base (matching HarfRust `reverse_graphemes`).
+///
+/// When `merge_clusters` is `true` (monotone cluster levels), merges each reversed group to its
+/// minimum cluster so post-flip clusters stay monotone across the run.
+fn reverse_graphemes(glyphs: &mut [Slot], merge_clusters: bool) {
+    let n = glyphs.len();
+    if n < 2 {
+        return;
+    }
+    let mut start = 0usize;
+    while start < n {
+        let end = grapheme_group_end(glyphs, start);
+        if merge_clusters && end - start >= 2 {
+            merge_cluster_range(glyphs, start, end);
+        }
+        glyphs[start..end].reverse();
+        start = end;
+    }
+    glyphs.reverse();
+}
+
+/// Mirrors HarfRust `ensure_native_direction` (`shape.rs:601-657`) for natively-LTR scripts
+/// forced RTL (such as `U+202E` RLO): reverses grapheme groups (merging clusters under monotone
+/// cluster levels) and returns `true` so shaping runs in LTR without a final reversal, keeping
+/// `[base, mark1, mark2]` order inside each cluster.
+pub(crate) fn flip_rtl_to_native_ltr(
+    script: Tag,
+    target_rtl: bool,
+    cluster_level: BufferClusterLevel,
+    glyphs: &mut [Slot],
+) -> bool {
+    if !target_rtl || script_native_direction(script) != Some(Direction::Ltr) {
+        return false;
+    }
+    reverse_graphemes(glyphs, cluster_level.is_monotone());
+    true
 }
 
 /// Enforces non-decreasing logical-order clusters after substitutions and reorderings when input
