@@ -140,7 +140,7 @@ fn compare_staged_vs_unstaged(
     fw: Option<FixedWrapCfg>,
     start_flow: Flow,
     forced: Option<Flow>,
-    stage_budget: Option<usize>,
+    stage_override: Option<WrapStage>,
     warm_pairs: bool,
     label: &str,
 ) -> (Vec<Found>, usize, usize, usize, Option<bool>) {
@@ -160,10 +160,7 @@ fn compare_staged_vs_unstaged(
     key_paragraphs(spec, &[], 0x9220, true, 0, doc.len(), start_flow, forced, Some(base_runs), &mut base_scan, &mut base_found);
 
     let staged_pairs = warm_pairs.then(AsciiPairCache::default);
-    let mut stage = match stage_budget {
-        Some(cap) => WrapStage::with_max_bytes(cap),
-        None => WrapStage::default(),
-    };
+    let mut stage = stage_override.unwrap_or_default();
     let (mut got_scan, mut got_found) = (None, Vec::new());
     let staged_runs = Runs {
         ascii,
@@ -328,12 +325,17 @@ fn group_first_mixed_corpus_crlf_fractional_scales_and_budget_exhaustion() {
     let spec = editor_input(&doc, style);
     let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("ascii");
     let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(680.0), tab, false).expect("fw");
-    let (_, hits0, _, _, can0) = compare_staged_vs_unstaged(&spec, &ascii, Some(680.0), Some(fw), Flow::Ltr, None, Some(0), true, "budget-0");
+    let (_, hits0, _, _, can0) = compare_staged_vs_unstaged(&spec, &ascii, Some(680.0), Some(fw), Flow::Ltr, None, Some(WrapStage::with_max_bytes(0)), true, "budget-0");
     assert_eq!((hits0, can0), (0, Some(false)));
 
-    let (_, hits_mid, _, _, can_mid) = compare_staged_vs_unstaged(&spec, &ascii, Some(680.0), Some(fw), Flow::Ltr, None, Some(4_096), true, "budget-4k");
+    // Use `max_bytes >= 64 KiB` (`CHUNK_MIN_BUDGET`) with 4 KiB remaining headroom so `WrapStage`
+    // enters `SlabStage`, where `can_stage_groups` tracks charged slabs monotonically across flushes
+    // (each 16-row flush charges >= 448 B, so 300 rows = 18+ slabs cleanly exhausts 4 KiB).
+    let slab_stage = WrapStage::with_existing_bytes(64 * 1024, 64 * 1024 - 4_096);
+    assert!(slab_stage.can_stage_groups(), "4 KiB slab headroom must initially allow group staging");
+    let (_, hits_mid, _, _, can_mid) = compare_staged_vs_unstaged(&spec, &ascii, Some(680.0), Some(fw), Flow::Ltr, None, Some(slab_stage), true, "budget-slab-4k");
     assert!(hits_mid > 0 && hits_mid < 300, "expected partial group-first before budget exhaustion, got {hits_mid}");
-    assert_eq!(can_mid, Some(false), "4 KiB stage budget must exhaust mid-pass");
+    assert_eq!(can_mid, Some(false), "4 KiB slab stage budget must exhaust mid-pass");
 }
 
 #[test]
