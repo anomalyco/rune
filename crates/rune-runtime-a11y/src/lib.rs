@@ -221,6 +221,7 @@ mod a11y_bootstrap {
         #[allow(clippy::needless_update)]
         #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
         let mut hooks = A11yHooks {
+            activate: crate::a11y::tree::activate,
             activation_build_pending: crate::a11y::tree::activation_build_pending,
             clear_activation_build: crate::a11y::tree::clear_activation_build,
             deactivate: crate::a11y::tree::deactivate,
@@ -228,6 +229,10 @@ mod a11y_bootstrap {
             active: crate::a11y::tree::active,
             urgent: crate::a11y::tree::urgent,
             changes: crate::a11y::tree::changes,
+            update_with_revision: crate::a11y::tree::update_with_revision,
+            sync_in_place: crate::a11y::tree::sync_in_place,
+            paced_bounds_mode: crate::a11y::paced_bounds_mode,
+            log_enabled: crate::a11y::config::log,
             accessibility_tree: crate::a11y::tree::accessibility_tree,
             #[cfg(any(
                 feature = "json",
@@ -238,6 +243,8 @@ mod a11y_bootstrap {
             audit: crate::a11y::audit::audit,
             audit_redacted: crate::a11y::audit::audit_redacted,
             action: crate::a11y::actions::action,
+            action_fenced: crate::a11y::actions::action_fenced,
+            set_scroll_offset_fenced: crate::a11y::actions::set_scroll_offset_fenced,
             verify_queued_fence: crate::a11y::actions::verify_queued_fence,
             action_ancestor: crate::a11y::actions::action_ancestor,
             queue_delegate: crate::a11y::actions::queue_delegate,
@@ -278,11 +285,9 @@ mod a11y_bootstrap {
         };
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            hooks.activate = crate::a11y::tree::activate;
             hooks.streaming_active = crate::a11y::tree::streaming_active;
             hooks.current_revision = crate::a11y::tree::current_revision;
             hooks.update = crate::a11y::tree::update;
-            hooks.action_fenced = crate::a11y::actions::action_fenced;
             hooks.stamp_nodes_len = crate::a11y::tree::stamp_nodes_len;
             hooks.walk_builds_key_index = crate::a11y::tree::walk_builds_key_index;
             hooks.last_walk_stats = crate::a11y::tree::last_walk_stats;

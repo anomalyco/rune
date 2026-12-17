@@ -8,8 +8,16 @@ use crate::runtime::RuntimeCore;
 #[doc(hidden)] pub mod hooks;
 #[doc(hidden)] pub mod host;
 #[doc(hidden)] pub mod host_bridge;
+#[doc(hidden)] pub mod link;
+#[cfg(any(feature = "a11y-tree", test))]
+#[doc(hidden)] pub mod throttle;
+#[cfg(not(any(feature = "a11y-tree", test)))]
+#[doc(hidden)] pub mod throttle {
+    #[doc(hidden)] pub use super::host_bridge::MOTION_MAX_DEFER;
+}
 #[doc(hidden)] pub mod view;
 
+pub use link::AccessibilityLink;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
 pub use hooks::A11yWalkStats;

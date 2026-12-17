@@ -22,26 +22,8 @@ use crate::runtime::semantic::SemanticHost;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::runtime::semantic::SemanticView;
 
-/// Whether strictly bounds/transform-only element updates are emitted or deferred for a turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(
-        any(test, feature = "test-helpers"),
-        all(
-            feature = "accessibility",
-            any(target_os = "windows", target_os = "macos", target_os = "linux")
-        )
-    )),
-    allow(dead_code)
-)]
-#[doc(hidden)] pub enum BoundsMode {
-    /// Emit all changed bounds synchronously while keeping `scrolled_only` / `focus_only` fast paths.
-    Emit,
-    /// Suppress strictly bounds/transform-only updates while non-streaming motion is active.
-    DeferInMotion,
-    /// Force-flush bounds on the `MOTION_MAX_DEFER` deadline, bypassing geometry-skipping shortcuts.
-    ForceFlush,
-}
+#[doc(hidden)]
+pub use crate::runtime::semantic::hooks::BoundsMode;
 
 #[doc(hidden)]
 pub use crate::runtime::semantic::host_bridge::TreeCommitTarget;

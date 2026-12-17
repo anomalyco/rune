@@ -2,7 +2,7 @@
 //! or an uninhabited zero-cost enum when OS desktop accessibility is compiled out.
 
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-use crate::a11y::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
+use rune_runtime::runtime::semantic::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
 use crate::a11y::Deactivation;
 #[cfg(all(feature = "accessibility", target_os = "linux"))]
