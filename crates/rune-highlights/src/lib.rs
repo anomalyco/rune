@@ -1,7 +1,7 @@
 //! Pierre's Highlights, the code highlighter OpenCode's desktop app colours diffs, files and
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
-//! Highlights is a set of hand-written lexers, one per language (190 bundled; 2 disabled), shipped as one
+//! Highlights is a set of hand-written lexers, one per language (190 bundled; 4 disabled), shipped as one
 //! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
 //! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
 //! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
@@ -91,9 +91,10 @@ pub struct Lang(u8);
 
 const AUTO_ID: u8 = u8::MAX;
 
-/// Language IDs disabled because their upstream lexer stalls on lines starting with VT (`\x0b`)
-/// or FF (`\x0c`): `asciidoc` (`9`) and `rst` (`143`).
-pub(crate) const DISABLED_LANG_IDS: [u8; 2] = [9, 143];
+/// Language IDs disabled because their upstream lexer never returns on some inputs: `asciidoc`
+/// (`9`) and `rst` (`143`) on lines starting with VT (`\x0b`) or FF (`\x0c`), `imba` (`80`) on
+/// `<[----`, and `marko` (`105`) on `<a ==` followed by FF.
+pub(crate) const DISABLED_LANG_IDS: [u8; 4] = [9, 80, 105, 143];
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -111,12 +112,21 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 const _: () = {
     assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[0] as usize].as_bytes(), b"asciidoc"));
-    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"rst"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[1] as usize].as_bytes(), b"imba"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[2] as usize].as_bytes(), b"marko"));
+    assert!(bytes_eq(langs::NAMES[DISABLED_LANG_IDS[3] as usize].as_bytes(), b"rst"));
 };
 
 #[inline]
 pub(crate) const fn is_disabled_lang_id(id: u8) -> bool {
-    id == DISABLED_LANG_IDS[0] || id == DISABLED_LANG_IDS[1]
+    let mut i = 0;
+    while i < DISABLED_LANG_IDS.len() {
+        if DISABLED_LANG_IDS[i] == id {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 impl Lang {

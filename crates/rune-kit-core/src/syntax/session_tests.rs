@@ -186,6 +186,26 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
 }
 
 #[test]
+fn syntax_session_disabled_imba_and_marko_stay_plain_and_finish() {
+    for (path, src) in [("src/app.imba", "<[----"), ("src/components/card.marko", "<a ==\x0c")] {
+        let mut s = SyntaxSession::for_path(path, src);
+        assert_eq!(s.lang_name(), "plain", "{path}");
+        s.flush();
+    }
+    for (lang, src) in [
+        ("markdown", "```imba\n<[----\n```\n"),
+        ("markdown", "```marko\n<a ==\x0c\n```\n"),
+        ("mdx", "```imba\n<[----\n```\n"),
+        ("mdx", "```marko\n<a ==\x0c\n```\n"),
+    ] {
+        let mut s = SyntaxSession::new(Some(lang), src);
+        assert_eq!(s.lang_name(), lang);
+        s.flush();
+        let _ = Highlighter::builtin().highlight(Some(lang), src);
+    }
+}
+
+#[test]
 fn syntax_session_pool_enforces_entry_and_byte_budgets_in_lru_order() {
     let mut pool = SyntaxSessionPool::new(2, 16 << 20);
     pool.open("a.rs", Some("rust"), "fn a() {}\n").flush();
