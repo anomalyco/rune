@@ -10,7 +10,7 @@
 //! [ Optional Authenticode WIN_CERTIFICATE table (DataDirectory[4])            ]
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,9 @@ use rune_json::Value;
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::bundle::BundleFormat;
-use crate::bundle::archive::{collect_dir_entries, sha256, write_bundle_zip};
+use crate::bundle::archive::{
+    collect_dir_entries, non_symlink_metadata, sha256, write_bundle_zip,
+};
 use crate::bundle::config::ResolvedBundleConfig;
 use crate::json::{json, parse_slice, sorted_object};
 
@@ -54,6 +56,7 @@ pub const WIN_INSTALL_MARKER: [u8; 16] = *b"RNWININSTALL_V1\0";
 const PE32_MAGIC: u16 = 0x010B;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
+const IMAGE_SIZEOF_SECTION_HEADER: u64 = 40;
 
 /// Parsed PE32/PE32+ security directory and checksum header locations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +203,7 @@ pub fn parse_pe_layout_reader<R: Read + Seek>(
     if &pe_coff[0..4] != b"PE\0\0" {
         return Err(CliError::new("missing PE signature"));
     }
+    let num_sections = u64::from(u16::from_le_bytes([pe_coff[6], pe_coff[7]]));
     let opt_size = u64::from(u16::from_le_bytes([pe_coff[20], pe_coff[21]]));
     if opt_size < 96 {
         return Err(error_fmt(format_args!(
@@ -207,11 +211,20 @@ pub fn parse_pe_layout_reader<R: Read + Seek>(
         )));
     }
     let opt_start = coff_end;
-    let headers_end = opt_start
+    let opt_end = opt_start
         .checked_add(opt_size)
         .ok_or_else(|| CliError::new("PE optional header size overflow"))?;
-    if headers_end > file_len {
+    if opt_end > file_len {
         return Err(CliError::new("PE optional header extends past EOF"));
+    }
+    let section_table_bytes = num_sections
+        .checked_mul(IMAGE_SIZEOF_SECTION_HEADER)
+        .ok_or_else(|| CliError::new("PE section table size overflow"))?;
+    let headers_end = opt_end
+        .checked_add(section_table_bytes)
+        .ok_or_else(|| CliError::new("PE section table offset overflow"))?;
+    if headers_end > file_len {
+        return Err(CliError::new("PE section table extends past EOF"));
     }
     let read_len = usize::try_from(opt_size.min(4096)).unwrap_or(4096);
     let mut opt = vec![0u8; read_len];
@@ -480,15 +493,18 @@ fn validate_overlay_bounds(
     Ok(())
 }
 
-/// Validates entry count, per-entry uncompressed size, and total uncompressed size against
-/// `rune-update`'s `win_install` overlay extractor limits (`<= 32,768` entries, `<= 1 GiB`
-/// per entry, `<= 2 GiB` total uncompressed payload).
+/// Validates entry count, per-entry and total uncompressed sizes, Windows-safe relative path
+/// segments, and Windows 1-to-1 uppercase case-folded path/prefix collisions against
+/// `rune-update`'s `win_install` overlay extractor limits (`<= 32,768` entries, `<= 1 GiB` per
+/// entry, `<= 2 GiB` total).
 pub fn validate_setup_archive_limits<'a, I>(entries: I) -> Result<(), CliError>
 where
     I: IntoIterator<Item = (&'a str, u64)>,
 {
     let mut count: usize = 0;
     let mut total_bytes: u64 = 0;
+    let mut seen_files = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     for (path, size) in entries {
         count += 1;
         if count > MAX_SETUP_ZIP_ENTRIES {
@@ -496,6 +512,7 @@ where
                 "win-setup payload exceeds maximum {MAX_SETUP_ZIP_ENTRIES} ZIP entries supported by the Windows overlay installer"
             )));
         }
+        validate_setup_entry_path(path, &mut seen_files, &mut seen_dirs)?;
         if size > MAX_SETUP_ZIP_ENTRY_BYTES {
             return Err(error_fmt(format_args!(
                 "win-setup entry `{path}` ({size} bytes) exceeds maximum single-entry size ({MAX_SETUP_ZIP_ENTRY_BYTES} bytes) supported by the Windows overlay installer"
@@ -511,6 +528,93 @@ where
             })?;
     }
     Ok(())
+}
+
+fn validate_setup_entry_path(
+    path: &str,
+    seen_files: &mut HashSet<String>,
+    seen_dirs: &mut HashSet<String>,
+) -> Result<(), CliError> {
+    let mut folded = String::with_capacity(path.len());
+    for (idx, seg) in path.split('/').enumerate() {
+        validate_setup_path_segment(path, seg)?;
+        if idx > 0 {
+            if seen_files.contains(folded.as_str()) {
+                return Err(error_fmt(format_args!(
+                    "win-setup entry `{path}` collides with a file at directory prefix `{folded}`"
+                )));
+            }
+            if !seen_dirs.contains(folded.as_str()) {
+                seen_dirs.insert(folded.clone());
+            }
+            folded.push('/');
+        }
+        if seg.is_ascii() {
+            for b in seg.bytes() {
+                folded.push(b.to_ascii_uppercase() as char);
+            }
+        } else {
+            for ch in seg.chars() {
+                folded.push(fold_windows_char(ch));
+            }
+        }
+    }
+    if seen_dirs.contains(folded.as_str()) {
+        return Err(error_fmt(format_args!(
+            "win-setup entry `{path}` collides with a directory of the same path"
+        )));
+    }
+    if !seen_files.insert(folded) {
+        return Err(error_fmt(format_args!(
+            "win-setup entry `{path}` collides with another entry on case-insensitive filesystems"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies 1-to-1 Unicode simple uppercase matching Windows ordinal (`$UpCase`) folding, leaving
+/// multi-char mappings intact so `İ` (`U+0130`) stays distinct from `i\u{0307}` and `ß` from `ss`.
+fn fold_windows_char(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
+}
+
+fn validate_setup_path_segment(path: &str, seg: &str) -> Result<(), CliError> {
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.ends_with(['.', ' '])
+        || seg.chars().any(char::is_control)
+        || seg.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || is_reserved_windows_device_name(seg)
+    {
+        return Err(error_fmt(format_args!(
+            "win-setup entry `{path}` contains invalid Windows path segment {seg:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_reserved_windows_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let Some(prefix) = stem.get(..3) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("COM") && !prefix.eq_ignore_ascii_case("LPT") {
+        return false;
+    }
+    let suffix = &stem[3..];
+    matches!(suffix.as_bytes(), [b'0'..=b'9'])
+        || matches!(suffix, "\u{00b9}" | "\u{00b2}" | "\u{00b3}")
 }
 
 fn validate_win_dir_limits(root: &Path) -> Result<(), CliError> {
@@ -541,11 +645,10 @@ fn collect_file_sizes_recursive(
     }
     rune_core::sort::small_sort_unstable_by(&mut children, |a, b| a < b);
     for path in children {
-        let meta = fs::metadata(&path)
-            .map_err(|err| error_fmt(format_args!("failed to stat {}: {err}", path.display())))?;
+        let meta = non_symlink_metadata(&path)?;
         if meta.is_dir() {
             collect_file_sizes_recursive(root, &path, out)?;
-        } else if meta.is_file() {
+        } else {
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
