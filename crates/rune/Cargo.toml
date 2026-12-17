@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -34,11 +34,11 @@ retained-paint = []
 # Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
 # instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
 # mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
-# DX12 preserving copy-ring targeting). On by default (and in unit-test builds); disable with
-# `default-features = false` so lean builds omit those modules and redraw whole swap-chain
-# frames via zero-diff stubs (`window::surface::damage::stub`) while keeping all public APIs
-# intact.
-partial-damage = []
+# DX12 preserving copy-ring targeting) plus `rune-render/partial-damage` (renderer retained-damage
+# tracking and `pixel_check`). On by default (and in unit-test builds via
+# `rune-render/test-hooks`); disable with `default-features = false` so lean builds omit those
+# modules and redraw whole swap-chain frames via thin stubs while keeping all public APIs intact.
+partial-damage = ["rune-render/partial-damage"]
 # Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
@@ -322,13 +322,14 @@ direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
 metal-wgsl-compiler = ["rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
-# background effect prewarming, and precompiled effects/mipmap shader archives across `rune-gpu`
-# and `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
+# background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
+# and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and
+# `rune-render`. Implies `uber-shaders` because blur and composite passes consume `uber_wgsl`
 # constants/shaders (`uber-shaders` remains independently toggleable without `layer-effects`). On
 # by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
 # `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
 # shader-backed layer passes while keeping public APIs intact.
-layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-render/layer-effects"]
+layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
 # `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
 # `rune-render/test-hooks`); disable with `default-features = false` (such as
@@ -375,7 +376,7 @@ rune-image = { workspace = true }
 rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
-rune-present = { workspace = true }
+rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true, default-features = false }
 rune-speech = { workspace = true, optional = true }
