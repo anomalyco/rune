@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use rune_markdown::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, MAX_NESTING_DEPTH, Options, Parser, Tag,
-    TagEnd,
+    TagEnd, root_table_rows,
 };
 
 fn parse_checked(src: &str, opts: Options) -> Vec<(Event<'_>, Range<usize>)> {
@@ -33,6 +33,77 @@ fn parse_checked(src: &str, opts: Options) -> Vec<(Event<'_>, Range<usize>)> {
     }
     assert!(stack.is_empty(), "unclosed tags {stack:?} in {events:?}");
     events
+}
+
+#[test]
+fn root_table_rows_skip_headers_and_nested_tables() {
+    let src = concat!(
+        "> Fruit | Price\n> --- | ---\n> Pear | 3\n\n",
+        "| Item | Price |\r\n| --- | --- |\r\n| Café | 4 |\r\nTea | 3\r\n\r\n",
+        "```\n| Item | Price |\n| --- | --- |\n| Cake | 2 |\n```\n\n",
+        "Day | Hours\n--- | ---\n| Sat | 9",
+    );
+    let rows = root_table_rows(src, Options::ENABLE_TABLES, MAX_NESTING_DEPTH);
+    let slices: Vec<_> = rows.iter().map(|r| &src[r.clone()]).collect();
+    assert_eq!(slices, ["| Café | 4 |", "Tea | 3", "| Sat | 9"]);
+    assert!(root_table_rows(src, Options::empty(), MAX_NESTING_DEPTH).is_empty());
+}
+
+fn event_rows(src: &str, opts: Options, limit: usize) -> Vec<Range<usize>> {
+    let parser = Parser::new_ext_with_max_block_depth(src, opts, limit);
+    let mut depth = 0;
+    let mut rows = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 1 && matches!(tag, Tag::TableRow) {
+                    rows.push(range);
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    rows
+}
+
+#[test]
+fn root_table_rows_match_events_while_streaming() {
+    let src = concat!(
+        "Fruit | Price\r\n--- | ---\r\n| 🍐 | 3 |\r\n|\r\n\r\n",
+        "- Day | Hours\n  --- | ---\n  | Mon | 9\n\n",
+        "<div>\nA | B\n--- | ---\n| hidden |\n</div>\n\n",
+        "[^1]: Item | Quantity\n    --- | ---\n    | Pears | 6\n\n",
+        "Item | Quantity\r--- | ---\r  | Apples \\| pears | 6",
+    );
+    let tables = Options::ENABLE_TABLES;
+    for opts in [tables, tables | Options::ENABLE_FOOTNOTES] {
+        for (at, _) in src.char_indices().chain([(src.len(), '\0')]) {
+            let prefix = &src[..at];
+            assert_eq!(
+                root_table_rows(prefix, opts, MAX_NESTING_DEPTH),
+                event_rows(prefix, opts, MAX_NESTING_DEPTH),
+                "{prefix:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn root_table_rows_respect_the_block_depth_limit() {
+    // At the default limit the extra '>' starts a paragraph. Whether the
+    // next line continues that paragraph changes the blocks at the root.
+    let quotes = ">".repeat(MAX_NESTING_DEPTH + 1);
+    let opts = Options::ENABLE_TABLES;
+    for middle in ["", "<span>\n---\n"] {
+        let src = format!("{quotes}\n{middle}a|b\n-|-\n|1|2|\n");
+        let shallow = event_rows(&src, opts, MAX_NESTING_DEPTH);
+        let deep = event_rows(&src, opts, 1024);
+        assert_ne!(shallow, deep);
+        assert_eq!(root_table_rows(&src, opts, MAX_NESTING_DEPTH), shallow);
+        assert_eq!(root_table_rows(&src, opts, 1024), deep);
+    }
 }
 
 fn events_only(src: &str, opts: Options) -> Vec<Event<'_>> {
