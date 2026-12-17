@@ -330,13 +330,28 @@ fn fresh_adjacent_reuse_respects_fractional_y_exclusions_and_epoch() {
     frac_reuse.record(true, 0, ranges[0].0, ranges[0].1, p0.key, p0.flow(), 1, &p0.layout, 0.0);
     assert!(frac_reuse.lookup(&pl_frac.paragraphs, &doc, &line, p0.key, p0.flow(), 1, 26.5).is_none());
 
-    // Styled span on row 1 prevents sharing with row 0 and breaks adjacency to row 2.
-    let spans = [Span::new(ranges[1].0, ranges[1].1).size(22.0)];
+    // Styled span on row 1 prevents sharing with row 0 and breaks adjacency to row 2;
+    // reuse resumes on plain rows 2..3 when row 1 preserves integral y (same line height).
+    let bold_spans = [Span::new(ranges[1].0, ranges[1].1).bold()];
     let mut ts_span = local_text_system();
-    let pl_span = expect_paragraphs(ts_span.layout_text(&make_spec(&doc, &spans, style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    let pl_span = expect_paragraphs(ts_span.layout_text(&make_spec(&doc, &bold_spans, style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
     assert!(!Rc::ptr_eq(&pl_span.paragraphs[0].layout, &pl_span.paragraphs[1].layout));
     assert!(!Rc::ptr_eq(&pl_span.paragraphs[1].layout, &pl_span.paragraphs[2].layout));
+    assert_eq!(pl_span.paragraphs[2].y_frac, 0.0);
     assert!(Rc::ptr_eq(&pl_span.paragraphs[2].layout, &pl_span.paragraphs[3].layout));
+
+    // A taller span (22 pt > 20 pt line height) shifts subsequent wrapped rows to fractional y,
+    // so FreshRowReuse declines sharing across rows 2..3 as well while matching the oracle.
+    let tall_spans = [Span::new(ranges[1].0, ranges[1].1).size(22.0)];
+    let mut ts_tall = local_text_system();
+    let pl_tall = expect_paragraphs(ts_tall.layout_text(&make_spec(&doc, &tall_spans, style, false, dir, false), true, 1.25, Some(400.0), Alignment::Start, None));
+    assert!(!Rc::ptr_eq(&pl_tall.paragraphs[0].layout, &pl_tall.paragraphs[1].layout));
+    assert!(!Rc::ptr_eq(&pl_tall.paragraphs[1].layout, &pl_tall.paragraphs[2].layout));
+    if pl_tall.paragraphs[2].layout.len() > 1 && pl_tall.paragraphs[2].y_frac != 0.0 {
+        assert!(!Rc::ptr_eq(&pl_tall.paragraphs[2].layout, &pl_tall.paragraphs[3].layout));
+    }
+    let oracle_tall = layout_oracle(&doc, &tall_spans, style, false, dir, false, true, 1.25, Some(400.0), Alignment::Start);
+    assert_full_parity(&pl_tall, &oracle_tall, &sample_offsets(&ranges), "tall-span");
 
     // TextDir::ByteOrder disables fresh adjacent reuse.
     let mut ts_bo = local_text_system();
