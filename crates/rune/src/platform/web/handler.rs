@@ -1,5 +1,6 @@
 //! `winit` [`ApplicationHandler`] event-loop callbacks for [`Browser`](super::Browser).
 
+use crate::platform::web::app::WebAppExt as _;
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
 use rune_window::{

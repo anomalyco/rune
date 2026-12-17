@@ -8,6 +8,8 @@ use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
 use super::plan::Planned;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use super::*;
 
 pub use rune_paint::MAX_MASK_STOPS;

@@ -446,7 +446,7 @@ fn stage_flag_sizes_hosted_window_around_playground_columns() {
     assert_eq!(crop::snap_rect(win.app.rt(), &a, 2.0, (904, 400)).unwrap(), Some([302, 0, 240, 400]));
 
     // --stage overrides WindowOptions::physical_size, matching --size.
-    let opts = crate::WindowOptions { physical_size: Some((1000, 1000)), ..Default::default() };
+    let opts = { let mut __o: crate::WindowOptions = Default::default(); __o.physical_size = Some((1000, 1000)); __o };
     let (win, _) = host(
         make_app(None, Some(true)),
         opts,

@@ -178,11 +178,13 @@ test('is_id_start and is_id_continue match Unicode ID_Start / ID_Continue (incl.
     assert.equal(isIdStartBytes(enc.encode('0a'), 0, 1), 0);
 });
 
-test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 62, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
+test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 145, Twig/BSL, serialized > 2 MiB recycle, isolated live lines, 8 MiB threshold, and pagehide/pageshow/CSP', async () => {
     const langsRs = fs.readFileSync(LANGS_RS_PATH, 'utf8');
     const RUST_LANG_ID = parseLangId(langsRs, 'rust');
     const PYTHON_LANG_ID = parseLangId(langsRs, 'python');
-    assert.equal(RUST_LANG_ID, 62, 'Rust language id in langs.rs must be 62');
+    const TWIG_LANG_ID = parseLangId(langsRs, 'twig');
+    const BSL_LANG_ID = parseLangId(langsRs, 'bsl');
+    assert.equal(RUST_LANG_ID, 145, 'Rust language id in langs.rs must be 145');
 
     const wasmBytes = fs.readFileSync(HIGHLIGHTS_WASM_PATH);
     const compiledModule = await WebAssembly.compile(wasmBytes);
@@ -198,6 +200,9 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
                 is_id_continue(ptr, len) {
                     return refMem ? isIdContinueBytes(new Uint8Array(refMem.buffer), ptr, len) : 0;
                 },
+                fence_language() { return 0; },
+                fence_lex() { return 0; },
+                lex_line() { return 0; },
             },
         });
         refMem = inst.exports.memory;
@@ -206,14 +211,15 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
 
     function runDirectOneShot(langId, src) {
         const ex = makeRefInstance();
+        const inputPtr = Number(ex.inputPtr.value) >>> 0;
         const bytes = new TextEncoder().encode(src);
-        const need = (1 + Math.ceil((bytes.byteLength + 96) / 65536)) * 65536;
+        const need = Math.ceil((inputPtr + bytes.byteLength + 96) / 65536) * 65536;
         if (ex.memory.buffer.byteLength < need) {
             ex.memory.grow(Math.ceil((need - ex.memory.buffer.byteLength) / 65536));
         }
         const u8 = new Uint8Array(ex.memory.buffer);
-        u8.set(bytes, 65536);
-        u8[65536 + bytes.byteLength] = 0;
+        u8.set(bytes, inputPtr);
+        u8[inputPtr + bytes.byteLength] = 0;
         u8[0] = langId;
         u8[1] = 3;
         new DataView(ex.memory.buffer).setUint32(2, bytes.byteLength, true);
@@ -357,6 +363,14 @@ test('RW01 Blob Web Worker executes real vendor/highlights.wasm with Rust lang 6
             const resPy = await send(3, makeHighlightPayload(OP_HIGHLIGHT, PYTHON_LANG_ID, pySrc));
             assert.equal(resPy.kind, WIRE_KIND_REPLY_OK);
             assert.deepEqual(resPy.body, runDirectOneShot(PYTHON_LANG_ID, pySrc));
+            const twigSrc = '{% for item in items %}{{ item.name }}{% endfor %}\n';
+            const resTwig = await send(31, makeHighlightPayload(OP_HIGHLIGHT, TWIG_LANG_ID, twigSrc));
+            assert.equal(resTwig.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resTwig.body, runDirectOneShot(TWIG_LANG_ID, twigSrc));
+            const bslSrc = 'Процедура Тест()\n    Сообщить("Привет");\nКонецПроцедуры\n';
+            const resBsl = await send(32, makeHighlightPayload(OP_HIGHLIGHT, BSL_LANG_ID, bslSrc));
+            assert.equal(resBsl.kind, WIRE_KIND_REPLY_OK);
+            assert.deepEqual(resBsl.body, runDirectOneShot(BSL_LANG_ID, bslSrc));
             assert.equal(instantiateCount, 2, 'One-shot instance remained clean after isolated live job');
 
             // 3. Back-to-back concurrent posts across a > 2 MiB async re-instantiation must

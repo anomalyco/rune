@@ -5,6 +5,7 @@
 //! (`CpuPainter` + BGRA source-over) and GPU (WebGPU / WebGL2 via `Renderer::draw_over`) paths,
 //! and routes pointer, wheel, keyboard, and IME events to the topmost / focused in-canvas frame.
 
+use crate::platform::web::app::WebAppExt as _;
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use std::cell::RefCell;

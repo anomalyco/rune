@@ -204,9 +204,11 @@ pub(crate) fn rebreak_incremental_from(
         .line_extras
         .partition_point(|e| (e.line_index as usize) < keep_prefix);
 
-    let mut prefix_y = params.y_frac;
+    let (mut prefix_y, mut prefix_h) = (params.y_frac, 0.0_f64);
     for li in 0..keep_prefix {
-        prefix_y += f64::from(old_line_height(old, li));
+        let lh = f64::from(old_line_height(old, li));
+        prefix_y += lh;
+        prefix_h += lh;
     }
 
     target.layout_id.set(0);
@@ -235,6 +237,7 @@ pub(crate) fn rebreak_incremental_from(
             line_extras: &mut target.line_extras,
             large_line_item_lens: &mut target.large_line_item_lens,
             line_y: prefix_y,
+            height_f64: prefix_h,
             gap_cursor: 0,
             line_gaps: &[],
             isolate_cursor: align::IsolateCursor::default(),
@@ -277,9 +280,11 @@ pub(crate) fn rebreak_incremental_from(
         params.alignment_options,
     );
 
-    let mut old_tail_y = prefix_y;
+    let (mut old_tail_y, mut old_tail_h) = (prefix_y, prefix_h);
     for li in keep_prefix..old_tail_line {
-        old_tail_y += f64::from(old_line_height(old, li));
+        let lh = f64::from(old_line_height(old, li));
+        old_tail_y += lh;
+        old_tail_h += lh;
     }
     let d_y_zero = range_res.end_y.to_bits() == old_tail_y.to_bits();
 
@@ -342,10 +347,19 @@ pub(crate) fn rebreak_incremental_from(
                 }
                 target.lines.push(nrec);
             }
-            old.height
+            if range_res.end_height_f64.to_bits() == old_tail_h.to_bits() {
+                old.height_f64
+            } else {
+                let mut h = range_res.end_height_f64;
+                for old_li in old_tail_line..old.lines.len() {
+                    h += f64::from(old_line_height(old, old_li));
+                }
+                h
+            }
         } else {
             let quantize = target.shaped.quantize;
             let mut y = range_res.end_y;
+            let mut total_h = range_res.end_height_f64;
             let mut ex_cur = old_tail_extra_start;
             for old_li in old_tail_line..old.lines.len() {
                 let old_rec = old.lines[old_li];
@@ -369,6 +383,7 @@ pub(crate) fn rebreak_incremental_from(
                     new_baseline + under
                 };
                 y += f64::from(lh);
+                total_h += f64::from(lh);
 
                 let new_li = usize::try_from(old_li as isize + d_lines).ok()?;
                 let mut nrec = old_rec;
@@ -393,12 +408,12 @@ pub(crate) fn rebreak_incremental_from(
                 }
                 target.lines.push(nrec);
             }
-            (y - params.y_frac) as f32
+            total_h
         }
     } else if target.lines.is_empty() {
         0.0
     } else {
-        (range_res.end_y - params.y_frac) as f32
+        range_res.end_height_f64
     };
 
     let top2 = if let Some([prev_w, prev_fw]) = old_top2 {
@@ -436,7 +451,8 @@ pub(crate) fn rebreak_incremental_from(
 
     target.width = top2[0].max;
     target.full_width = top2[1].max;
-    target.height = total_height;
+    target.height_f64 = total_height;
+    target.height = total_height as f32;
     target.alignment = params.alignment;
     target.max_width = params.max_width;
 

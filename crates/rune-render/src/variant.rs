@@ -10,9 +10,11 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod coord;
-pub(crate) mod lcd;
+#[doc(hidden)]
+pub mod lcd;
 pub mod pinned;
-pub(crate) mod windfoil_warm;
+#[doc(hidden)]
+pub mod windfoil_warm;
 
 pub use lcd::Lcd;
 pub use pinned::PinnedState;

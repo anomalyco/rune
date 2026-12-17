@@ -57,7 +57,7 @@ impl FakeClockBackend {
     }
 }
 
-impl ClockBackend for Arc<FakeClockBackend> {
+impl ClockBackend for FakeClockBackend {
     fn reset_control(&self) {
         let mut s = self.state.lock().unwrap();
         s.ctrl_signaled = false;

@@ -15,6 +15,7 @@ use crate::be::{F2Dot14, Tag, tags, try_reserve, try_resize_fill, u16_at, u32_at
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::context::{BufEdit, OuterContext};
+use crate::ot::digest::{FirstGlyphDigest, NO_DIGEST};
 use crate::ot::features::{MASK_FRAC_ALL, RangedPlan, TAG_RVRN};
 use crate::ot::gdef::Gdef;
 use crate::ot::gsub::Gsub;
@@ -80,6 +81,7 @@ pub(crate) fn run_gsub(
     cmap: &Cmap<'_>,
     gsub: Option<Gsub<'_>>,
     lookups: &[LookupEntry],
+    digests: &[FirstGlyphDigest],
     gdef: Option<&Gdef<'_>>,
     outer: OuterContext<'_>,
     has_fraction: bool,
@@ -102,12 +104,18 @@ pub(crate) fn run_gsub(
                 {
                     continue;
                 }
+                let digest = if e.digest == NO_DIGEST {
+                    None
+                } else {
+                    digests.get(e.digest as usize)
+                };
                 gsub.apply_lookup(
                     e.index,
                     e.value,
                     e.only_rtlm,
                     e.mask,
                     e.feat_mask,
+                    digest,
                     gdef,
                     outer,
                     glyphs,
@@ -749,6 +757,7 @@ fn add_staged_feature<'a>(
                     }
                     out.push(LookupEntry {
                         index: li,
+                        digest: NO_DIGEST,
                         value,
                         only_rtlm: tag == tags::RTLM,
                         mask,

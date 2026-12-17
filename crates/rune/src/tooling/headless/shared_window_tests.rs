@@ -516,17 +516,9 @@ fn shared_window_virtual_desktop_syncs_and_closes_cleanly() {
     }
 
     let spec = AppSpec::new("Main", (120.0, 100.0), State::default, view_a);
-    let mut app = App::new(spec).window_options(WindowOptions {
-        borderless: true,
-        position: Some((20, 40)),
-        ..Default::default()
-    });
+    let mut app = App::new(spec).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((20, 40)); __o });
     let _b = app.shared_window(
-        SharedWindowSpec::new("inspector", "Inspector", (120.0, 100.0), view_b).options(WindowOptions {
-            borderless: true,
-            position: Some((220, 40)),
-            ..Default::default()
-        }),
+        SharedWindowSpec::new("inspector", "Inspector", (120.0, 100.0), view_b).options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.position = Some((220, 40)); __o }),
     );
 
     let args = [

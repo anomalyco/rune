@@ -7,7 +7,9 @@
 
 use std::sync::OnceLock;
 
+use super::draw::BackdropBlurDrawFxExt as _;
 use super::{BackdropBlur, WarmedBackdropBlur};
+use crate::effect_warm::EffectWarmFxExt as _;
 use crate::{ActivePass, Instance, Renderer};
 
 /// Dispatch table for backdrop-blur preparation, drawing, lifecycle, and warming.

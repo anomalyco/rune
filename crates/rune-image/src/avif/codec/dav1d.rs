@@ -343,37 +343,13 @@ fn resolve(lib: DynLib) -> Result<LibDav1d, String> {
     }
 }
 
-/// Decodes an AVIF still using `rune-avif-parse` + runtime-loaded `libdav1d` API 7.x.
+/// Decodes a pre-validated AVIF still using runtime-loaded `libdav1d` API 7.x.
 pub(super) fn decode_avif(
-    bytes: &[u8],
+    mut avif: rune_avif_parse::AvifData,
     limits: ImageLimits,
     frame_size_limit: u32,
 ) -> Result<DecodedAvif, BackendError> {
     let lib = load().map_err(BackendError::Unavailable)?;
-    let parse_limits = rune_avif_parse::ParseLimits::new().with_ignore_oversized_icc(true);
-    let mut avif = rune_avif_parse::read_avif_with_limits(bytes, parse_limits)
-        .map_err(|e| BackendError::Fatal(avif_err(&e)))?;
-    if avif.file_type.major_brand == rune_avif_parse::FourCc::AVIS {
-        return Err(BackendError::Fatal(invalid(
-            "animated AVIF is not supported",
-        )));
-    }
-    if avif.file_type.major_brand != rune_avif_parse::FourCc::AVIF {
-        return Err(BackendError::Fatal(invalid(
-            "ftyp major brand must be avif",
-        )));
-    }
-    if avif.grid.is_some() || avif.alpha_grid.is_some() {
-        return Err(BackendError::Fatal(invalid(
-            "grid-based AVIF collage is not supported",
-        )));
-    }
-    if avif.primary_item_type != Some(rune_avif_parse::FourCc::AV01) {
-        return Err(BackendError::Fatal(invalid(
-            "primary_item_id missing or type is not av01 in iinf box",
-        )));
-    }
-
     let mut decoder = Dav1dDecoder::open(lib, frame_size_limit).map_err(BackendError::Fatal)?;
     let primary_av1 = std::mem::take(&mut avif.primary_item);
     let primary = decoder

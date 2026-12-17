@@ -506,7 +506,7 @@ pub(crate) fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: 
 #[cfg(test)]
 pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Args, transparent: bool) {
     let primary_key = app.primary_window_key().to_owned();
-    let options = crate::WindowOptions { transparent, ..app.window_options.clone() };
+    let options = { let mut __o: crate::WindowOptions = app.window_options.clone(); __o.transparent = transparent; __o };
     let scale = args.scale.unwrap_or(2.0);
     if let Err(error) = headless_window_spec_keyed(primary_key, app, options, None, false, args, scale) {
         panic!("{}", error.message());
@@ -515,18 +515,18 @@ pub(crate) fn headless_configured<S: 'static>(app: crate::app::App<S>, args: Arg
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 fn publish_run(args: &Args, script: &[Ev], timeline: &Timeline, scale: f32, size: (f32, f32)) {
-    crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun {
-        script: args.script.clone(),
-        events: script.iter().map(Ev::public).collect(),
+    crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
+        args.script.clone(),
+        script.iter().map(Ev::public).collect(),
         scale,
-        fps: timeline.fps,
+        timeline.fps,
         size,
-        start: timeline.start_frame as f64 * timeline.dt,
-        frames: timeline.frames,
-        end: timeline.last_frame as f64 * timeline.dt,
-        desktop: None,
-        windows: Default::default(),
-    });
+        timeline.start_frame as f64 * timeline.dt,
+        timeline.frames,
+        timeline.last_frame as f64 * timeline.dt,
+        None,
+        Default::default(),
+    ));
 }
 
 #[cfg(any(feature = "tooling", feature = "devtools", test))]

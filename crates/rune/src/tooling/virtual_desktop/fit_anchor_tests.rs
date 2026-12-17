@@ -58,7 +58,7 @@ fn launcher_view(s: &LauncherState, _: &mut crate::Cx<LauncherState>) -> El {
 
 fn make_window(nested: bool, anchor: ResizeAnchor, scale: f32, with_material: bool) -> Window {
     let app = App::new(AppSpec::new("launcher", (400.0, 300.0), default_launcher, launcher_view))
-        .window_options(WindowOptions { position: Some((200, 700)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((200, 700)); __o })
         .fit_content_height()
         .resize_anchor(anchor);
     let mut w = Window::new(WindowSpec::from_app("launcher", app), None, &Args::default(), true, true, scale);
@@ -326,7 +326,7 @@ fn center_anchored_fit_content_height_keeps_vertical_center_pinned() {
             .child(el().key("bot-pad").w_full().h(pad))
     }
     let app = App::new(AppSpec::new("centered", (400.0, 300.0), || 1usize, view))
-        .window_options(WindowOptions { position: Some((200, 400)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((200, 400)); __o })
         .fit_content_height()
         .resize_anchor(ResizeAnchor::Center);
     let mut w = Window::new(WindowSpec::from_app("centered", app), None, &Args::default(), true, true, 1.0);

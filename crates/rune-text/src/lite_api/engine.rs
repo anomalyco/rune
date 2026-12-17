@@ -236,6 +236,8 @@ pub struct BrokenParagraph {
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
+    #[cfg_attr(not(feature = "text-full"), allow(dead_code))]
+    pub(crate) height_f64: f64,
     pub alignment: Alignment,
     pub max_width: Option<f32>,
     #[cfg(feature = "text-system-core")]
@@ -256,6 +258,7 @@ impl BrokenParagraph {
             width: 0.0,
             full_width: 0.0,
             height: 0.0,
+            height_f64: 0.0,
             alignment: Alignment::Start,
             max_width: None,
             #[cfg(feature = "text-system-core")]
@@ -271,6 +274,7 @@ impl BrokenParagraph {
         self.width = 0.0;
         self.full_width = 0.0;
         self.height = 0.0;
+        self.height_f64 = 0.0;
         self.alignment = Alignment::Start;
         self.max_width = None;
         #[cfg(feature = "text-system-core")]
@@ -284,6 +288,8 @@ impl BrokenParagraph {
     #[inline] pub fn width(&self) -> f32 { self.width }
     #[inline] pub fn full_width(&self) -> f32 { self.full_width }
     #[inline] pub fn height(&self) -> f32 { self.height }
+    #[cfg_attr(not(feature = "text-full"), allow(dead_code))]
+    #[inline] pub(crate) fn exact_height(&self) -> f64 { self.height_f64 }
     #[inline] pub fn text_len(&self) -> usize { self.shaped.text_len as usize }
     #[inline] pub fn layout_max_advance(&self) -> f32 { self.max_width.unwrap_or(f32::MAX) }
     #[inline] pub fn alignment(&self) -> Alignment { self.alignment }

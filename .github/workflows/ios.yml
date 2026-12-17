@@ -13,6 +13,8 @@ on:
       - "scripts/ios-*"
       - "crates/rune/src/platform/ios.rs"
       - "crates/rune/src/platform/ios/**"
+      - "crates/rune-host/src/platform/target_hooks/**"
+      - "crates/rune-host/Cargo.toml"
       - ".github/workflows/ios.yml"
   schedule:
     - cron: "0 */2 * * *"

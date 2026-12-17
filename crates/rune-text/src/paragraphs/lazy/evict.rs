@@ -11,7 +11,7 @@ use super::super::types::{ParagraphLayoutId, SAFE_F32_MONO_LIMIT, ShiftDelta, Sh
 use super::super::*;
 use super::{
     AsciiLine, BreakGroupPlan, FixedWrapCache, FixedWrapCfg, GROUP_MIN_BYTES, Lazy, LazyContent,
-    MonoCellSums, WrapCacheStamp, WrapStage, advance_waiting_y, encode_break_groups,
+    MonoCellSums, WrapCacheStamp, WrapStage, advance_paragraph_y, advance_waiting_y, encode_break_groups,
     finish_layout_wrap_cache, measure_break_groups,
 };
 
@@ -198,12 +198,8 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
             return None;
         };
         if lines as usize == p.visual_lines() {
-            let expected_h = if p.y_frac == 0.0 {
-                advance_waiting_y(0.0, lines, ctx.ascii.height) as f32
-            } else {
-                (advance_waiting_y(f64::from(p.y_frac), lines, ctx.ascii.height) - f64::from(p.y_frac)) as f32
-            };
-            if expected_h == p.height {
+            let expected_h = advance_waiting_y(0.0, lines, ctx.ascii.height);
+            if expected_h as f32 == p.height && expected_h.to_bits() == p.layout.exact_height().to_bits() {
                 if let (Some(ews), Some((m, has_g))) = (wrap_stage, fresh) {
                     let (hl, crlf) = (words.bytes().any(|b| b.is_ascii_alphabetic()), ctx.content.as_bytes().get(pe) == Some(&b'\r'));
                     if has_g { ews.stage.push_row_with_groups(ps, pe - ps, m, hl, crlf, &ews.buf); }
@@ -676,13 +672,8 @@ impl TextSystem {
             let (py, y_frac) = if !shaped { Paragraph::waiting_y_parts(y) } else { (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac) };
             p.set_placement(py, y_frac, line_offset);
             line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-            if shaped {
-                exact_int &= p.height.fract() == 0.0;
-                y += f64::from(p.height);
-            } else {
-                exact_int &= ascii.height.fract() == 0.0 && p.height.fract() == 0.0;
-                y = advance_waiting_y(y, p.lines, ascii.height);
-            }
+            y = advance_paragraph_y(y, p, Some(ascii.height));
+            exact_int &= p.height.fract() == 0.0 && y.fract() == 0.0 && (shaped || ascii.height.fract() == 0.0);
             wt.push(p.widths[0]);
             fwt.push(p.widths[1]);
         }

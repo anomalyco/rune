@@ -11,6 +11,8 @@ on:
       - "scripts/check_android_so*"
       - "crates/rune/src/platform/android.rs"
       - "crates/rune/src/platform/android/**"
+      - "crates/rune-host/src/platform/target_hooks/**"
+      - "crates/rune-host/Cargo.toml"
       - ".github/workflows/android.yml"
   schedule:
     - cron: "0 */2 * * *"

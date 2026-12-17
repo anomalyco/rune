@@ -339,7 +339,7 @@ fn page_stack_trim_memory_is_safe_when_empty_or_uninitialized_and_trims_all_live
         "dormant",
         AppSpec::new("Dormant", (360.0, 800.0), PageState::default, |_, _| el().w_full().h_full()),
     )
-    .options(WindowOptions { visible: false, ..Default::default() })
+    .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o })
     .state(PageState { log: log_dormant })
     .on_rest(|s: &mut PageState, _| {
         s.log.lock().unwrap().push("dormant:rest");

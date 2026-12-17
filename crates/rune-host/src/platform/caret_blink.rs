@@ -1,0 +1,327 @@
+//! Native caret blink timing: Windows `GetCaretBlinkTime`, macOS `NSUserDefaults`
+//! `NSTextInsertionPointBlinkPeriodOn` / `Off`, Linux XDG Settings portal
+//! (`org.gnome.desktop.interface` `cursor-blink` and `cursor-blink-time`, falling back off the UI
+//! thread to `kdeglobals` `CursorBlinkRate` or GSettings), and 500 ms on / 500 ms off elsewhere.
+
+#![allow(unsafe_code)]
+
+#[doc(hidden)] pub use rune_core::runtime_pods::caret_blink::CaretBlinkTiming;
+#[allow(unused_imports)]
+#[doc(hidden)] pub use rune_core::runtime_pods::caret_blink::{DEFAULT_BLINK_MS, MAX_BLINK_MS, MIN_BLINK_MS};
+
+/// Default AppKit on/off blink duration in milliseconds when `NSUserDefaults` omits the keys.
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)] pub const MACOS_DEFAULT_BLINK_MS: f64 = 560.0;
+/// Default Windows on/off blink duration in milliseconds when `GetCaretBlinkTime` fails (returns 0).
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[doc(hidden)] pub const WINDOWS_DEFAULT_BLINK_MS: f64 = 530.0;
+/// Bounds for a Linux full-cycle `cursor-blink-time` / `CursorBlinkRate` value in milliseconds
+/// (half on, half off).
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub const MIN_LINUX_CYCLE_MS: u32 = 100;
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub const MAX_LINUX_CYCLE_MS: u32 = 120_000;
+
+/// Decodes Windows' `GetCaretBlinkTime()` return value (milliseconds):
+/// - `u32::MAX` (`INFINITE`) means the user disabled caret blinking -> `None` (steady caret).
+/// - `0` indicates a Win32 failure -> Windows' 530 ms default.
+/// - Any positive millisecond value -> symmetric on/off period clamped to `MIN_BLINK_MS..=MAX_BLINK_MS`.
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[doc(hidden)] pub fn windows_caret_blink(ms: u32) -> Option<CaretBlinkTiming> {
+    if ms == u32::MAX {
+        return None;
+    }
+    if ms == 0 {
+        return CaretBlinkTiming::from_millis(WINDOWS_DEFAULT_BLINK_MS, WINDOWS_DEFAULT_BLINK_MS);
+    }
+    let ms = f64::from(ms);
+    CaretBlinkTiming::from_millis(ms, ms)
+}
+
+/// Decodes macOS's `NSTextInsertionPointBlinkPeriodOn` / `NSTextInsertionPointBlinkPeriodOff`
+/// defaults (milliseconds). Missing keys default to AppKit's 560 ms; non-positive or non-finite
+/// values disable blinking (`None`).
+#[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
+#[doc(hidden)] pub fn macos_caret_blink(on_ms: Option<f64>, off_ms: Option<f64>) -> Option<CaretBlinkTiming> {
+    let on = on_ms.unwrap_or(MACOS_DEFAULT_BLINK_MS);
+    let off = off_ms.unwrap_or(MACOS_DEFAULT_BLINK_MS);
+    CaretBlinkTiming::from_millis(on, off)
+}
+
+/// Clamps a positive Linux full-cycle caret blink time (milliseconds) to
+/// `MIN_LINUX_CYCLE_MS..=MAX_LINUX_CYCLE_MS`, preserving `0` as explicitly disabled.
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub fn clamp_linux_cycle_ms(ms: u32) -> u32 {
+    if ms == 0 { 0 } else { ms.clamp(MIN_LINUX_CYCLE_MS, MAX_LINUX_CYCLE_MS) }
+}
+
+/// Decodes Linux's `cursor-blink` (`bool`) and `cursor-blink-time` / KDE `CursorBlinkRate`
+/// (full-cycle milliseconds, half on and half off):
+/// - `enabled == Some(false)` or `cycle_ms == Some(0)` -> `None` (steady caret).
+/// - `cycle_ms == Some(ms)` -> half `ms` on, half `ms` off.
+/// - Neither disabled nor timed -> 500 ms on / 500 ms off default.
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub fn linux_caret_blink(enabled: Option<bool>, cycle_ms: Option<u32>) -> Option<CaretBlinkTiming> {
+    if enabled == Some(false) {
+        return None;
+    }
+    match cycle_ms {
+        Some(0) => None,
+        Some(ms) => {
+            let half = f64::from(clamp_linux_cycle_ms(ms)) * 0.5;
+            CaretBlinkTiming::from_millis(half, half)
+        }
+        None => Some(CaretBlinkTiming::DEFAULT),
+    }
+}
+
+/// Parses KDE's `[KDE]` `CursorBlinkRate` (full cycle in milliseconds; `<= 0` disables blinking).
+#[cfg(any(test, feature = "test-hooks", target_os = "linux"))]
+#[doc(hidden)] pub fn parse_kdeglobals_cursor_blink_ms(contents: &str) -> Option<u32> {
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    let mut in_kde = false;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_kde = section.trim() == "KDE";
+            continue;
+        }
+        if !in_kde {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "CursorBlinkRate"
+        {
+            let ms = v.trim().parse::<i64>().ok()?;
+            if ms <= 0 {
+                return Some(0);
+            }
+            return Some(clamp_linux_cycle_ms(ms.min(i64::from(u32::MAX)) as u32));
+        }
+    }
+    None
+}
+
+/// Raw Linux fallback reading (`cursor-blink` and full-cycle `cursor-blink-time` / `CursorBlinkRate`).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub struct LinuxBlinkRaw {
+    #[doc(hidden)] pub enabled: Option<bool>,
+    #[doc(hidden)] pub cycle_ms: Option<u32>,
+}
+
+#[cfg(target_os = "windows")]
+#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    // SAFETY: `GetCaretBlinkTime` takes no arguments and reads the system caret blink rate.
+    let ms = unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    windows_caret_blink(ms)
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    use rune_objc::foundation::NSUserDefaults;
+    use rune_objc::{NSString, autoreleasepool};
+    autoreleasepool(|| {
+        let defaults = NSUserDefaults::standard_user_defaults();
+        let read = |name: &str| -> Option<f64> {
+            let key = NSString::from_str(name);
+            defaults.object_for_key(&key)?;
+            Some(defaults.double_for_key(&key))
+        };
+        macos_caret_blink(
+            read("NSTextInsertionPointBlinkPeriodOn"),
+            read("NSTextInsertionPointBlinkPeriodOff"),
+        )
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    crate::platform::portal_appearance::caret_blink().unwrap_or(Some(CaretBlinkTiming::DEFAULT))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    let raw = CACHED_LINUX_BLINK.get_or_init_with(
+        "rune-caret-blink",
+        super::preferences::CachedPref::<LinuxBlinkRaw>::FIRST_ANSWER,
+        read_linux_fallback,
+        super::preferences::redraw_fallback_windows,
+    );
+    linux_caret_blink(raw.enabled, raw.cycle_ms)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[doc(hidden)] pub fn current() -> Option<CaretBlinkTiming> {
+    Some(CaretBlinkTiming::DEFAULT)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+static CACHED_LINUX_BLINK: super::preferences::CachedPref<LinuxBlinkRaw> =
+    super::preferences::CachedPref::new(LinuxBlinkRaw { enabled: None, cycle_ms: None });
+
+#[cfg(all(target_os = "linux", not(feature = "dbus")))]
+#[doc(hidden)] pub fn linux_fallback_late_changed() -> bool {
+    CACHED_LINUX_BLINK.late_changed()
+}
+
+/// Off-UI-thread Linux fallback read for caret blink settings when the XDG Settings portal does not
+/// answer `org.gnome.desktop.interface` `cursor-blink` / `cursor-blink-time`, or when `dbus`
+/// is disabled.
+#[cfg(target_os = "linux")]
+#[doc(hidden)] pub fn read_linux_fallback() -> LinuxBlinkRaw {
+    if super::preferences::left_to_app() {
+        return LinuxBlinkRaw::default();
+    }
+    if super::preferences::is_kde_desktop()
+        && let Some(ms) = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms)
+    {
+        return LinuxBlinkRaw { enabled: None, cycle_ms: Some(ms) };
+    }
+    // SAFETY: `gnome_cursor_blink` dynamically resolves GIO symbols, checks every pointer for
+    // null, and releases each GLib object before returning.
+    let gnome = unsafe { gnome_cursor_blink() };
+    if gnome.enabled.is_some() || gnome.cycle_ms.is_some() {
+        return gnome;
+    }
+    let kde = super::preferences::read_kdeglobals().as_deref().and_then(parse_kdeglobals_cursor_blink_ms);
+    LinuxBlinkRaw { enabled: None, cycle_ms: kde }
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
+    use std::ffi::{c_char, c_void};
+    // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
+    let enabled = unsafe {
+        super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink", |gio, settings, key| {
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_boolean").ok()?;
+            Some(get(settings, key) != 0)
+        })
+    };
+    // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
+    let cycle_ms = unsafe {
+        super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-time", |gio, settings, key| {
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_int").ok()?;
+            let ms = get(settings, key);
+            Some(if ms <= 0 { 0 } else { clamp_linux_cycle_ms(ms as u32) })
+        })
+    };
+    LinuxBlinkRaw { enabled, cycle_ms }
+}
+
+
+/// Atomic portal + fallback storage for Linux `cursor-blink` and `cursor-blink-time` (used by
+/// `portal_appearance`). Portal values take precedence over one-shot fallback reads.
+#[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
+#[doc(hidden)] pub struct PortalCaretBlink {
+    #[doc(hidden)] pub on: std::sync::atomic::AtomicU8,
+    time: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
+impl PortalCaretBlink {
+    const PORTAL_ON_KNOWN: u8 = 1 << 0;
+    const PORTAL_ON_OFF: u8 = 1 << 1;
+    const FALLBACK_ON_KNOWN: u8 = 1 << 2;
+    const FALLBACK_ON_OFF: u8 = 1 << 3;
+    const TIME_UNKNOWN: u32 = 0;
+    const TIME_DISABLED: u32 = 1;
+    const PORTAL_TIME_BIT: u32 = 1 << 31;
+    const TIME_MASK: u32 = !Self::PORTAL_TIME_BIT;
+
+    #[doc(hidden)] pub const fn new() -> Self {
+        Self {
+            on: std::sync::atomic::AtomicU8::new(0),
+            time: std::sync::atomic::AtomicU32::new(Self::TIME_UNKNOWN),
+        }
+    }
+
+    #[doc(hidden)] pub fn has_portal_on(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::Relaxed) & Self::PORTAL_ON_KNOWN != 0
+    }
+
+    #[doc(hidden)] pub fn has_portal_time(&self) -> bool {
+        self.time.load(std::sync::atomic::Ordering::Relaxed) & Self::PORTAL_TIME_BIT != 0
+    }
+
+    fn encode_time(ms: u32) -> u32 {
+        let c = clamp_linux_cycle_ms(ms);
+        if c == 0 { Self::TIME_DISABLED } else { c }
+    }
+
+    fn resolve(on_bits: u8, time_bits: u32) -> Option<Option<CaretBlinkTiming>> {
+        let enabled = if on_bits & Self::PORTAL_ON_KNOWN != 0 {
+            Some(on_bits & Self::PORTAL_ON_OFF == 0)
+        } else if on_bits & Self::FALLBACK_ON_KNOWN != 0 {
+            Some(on_bits & Self::FALLBACK_ON_OFF == 0)
+        } else {
+            None
+        };
+        let cycle_ms = match time_bits & Self::TIME_MASK {
+            Self::TIME_UNKNOWN => None,
+            Self::TIME_DISABLED => Some(0),
+            ms => Some(ms),
+        };
+        (enabled.is_some() || cycle_ms.is_some()).then(|| linux_caret_blink(enabled, cycle_ms))
+    }
+
+    fn effective(on_bits: u8, time_bits: u32) -> Option<CaretBlinkTiming> {
+        Self::resolve(on_bits, time_bits).unwrap_or(Some(CaretBlinkTiming::DEFAULT))
+    }
+
+    #[doc(hidden)] pub fn resolved(&self) -> Option<Option<CaretBlinkTiming>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self::resolve(self.on.load(Relaxed), self.time.load(Relaxed))
+    }
+
+    #[doc(hidden)] pub fn record_portal_on(&self, enabled: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let time = self.time.load(Relaxed);
+        let mut prev = self.on.load(Relaxed);
+        loop {
+            let next = ((prev | Self::PORTAL_ON_KNOWN) & !Self::PORTAL_ON_OFF) | if enabled { 0 } else { Self::PORTAL_ON_OFF };
+            match self.on.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
+                Ok(_) => return Self::effective(prev, time) != Self::effective(next, time),
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn record_fallback_on(&self, enabled: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let time = self.time.load(Relaxed);
+        let mut prev = self.on.load(Relaxed);
+        loop {
+            if prev & Self::PORTAL_ON_KNOWN != 0 { return false; }
+            let next = ((prev | Self::FALLBACK_ON_KNOWN) & !Self::FALLBACK_ON_OFF) | if enabled { 0 } else { Self::FALLBACK_ON_OFF };
+            match self.on.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
+                Ok(_) => return Self::effective(prev, time) != Self::effective(next, time),
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    #[doc(hidden)] pub fn record_portal_time(&self, ms: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let on = self.on.load(Relaxed);
+        let next = Self::encode_time(ms) | Self::PORTAL_TIME_BIT;
+        let prev = self.time.swap(next, Relaxed);
+        Self::effective(on, prev) != Self::effective(on, next)
+    }
+
+    #[doc(hidden)] pub fn record_fallback_time(&self, ms: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let on = self.on.load(Relaxed);
+        let next = Self::encode_time(ms);
+        let mut prev = self.time.load(Relaxed);
+        loop {
+            if prev & Self::PORTAL_TIME_BIT != 0 { return false; }
+            match self.time.compare_exchange_weak(prev, next, Relaxed, Relaxed) {
+                Ok(_) => return Self::effective(on, prev) != Self::effective(on, next),
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+}

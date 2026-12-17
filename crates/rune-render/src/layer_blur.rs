@@ -307,7 +307,7 @@ impl Mode {
 
 #[cfg(any(feature = "layer-effects", test))]
 /// The pass's shader (`layer_blur.wgsl`).
-pub const WGSL: &str = super::uber_wgsl::LAYER_BLUR;
+pub const WGSL: &str = super::fx_wgsl::LAYER_BLUR;
 
 #[cfg(any(feature = "layer-effects", test))]
 /// Each pipeline's `MODE` and `ADDITIVE` overrides, in `Pipeline::pipelines`' order.

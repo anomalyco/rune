@@ -7,7 +7,7 @@ fn drag_regions_use_native_rune_view_ivar_without_isa_subclassing() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
         .expect("read rune-window macOS view.rs");
-    let mac = std::fs::read_to_string(manifest.join("src/window/chrome/mac.rs"))
+    let mac = std::fs::read_to_string(manifest.join("../rune-host/src/window/chrome/mac.rs"))
         .expect("read window/chrome/mac.rs");
     assert!(view.contains("sel!(mouseDownCanMoveWindow)"));
     assert!(view.contains("mouse_down_can_move_window: Cell<bool>"));

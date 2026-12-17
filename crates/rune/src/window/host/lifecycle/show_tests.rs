@@ -69,7 +69,7 @@ fn take_startup_activation_token_from_respects_visibility_and_preserves_other_re
 #[test]
 fn host_resume_passes_pre_queued_activation_token_to_open_before_create_window() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let events = std::fs::read_to_string(manifest.join("src/window/host/events/mod.rs")).unwrap();
+    let events = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/events/mod.rs")).unwrap();
     assert!(
         events.contains("let token = self.take_startup_activation_token();")
             && events.contains("self.open(event_loop, token);"),
@@ -151,7 +151,7 @@ fn decide_unminimize_uses_single_win32_restore_on_windows_and_skips_non_minimize
 #[test]
 fn show_and_focus_route_all_unminimize_paths_through_unminimize_window() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let show = std::fs::read_to_string(manifest.join("src/window/host/lifecycle/show.rs")).unwrap();
+    let show = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle/show.rs")).unwrap();
     // Only the non-Windows branch inside unminimize_window may call set_minimized(false).
     let call_sites = show
         .lines()

@@ -126,6 +126,10 @@ pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'st
                 h.update(env!("CARGO_PKG_VERSION").as_bytes());
                 h.update(&[0]);
                 use crate::uber_wgsl;
+                let mut feed = |part: &str| {
+                    h.update(&(part.len() as u64).to_le_bytes());
+                    h.update(part.as_bytes());
+                };
                 for part in [
                     uber_wgsl::windfoil_blake3(),
                     uber_wgsl::classic_blake3(),
@@ -134,16 +138,16 @@ pub(super) fn current_shader_fingerprint_for_tier(tier: VulkanCacheTier) -> &'st
                     uber_wgsl::GLYPH_COMPACT_LCD,
                     uber_wgsl::GLYPH_COMPACT_LCD_UNFADED,
                     uber_wgsl::GLYPH_LCD_ATLAS,
-                    uber_wgsl::LAYER_BLUR,
-                    uber_wgsl::BLUR_ATLAS,
-                    uber_wgsl::BLUR_ATLAS_COMPOSITE,
-                    uber_wgsl::BACKDROP_BLUR,
-                    uber_wgsl::BACKDROP_COMPOSITE,
-                    uber_wgsl::SURFACE_ALPHA,
                 ] {
-                    h.update(&(part.len() as u64).to_le_bytes());
-                    h.update(part.as_bytes());
+                    feed(part);
                 }
+                crate::ensure_fx_bootstrap();
+                if let Some(hooks) = crate::layers_core::fx_make_hooks() {
+                    for &part in (hooks.fx_shader_sources)() {
+                        feed(part);
+                    }
+                }
+                feed(uber_wgsl::SURFACE_ALPHA);
                 Box::from(h.finalize().to_hex().as_str())
             })
             .as_ref()

@@ -5,15 +5,15 @@ use std::ops::Range;
 
 use crate::{Lang, Token};
 
-/// SHA-256 hex digest of the pinned `vendor/highlights.wasm` (`@pierre/highlights` 0.2.0).
+/// SHA-256 hex digest of the pinned `vendor/highlights.wasm` (`@pierre/highlights` 0.7.0).
 /// Pair with language and revision via [`SessionStamp`] when tagging derived span caches.
-pub const LEXER_DIGEST: &str = "cf5fc4d83e7c1ddab19d163de096f787f87efe61504909aa469434f61ef51e2e";
+pub const LEXER_DIGEST: &str = "522209e3b15305ec34483a671a7b6771f3597460aff473048b64dd7377f0c4d4";
 
 /// Distinct digest tag returned by [`super::HighlightSession::stamp`] when a dedicated language
 /// (`lang != Lang::AUTO && lang != Lang::PLAIN`) is temporarily running the [`Lang::AUTO`]
 /// fallback engine on browser `wasm32` while `highlights.wasm` finishes loading.
 pub(super) const FALLBACK_AUTO_DIGEST: &str =
-    "cf5fc4d83e7c1ddab19d163de096f787f87efe61504909aa469434f61ef51e2e:auto-fallback";
+    "522209e3b15305ec34483a671a7b6771f3597460aff473048b64dd7377f0c4d4:auto-fallback";
 
 /// Descriptor flag bits returned by `liveLineFlags(line)`.
 pub(super) const FLAG_TERM_LEN_MASK: i32 = 0b0011;

@@ -1,6 +1,7 @@
 //! WebGL2 context-loss watching, device/shader loss handling, terminal GPU-loss latch, and
 //! WebGL2 context restore scheduling for [`Browser`].
 
+use crate::platform::web::app::WebAppExt as _;
 use rune_window::{event_loop::ActiveEventLoop, platform::web::WindowExtWebSys};
 
 #[cfg(feature = "webgl")]

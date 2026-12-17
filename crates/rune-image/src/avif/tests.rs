@@ -42,7 +42,7 @@ fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Minimal AV1 sequence header OBU with `reduced_still_picture_header = true`.
-fn seq_hdr_reduced(w: u32, h: u32, high_bit_depth: bool, monochrome: bool) -> Vec<u8> {
+pub(super) fn seq_hdr_reduced(w: u32, h: u32, high_bit_depth: bool, monochrome: bool) -> Vec<u8> {
     let mut bw = BitWriter::new();
     bw.push_bits(0, 3); // seq_profile = 0 (Main)
     bw.push_bit(true); // still_picture

@@ -7,10 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::dxbc::{ABI_MATCHES, Shaders, WGSL, load_modules};
-use crate::uber_wgsl::fx_wgsl;
-
-use super::{compiled_from, glyph_compact_ready, load_paired_pass};
+use crate::dxbc::{
+    ABI_MATCHES, Shaders, WGSL, compiled_from, glyph_compact_ready, load_modules,
+    load_paired_pass, paired_dxbc_pass,
+};
+use crate::fx_wgsl;
 
 include!("../uber/fx_pass_dxbc_hash.rs");
 

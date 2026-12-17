@@ -1093,6 +1093,18 @@ mod color_reexport_tests {
     }
 }
 
+/// Entry point invoked by `rune-host` on `wasm32` (when `rune-host/wasm-facade-bootstrap` is
+/// enabled by this crate) so browser apps calling `rune::App::new(spec).run()` still register host
+/// hooks despite `wasm-ld` lacking a pre-main `.init_array` constructor.
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn __rune_ensure_el_hooks() {
+    #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+    ensure_el_hooks();
+}
+
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[doc(hidden)]
 #[inline]

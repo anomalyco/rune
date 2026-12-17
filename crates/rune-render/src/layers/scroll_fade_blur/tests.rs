@@ -1,4 +1,8 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use super::encode::LayersScrollFadeBlurEncodeFxExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use super::gpu::LayersScrollFadeBlurGpuFxExt as _;
 
 #[test]
 fn strip_sync_gate_rejects_unconfirmed_in_flight_lost_error_and_invalidated() {

@@ -737,17 +737,17 @@ fn closed_window_handle_queries_and_direct_mutations_return_closed_without_panic
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn windows_destroyed_hwnd_guards_stay_wired() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let handle_src = std::fs::read_to_string(root.join("handle.rs")).expect("read handle.rs");
     let window_fn = handle_src
-        .split("pub(super) fn window(&self)")
+        .split("pub fn window(&self)")
         .nth(1)
-        .and_then(|s| s.split("pub(crate) fn native_window").next())
+        .and_then(|s| s.split("pub fn native_window").next())
         .expect("locate WindowHandle::window");
     let live_window_fn = handle_src
-        .split("pub(super) fn live_window(&self)")
+        .split("pub fn live_window(&self)")
         .nth(1)
-        .and_then(|s| s.split("pub(crate) fn query_minimized").next())
+        .and_then(|s| s.split("pub fn query_minimized").next())
         .expect("locate NativeWindow::live_window");
     assert!(
         window_fn.contains("self.native.live_window()"),
@@ -760,7 +760,7 @@ fn windows_destroyed_hwnd_guards_stay_wired() {
 
     let placement_src = std::fs::read_to_string(root.join("placement.rs")).expect("read placement.rs");
     let sample_fn = placement_src
-        .split("pub(in crate::window) fn sample_native_placement(")
+        .split("pub fn sample_native_placement(")
         .nth(1)
         .and_then(|s| s.split("fn sample_window_placement(").next())
         .expect("locate sample_native_placement");

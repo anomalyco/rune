@@ -488,7 +488,7 @@ fn plain_evict_reset_set_lang_and_all_80_languages_parity() {
         assert_eq!(
             s.doc_tokens_in_lines(0..s.line_count()),
             oneshot.highlight(l, sample),
-            "80-lang parity mismatch for {}",
+            "all-lang parity mismatch for {}",
             l.name()
         );
     }

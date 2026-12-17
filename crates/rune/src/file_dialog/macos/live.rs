@@ -393,6 +393,7 @@ pub(super) fn configure_panel(
     if !checkboxes.is_empty() {
         let rows: Vec<&NSView> = checkboxes.iter().map(|(_, b)| -> &NSView { b }).collect();
         attach_vertical_accessory(panel, &rows);
+        panel.set_accessory_view_disclosed(true);
     }
     checkboxes
 }

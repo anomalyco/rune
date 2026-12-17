@@ -77,14 +77,15 @@ mod host_state {
     /// Minimum valid WebAssembly binary size: 4-byte `\0asm` magic plus 4-byte version.
     pub(crate) const MIN_WASM_BYTES: usize = 8;
 
-    /// Defensive upper bound for fetched `highlights.wasm` (4 MiB; vendored binary is ~183 KiB).
+    /// Defensive upper bound for fetched `highlights.wasm` (4 MiB; vendored binary is ~397 KiB).
     pub(crate) const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 
     /// WebAssembly binary magic header (`\0asm`).
     pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
 
-    /// Bitmask requiring all 15 exported functions (`bits 0..15`) plus exported `"memory"` (`bit 15`).
-    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 16) - 1;
+    /// Bitmask requiring all 15 exported functions (`bits 0..15`), exported `"memory"` (`bit 15`),
+    /// and exported `"inputPtr"` global (`bit 16`).
+    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 17) - 1;
 
     /// Four-byte wire framing magic matching `rune::web::WasmWorker` (`RW01` = Rune Worker v1).
     pub(crate) const WIRE_MAGIC: [u8; 4] = *b"RW01";
@@ -155,6 +156,7 @@ mod host_state {
             ("highlight", "function") => 1 << 13,
             ("highlightStream", "function") => 1 << 14,
             ("memory", "memory") => 1 << 15,
+            ("inputPtr", "global") => 1 << 16,
             _ => 0,
         }
     }
@@ -163,7 +165,11 @@ mod host_state {
     pub(crate) fn is_supported_import(module: &str, name: &str, kind: &str) -> bool {
         matches!(
             (module, name, kind),
-            ("env", "is_id_start" | "is_id_continue", "function")
+            (
+                "env",
+                "is_id_start" | "is_id_continue" | "fence_language" | "fence_lex" | "lex_line",
+                "function"
+            )
         )
     }
 

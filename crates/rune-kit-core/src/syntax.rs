@@ -28,13 +28,13 @@
 //! ```
 //!
 //! **Languages.** The built-in highlighter is the one OpenCode's desktop app draws with:
-//! Pierre's Highlights ([`rune_highlights`]), 80 hand-written lexers translated to Rust at
-//! build time, under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go,
-//! Rust, Swift, Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web languages and their
-//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. Unrecognized
-//! non-empty code tags and code file extensions (`.blood`, `.mojo`, `.odin`, `.lean`, `.prisma`,
-//! `.cue`, `.nu`, `.v`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences and explicit
-//! plain/data tags (`text`, `plain`, `log`, `csv`, ...) stay plain.
+//! Pierre's Highlights ([`rune_highlights`]), 190 hand-written lexers translated to Rust offline,
+//! under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go, Rust, Swift,
+//! Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web and template languages (Twig, Jinja,
+//! Liquid, Blade, Handlebars, Haml, Pug, ERB, Razor), BSL/1C, data and config formats,
+//! Dockerfiles and Makefiles, and more. Unrecognized non-empty code tags and code file extensions
+//! (`.blood`, `.capnp`, `.purs`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences
+//! and explicit plain tags (`text`, `plain`, `logs`, `raw`, ...) stay plain.
 //!
 //! **Kinds.** Each lexer token (a Zed capture name such as `keyword.control`) maps to the
 //! [`Syntax`] kind whose colour Desktop's theme gives it ([`kind`]), so a theme that colours
@@ -159,12 +159,12 @@ const MAX_SOURCE: usize = 128 * 1024;
 pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
-/// (case-insensitive): Highlights' 80 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
-/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`, ...) plus any
-/// other non-plain code tag via [`Lang::AUTO`] (`blood`, `mojo`, `odin`, `lean`, `prisma`, ...).
-/// Empty tags and explicit plain/data tags (`text`, `txt`, `plain`, `plaintext`, `log`, `csv`,
-/// `tsv`, `raw`, `none`, `output`, `ansi`) return `false`. Returns `false` when the `syntax`
-/// feature is disabled.
+/// (case-insensitive): Highlights' 190 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
+/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`,
+/// `twig`, `bsl`/`1c`, `jinja`, `liquid`, `blade`, `hbs`, ...) plus any other non-plain code
+/// tag via [`Lang::AUTO`] (`blood`, `capnp`, `purs`, ...). Empty tags and explicit plain tags
+/// (`text`, `txt`, `plain`, `plaintext`, `logs`, `raw`, `none`, `output`, `ansi`) return
+/// `false`. Returns `false` when the `syntax` feature is disabled.
 pub fn known(lang: &str) -> bool {
     #[cfg(feature = "syntax")]
     {

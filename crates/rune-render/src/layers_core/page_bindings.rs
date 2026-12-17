@@ -10,14 +10,15 @@ const WARM_SKIP: usize = 32;
 /// Reusable bitset for O(1) page deduplication and membership checks with zero steady-state
 /// heap allocations.
 #[derive(Default)]
-pub(crate) struct PageBits {
-    pub(crate) words: Vec<u64>,
+#[doc(hidden)]
+pub struct PageBits {
+    pub words: Vec<u64>,
 }
 
 impl PageBits {
     /// Marks `bit` set and returns `true` if it transitioned from 0 to 1.
     #[inline]
-    pub(crate) fn insert(&mut self, bit: usize) -> bool {
+    pub fn insert(&mut self, bit: usize) -> bool {
         let word = bit >> 6;
         let mask = 1u64 << (bit & 63);
         if word >= self.words.len() {
@@ -30,7 +31,7 @@ impl PageBits {
     }
 
     #[inline]
-    pub(crate) fn contains(&self, bit: usize) -> bool {
+    pub fn contains(&self, bit: usize) -> bool {
         self.words
             .get(bit >> 6)
             .is_some_and(|w| (*w & (1u64 << (bit & 63))) != 0)
@@ -38,7 +39,7 @@ impl PageBits {
 
     /// Clears only the words touched by `set`, keeping capacity and staying O(|set|).
     #[inline]
-    pub(crate) fn clear_listed(&mut self, set: &[usize]) {
+    pub fn clear_listed(&mut self, set: &[usize]) {
         for &bit in set {
             if let Some(w) = self.words.get_mut(bit >> 6) {
                 *w = 0;
@@ -50,25 +51,25 @@ impl PageBits {
 /// Per-page monotonic version tables and reusable planning scratch.
 pub struct PageBindings {
     /// Monotonic version for each slot in `Renderer::images` (`0` when `None`).
-    pub(crate) image_versions: Vec<u64>,
+    pub image_versions: Vec<u64>,
     /// Monotonic content version for each slot in `Renderer::images` (bumped on recreate or rect
     /// upload of that specific page, so unrelated page uploads never invalidate other layers).
-    pub(crate) image_content_versions: Vec<u64>,
+    pub image_content_versions: Vec<u64>,
     /// Sorted content tags of live atlas slots uploaded to each GPU page in `Renderer::images`,
     /// preventing custom element shaders from sampling a reused or new slot before `upload_images`.
-    pub(crate) uploaded_image_slots: Vec<Vec<(u64, u64)>>,
+    pub uploaded_image_slots: Vec<Vec<(u64, u64)>>,
     /// Monotonic version for each slot in `Renderer::atlas_pages` (always `>= 1`).
-    pub(crate) glyph_versions: Vec<u64>,
+    pub glyph_versions: Vec<u64>,
     /// Strictly increasing version allocator (starts at `1`; `0` means absent/unbound).
     next_version: u64,
     /// Monotonic counter bumped whenever any image page bind/content version mutates or clears.
     image_mutation_gen: u64,
     /// Pre-order subtree skip table (`skip_to[i]` = first plan index after layer `i`'s subtree).
-    pub(crate) skip_to: Vec<usize>,
+    pub skip_to: Vec<usize>,
     /// Reusable deduplication / membership scratch for image page indices.
-    pub(crate) image_bits: PageBits,
+    pub image_bits: PageBits,
     /// Reusable deduplication / membership scratch for secondary glyph page indices.
-    pub(crate) glyph_bits: PageBits,
+    pub glyph_bits: PageBits,
 }
 
 impl Default for PageBindings {
@@ -108,7 +109,7 @@ impl PageBindings {
     }
 
     /// Computes `skip_to[i]` for every pre-order layer range `(begin, end)` in O(len).
-    pub(crate) fn build_skip_table_from_ranges(
+    pub fn build_skip_table_from_ranges(
         &mut self,
         len: usize,
         range_at: impl Fn(usize) -> (u32, u32),

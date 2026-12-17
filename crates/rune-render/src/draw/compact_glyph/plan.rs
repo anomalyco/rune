@@ -45,10 +45,10 @@ pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
         && inst.layer_blend() == crate::Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
         && !inst.layer_isolated()
-        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && rune_paint::layer_blur_sigma(inst.params[2]) == 0.0
         && inst.fade[3] == 0
         && inst.clip != crate::NO_CLIP
-        && crate::layers::is_scissor_clip(inst.clip, inst.fade)
+        && rune_paint::is_scissor_clip(inst.clip, inst.fade)
         && inst.clip[2] > inst.clip[0]
         && inst.clip[3] > inst.clip[1]
         && inst.layer_transform().is_none()

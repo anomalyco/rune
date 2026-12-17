@@ -62,8 +62,14 @@ impl FourCc {
     pub const AVIS: Self = Self(*b"avis");
     /// AV1 coded image item type (`av01`).
     pub const AV01: Self = Self(*b"av01");
+    /// Derived image identity item type (`iden`).
+    pub const IDEN: Self = Self(*b"iden");
     /// Derived image grid item type (`grid`).
     pub const GRID: Self = Self(*b"grid");
+    /// Derived image overlay item type (`iovl`).
+    pub const IOVL: Self = Self(*b"iovl");
+    /// Derived tone-mapped image item type (`tmap`).
+    pub const TMAP: Self = Self(*b"tmap");
     /// Exif metadata item type (`Exif`).
     pub const EXIF: Self = Self(*b"Exif");
     /// Auxiliary image item reference (`auxl`).
@@ -125,6 +131,14 @@ impl FourCc {
     #[must_use]
     pub const fn as_bytes(self) -> [u8; 4] {
         self.0
+    }
+
+    /// Returns `true` for ISO/IEC 23008-12 / 21496-1 derived image item types
+    /// (`iden`, `grid`, `iovl`, `tmap`).
+    #[inline]
+    #[must_use]
+    pub const fn is_derived_image(self) -> bool {
+        matches!(self, Self::IDEN | Self::GRID | Self::IOVL | Self::TMAP)
     }
 }
 

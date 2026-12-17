@@ -49,11 +49,11 @@ pub use rune_paint::backdrop_math::{
 
 #[cfg(any(feature = "layer-effects", test))]
 /// The down and up passes' shader (`backdrop_blur.wgsl`).
-pub const BLUR_WGSL: &str = super::uber_wgsl::BACKDROP_BLUR;
+pub const BLUR_WGSL: &str = super::fx_wgsl::BACKDROP_BLUR;
 
 #[cfg(any(feature = "layer-effects", test))]
 /// The composite's shader: the clip helpers, then `backdrop_composite.wgsl`.
-pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::uber_wgsl::BACKDROP_COMPOSITE].concat() }
+pub fn composite_wgsl() -> String { [CLIP_WGSL, "\n", super::fx_wgsl::BACKDROP_COMPOSITE].concat() }
 
 #[cfg(any(feature = "layer-effects", test))]
 #[repr(C)]

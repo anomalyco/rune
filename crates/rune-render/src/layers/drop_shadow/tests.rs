@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use super::encode::LayersDropShadowEncodeLayerFxExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use super::gpu::LayersDropShadowGpuFxExt as _;
 use bytemuck::Zeroable;
 
 use super::gpu::{PendingBlurJob, can_hit_cached_blur, can_park_sync};

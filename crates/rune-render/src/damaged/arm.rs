@@ -215,7 +215,7 @@ impl Renderer {
                         None => (true, 0),
                     };
                     let cached_ctx = self.uploads.staging.as_ref().map(|s| {
-                        crate::layers::descriptor::DescriptorCtx {
+                        crate::layers_core::descriptor::DescriptorCtx {
                             lost_gen: s.lost(),
                             error_gen,
                             device_lost,
@@ -225,7 +225,7 @@ impl Renderer {
                         d.clear_quad_cache.needs_upload(&fills[..fill_count], ctx)
                     }) {
                         let staging = self.uploads.staging(device, queue);
-                        let ctx = crate::layers::descriptor::DescriptorCtx {
+                        let ctx = crate::layers_core::descriptor::DescriptorCtx {
                             lost_gen: staging.lost(),
                             error_gen,
                             device_lost,

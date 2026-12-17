@@ -1,3 +1,4 @@
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::atomic::Ordering;
 
 use rune_window::event_loop::EventLoopProxy;

@@ -1,5 +1,6 @@
 //! Single-threaded browser shell. GPU initialization yields to the browser; winit owns
 //! demand-driven rAF and its device-pixel-content-box ResizeObserver (with DPR fallback).
+use crate::platform::web::app::WebAppExt as _;
 use std::{cell::RefCell, rc::Rc, sync::{Arc, atomic::Ordering}, time::Duration};
 use wasm_bindgen::JsCast;
 use rune_window::{event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},

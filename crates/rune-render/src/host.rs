@@ -74,19 +74,22 @@ pub(crate) fn maybe_trim_heap_post_compile() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn thread_cpu() -> Option<u64> {
+#[doc(hidden)]
+pub fn thread_cpu() -> Option<u64> {
     NATIVE_SERVICES.get().and_then(|s| (s.thread_cpu)())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn cpu_ns(raw: u64) -> Option<f64> {
+#[doc(hidden)]
+pub fn cpu_ns(raw: u64) -> Option<f64> {
     NATIVE_SERVICES.get().and_then(|s| (s.cpu_ns)(raw))
 }
 
 #[cfg(target_os = "windows")]
 #[inline]
-pub(crate) fn calibrate_cpu_clock() {
+#[doc(hidden)]
+pub fn calibrate_cpu_clock() {
     if let Some(s) = NATIVE_SERVICES.get() {
         (s.calibrate_cpu_clock)();
     }

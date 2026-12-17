@@ -90,7 +90,7 @@ fn build_shared_pool(
 fn window_flag_targets_hidden_shared_secondary_window_and_preserves_capture() {
     let _opened = OpenedGuard::new();
     let args = Args::parse_from(["--window", "compose", "--scale", "1"].map(String::from).into());
-    let hidden = WindowOptions { visible: false, ..Default::default() };
+    let hidden = { let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o };
     let (mut pool, desktop) = build_shared_pool(&args, hidden, false);
 
     assert_eq!(pool.capture, Some(1), "--window compose selects secondary window");
@@ -195,7 +195,7 @@ fn window_flag_dynamic_hidden_target_wins_over_sibling_and_allows_explicit_switc
     });
     drop(open_window(
         WindowSpec::new("compose", compose_app)
-            .options(WindowOptions { visible: false, ..Default::default() }),
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
     ));
     drop(open_window(WindowSpec::new("helper", helper_app)));
     assert!(pool.drain_opened(&args, &desktop, Some(1), false).unwrap());
@@ -227,7 +227,7 @@ fn window_flag_dynamic_hidden_target_wins_over_sibling_and_allows_explicit_switc
 fn window_flag_targets_click_through_secondary_window() {
     let _opened = OpenedGuard::new();
     let args = Args::parse_from(["--window", "compose", "--scale", "1"].map(String::from).into());
-    let click_through = WindowOptions { click_through: true, ..Default::default() };
+    let click_through = { let mut __o: crate::WindowOptions = Default::default(); __o.click_through = true; __o };
     let (mut pool, desktop) = build_shared_pool(&args, click_through, false);
 
     assert_eq!(pool.capture, Some(1));
@@ -325,7 +325,7 @@ fn hidden_shared_compose_window_script_taps_types_ime_and_focuses_secondary() {
     });
     let _compose = app.shared_window(
         SharedWindowSpec::new("compose", "Compose", (160.0, 100.0), compose_view)
-            .options(WindowOptions { visible: false, ..Default::default() }),
+            .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
     );
 
     let args = [
@@ -391,7 +391,7 @@ fn t0_script_event_resolves_key_in_poll_opened_secondary_window() {
             s.opened = true;
             drop(tx.open_shared_window(
                 SharedWindowSpec::new("compose", "Compose", (100.0, 60.0), compose_view)
-                    .options(WindowOptions { visible: false, ..Default::default() }),
+                    .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o }),
             ));
         }
         false
@@ -463,12 +463,7 @@ fn desktop_window_flag_focuses_selected_window_for_initial_key_resolution() {
             ..AppSpec::new(key, (80.0, 60.0), || unreachable!(), desk_view)
         };
         let app = App::new(spec).init(move || (key, h, k));
-        WindowSpec::from_app(key, app).options(WindowOptions {
-            borderless: true,
-            always_on_top: on_top,
-            position: Some(pos),
-            ..Default::default()
-        })
+        WindowSpec::from_app(key, app).options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o.always_on_top = on_top; __o.position = Some(pos); __o })
     };
 
     let args = [

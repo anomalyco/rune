@@ -258,7 +258,8 @@ impl Renderer {
     /// Like [`Self::image_bind_group`], selecting a single `mip` level of `images` (used by
     /// multi-mip block-compressed image textures so the shader samples `mip` via mip-0 loads).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn image_bind_group_mip(
+    #[doc(hidden)]
+    pub fn image_bind_group_mip(
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
@@ -334,7 +335,8 @@ pub(crate) fn device_uses_shared_textures(device: &rune_gpu::Device) -> bool {
 /// `Rgba8Unorm` view. `wgpu::Backend::Gl` (WebGL2 and Android/Linux GLES) lacks
 /// `DownlevelFlags::VIEW_FORMATS` and ignores view-format reinterpretation.
 #[inline]
-pub(crate) fn supports_plain_image_view(device: &rune_gpu::Device) -> bool {
+#[doc(hidden)]
+pub fn supports_plain_image_view(device: &rune_gpu::Device) -> bool {
     device.adapter_info().backend != rune_gpu::Backend::Gl
 }
 

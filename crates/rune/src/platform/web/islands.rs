@@ -2,6 +2,7 @@
 //! per-canvas input/resize/redraw routing, shared-state dirty fan-out, and clean single-island
 //! `IslandHandle::unmount()`.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;

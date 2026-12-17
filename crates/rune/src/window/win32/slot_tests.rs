@@ -976,7 +976,7 @@ mod win32 {
 
     #[test]
     fn turn_ends_paint_now_syncs_accessibility_in_the_same_turn() {
-        let src = include_str!("../host/any_host/turn.rs");
+        let src = include_str!("../../../../rune-host/src/window/host/any_host/turn.rs");
         let start = src.find("RedrawEffect::PaintNow => {").expect("PaintNow arm in turn_ends_in_turn");
         let arm = &src[start..start + 260];
         let paint_at = arm.find("self.paint(event_loop);").expect("PaintNow calls self.paint");

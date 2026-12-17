@@ -438,7 +438,7 @@ fn live_inspect_socket_exposes_and_resolves_overlay_virtual_file_dialogs() {
     let summary = host.inspect_summary();
     assert_eq!(summary["key"], "hud-inspect");
     assert_eq!(summary["overlay"], true);
-    let tree_payload = host.inspect_tree_payload();
+    let tree_payload = crate::tooling::inspect_socket::desktop_host::overlay_inspect_tree_payload(&host);
     assert_eq!(tree_payload["window"], "hud-inspect");
     assert_eq!(tree_payload["tree"]["fileDialog"]["kind"], "open");
     assert_eq!(tree_payload["tree"]["fileDialog"]["title"], "Inspect Overlay");
@@ -453,11 +453,11 @@ fn live_inspect_socket_exposes_and_resolves_overlay_virtual_file_dialogs() {
     };
     let (mut last_down, mut drag_target, mut active_drag_out) = ((0.0, 0.0), None, None);
     for (idx, ev) in input.events.iter().enumerate() {
-        host.inspect_dispatch_event(idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)
+        crate::tooling::inspect_socket::desktop_host::overlay_inspect_dispatch_event(&mut host, idx, ev, &mut last_down, &mut drag_target, &mut active_drag_out)
             .expect("resolve overlay file dialog via inspect socket");
     }
     assert!(!host.has_active_file_dialog());
-    assert!(host.inspect_tree_payload()["tree"].get("fileDialog").is_none());
+    assert!(crate::tooling::inspect_socket::desktop_host::overlay_inspect_tree_payload(&host)["tree"].get("fileDialog").is_none());
     host.app.with_driver(&mut |rt, drv| {
         let _ = rt.frame(drv, 1.0 / 60.0);
     });

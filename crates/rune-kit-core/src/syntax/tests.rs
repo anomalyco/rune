@@ -79,18 +79,20 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
         ("css", "a{b:1}"),
         ("yml", "a: 1"),
         ("diff", "+a"),
+        ("twig", "{% if x %}{{ x }}{% endif %}"),
+        ("bsl", "Процедура Тест() КонецПроцедуры"),
+        ("1c", "Процедура Тест() КонецПроцедуры"),
     ] {
         assert!(known(name), "{name}");
         assert!(!uncached(Some(name), code).is_empty(), "{name}");
     }
-    for lang in ["blood", "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "auto"] {
+    for lang in ["blood", "capnp", "purs", "jison", "soy", "auto"] {
         assert!(known(lang), "{lang}");
         assert!(!uncached(Some(lang), "pub fn greet(x: u32) -> bool { true }").is_empty(), "{lang}");
     }
     for lang in [
-        None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("log"),
-        Some("csv"), Some("math"), Some("MATH"), Some("console"), Some("terminal"), Some("adoc"),
-        Some("asciidoc"), Some("org"), Some("rst"),
+        None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("logs"),
+        Some("raw"), Some("math"), Some("MATH"), Some("terminal"),
     ] {
         if let Some(tag) = lang {
             assert!(!known(tag), "{tag:?}");
@@ -924,7 +926,7 @@ fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
         assert!(weak_rev.upgrade().is_none());
 
         // Builtin highlighter skips caching plain/non-code tags in SHARED_SPAN_CACHE.
-        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log"), Some("csv")] {
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("logs"), Some("raw")] {
             assert!(Highlighter::builtin().shared_spans(lang, &src, &dark, 0).is_empty());
         }
         assert_eq!(SHARED_SPAN_CACHE.with_borrow(|c| c.keys().count()), 0);

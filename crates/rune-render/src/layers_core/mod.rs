@@ -10,7 +10,6 @@ pub mod compat;
 pub mod descriptor;
 pub mod encode_tracker;
 pub mod fx_hooks;
-#[cfg(any(feature = "layer-effects", test))]
 mod fwd;
 pub mod page_bindings;
 pub mod policy;
@@ -100,7 +99,8 @@ pub struct LayersCore {
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
     pub descriptor_commit: DescriptorCommit,
-    pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
+    #[doc(hidden)]
+    pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -238,8 +238,9 @@ impl LayersCore {
             .target_glyph_bind(index, page)
     }
 
+    #[doc(hidden)]
     #[inline]
-    pub(crate) fn blur_cohort(&self) -> &[rune_paint::BlurCohortSlot] {
+    pub fn blur_cohort(&self) -> &[rune_paint::BlurCohortSlot] {
         &self.blur_cohort
     }
 

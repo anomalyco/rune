@@ -200,16 +200,15 @@ pub(super) fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput
         ),
         Some(_) => return Err("service.image must be an array of byte integers".to_owned()),
     };
-    let input = crate::ServiceInput {
-        text: opt_str("text")?,
-        urls: opt_str_vec("urls")?,
-        files: opt_str_vec("files")?
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect(),
-        image,
-        user_data: opt_str("user_data")?,
-    };
+    let mut input = crate::ServiceInput::default();
+    input.text = opt_str("text")?;
+    input.urls = opt_str_vec("urls")?;
+    input.files = opt_str_vec("files")?
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .collect();
+    input.image = image;
+    input.user_data = opt_str("user_data")?;
     Ok((message, input))
 }
 

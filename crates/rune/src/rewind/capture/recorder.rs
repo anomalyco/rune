@@ -289,6 +289,7 @@ impl CaptureRecorder {
                 self.omitted.key_events = self.omitted.key_events.saturating_add(1);
                 return;
             }
+            _ => return,
         };
 
         self.observed_events = self.observed_events.saturating_add(1);

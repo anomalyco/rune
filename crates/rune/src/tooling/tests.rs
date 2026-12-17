@@ -263,7 +263,7 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
     assert_eq!(plain.0, legacy.0, "default windows retain byte-identical PNG output");
     assert_eq!(plain.1.dimensions(), (40, 24));
     assert!(plain.1.pixels().all(|p| p[3] == 255));
-    let options = crate::WindowOptions { transparent: true, physical_size: Some((80, 60)), ..Default::default() };
+    let options = { let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o.physical_size = Some((80, 60)); __o };
     let transparent = render("transparent", options.clone(), None, false).1;
     assert_eq!(transparent.dimensions(), (80, 60));
     assert_eq!(transparent.get_pixel(0, 0)[3], 0);
@@ -427,9 +427,7 @@ fn video_streams_every_frame_into_ffmpeg() {
             .child(crate::el().absolute(0.0, 0.0).size(10.0, 10.0).fill(crate::oklch(0.6, 0.2, 30.0))));
         let args = ["--video", path.to_str().unwrap(), "--frames", "12", "--scale", "1", "--fps", "30",
             "--out", out.to_str().unwrap(), "--every", "3", "--snap", snap.to_str().unwrap(), "--at", "0.3"];
-        let app = crate::App::new(spec).window_options(crate::WindowOptions {
-            transparent: extension == "mov", ..Default::default()
-        });
+        let app = crate::App::new(spec).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = extension == "mov"; __o });
         headless(app, Args::parse_from(args.map(String::from).into()));
         let probe = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-count_frames", "-select_streams", "v:0",
@@ -480,9 +478,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
             "--scale", "2", "--at", "0.5", "--snap", snap.to_str().unwrap()];
         let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.map(String::from), move |displays| {
             assert_eq!(displays[0].size, (240, 160), "one display the backdrop's size");
-            [crate::WindowSpec::new("back", fill()).state(red).options(crate::WindowOptions {
-                position: Some((40, 40)), physical_size: Some((100, 60)), ..Default::default()
-            }), crate::WindowSpec::new("panel", fill()).state(blue).options(
+            [crate::WindowSpec::new("back", fill()).state(red).options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((40, 40)); __o.physical_size = Some((100, 60)); __o }), crate::WindowSpec::new("panel", fill()).state(blue).options(
                 crate::WindowOptions::default().borderless(true).position((160, 100)).physical_size((40, 40)).macos(|m| m.shadow(false)),
             )]
         }).unwrap().expect("desktop run returns headless report");
@@ -559,8 +555,8 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
-fn left() -> crate::WindowOptions { crate::WindowOptions { position: Some((20, 20)), physical_size: Some((100, 60)), ..Default::default() } }
-fn right() -> crate::WindowOptions { crate::WindowOptions { position: Some((160, 40)), physical_size: Some((60, 60)), ..Default::default() } }
+fn left() -> crate::WindowOptions { crate::WindowOptions::default().position((20, 20)).physical_size((100, 60)) }
+fn right() -> crate::WindowOptions { crate::WindowOptions::default().position((160, 40)).physical_size((60, 60)) }
 fn focus_of(run: &HeadlessRun, t: f64, key: &str) -> (bool, bool) {
     let f = run.windows_at(t).into_iter().find(|f| f.key == key).unwrap();
     (f.visible, f.focused)
@@ -604,7 +600,7 @@ fn desktop_window_closing_itself_on_blur_closes_in_that_frame() {
 
     // The last shown window closes; losing the keyboard, it opens `c`, which shows at once.
     let (png, run) = desktop_case("blur-open", r#"[{"t": 0.1, "type": "key", "name": "Enter"}]"#, 0.1, &[], || {
-        let (c, handle) = pair("c", BLUE, None, |_, _| {}, crate::WindowOptions { visible: false, ..right() });
+        let (c, handle) = pair("c", BLUE, None, |_, _| {}, { let mut __o: crate::WindowOptions = right(); __o.visible = false; __o });
         let (a, _) = pair("a", RED, Some(handle), |_, tx| tx.close_window(), left());
         let a = a.on_focus(|p, focused, _| if !focused && let Some(c) = &p.other { c.open() });
         vec![c.boxed(), a.boxed()]
@@ -647,7 +643,7 @@ fn desktop_click_through_window_never_takes_the_keyboard() {
     // `a` opens and focuses a click-through HUD; `a` keeps the keyboard.
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "type": "key", "name": "Enter"}]"#;
     let (_, run) = desktop_case("hud", script, 0.3, &[], || {
-        let hud = crate::WindowOptions { visible: false, click_through: true, borderless: true, ..right() };
+        let hud = { let mut __o: crate::WindowOptions = right(); __o.visible = false; __o.click_through = true; __o.borderless = true; __o };
         let (hud, handle) = pair("hud", BLUE, None, |_, _| {}, hud);
         let (a, _) = pair("a", RED, Some(handle), |hud, _| { hud.open(); hud.focus(); }, left());
         vec![a.boxed(), hud.boxed()]
@@ -762,7 +758,7 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
     // The launcher closes last, so a launcher-blind rule would pick it; `a` comes back.
     let launcher = || {
         let (position, physical_size) = (right().position, right().physical_size);
-        let options = crate::WindowOptions { visible: true, position, physical_size, ..crate::WindowOptions::launcher_panel() };
+        let options = { let mut __o: crate::WindowOptions = crate::WindowOptions::launcher_panel(); __o.visible = true; __o.position = position; __o.physical_size = physical_size; __o };
         closer("launcher", BLUE, false, options)
     };
     let script = r#"[{"t": 0.1, "type": "tap", "x": 30, "y": 25}, {"t": 0.2, "type": "key", "name": "Enter"},

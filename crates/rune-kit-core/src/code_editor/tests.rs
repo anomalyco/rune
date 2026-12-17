@@ -826,7 +826,7 @@ fn code_editor_span_cache_shares_rc_str_with_syntax_cache_and_caches_over_max_so
 
         // Builtin highlighter skips caching plain/non-code tags in SPAN_CACHE, while unknown
         // code tags resolve through Lang::AUTO.
-        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log")] {
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("logs")] {
             assert!(highlight::resolve_spans(None, None, lang, &theme, &src).is_empty());
         }
         assert_eq!(highlight::span_cache_stats().0, 0);

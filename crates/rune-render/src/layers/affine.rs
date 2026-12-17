@@ -4,6 +4,8 @@
 //! Pure rotations (`El::rotate` alone) stay on the uber shader's `Instance::turned` path so the
 //! precompiled Metal `.metallib` and DX12 `.dxbc` uber blobs remain untouched and fresh.
 use super::plan::Planned;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use super::*;
 
 /// Fragment + vertex shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).

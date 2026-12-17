@@ -344,7 +344,7 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             Event::Start(Tag::Table(_)) | Event::Rule => Tail::None,
             _ => b.tail,
         };
-        if b.code.is_none() && math.claim(&mut b, src, &ev, &range) {
+        if b.code.is_none() && math.claim(&mut b, src, parse_src, &ev, &range) {
             continue;
         }
         match ev {

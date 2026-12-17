@@ -212,7 +212,8 @@ pub struct OpenPass<'a, 'p> {
     /// Set once any `draw_backdrop_blur` in this pass sampled the cached pyramid directly.
     pub reused_blur: bool,
     /// Set once any `Disposition::Tiled` composite in this pass bound a cached tile texture.
-    pub(crate) read_tiled: bool,
+    #[doc(hidden)]
+    pub read_tiled: bool,
     /// Tracked GPU bindings and last applied scissor for pass-wide deduplication.
     render_state: PassRenderState,
 }
@@ -331,7 +332,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// Whether this pass's backing `CommandEncoder` is known to be tracked by this renderer.
     #[cfg(any(feature = "layer-effects", test))]
     #[inline]
-    pub(crate) fn has_tracked_encoder(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_tracked_encoder(&self) -> bool {
         match self {
             ActivePass::Borrowed { state } => state.tracked_encoder,
             ActivePass::Owned(_) => true,
@@ -413,7 +415,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
     /// Notes that this pass bound and drew a cached tiled `El::cache` texture.
     #[cfg(any(feature = "layer-effects", test))]
     #[inline]
-    pub(crate) fn mark_read_tiled(&mut self) {
+    #[doc(hidden)]
+    pub fn mark_read_tiled(&mut self) {
         match self {
             ActivePass::Owned(owned) => owned.read_tiled = true,
             ActivePass::Borrowed { state } => state.read_tiled = true,
@@ -423,7 +426,8 @@ impl<'a, 'p> ActivePass<'a, 'p> {
 
     /// Whether any draw in this pass bound a cached tiled `El::cache` texture.
     #[inline]
-    pub(crate) fn read_tiled(&self) -> bool {
+    #[doc(hidden)]
+    pub fn read_tiled(&self) -> bool {
         match self {
             ActivePass::Owned(owned) => owned.read_tiled,
             ActivePass::Borrowed { state } => state.read_tiled,
@@ -606,7 +610,7 @@ impl Renderer {
             } else {
                 None
             };
-            let Some((scissor, _)) = effect_backdrop::slot_scissor(instance, self.effect_backdrop_at(*at), origin, size, outer, None) else {
+            let Some((scissor, _)) = rune_paint::backdrop_math::slot_scissor(instance, self.effect_backdrop_at(*at), origin, size, outer, None) else {
                 continue;
             };
             let format = if target.is_some() { self.layer_format() } else { self.format };
@@ -724,8 +728,8 @@ impl Renderer {
     /// Whether this frame contains at least one active, non-occluded `Kind::BackdropBlur`.
     #[inline]
     pub(crate) fn has_active_backdrop_blur(&self, viewport: (u32, u32), cull_root_blurs: bool) -> bool {
-        if let Some(h) = backdrop_blur::hooks::get() {
-            (h.has_active_backdrop_blur)(self, viewport, cull_root_blurs)
+        if layers_core::fx_hooks::backdrop_blur_active() {
+            self.has_active_backdrop_blur_impl(viewport, cull_root_blurs)
         } else {
             debug_assert!(
                 !self.effects.iter().any(|(_, i)| i.kind() == Some(Kind::BackdropBlur)),
@@ -735,8 +739,8 @@ impl Renderer {
         }
     }
 
-    #[cfg(any(feature = "layer-effects", test))]
-    pub(crate) fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+    #[doc(hidden)]
+    pub fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
         vw > 0
             && vh > 0
             && self.effects.iter().any(|(at, i)| {
@@ -744,7 +748,7 @@ impl Renderer {
                     && self.effect_target(*at).is_some_and(|(target, _)| {
                         !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
                     })
-                    && backdrop_blur::plan_region(i, (vw, vh)).is_some()
+                    && rune_paint::backdrop_math::plan_region(i, (vw, vh)).is_some()
             })
     }
 }

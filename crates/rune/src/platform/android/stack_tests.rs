@@ -447,7 +447,7 @@ fn app_window_secondary_retains_state_across_close_and_reopen() {
             AppSpec::new("Prefs", (360.0, 800.0), Prefs::default, |_, _| el().w_full().h_full()),
         )
         .state(Prefs { count: 0, closes: Arc::clone(&close_count), seen: Arc::clone(&seen_counter) })
-        .options(WindowOptions { visible: false, ..Default::default() })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.visible = false; __o })
         .on_close(|p: &mut Prefs, _| {
             p.closes.fetch_add(1, Ordering::Relaxed);
             p.seen.store(p.count, Ordering::Relaxed);
@@ -680,7 +680,7 @@ fn window_options_transparent_propagates_to_runtime_and_page_stack() {
             "overlay",
             AppSpec::new("Overlay", (360.0, 800.0), || (), |_, _| el().w_full().h_full()),
         )
-        .options(WindowOptions { transparent: true, ..Default::default() }),
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o }),
     );
     assert!(stack.pump());
     stack.step_top_frame(0.0);
@@ -699,7 +699,7 @@ fn window_options_transparent_propagates_to_runtime_and_page_stack() {
 
     // Root App configured with App::window_options(transparent: true) starts transparent immediately.
     let transparent_app = App::new(AppSpec::new("Hud", (360.0, 800.0), || (), |_, _| el().w_full().h_full()))
-        .window_options(WindowOptions { transparent: true, ..Default::default() });
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o });
     let (mut hud_stack, _) = make_stack();
     hud_stack.set_viewport((360.0, 800.0), 3.0);
     hud_stack.set_initial(vec![WindowSpec::from_app("hud", transparent_app).into()]);

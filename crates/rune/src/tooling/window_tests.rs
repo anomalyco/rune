@@ -104,7 +104,7 @@ fn headless_chrome_overlay_paints_nothing_over_borderless_window() {
         });
         let mut app = crate::App::new(spec)
             .chrome(chrome)
-            .window_options(crate::WindowOptions { borderless: true, ..Default::default() });
+            .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.borderless = true; __o });
         if let Some(titlebar) = titlebar {
             app = app.titlebar(titlebar);
         }
@@ -439,6 +439,7 @@ fn headless_script_power_events_run_on_power_hook_and_publish_script_events() {
             crate::PowerEvent::ScreenUnlocked => "unlock",
             crate::PowerEvent::SessionInactive => "session-inactive",
             crate::PowerEvent::SessionActive => "session-active",
+            other => panic!("unexpected PowerEvent {other:?}"),
         };
         log.items.push(tag);
     });

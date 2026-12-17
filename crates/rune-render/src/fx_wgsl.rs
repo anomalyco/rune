@@ -14,9 +14,9 @@
 )]
 
 #[cfg(any(feature = "uber-shaders", test))]
-use super::{REQUIRE_PRECOMPILED_SHADERS, fnv1a_64_lf};
+use crate::uber_wgsl::{REQUIRE_PRECOMPILED_SHADERS, fnv1a_64_lf};
 #[cfg(all(any(feature = "uber-shaders", test), target_os = "windows"))]
-use super::fnv1a_64;
+use crate::uber_wgsl::fnv1a_64;
 
 #[cfg(any(feature = "uber-shaders", test))]
 include!("fx_wgsl_gen.rs.inc");
@@ -108,6 +108,7 @@ pub(crate) use flat_core_stub::*;
     any(
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         all(test, not(target_arch = "wasm32")),
     ),
     any(feature = "uber-shaders", test),
@@ -133,12 +134,12 @@ pub fn blur_atlas_composite() -> &'static str {
     }
     #[cfg(any(feature = "uber-shaders", test))]
     {
-        lean_native_select!(
+        crate::uber_wgsl::lean_native_select!(
             lean => BLUR_ATLAS_COMPOSITE,
             full => {
                 static BLUR_ATLAS_COMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                 BLUR_ATLAS_COMP
-                    .get_or_init(|| [super::CLIP, "\n", BLUR_ATLAS_COMPOSITE].concat())
+                    .get_or_init(|| [crate::CLIP_WGSL, "\n", BLUR_ATLAS_COMPOSITE].concat())
                     .as_str()
             },
         )

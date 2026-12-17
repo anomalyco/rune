@@ -699,7 +699,7 @@ fn real_repository_png_fixtures_decode_and_roundtrip() {
         }
     }
 
-    visit(&root.join("crates/rune/src/input/cursor"), limits, true, &mut decoded_count);
+    visit(&root.join("crates/rune-host/src/input/cursor"), limits, true, &mut decoded_count);
     visit(&root.join("crates/rune/tests/coretext"), limits, true, &mut decoded_count);
     visit(&root.join("site/public"), limits, false, &mut decoded_count);
     visit(&root.join("demo/fx"), limits, false, &mut decoded_count);

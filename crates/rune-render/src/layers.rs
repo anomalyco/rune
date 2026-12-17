@@ -16,6 +16,8 @@ pub mod scroll_fade_blur;
 pub mod plan;
 pub use crate::layers_core::policy;
 pub(crate) mod fx_ext;
+pub(crate) mod fx_table;
+use fx_ext::LayersEncodeFxExt as _;
 pub(crate) mod prepare;
 pub mod rest;
 pub mod scan;

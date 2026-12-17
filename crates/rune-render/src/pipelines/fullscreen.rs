@@ -45,7 +45,8 @@ impl<'a> FullscreenPipeline<'a> {
         Self::with_shaders(label, layout, FullscreenShaders::Tracked { vertex: shader, fragment: shader }, format)
     }
 
-    pub(crate) fn shaders(
+    #[doc(hidden)]
+    pub fn shaders(
         label: &'a str,
         layout: &'a rune_gpu::PipelineLayout,
         shaders: &'a crate::dxbc::Shaders,

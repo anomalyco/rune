@@ -198,11 +198,7 @@ fn apply_initial_position_attrs_handles_logical_macos_physical_and_non_macos() {
     assert_eq!(attrs.position, Some(Position::Logical(LogicalPosition::new(2000.0, 500.0))));
 
     // macOS physical WindowOptions::position resolves through target screen scale -> Position::Logical.
-    let opts = WindowOptions {
-        position: Some((-500, -1300)),
-        physical_size: Some((1500, 900)),
-        ..Default::default()
-    };
+    let opts = { let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((-500, -1300)); __o.physical_size = Some((1500, 900)); __o };
     let attrs = opts.attributes("Test", (640.0, 480.0), None, true);
     let attrs = apply_initial_position_attrs(attrs, None, &opts, Some((&screens, 2.0)));
     assert_eq!(attrs.position, Some(Position::Logical(LogicalPosition::new(-500.0, -1300.0))));
@@ -289,19 +285,19 @@ fn builders_preserve_hooks_positions_and_override_precedence() {
     // Precedence: logical_position overrides WindowOptions::position, and later WindowOptions::position
     // overrides logical_position, while WindowOptions { position: None, .. } keeps logical_position.
     let app = make()
-        .window_options(WindowOptions { position: Some((10, 20)), ..Default::default() })
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((10, 20)); __o })
         .logical_position((-500.0, -1300.0))
-        .window_options(WindowOptions { transparent: true, ..Default::default() });
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o });
     assert_eq!(app.window_options.position, None);
     assert_eq!(app.placement.logical_position, Some((-500.0, -1300.0)));
 
-    let app = app.window_options(WindowOptions { position: Some((30, 40)), ..Default::default() });
+    let app = app.window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((30, 40)); __o });
     assert_eq!(app.window_options.position, Some((30, 40)));
     assert_eq!(app.placement.logical_position, None);
 
     // WindowSpec builders mirror App builders.
     let spec = crate::WindowSpec::new("second", crate::AppSpec::new("Second", (640.0, 480.0), || (), |_, _| crate::el()))
-        .options(WindowOptions { position: Some((1, 2)), ..Default::default() })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((1, 2)); __o })
         .logical_position((150.0, 120.0))
         .on_placement(|_, _, _| false);
     assert_eq!(spec.options.position, None);
@@ -359,7 +355,7 @@ fn centered_builders_preserve_default_and_override_precedence() {
     // Later explicit physical position, logical_position, or window_placement supersedes centered.
     let phys = make()
         .centered()
-        .window_options(WindowOptions { position: Some((30, 40)), ..Default::default() });
+        .window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((30, 40)); __o });
     assert!(!phys.placement.centered);
     assert_eq!(phys.window_options.position, Some((30, 40)));
 
@@ -381,13 +377,13 @@ fn centered_builders_preserve_default_and_override_precedence() {
 
     // WindowSpec::centered mirrors App::centered and clears WindowSpec::options.position.
     let spec = crate::WindowSpec::new("dialog", crate::AppSpec::new("Dialog", (480.0, 320.0), || (), |_, _| crate::el()))
-        .options(WindowOptions { position: Some((5, 6)), ..Default::default() })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((5, 6)); __o })
         .centered()
-        .options(WindowOptions { resizable: false, ..Default::default() });
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.resizable = false; __o });
     assert!(spec.app.placement.centered);
     assert_eq!(spec.options.position, None);
 
-    let spec = spec.options(WindowOptions { position: Some((7, 8)), ..Default::default() });
+    let spec = spec.options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((7, 8)); __o });
     assert!(!spec.app.placement.centered);
     assert_eq!(spec.options.position, Some((7, 8)));
 }
@@ -480,11 +476,7 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
     // even for !Send state.
     let saved = sample_placement((-500, -1300), (1500, 900), 1.0, true, true, false);
     let spec = make()
-        .options(WindowOptions {
-            position: Some((10, 20)),
-            physical_size: Some((800, 600)),
-            ..Default::default()
-        })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((10, 20)); __o.physical_size = Some((800, 600)); __o })
         .logical_position((100.0, 200.0))
         .centered()
         .window_placement(saved)
@@ -505,11 +497,7 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
         ..Default::default()
     };
     let spec_zero = make()
-        .options(WindowOptions {
-            position: Some((1, 2)),
-            physical_size: Some((900, 700)),
-            ..Default::default()
-        })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((1, 2)); __o.physical_size = Some((900, 700)); __o })
         .window_placement(zero_full);
     assert_eq!(spec_zero.options.position, None);
     assert_eq!(spec_zero.options.physical_size, Some((900, 700)));
@@ -519,15 +507,15 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
     // Precedence: logical_position overrides WindowOptions::position and survives later options
     // with position: None; a later explicit WindowOptions::position overrides logical_position.
     let spec = make()
-        .options(WindowOptions { position: Some((10, 20)), ..Default::default() })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((10, 20)); __o })
         .logical_position((-500.0, -1300.0))
-        .options(WindowOptions { transparent: true, ..Default::default() })
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o })
         .options(WindowOptions::default().borderless(true).windows(|w| w));
     assert_eq!(spec.options.position, None);
     assert_eq!(spec.placement.logical_position, Some((-500.0, -1300.0)));
     assert!(!spec.placement.centered);
 
-    let spec = spec.options(WindowOptions { position: Some((30, 40)), ..Default::default() });
+    let spec = spec.options({ let mut __o: crate::WindowOptions = Default::default(); __o.position = Some((30, 40)); __o });
     assert_eq!(spec.options.position, Some((30, 40)));
     assert_eq!(spec.placement.logical_position, None);
 
@@ -536,7 +524,7 @@ fn shared_window_placement_builders_preserve_hooks_positions_and_override_preced
     let spec = make()
         .window_placement(saved)
         .centered()
-        .options(WindowOptions { resizable: false, ..Default::default() });
+        .options({ let mut __o: crate::WindowOptions = Default::default(); __o.resizable = false; __o });
     assert!(spec.placement.centered);
     assert_eq!(spec.options.position, None);
     assert_eq!(spec.placement.logical_position, None);

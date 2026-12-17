@@ -542,7 +542,7 @@ fn start_web_runtime_honors_window_options_transparent() {
     assert_eq!(opaque.clear_color()[3], 1.0, "opaque web runtime clears with alpha 1");
 
     let via_options = start(
-        crate::App::new(spec()).window_options(crate::WindowOptions { transparent: true, ..Default::default() }),
+        crate::App::new(spec()).window_options({ let mut __o: crate::WindowOptions = Default::default(); __o.transparent = true; __o }),
     );
     assert!(via_options.core().transparent, "WindowOptions::transparent propagates to web runtime");
     assert_eq!(via_options.clear_color(), [0.0; 4], "transparent web runtime clears to transparent black");

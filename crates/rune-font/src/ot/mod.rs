@@ -2,6 +2,7 @@ pub mod aat;
 pub(crate) mod buffer;
 pub(crate) mod complex;
 mod context;
+mod digest;
 pub(crate) mod fallback;
 #[allow(dead_code)] // `RangedPlan::has_ranged` has no callers yet.
 pub(crate) mod features;
@@ -18,6 +19,8 @@ pub(crate) mod value;
 
 #[cfg(test)]
 mod aat_tests;
+#[cfg(test)]
+mod context_digest_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]

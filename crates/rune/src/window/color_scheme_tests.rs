@@ -393,7 +393,7 @@ fn runtime_surface_dark_and_help_look_honor_color_scheme_without_opaque_root_fil
 #[test]
 fn start_web_runtime_seeds_app_color_scheme_for_transparent_and_unfilled_roots() {
     let app = crate::App::new(crate::AppSpec::new("WebScheme", (200.0, 120.0), || (), |_, _| crate::el()))
-        .window_options(crate::WindowOptions { transparent: true, ..crate::WindowOptions::default() })
+        .window_options({ let mut __o: crate::WindowOptions = crate::WindowOptions::default(); __o.transparent = true; __o })
         .color_scheme(ColorScheme::Light);
     let (mut rt, ..) = crate::platform::web_math::start_web_runtime(
         app,

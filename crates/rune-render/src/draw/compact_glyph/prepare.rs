@@ -66,7 +66,8 @@ impl Renderer {
     pub(crate) fn reset_compact_glyphs_to_inactive(&mut self) { self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive); }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reap_compact_glyph_workers(&mut self) { self.compact_glyph_draining.reap_finished(); }
+    #[doc(hidden)]
+    pub fn reap_compact_glyph_workers(&mut self) { self.compact_glyph_draining.reap_finished(); }
 
     #[inline]
     pub(crate) fn compact_glyphs_allowed(&self) -> bool {

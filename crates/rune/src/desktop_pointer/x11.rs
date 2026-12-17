@@ -31,7 +31,7 @@ pub(crate) fn start(
     let watch = DesktopMouseWatch::new(move |px, py, kind| {
         let metrics = crate::window::displays::primary_display_metrics();
         let (x, y) = super::physical_to_logical(px, py, metrics.origin_px, metrics.scale);
-        on_sample(DesktopPointerEvent { x, y, kind });
+        on_sample(DesktopPointerEvent::from_parts(x, y, kind));
     })
     .map_err(DesktopPointerError::Backend)?;
     Ok(X11Handle { _watch: watch })

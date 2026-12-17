@@ -100,7 +100,7 @@ fn handle_ns_event(ev: &NSEvent, on_sample: &SampleSink) {
     let Some(kind) = event_kind(ev) else { return };
     let Some((x, y)) = event_screen_point(ev) else { return };
     let _guard = InCallbackGuard::enter();
-    on_sample(DesktopPointerEvent { x, y, kind });
+    on_sample(DesktopPointerEvent::from_parts(x, y, kind));
 }
 
 fn install_on_main(

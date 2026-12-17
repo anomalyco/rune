@@ -1,6 +1,7 @@
 //! Unchanged layer-plan reuse validation (`Renderer::can_keep_unchanged_layers`).
 
 use super::LayersScanSuperFxExt as _;
+use super::super::fx_ext::LayersBlurAtlasPlanFxExt as _;
 use super::*;
 
 #[inline]

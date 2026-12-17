@@ -341,7 +341,7 @@ fn ordinary_redraw_preserves_live_resize_transaction_while_appkit_in_live_resize
 fn scale_change_and_resize_paths_share_guard_predicate_and_macos_zoom_defers_off_event_handler() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let geometry_src = std::fs::read_to_string(
-        manifest.join("src/window/host/events/window/geometry.rs"),
+        manifest.join("../rune-host/src/window/host/events/window/geometry.rs"),
     )
     .expect("read geometry.rs");
 
@@ -362,7 +362,7 @@ fn scale_change_and_resize_paths_share_guard_predicate_and_macos_zoom_defers_off
     // `chrome/mac.rs` must defer `zoom:` / `performZoom:` via `run_later` so winit's active
     // event handler returns before AppKit runs its `setFrame:display:animate:YES` loop.
     let chrome_mac_src = std::fs::read_to_string(
-        manifest.join("src/window/chrome/mac.rs"),
+        manifest.join("../rune-host/src/window/chrome/mac.rs"),
     )
     .expect("read chrome/mac.rs");
     assert!(
@@ -450,7 +450,7 @@ fn noop_occluded_false_preserves_presented_and_damage_while_genuine_uncover_clea
 
     // Verify `Host::set_cover` in `lifecycle.rs` guards `l.presented = None` on `was != self.life.covered()`.
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let lifecycle_src = std::fs::read_to_string(manifest.join("src/window/host/lifecycle.rs"))
+    let lifecycle_src = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/lifecycle.rs"))
         .expect("read lifecycle.rs");
     let set_cover_start = lifecycle_src.find("fn set_cover(").expect("set_cover in lifecycle.rs");
     let set_cover_end = lifecycle_src[set_cover_start..]

@@ -69,6 +69,7 @@ pub(super) fn group_named_menus<'a>(
                 }
             }
             Location::Dock => {}
+            _ => {}
         }
     }
     if let Some(title) = app_title

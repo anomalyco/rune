@@ -119,7 +119,6 @@ export function buildHighlightsWorkerScript() {
     const contList = ID_CONTINUE_ONLY.map((cp) => '0x' + cp.toString(16)).join(',');
     return `
 const PAGE = 65536;
-const INPUT = PAGE;
 const SLACK = 96;
 const RECORDS = 3;
 const FLAG_WIDE32 = 4;
@@ -176,7 +175,9 @@ function validateExports(e) {
     typeof e.liveChangesPtr === 'function' &&
     typeof e.liveStats === 'function' &&
     typeof e.highlight === 'function' &&
-    typeof e.highlightStream === 'function'
+    typeof e.highlightStream === 'function' &&
+    e.inputPtr != null &&
+    Number.isInteger(Number(e.inputPtr.value))
   );
 }
 
@@ -197,6 +198,9 @@ async function instantiateIsolated() {
         const cp = s.codePointAt(0);
         return (RE_ID_CONTINUE.test(s) || ID_CONTINUE_ONLY.has(cp)) ? 1 : 0;
       },
+      fence_language() { return 0; },
+      fence_lex() { return 0; },
+      lex_line() { return 0; },
     },
   };
   const instantiated = await WebAssembly.instantiate(compiledModule, imports);
@@ -279,14 +283,15 @@ async function handleHighlight(id, body) {
     if (!oneShotEx || poisoned) return sendErr(id, ERR_TRAPPED, true);
   }
   const ex = oneShotEx;
-  const need = (1 + Math.ceil((srcLen + SLACK) / PAGE)) * PAGE;
+  const inputPtr = Number(ex.inputPtr.value) >>> 0;
+  const need = Math.ceil((inputPtr + srcLen + SLACK) / PAGE) * PAGE;
   if (!ensureCapacityCapped(ex, need)) {
     await maybeRecycleOneShot(true);
     return sendErr(id, ERR_OVER_MEMORY, false);
   }
   const u8 = new Uint8Array(ex.memory.buffer);
-  u8.set(body.subarray(8, 8 + srcLen), INPUT);
-  u8[INPUT + srcLen] = 0;
+  u8.set(body.subarray(8, 8 + srcLen), inputPtr);
+  u8[inputPtr + srcLen] = 0;
   u8[0] = langId;
   u8[1] = RECORDS;
   new DataView(ex.memory.buffer).setUint32(2, srcLen >>> 0, true);

@@ -113,6 +113,10 @@ impl RuntimeCore {
             if !self.follow_keeps() {
                 break;
             }
+            if self.materialize_eager_scroll_culls() {
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
+            }
             if self.project_kept_chrome(instant_scroll) {
                 *chrome_projected = true;
                 self.sync_scroll_updates(app, completions_queued, sources, waits, animating);

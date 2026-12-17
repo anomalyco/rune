@@ -488,3 +488,47 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
     }
     false
 }
+
+/// Whether `nodes[row_start..row_end]` contains the target element or text highlight for a scroll
+/// reveal request (`(scope, key, highlight)`), respecting `in_scope` and `!n.is_secure()`.
+///
+/// Mirrors `materialize::row_matches_reveal` semantics so request pinning matches on-demand reveal
+/// materialization without altering `materialize.rs`.
+#[inline]
+#[doc(hidden)] pub fn row_matches_reveal(
+    nodes: &[Node],
+    row_start: usize,
+    row_end: usize,
+    scope: Option<&str>,
+    key: &str,
+    highlight: Option<&str>,
+) -> bool {
+    let has_highlight = |n: &Node, hkey: &str| {
+        !n.is_secure()
+            && n.text_spec().is_some_and(|spec| {
+                let path = n.path.as_str();
+                spec.cold.get().is_some_and(|c| {
+                    c.highlights.iter().any(|h| {
+                        h.key
+                            .as_deref()
+                            .is_some_and(|hk| crate::flight::selects_under(hkey, path, hk))
+                    })
+                })
+            })
+    };
+    if let Some(hkey) = highlight {
+        let has_key = nodes[row_start..row_end]
+            .iter()
+            .any(|n| super::super::path::in_scope(n.path.as_str(), scope) && n.named(key));
+        if !has_key {
+            return false;
+        }
+        return nodes[row_start..row_end]
+            .iter()
+            .any(|n| super::super::path::in_scope(n.path.as_str(), scope) && has_highlight(n, hkey));
+    }
+    nodes[row_start..row_end].iter().any(|n| {
+        super::super::path::in_scope(n.path.as_str(), scope)
+            && (n.named(key) || has_highlight(n, key))
+    })
+}
