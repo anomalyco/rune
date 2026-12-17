@@ -1,5 +1,5 @@
-//! Smoke tests for the non-`text-full` `lite_api` surface (`--no-default-features` and
-//! `--no-default-features --features text-system`).
+//! Smoke tests for the non-`text-full` `lite_api` surface (`--no-default-features --features`
+//! `lite-api` and `--no-default-features --features text-system`).
 
 use rune_core::tok::TextStyle;
 use rune_paint::atlas::{FillDriftSource, GlyphAtlas, OutlineSurface};

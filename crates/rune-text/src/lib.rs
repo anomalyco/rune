@@ -29,7 +29,10 @@ mod atlas;
 mod block;
 #[cfg(feature = "text-full")]
 mod direction;
-#[cfg(all(target_os = "windows", any(feature = "text-full", feature = "text-system")))]
+#[cfg(all(
+    target_os = "windows",
+    any(feature = "text-full", feature = "text-system-core")
+))]
 pub(crate) mod dwrite_com;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
@@ -44,7 +47,7 @@ pub mod fonts;
 pub mod icon;
 #[cfg(feature = "text-full")]
 mod layout;
-#[cfg(not(feature = "text-full"))]
+#[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 mod lite_api;
 #[cfg(feature = "text-full")]
 mod measure;
@@ -70,29 +73,29 @@ mod raster;
 pub mod segmenter;
 #[cfg(feature = "text-full")]
 mod system;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub mod system_text;
 #[cfg(feature = "text-full")]
 mod whitespace;
 
 #[cfg(feature = "text-full")]
 pub use exports::*;
-#[cfg(not(feature = "text-full"))]
+#[cfg(all(not(feature = "text-full"), feature = "lite-api"))]
 pub use lite_api::*;
 
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::GlyphMask;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::GlyphPlacement;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::ShapedLine;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemFontFamily;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemFontStyle;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::SystemTextEngine;
-#[cfg(feature = "text-system")]
+#[cfg(feature = "text-system-core")]
 pub use system_text::rasterize_alpha_mask;
 
 #[cfg(feature = "text-full")]

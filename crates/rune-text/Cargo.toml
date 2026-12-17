@@ -17,9 +17,13 @@ text-full = [
     "dep:harfrust",
     "dep:libc",
     "dep:procwatch",
+    "dep:rune-core",
     "dep:rune-font",
+    "dep:rune-image",
     "dep:rune-justify",
+    "dep:rune-motion",
     "dep:rune-objc",
+    "dep:rune-paint",
     "dep:rune-svg",
     "dep:rune-unicode",
     "dep:skrifa",
@@ -27,18 +31,37 @@ text-full = [
     "dep:zeroize",
     "rune-image/runtime",
 ]
-# Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
-# DirectWrite (`dwrite.dll` via `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple,
-# and runtime `dlopen` Fontconfig + FreeType on Unix (single-font LTR simple-script lookup +
-# kerning; complex shaping, bidi, and multi-font fallback require `text-full`). Intended for
-# minimal builds using
-# `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
-# `font-types`/`bytemuck_derive`/`syn` dependencies.
-text-system = [
+# Minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`system_text` /
+# `SystemTextEngine` and Windows `dwrite_com` only), omitting the `lite_api` compatibility facade
+# (`TextSystem`, shelf `Atlas`, and stub re-exports) plus `rune-image`, `rune-paint`, `bytemuck`,
+# `procwatch`, and the direct `rune-motion` edge. Backed by DirectWrite (`dwrite.dll` via
+# `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple, and runtime `dlopen` Fontconfig
+# + FreeType on Unix (single-font LTR simple-script lookup + kerning; complex shaping, bidi, and
+# multi-font fallback require `text-full`). `dep:rune-core` stays enabled here because Windows
+# `dwrite_com` and `system_text::win32*` use `rune_core::com` and Cargo features cannot be scoped
+# per target (Linux and Apple backends do not import `rune-core` directly).
+text-system-core = [
     "dep:libc",
+    "dep:rune-core",
     "dep:rune-objc",
     "dep:rune-win32",
 ]
+# Non-`text-full` `exports.rs` / `TextSystem` compatibility surface (`lite_api`) and
+# `rune_paint::atlas` bridge impls without `harfrust`, `skrifa`, `read-fonts`, `font-types`,
+# `rune-unicode`, `rune-svg`, or `rune-justify`. Enabled alongside `text-system-core` by
+# `text-system`, and by `rune` / `rune-el` so non-`text-full` builds retain inert stubs; compiled
+# out whenever `text-full` is enabled.
+lite-api = [
+    "dep:rune-core",
+    "dep:rune-image",
+    "dep:rune-motion",
+    "dep:rune-paint",
+]
+# Opt-in lean OS-native text shaper (`text-system-core`) paired with the non-`text-full`
+# `TextSystem` / `Atlas` compatibility surface (`lite-api`). Intended for minimal builds using
+# `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
+# `font-types`/`bytemuck_derive`/`syn` dependencies.
+text-system = ["text-system-core", "lite-api"]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
@@ -87,12 +110,12 @@ autohint-shaping = ["text-full", "skrifa/autohint_shaping"]
 bytemuck = { workspace = true, optional = true }
 harfrust = { workspace = true, optional = true }
 procwatch = { workspace = true, optional = true }
-rune-core = { workspace = true }
+rune-core = { workspace = true, optional = true }
 rune-font = { workspace = true, optional = true }
-rune-image = { workspace = true }
+rune-image = { workspace = true, optional = true }
 rune-justify = { workspace = true, optional = true }
-rune-motion = { workspace = true }
-rune-paint = { workspace = true }
+rune-motion = { workspace = true, optional = true }
+rune-paint = { workspace = true, optional = true }
 rune-svg = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
@@ -129,7 +152,7 @@ web-sys = { workspace = true, optional = true, features = [
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour
-# emoji under `text-full`, and grayscale glyph masks across Apple platforms under `text-system`),
+# emoji under `text-full`, and grayscale glyph masks across Apple platforms under `text-system-core`),
 # and CoreText font fallback/family lookups and `CTLine`/`CTRun`/`CTTypesetter` shaping.
 rune-objc = { workspace = true, optional = true, features = ["core-graphics", "core-text"] }
 

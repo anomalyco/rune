@@ -1,8 +1,9 @@
-//! Lean OS-native text shaping and `R8Unorm` glyph mask rasterization (`feature = "text-system"`).
+//! Lean OS-native text shaping and `R8Unorm` glyph mask rasterization
+//! (`feature = "text-system-core"`, also enabled by `feature = "text-system"`).
 //!
-//! Intended strictly for opt-in minimal builds (`--no-default-features --features text-system`)
-//! that omit `harfrust`, `skrifa`, `read-fonts`, `font-types`, and `bytemuck_derive`. Default
-//! builds keep `text-full` enabled unchanged.
+//! Intended strictly for opt-in minimal builds (`--no-default-features --features text-system-core`
+//! or `text-system`) that omit `harfrust`, `skrifa`, `read-fonts`, `font-types`, and
+//! `bytemuck_derive`. Default builds keep `text-full` enabled unchanged.
 //!
 //! Backends:
 //! - Windows: DirectWrite (`dwrite.dll` via [`crate::dwrite_com`] and `rune_core::com`).

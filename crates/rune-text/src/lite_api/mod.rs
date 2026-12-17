@@ -1,4 +1,5 @@
-//! Non-`text-full` public API surface for `rune-text`.
+//! Non-`text-full` public API surface for `rune-text` (`feature = "lite-api"`, implied by
+//! `text-system`).
 //!
 //! Exports the same root symbols and hidden submodules as `text-full` (`exports.rs` plus
 //! `TextSystem`, `engine`, `fonts`, `icon`, `outline`, `profile`, and `segmenter`) without
@@ -50,7 +51,7 @@ mod sysicons;
 mod system;
 mod views;
 
-#[cfg(all(test, not(feature = "text-full")))]
+#[cfg(all(test, not(feature = "text-full"), feature = "lite-api"))]
 mod tests;
 
 pub use atlas::{ATLAS_SIZE, Atlas, AtlasCpuResidency, QueuedFill};
