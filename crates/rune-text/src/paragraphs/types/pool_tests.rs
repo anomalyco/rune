@@ -450,11 +450,10 @@ fn fill_paragraphs_in_place_caps_large_lazy_split_run_capacity() {
     assert!(pl.waiting());
     assert!(pl.paragraphs.iter().any(|p| p.is_run()), "trailing run must still be unsplit");
 
-    // Clone via `fill_paragraphs` on an already-shaped top window (`reach = 0`) to obtain a
-    // single-owner lazy layout with exact `capacity == len > PARAGRAPH_POOL_MAX_CAP`.
-    let (mut pl_exact, _) = ts
-        .fill_paragraphs(&pl, std::time::Duration::MAX, (0.0, 0.0), 0.0)
-        .expect("exact-capacity lazy clone");
+    // Clone `pl` with an exact-capacity `Vec<Paragraph>` (`capacity == len > PARAGRAPH_POOL_MAX_CAP`).
+    let mut raw_exact = (*pl).clone();
+    raw_exact.paragraphs = Rc::new(pl.paragraphs.to_vec());
+    let mut pl_exact = Rc::new(raw_exact);
     drop(pl);
     let len_before = pl_exact.paragraphs.len();
     assert!(len_before > PARAGRAPH_POOL_MAX_CAP);

@@ -463,7 +463,17 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 .text
                 .fill_paragraphs_in_place(&mut p, rem_budget, rows, eff_reach)
             else {
+                let node_id = self.tree.nodes[i].id;
+                let stale = p.waiting() && self.tree.nodes[i].text_epoch() != self.text.text_epoch();
                 self.tree.nodes[i].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+                if stale {
+                    let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                    if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                        commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                    }
+                    self.commit.relayout = true;
+                }
+                self.paint.text_rows.remove(&node_id);
                 continue;
             };
             shaped_any = true;

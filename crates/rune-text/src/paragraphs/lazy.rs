@@ -134,8 +134,7 @@ struct FillMeta<'a> {
 }
 
 struct FillOutcome {
-    moved: bool,
-    left: bool,
+    moved: bool, left: bool, did_work: bool,
     height: f32,
     width_top2: types::Top2Width,
     full_width_top2: types::Top2Width,
@@ -423,11 +422,13 @@ impl TextSystem {
         if laid.shaped_epoch.get() != self.shaped_epoch {
             let mut r = (laid.lazy.is_some() && self.is_system_fallback_epoch(laid.shaped_epoch.get())).then(|| Rc::new(laid.clone()))?;
             if !self.refresh_waiting_for_fill(&mut r) { return None; }
-            let (b, m) = self.fill_paragraphs(&r, budget, rows, reach)?;
-            let moved = m || b.height != laid.height;
-            return Some((b, moved));
+            return Some(match self.fill_paragraphs(&r, budget, rows, reach) {
+                Some((b, m)) => (b, m || b.height != laid.height),
+                None => { let m = r.height != laid.height; (r, m) }
+            });
         }
         let mut lazy = laid.lazy.clone()?;
+        let band = types::fill_band(rows, reach).filter(|&(t, b)| laid.has_waiting_in_rows(t, b))?;
         let cache_key = lazy.cache_key;
         let mut paragraphs = (*laid.paragraphs).clone();
         let mut shifts = laid.keyed.as_ref().map_or(types::ShiftTable::Empty, |k| k.shifts.clone());
@@ -443,7 +444,8 @@ impl TextSystem {
             prev_metrics: laid.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
             primary_face: laid.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: false,
         };
-        let out = self.fill_paragraphs_core(&mut paragraphs, &mut shifts, &lazy, meta, budget, rows, reach);
+        let out = self.fill_paragraphs_core(&mut paragraphs, &mut shifts, &lazy, meta, budget, rows, band);
+        if !out.did_work { return None; }
         let new_id = types::ParagraphLayoutId::next();
         let mut raw_built = laid.with_filled(
             new_id,
@@ -488,27 +490,23 @@ impl TextSystem {
         let (stale_h, was_stale) = (laid.height, laid.shaped_epoch.get() != self.shaped_epoch);
         if was_stale && !self.refresh_waiting_for_fill(laid) { return None; }
         let cache_key = laid.lazy.as_ref()?.cache_key;
-        let in_cache = self
-            .paragraphs
-            .get(&cache_key)
-            .is_some_and(|e| Rc::ptr_eq(&e.value, laid));
-        let in_last = self
-            .last_paragraphs
-            .as_ref()
-            .is_some_and(|l| Rc::ptr_eq(l, laid));
+        let Some(band) = types::fill_band(rows, reach).filter(|&(t, b)| laid.has_waiting_in_rows(t, b)) else {
+            return was_stale.then(|| laid.height != stale_h);
+        };
+        let in_cache = self.paragraphs.get(&cache_key).is_some_and(|e| Rc::ptr_eq(&e.value, laid));
+        let in_last = self.last_paragraphs.as_ref().is_some_and(|l| Rc::ptr_eq(l, laid));
         let expected_refs = 1 + usize::from(in_cache) + usize::from(in_last);
         if Rc::strong_count(laid) != expected_refs || Rc::weak_count(laid) != 0 {
-            let (built, moved) = self.fill_paragraphs(laid, budget, rows, reach)?;
-            *laid = built;
-            return Some(moved || (was_stale && laid.height != stale_h));
+            return match self.fill_paragraphs(laid, budget, rows, reach) {
+                Some((built, moved)) => { *laid = built; Some(moved || (was_stale && laid.height != stale_h)) }
+                None => was_stale.then(|| laid.height != stale_h),
+            };
         }
-        if in_last {
-            self.last_paragraphs = None;
-        }
-        let promoted = if in_cache {
-            self.paragraphs.remove_for_inplace(&cache_key).as_ref().is_some_and(Entry::is_promoted)
+        if in_last { self.last_paragraphs = None; }
+        let (promoted, old_meta) = if in_cache {
+            self.paragraphs.remove_for_inplace(&cache_key).map_or((false, None), |e| (e.is_promoted(), Some((e.used, e.cost as usize))))
         } else {
-            self.paragraphs.get(&cache_key).is_some_and(Entry::is_promoted)
+            (self.paragraphs.get(&cache_key).is_some_and(Entry::is_promoted), None)
         };
         let pl = Rc::get_mut(laid).expect("verified sole Rc owner");
         let mut lazy = pl.lazy.take().expect("checked lazy present");
@@ -525,7 +523,15 @@ impl TextSystem {
             prev_metrics: pl.keyed.as_ref().map(|k| (k.width_top2, k.full_width_top2, k.exact_int_y)),
             primary_face: pl.keyed.as_ref().and_then(|k| k.primary_face), lazy_unique: Rc::strong_count(&lazy) == 1 && Rc::weak_count(&lazy) == 0,
         };
-        let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &mut shifts, &lazy, meta, budget, rows, reach);
+        let out = self.fill_paragraphs_core(Rc::make_mut(&mut pl.paragraphs), &mut shifts, &lazy, meta, budget, rows, band);
+        if !out.did_work && !was_stale {
+            let whole = pl.whole;
+            pl.lazy = Some(lazy);
+            if let Some(k) = pl.keyed.as_mut() { k.set_shifts(shifts); }
+            if let Some((used, cost)) = old_meta { self.paragraphs.insert(cache_key, Entry::new(laid.clone(), used, cost, whole).with_promoted(promoted)); }
+            if in_last { self.last_paragraphs = Some(laid.clone()); }
+            return None;
+        }
         let new_id = types::ParagraphLayoutId::next();
         pl.id = new_id;
         pl.width = out.width_top2.max;
@@ -567,26 +573,14 @@ impl TextSystem {
         lazy: &Lazy,
         meta: FillMeta<'_>,
         budget: std::time::Duration,
-        rows: (f32, f32),
-        reach: f32,
+        rows: (f32, f32), band: (f32, f32),
     ) -> FillOutcome {
         // The crate's clock: the standard library's has none in a browser, and panics there.
         let start = rune_core::time::now();
-        let distance = |paragraphs: &[Paragraph], shifts: &types::ShiftTable, idx: usize| {
-            let p = &paragraphs[idx];
-            let py = p.y_shifted(shifts.delta_at(idx));
-            if py + p.height >= rows.0 && py <= rows.1 {
-                0.0
-            } else {
-                (rows.0 - py - p.height).max(py - rows.1)
-            }
-        };
-        let mut mid = shifts.partition_point(paragraphs, |p, sh| p.y_shifted(sh) + p.height < rows.0);
-        let mut fwd = paragraphs[mid..]
-            .iter()
-            .position(|p| !p.is_shaped())
-            .map(|i| mid + i);
+        let mut mid = types::fill_anchor(paragraphs, shifts, rows.0, band.0, meta.old_height);
+        let mut fwd = paragraphs[mid..].iter().position(|p| !p.is_shaped()).map(|i| mid + i);
         let mut bwd = paragraphs[..mid].iter().rposition(|p| !p.is_shaped());
+        let mut skipped_waiting = false;
         let mut stats = (lazy.cost_stats.0 == meta.old_id)
             .then_some((lazy.cost_stats.1, lazy.cost_stats.2));
         let mut waiting_records = (lazy.waiting_stats.0 == meta.old_id)
@@ -595,7 +589,7 @@ impl TextSystem {
             Some((wt, fwt, ex)) => (Some(wt), Some(fwt), ex),
             None => (None, None, false),
         };
-        let (mut moved, mut shaped_any, mut all_single_line) = (false, false, true);
+        let (mut moved, mut shaped_any, mut split_any, mut all_single_line) = (false, false, false, true);
         let mut unclean_added = 0u32;
         let can_mark_clean = !meta.has_widgets && meta.text_indent == 0.0 && meta.line_layouts.is_empty() && self.font_state.script_fallbacks.is_empty() && !self.has_measurer();
         let can_share_fill = !meta.has_widgets && meta.hanging_indent.is_none() && !lazy.byte_order;
@@ -603,13 +597,9 @@ impl TextSystem {
         let mut reuse_slots: [Option<FillReuseSlot>; 4] = [const { None }; 4];
         loop {
             if shaped_any && start.elapsed() >= budget { break; }
-            let k = match (fwd, bwd) {
-                (Some(u), Some(d)) => if distance(paragraphs, shifts, u) <= distance(paragraphs, shifts, d) { u } else { d },
-                (Some(k), None) | (None, Some(k)) => k,
-                (None, None) => break,
-            };
-            if distance(paragraphs, shifts, k) > reach { break; }
+            let Some(k) = types::pick_in_fill_band(paragraphs, shifts, &mut fwd, &mut bwd, &mut skipped_waiting, rows, band) else { break };
             if paragraphs[k].is_run() {
+                split_any = true;
                 let old_para_len = paragraphs.len();
                 let old_widths = paragraphs[k].widths;
                 let lines = split::split_run(lazy, meta.max_width, meta.align, paragraphs, k, shifts.delta_at(k), rows, self.shaped_epoch, self.font_state.family_features_hash, meta.lazy_unique);
@@ -733,7 +723,7 @@ impl TextSystem {
             shaped_any = true;
         }
         drop(reuse_slots);
-        let left = fwd.is_some() || bwd.is_some();
+        let left = skipped_waiting || fwd.is_some() || bwd.is_some();
         #[cfg(debug_assertions)]
         if paragraphs.len() <= 1024 {
             let actual = paragraphs.iter().filter(|p| !p.is_shaped()).count();
@@ -794,6 +784,6 @@ impl TextSystem {
             exact_int &= total_h < 16_777_216.0;
             (total_h, wt, fwt, exact_int)
         };
-        FillOutcome { moved, left, height, width_top2, full_width_top2, exact_int_y, stats, waiting_records, unclean_added }
+        FillOutcome { moved, left, did_work: shaped_any || split_any, height, width_top2, full_width_top2, exact_int_y, stats, waiting_records, unclean_added }
     }
 }

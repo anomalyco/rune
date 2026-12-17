@@ -10,7 +10,7 @@ pub(super) use piece::{inside, move_line_columns, no_wrap_ranges_in, pills_in, s
 pub(crate) use pool::clear_paragraph_vec_pool;
 pub(super) use pool::{recycle_paragraph_vec, reserve_paragraph_growth, take_paragraph_vec};
 pub use shifts::{ResolvedParagraph, ResolvedParagraphs};
-pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, materialize_prefix};
+pub(super) use shifts::{SAFE_F32_MONO_LIMIT, ShiftCursor, ShiftDelta, ShiftTable, fill_anchor, fill_band, materialize_prefix, pick_in_fill_band};
 
 /// A text node's layout: one paragraph layout, a multi-column flow over one layout, or a
 /// by-paragraph field's stack of them.

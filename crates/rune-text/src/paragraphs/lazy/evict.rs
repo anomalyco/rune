@@ -415,6 +415,9 @@ impl TextSystem {
             let Some(m) = k.lazy_meta.as_ref() else { return false };
             let ck = laid.lazy.as_deref().map_or(k.cache_key, |l| l.cache_key);
             if ck == 0 || k.doc_len != content.len() || laid.lazy.as_deref().is_some_and(|lz| lz.content.len() != content.len()) {
+                let pinned = normalize_pinned(pinned_bytes);
+                let stamp = evict_stamp(laid.id, keep_rows, hash_pinned(&pinned), Rc::strong_count(laid), laid.shaped_epoch.get());
+                k.evict_state.set(Some((stamp, EVICT_DONE, 0, 0)));
                 return false;
             }
             (Rc::clone(m), ck)
