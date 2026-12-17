@@ -6,7 +6,7 @@ mod ogg;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use crate::aac::{self, AacDecoder, AdtsFrameIter, AdtsHeader, AudioSpecificConfig};
+use crate::aac::{self, AacDecoder, AacError, AdtsHeader, AudioSpecificConfig};
 use crate::error::{AudioError, DecodeLimits, map_mp3_err, map_mp4_err, try_reserve_bounded};
 use crate::flac;
 use crate::mp3::{self, Mp3Limits};
@@ -87,6 +87,7 @@ pub(crate) fn decode_container(
     bytes: &[u8],
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     match format {
@@ -106,11 +107,11 @@ pub(crate) fn decode_container(
             info.total_frames = Some((out.len() / usize::from(flac_info.channels)) as u64);
             Ok((info, 0, 0))
         }
-        AudioFormat::Ogg => self::ogg::decode_ogg(bytes, limits, apply_trim, out),
-        AudioFormat::Ebml => self::ebml::decode_ebml(bytes, limits, apply_trim, out),
-        AudioFormat::Mp3 => decode_mp3(bytes, limits, apply_trim, out),
-        AudioFormat::Aac => decode_aac_adts(bytes, limits, out),
-        AudioFormat::Mp4 => decode_mp4(bytes, limits, apply_trim, out),
+        AudioFormat::Ogg => self::ogg::decode_ogg(bytes, limits, apply_trim, skip_corrupt, out),
+        AudioFormat::Ebml => self::ebml::decode_ebml(bytes, limits, apply_trim, skip_corrupt, out),
+        AudioFormat::Mp3 => decode_mp3(bytes, limits, apply_trim, skip_corrupt, out),
+        AudioFormat::Aac => decode_aac_adts(bytes, limits, skip_corrupt, out),
+        AudioFormat::Mp4 => decode_mp4(bytes, limits, apply_trim, skip_corrupt, out),
         AudioFormat::Unknown => Err(AudioError::UnsupportedFormat),
     }
 }
@@ -119,6 +120,7 @@ fn decode_mp3(
     bytes: &[u8],
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let probed = mp3::probe_mp3(bytes).map_err(|e| map_mp3_err(e, limits))?;
@@ -127,8 +129,9 @@ fn decode_mp3(
         max_frames: limits.max_frames,
         max_bytes: limits.max_bytes,
     };
-    let mp3_info =
-        mp3::decode_mp3_into(bytes, &mp3_limits, out).map_err(|e| map_mp3_err(e, limits))?;
+    let mp3_info = mp3::Mp3Decoder::with_limits(mp3_limits)
+        .decode_all_into_with_options(bytes, skip_corrupt, out)
+        .map_err(|e| map_mp3_err(e, limits))?;
     let ch = usize::from(mp3_info.channels);
     let (leading, trailing) = if apply_trim
         && (mp3_info.gapless.encoder_delay > 0 || mp3_info.gapless.encoder_padding > 0)
@@ -157,6 +160,7 @@ fn decode_mp3(
 fn decode_aac_adts(
     bytes: &[u8],
     limits: &DecodeLimits,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let first = probe_aac_info(bytes)?;
@@ -167,15 +171,52 @@ fn decode_aac_adts(
 
     let mut dec = AacDecoder::new_adts();
     let mut decoded_frames = 0u64;
-    for frame in AdtsFrameIter::new(bytes) {
-        let end = frame.offset + usize::from(frame.header.frame_len);
-        let expected = u64::from(frame.header.raw_data_blocks) * (aac::SAMPLES_PER_FRAME as u64);
-        decoded_frames = checked_add_frames(decoded_frames, expected, limits)?;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let tail = &bytes[offset..];
+        if (tail.len() == 128 && tail.starts_with(b"TAG")) || tail.iter().all(|&b| b == 0) {
+            break;
+        }
+        let header = match AdtsHeader::parse(tail) {
+            Ok(hdr) => hdr,
+            Err(AacError::UnexpectedEof) => {
+                if tail[0] != 0xFF || (tail.len() >= 2 && (tail[1] & 0xF0) != 0xF0) {
+                    return Err(AudioError::InvalidData);
+                }
+                return Err(AudioError::UnexpectedEof);
+            }
+            Err(AacError::InvalidSync) => return Err(AudioError::InvalidData),
+            Err(e) => return Err(e.into()),
+        };
+        if header.object_type != AOT_AAC_LC {
+            return Err(AudioError::UnsupportedFormat);
+        }
+        let frame_ch = header.channels().ok_or(AudioError::UnsupportedFormat)?;
+        if frame_ch > aac::MAX_CHANNELS
+            || header.sample_rate != first.sample_rate
+            || u16::from(frame_ch) != first.channels
+        {
+            return Err(AudioError::UnsupportedFormat);
+        }
+        let frame_len = usize::from(header.frame_len);
+        let end = offset
+            .checked_add(frame_len)
+            .ok_or(AudioError::UnexpectedEof)?;
+        if end > bytes.len() {
+            return Err(AudioError::UnexpectedEof);
+        }
+        let expected = u64::from(header.raw_data_blocks) * (aac::SAMPLES_PER_FRAME as u64);
+        let next_frames = checked_add_frames(decoded_frames, expected, limits)?;
         let add_samples = (expected as usize)
             .checked_mul(ch)
             .ok_or_else(|| overflow_err(limits))?;
         reserve_audio_samples(out, add_samples, 0, limits, max_samples)?;
-        let _n = dec.decode_frame(&bytes[frame.offset..end], out)?;
+        match dec.decode_frame(&bytes[offset..end], out) {
+            Ok(_n) => decoded_frames = next_frames,
+            Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
+            Err(e) => return Err(e.into()),
+        }
+        offset = end;
     }
     if decoded_frames == 0 {
         return Err(AudioError::UnexpectedEof);
@@ -194,6 +235,7 @@ fn decode_mp4(
     bytes: &[u8],
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let probed = mp4::probe_mp4(bytes).map_err(|e| map_mp4_err(e, limits))?;
@@ -229,7 +271,11 @@ fn decode_mp4(
             let max_samples = max_samples_for(limits, ch_u16);
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
                 reserve_audio_samples(out, aac::SAMPLES_PER_FRAME * ch, 0, limits, max_samples)?;
-                let _n = dec.decode_frame(sample.data, out)?;
+                match dec.decode_frame(sample.data, out) {
+                    Ok(_n) => {}
+                    Err(e) if skip_corrupt && is_skippable_aac_err(e) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             (dec.sample_rate(), ch_u16, None, 0u16)
         }
@@ -242,13 +288,21 @@ fn decode_mp4(
             let max_samples = max_samples_for(limits, ch_u16);
             let mut decoded_frames = 0u64;
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
-                let pkt_frames = opus_packet_frames(sample.data, dec.last_frame_size())?;
-                decoded_frames = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
+                let pkt_frames = match opus_packet_frames(sample.data, dec.last_frame_size()) {
+                    Ok(n) => n,
+                    Err(e) if skip_corrupt && is_skippable_opus_err(e) => continue,
+                    Err(e) => return Err(e),
+                };
+                let next_frames = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
                 let add = pkt_frames
                     .checked_mul(ch)
                     .ok_or_else(|| overflow_err(limits))?;
                 reserve_audio_samples(out, add, scratch_bytes, limits, max_samples)?;
-                let _n = dec.decode_packet(sample.data, out)?;
+                match dec.decode_packet(sample.data, out) {
+                    Ok(_n) => decoded_frames = next_frames,
+                    Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
+                    Err(e) => return Err(e),
+                }
             }
             (opus::SAMPLE_RATE_HZ, ch_u16, None, dec.pre_skip())
         }
@@ -256,8 +310,11 @@ fn decode_mp4(
             let (flac_info, _) = flac::parse_metadata_blocks(dfla)?;
             let mut scratch = Vec::new();
             while let Some(sample) = reader.next_sample().map_err(|e| map_mp4_err(e, limits))? {
-                let _n =
-                    flac::decode_flac_frame(sample.data, &flac_info, limits, &mut scratch, out)?;
+                match flac::decode_flac_frame(sample.data, &flac_info, limits, &mut scratch, out) {
+                    Ok(_n) => {}
+                    Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
+                    Err(e) => return Err(e),
+                }
             }
             (
                 flac_info.sample_rate,
@@ -290,6 +347,34 @@ fn decode_mp4(
         total_frames: Some((out.len() / ch) as u64),
     };
     Ok((info, leading, trailing))
+}
+
+#[inline]
+const fn is_skippable_opus_err(err: AudioError) -> bool {
+    matches!(err, AudioError::InvalidData | AudioError::UnexpectedEof)
+}
+
+#[inline]
+const fn is_skippable_vorbis_err(err: crate::vorbis::VorbisError) -> bool {
+    use crate::vorbis::VorbisError;
+    matches!(err, VorbisError::InvalidPacket | VorbisError::UnexpectedEof)
+}
+
+#[inline]
+const fn is_skippable_aac_err(err: AacError) -> bool {
+    matches!(err, AacError::InvalidData | AacError::UnexpectedEof)
+}
+
+#[inline]
+const fn is_skippable_flac_packet_err(err: AudioError) -> bool {
+    matches!(
+        err,
+        AudioError::InvalidData
+            | AudioError::ChecksumMismatch
+            | AudioError::InvalidHeader
+            | AudioError::InvalidSignature
+            | AudioError::UnexpectedEof
+    )
 }
 
 #[inline]

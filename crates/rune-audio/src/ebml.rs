@@ -312,7 +312,7 @@ impl<'a> EbmlReader<'a> {
 
     /// Returns an identifier for the block that produced the most recently yielded packet.
     #[inline]
-    pub(crate) const fn current_block_id(&self) -> u64 {
+    pub const fn current_block_id(&self) -> u64 {
         self.block_id
     }
 

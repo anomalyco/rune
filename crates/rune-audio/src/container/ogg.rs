@@ -14,14 +14,16 @@ use crate::probe::AudioFormat;
 use crate::vorbis::VorbisDecoder;
 
 use super::{
-    checked_add_frames, max_samples_for, opus_packet_frames, overflow_err, reserve_audio_samples,
-    reserve_temp_samples,
+    checked_add_frames, is_skippable_flac_packet_err, is_skippable_opus_err,
+    is_skippable_vorbis_err, max_samples_for, opus_packet_frames, overflow_err,
+    reserve_audio_samples, reserve_temp_samples,
 };
 
 pub(super) fn decode_ogg(
     bytes: &[u8],
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let probed = ogg::probe_ogg_with_limits(bytes, limits)?;
@@ -46,6 +48,7 @@ pub(super) fn decode_ogg(
             bos.is_eos,
             limits,
             apply_trim,
+            skip_corrupt,
             out,
         ),
         OggCodec::Vorbis => decode_ogg_vorbis(
@@ -55,6 +58,7 @@ pub(super) fn decode_ogg(
             bos.is_eos,
             limits,
             apply_trim,
+            skip_corrupt,
             out,
         ),
         OggCodec::Flac => decode_ogg_flac(
@@ -64,6 +68,7 @@ pub(super) fn decode_ogg(
             bos.is_eos,
             limits,
             apply_trim,
+            skip_corrupt,
             out,
         ),
         OggCodec::Unknown => Err(AudioError::UnsupportedFormat),
@@ -77,6 +82,7 @@ fn decode_ogg_opus(
     bos_is_eos: bool,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let head = parse_opus_head(bos)?;
@@ -110,25 +116,40 @@ fn decode_ogg_opus(
             }
             continue;
         }
-        let pkt_frames = opus_packet_frames(&pkt.data, dec.last_frame_size())?;
-        decoded_frames = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
-        let write_frames = if apply_trim {
-            pkt_frames.saturating_sub(dec.skip_remaining())
-        } else {
-            pkt_frames
-        };
-        let add_samples = write_frames
-            .checked_mul(ch)
-            .ok_or_else(|| overflow_err(limits))?;
-        reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
-        if apply_trim {
-            let (_written, skipped) = dec.decode_packet_with_skip(&pkt.data, out)?;
-            leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
-        } else {
-            let _written = dec.decode_packet(&pkt.data, out)?;
+        let mut decoded_ok = false;
+        match opus_packet_frames(&pkt.data, dec.last_frame_size()) {
+            Ok(pkt_frames) => {
+                let next_decoded = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
+                let write_frames = if apply_trim {
+                    pkt_frames.saturating_sub(dec.skip_remaining())
+                } else {
+                    pkt_frames
+                };
+                let add_samples = write_frames
+                    .checked_mul(ch)
+                    .ok_or_else(|| overflow_err(limits))?;
+                reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
+                let res = if apply_trim {
+                    dec.decode_packet_with_skip(&pkt.data, out)
+                        .map(|(_written, skipped)| skipped)
+                } else {
+                    dec.decode_packet(&pkt.data, out).map(|_written| 0)
+                };
+                match res {
+                    Ok(skipped) => {
+                        decoded_ok = true;
+                        decoded_frames = next_decoded;
+                        leading_trimmed = leading_trimmed.saturating_add(skipped as u64);
+                    }
+                    Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if skip_corrupt && is_skippable_opus_err(e) => {}
+            Err(e) => return Err(e),
         }
         if let Some(granule) = pkt.granule_position {
-            if initial_offset.is_none() {
+            if decoded_ok && initial_offset.is_none() {
                 // RFC 7845 §4.5: account for streams starting at a nonzero granule offset.
                 initial_offset = Some(granule.saturating_sub(decoded_frames));
             }
@@ -169,6 +190,7 @@ fn decode_ogg_vorbis(
     bos_is_eos: bool,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let head = parse_vorbis_head(ident)?;
@@ -228,15 +250,20 @@ fn decode_ogg_vorbis(
             } else {
                 pkt_buf.clear();
             }
-            let frames = dec
-                .decode_packet(&pkt.data, &mut pkt_buf)
-                .map_err(|e| map_vorbis_err(e, limits))?;
-            primed = true;
-            decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
-            if !pkt_buf.is_empty() {
-                let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
-                reserve_audio_samples(out, pkt_buf.len(), temp_bytes, limits, max_samples)?;
-                out.extend_from_slice(&pkt_buf);
+            match dec.decode_packet(&pkt.data, &mut pkt_buf) {
+                Ok(frames) => {
+                    primed = true;
+                    decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
+                    if !pkt_buf.is_empty() {
+                        let temp_bytes = pkt_buf.capacity().saturating_mul(size_of::<f32>());
+                        reserve_audio_samples(out, pkt_buf.len(), temp_bytes, limits, max_samples)?;
+                        out.extend_from_slice(&pkt_buf);
+                    }
+                }
+                Err(e) if skip_corrupt && is_skippable_vorbis_err(e) => {
+                    pkt_buf.clear();
+                }
+                Err(e) => return Err(map_vorbis_err(e, limits)),
             }
             if pkt.granule_position.is_some() {
                 last_granule = pkt.granule_position;
@@ -265,6 +292,7 @@ fn decode_ogg_flac(
     bos_is_eos: bool,
     limits: &DecodeLimits,
     apply_trim: bool,
+    skip_corrupt: bool,
     out: &mut Vec<f32>,
 ) -> Result<(AudioInfo, u64, u64), AudioError> {
     let flac_info = parse_ogg_flac_head(bos)?;
@@ -288,8 +316,11 @@ fn decode_ogg_flac(
                     scan_until_last = false;
                 }
             } else {
-                let _frames =
-                    flac::decode_flac_frame(&pkt.data, &flac_info, limits, &mut scratch, out)?;
+                match flac::decode_flac_frame(&pkt.data, &flac_info, limits, &mut scratch, out) {
+                    Ok(_frames) => {}
+                    Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
+                    Err(e) => return Err(e),
+                }
                 if pkt.granule_position.is_some() {
                     last_granule = pkt.granule_position;
                 }

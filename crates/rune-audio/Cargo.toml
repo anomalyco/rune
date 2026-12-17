@@ -4,7 +4,6 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Zero-dependency, pure-Rust #![no_std] audio decoder and demuxer (WAV/RF64, AIFF/AIFC, FLAC, Ogg, EBML, MP3, MP4/M4A, AAC-LC/ADTS, Vorbis, and Opus)."
-publish = false
 
 [features]
 default = ["std"]

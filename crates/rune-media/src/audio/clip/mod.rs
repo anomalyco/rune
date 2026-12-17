@@ -7,12 +7,13 @@
 //! (`AVPlayer`, Media Foundation, `<audio>`) untouched for video and streaming playback.
 
 mod bounds;
-mod decode;
+pub(crate) mod decode;
 mod gain;
 #[cfg(feature = "audio-decode")]
 mod native_decode;
 mod player;
 mod rate;
+#[cfg(test)]
 mod trim;
 
 pub use bounds::AudioLoopBounds;
