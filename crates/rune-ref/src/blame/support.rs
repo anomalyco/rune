@@ -92,17 +92,15 @@ pub(super) fn layer_scope_may_hit_pixel(
             ],
         }
     } else {
-        // Blurred layer whose child was clamped just outside the viewport: check unclipped union.
+        // Blurred layer whose child was clamped just outside the viewport: union nested-clip-bounded
+        // child extents without clipping against the viewport.
         let mut lo = [p.rect[0], p.rect[1]];
         let mut hi = [p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]];
         let mut any = p.rect[2] > 0.0 && p.rect[3] > 0.0;
-        for c in &primitives[start + 1..close] {
-            if c.params[1] == 8.0 || c.params[1] == 9.0 {
-                continue;
-            }
-            let b = layer::primitive_layer_bounds(c);
-            if b[2] <= b[0] || b[3] <= b[1] {
-                continue;
+        let is_empty = |r: [f32; 4]| !(r[2] > r[0] && r[3] > r[1]);
+        let mut union_rect = |b: [f32; 4]| {
+            if is_empty(b) {
+                return;
             }
             if !any {
                 lo = [b[0], b[1]];
@@ -112,6 +110,56 @@ pub(super) fn layer_scope_may_hit_pixel(
                 lo = [lo[0].min(b[0]), lo[1].min(b[1])];
                 hi = [hi[0].max(b[2]), hi[1].max(b[3])];
             }
+        };
+        let unclipped = layer::LayerCtx {
+            limit: [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+            ..layer::LayerCtx::root(parent.viewport)
+        };
+        let mut clip_stack = vec![unclipped];
+        let mut cursor = start + 1;
+        while cursor < close {
+            let c = &primitives[cursor];
+            if c.params[1] == 8.0 {
+                if !all_finite(c) || c.fill[3] <= 0.0 {
+                    cursor = layer::find_layer_close(primitives, cursor, close) + 1;
+                    continue;
+                }
+                let cur = *clip_stack.last().unwrap_or(&unclipped);
+                let next = if c.clip == NO_CLIP { cur } else { cur.inline_child(c.clip) };
+                let nc = next.limit;
+                if is_empty(nc) {
+                    cursor = layer::find_layer_close(primitives, cursor, close) + 1;
+                    continue;
+                }
+                let transformed = matches!(c.params[3], 3.0 | 5.0)
+                    || c.turn.is_some_and(|t| t[0] != 0.0);
+                if transformed || c.params[2] != 0.0 {
+                    let sub_close = layer::find_layer_close(primitives, cursor, close);
+                    if sub_close > cursor + 1 || (c.rect[2] > 0.0 && c.rect[3] > 0.0) {
+                        if nc.iter().all(|v| v.is_finite()) {
+                            union_rect(nc);
+                        } else {
+                            return true;
+                        }
+                    }
+                    cursor = sub_close + 1;
+                    continue;
+                }
+                clip_stack.push(next);
+                cursor += 1;
+                continue;
+            }
+            if c.params[1] == 9.0 {
+                if clip_stack.len() > 1 {
+                    clip_stack.pop();
+                }
+                cursor += 1;
+                continue;
+            }
+            let cur = *clip_stack.last().unwrap_or(&unclipped);
+            let b = layer::primitive_layer_bounds(c);
+            union_rect(cur.inline_child(b).limit);
+            cursor += 1;
         }
         if !any {
             return false;

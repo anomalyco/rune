@@ -532,3 +532,75 @@ fn blame_pixel_tracks_off_viewport_blurred_layer_growth_and_huge_target_edges() 
     assert_eq!(affine_hit.unsupported[0].reason, UnsupportedReason::TransformedLayer);
     assert!(affine_scene.blame_pixel(21, 20).complete);
 }
+
+#[test]
+fn blame_pixel_off_viewport_blur_respects_nested_layer_clips() {
+    let make_scene = |primitives| Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // A visible rect inside a completely clipped nested layer must not trigger a false LayerBlur.
+    let empty_nested = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [0.0; 4], 1.0, 0.0),
+        rect_prim(3, "hidden", [0.0, 0.0, 32.0, 32.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(empty_nested.blame_pixel(10, 10).complete);
+
+    // Disjoint nested clips yield an empty intersection and skip the inner rect.
+    let disjoint = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        layer_open(3, [-10.0, -10.0, 10.0, 10.0], 1.0, 0.0),
+        rect_prim(4, "disjoint", [-5.0, 10.0, 10.0, 10.0], [1.0; 4]),
+        layer_close(3),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(disjoint.blame_pixel(1, 15).complete);
+
+    // Partial nested clip trims the child away from the viewport; popping restores the outer
+    // clip so a subsequent off-viewport sibling within blur reach (pad = 7) still flags LayerBlur.
+    let partial = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        rect_prim(3, "trimmed", [-60.0, -60.0, 58.0, 80.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(partial.blame_pixel(1, 10).complete);
+
+    let with_sibling = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        rect_prim(3, "trimmed", [-60.0, -60.0, 58.0, 80.0], [1.0; 4]),
+        layer_close(2),
+        rect_prim(4, "sibling", [-4.0, 10.0, 2.0, 20.0], [1.0; 4]),
+        layer_close(1),
+    ]);
+    let sib_hit = with_sibling.blame_pixel(1, 20);
+    assert!(!sib_hit.complete);
+    assert_eq!(sib_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+
+    // Nested transformed layer with a finite parent-space clip is bounded conservatively by that
+    // clip rather than intersecting its local-space child with the parent-space clip.
+    let mut rotated = layer_open(2, [-10.0, 0.0, 0.0, 40.0], 1.0, 0.0);
+    rotated.turn = Some([std::f32::consts::FRAC_PI_2, -10.0, 20.0]);
+    let nested_rot = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        rotated,
+        rect_prim(3, "local_child", [-20.0, 10.0, 10.0, 10.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    let rot_hit = nested_rot.blame_pixel(1, 15);
+    assert!(!rot_hit.complete);
+    assert_eq!(rot_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+    assert!(nested_rot.blame_pixel(40, 15).complete);
+}
