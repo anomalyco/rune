@@ -97,6 +97,36 @@ static EDIT_A11Y_HOOK: OnceLock<EditA11yHooks> = OnceLock::new();
 #[cfg(feature = "text-edit")]
 static EDIT_A11Y_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
+#[cfg(feature = "text-edit")]
+fn noop_input_drawn_text(_input: &InputSpec) -> Cow<'_, str> {
+    Cow::Borrowed("")
+}
+
+#[cfg(feature = "text-edit")]
+static DEFAULT_EDIT_A11Y: EditA11yHooks = EditA11yHooks {
+    a11y_edit_set_value: |_, _, _, _, _| false,
+    a11y_edit_replace: |_, _, _, _, _| false,
+    a11y_edit_select: |_, _, _, _, _, _| false,
+    a11y_field_display_misspelled: |_, _, _| Vec::new(),
+    a11y_field_display_misspelled_in_bands: |_, _, _, _| Vec::new(),
+    a11y_split_lines_for_spelling: |_, lines, _, _| lines,
+    a11y_split_lines_for_spelling_with: |_, lines, _, _, _| lines,
+    a11y_field_select_bytes: |_, _, _| (0, 0),
+    a11y_hash_input_node_print: |_, _, _, _, _, _, _, _| {},
+    a11y_hash_input_text: |_, _| {},
+    a11y_field_selection: |_, _, _, _| None,
+    a11y_field_display_selection: |_, _| None,
+    a11y_input_drawn_text: noop_input_drawn_text,
+    a11y_input_drawn_len: |_, _| None,
+    a11y_input_props: |_, _, _, _| {},
+    a11y_uses_long_field: |_, _| false,
+    a11y_long_field_lines_box_print: |_, _, _| 0,
+    a11y_long_field_build_lines_box: |_, _, _| Vec::new(),
+    a11y_hash_input_line_cache: |_, _, _, _| {},
+    a11y_focused_input_hash: |_| 0,
+    a11y_input_focus_hash: |_, _| 0,
+};
+
 /// Registers the text-field accessibility sub-table; the first registration wins.
 #[inline]
 #[doc(hidden)]
@@ -140,12 +170,25 @@ pub(super) fn ensure_edit_a11y() {
     }
 }
 
+#[cfg(feature = "text-edit")]
+#[cold]
+#[inline(never)]
+fn edit_a11y_cold() -> &'static EditA11yHooks {
+    ensure_edit_a11y();
+    EDIT_A11Y_HOOK.get().unwrap_or(&DEFAULT_EDIT_A11Y)
+}
+
 #[inline(always)]
 pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
     #[cfg(feature = "text-edit")]
     {
+        if let Some(h) = EDIT_A11Y_HOOK.get() {
+            return Some(h);
+        }
+        // `EDIT_HOOK` only guards whether an editable widget exists; if it was published before
+        // `EDIT_A11Y_BOOTSTRAP` was registered, retry the companion slot without poisoning it.
         edit()?;
-        EDIT_A11Y_HOOK.get()
+        Some(edit_a11y_cold())
     }
     #[cfg(not(feature = "text-edit"))]
     {

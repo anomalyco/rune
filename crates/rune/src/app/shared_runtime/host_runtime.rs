@@ -281,7 +281,12 @@ impl<S: 'static> HostRuntime<S> {
     fn with_runtime_mut_dyn(&mut self, f: &mut dyn FnMut(&mut Runtime<S>)) {
         match self {
             Self::Owned(rt) => rt.in_turn_scope(f),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Shared(rt) => rt.with_runtime_temporarily_dyn(f),
+            #[cfg(target_arch = "wasm32")]
+            Self::Shared(rt) => rt.with_runtime_temporarily_dyn(&mut |inner| {
+                f(Runtime::from_inner_mut(inner));
+            }),
             Self::Transitioning => unreachable!(),
         }
     }

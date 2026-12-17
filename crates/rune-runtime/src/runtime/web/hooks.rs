@@ -192,6 +192,7 @@ pub fn static_html_snapshot_hook_registered() -> bool {
 /// Non-generic dispatch table for `Runtime<S>` and `RuntimeCore` web accessibility, static HTML
 /// export, and browser input entrypoints whose signatures stay free of `rune-runtime-a11y`-owned
 /// mirror structs.
+#[derive(Clone, Copy)]
 #[allow(clippy::type_complexity)]
 #[doc(hidden)]
 pub struct WebHooks {
@@ -295,7 +296,8 @@ pub struct WebHooks {
     pub web_autofill: fn(&mut RuntimeCore, &mut dyn AppDriver, &str, String, bool),
 }
 
-static DEFAULT_WEB_HOOKS: WebHooks = WebHooks {
+#[doc(hidden)]
+pub const DEFAULT_WEB_HOOKS: WebHooks = WebHooks {
     #[cfg(any(
         feature = "json",
         target_arch = "wasm32",
@@ -370,6 +372,7 @@ static DEFAULT_WEB_HOOKS: WebHooks = WebHooks {
     web_autofill: |_, _, _, _, _| {},
 };
 
+static DEFAULT_WEB_HOOKS_REF: WebHooks = DEFAULT_WEB_HOOKS;
 static WEB_HOOK: OnceLock<WebHooks> = OnceLock::new();
 static WEB_HOOK_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
@@ -405,7 +408,7 @@ fn get_cold() -> &'static WebHooks {
     if let Some(boot) = WEB_HOOK_BOOTSTRAP.get() {
         boot();
     }
-    WEB_HOOK.get().unwrap_or(&DEFAULT_WEB_HOOKS)
+    WEB_HOOK.get().unwrap_or(&DEFAULT_WEB_HOOKS_REF)
 }
 
 #[cfg(any(

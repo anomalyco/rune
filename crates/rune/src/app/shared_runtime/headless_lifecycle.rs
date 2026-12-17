@@ -16,7 +16,7 @@ use crate::app::{QuitCleanupHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
 use crate::quit::{ScopedQuit, with_scoped_quit};
-use crate::runtime::Runtime;
+use rune_runtime::Runtime;
 use crate::runtime::driver::HeadlessLifecycleDriver;
 use crate::{CloseResponse, QuitCleanupStatus, QuitReason, QuitResponse, Tx};
 

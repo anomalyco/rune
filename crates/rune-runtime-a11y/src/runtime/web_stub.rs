@@ -90,11 +90,14 @@ pub mod ext {
 #[cold]
 #[inline(never)]
 pub(crate) fn install_web_hooks() {
-    hooks::register(hooks::WebHooks {
+    #[allow(clippy::needless_update)]
+    let hooks = hooks::WebHooks {
         #[cfg(feature = "json")]
         a11y_json: <crate::runtime::RuntimeCore as a11y::WebA11yCoreExt>::a11y_json,
         export_nodes: <crate::runtime::RuntimeCore as export::WebExportCoreExt>::export_nodes,
         snapshot_static_html:
             <crate::runtime::RuntimeCore as export::WebExportCoreExt>::snapshot_static_html,
-    });
+        ..hooks::DEFAULT_WEB_HOOKS
+    };
+    hooks::register(hooks);
 }

@@ -24,6 +24,231 @@ pub use rune_runtime_a11y::web_ext;
 
 pub(crate) mod host_hooks_bootstrap;
 
+/// `wasm32` facade around [`rune_runtime::Runtime`] ensuring [`crate::ensure_el_hooks`] (and thus
+/// `host_hooks_bootstrap`, `rune_runtime_a11y::register_a11y_hooks`, and
+/// `rune_runtime_a11y::register_web_hooks`) runs before any standalone `Runtime::new` /
+/// `Runtime::with_*` call on targets without a pre-main native constructor.
+///
+/// Mirrors `#9164`'s `#[repr(transparent)]` `CpuPainter` wrapper in `crate::render::cpu_boot` so
+/// `wasm32` has zero layout overhead and zero drift from `rune_runtime::Runtime`.
+#[cfg(target_arch = "wasm32")]
+mod wasm_runtime {
+    use std::ops::{Deref, DerefMut};
+
+    use rune_runtime::edit::KeyEvent;
+    use rune_runtime::input::keymap::Keymap;
+    use rune_runtime::runtime::{AppRef, AppRefMut, Cx, Env, RuntimeCore, RuntimeHooks};
+
+    /// Retained UI runtime facade for `wasm32` delegating to [`rune_runtime::Runtime`].
+    #[repr(transparent)]
+    pub struct Runtime<S: 'static>(rune_runtime::Runtime<S>);
+
+    #[allow(dead_code)]
+    impl<S: 'static> Runtime<S> {
+        #[allow(unsafe_code)]
+        #[inline]
+        fn from_inner_box(inner: Box<rune_runtime::Runtime<S>>) -> Box<Self> {
+            // SAFETY: `Self` is `#[repr(transparent)]` over `rune_runtime::Runtime<S>`, so both
+            // types share identical size, alignment, and ABI.
+            unsafe { Box::from_raw(Box::into_raw(inner).cast::<Self>()) }
+        }
+
+        #[allow(unsafe_code)]
+        #[inline(always)]
+        pub(crate) fn from_inner_mut(inner: &mut rune_runtime::Runtime<S>) -> &mut Self {
+            // SAFETY: `Self` is `#[repr(transparent)]` over `rune_runtime::Runtime<S>`, so both
+            // types share identical size, alignment, and ABI, and the returned reference inherits
+            // `inner`'s lifetime and exclusivity.
+            unsafe { &mut *std::ptr::from_mut(inner).cast::<Self>() }
+        }
+
+        /// Creates a standalone runtime using Rune's default embedded fonts.
+        #[inline]
+        pub fn new(
+            state: S,
+            view: fn(&S, &mut Cx<S>) -> crate::El,
+            viewport: (f32, f32),
+            env: Env,
+        ) -> Self {
+            crate::ensure_el_hooks();
+            Self(rune_runtime::Runtime::new(state, view, viewport, env))
+        }
+
+        /// Creates a standalone runtime with a caller-supplied [`TextSystem`](crate::text::TextSystem).
+        #[inline]
+        pub fn with_text(
+            state: S,
+            view: fn(&S, &mut Cx<S>) -> crate::El,
+            viewport: (f32, f32),
+            env: Env,
+            text: crate::text::TextSystem,
+        ) -> Self {
+            crate::ensure_el_hooks();
+            Self(rune_runtime::Runtime::with_text(state, view, viewport, env, text))
+        }
+
+        /// Creates a runtime owned by a host without arming standalone headless foreground capture.
+        #[inline]
+        #[doc(hidden)]
+        pub fn with_text_hosted(
+            state: S,
+            view: fn(&S, &mut Cx<S>) -> crate::El,
+            viewport: (f32, f32),
+            env: Env,
+            text: crate::text::TextSystem,
+        ) -> Self {
+            crate::ensure_el_hooks();
+            Self(rune_runtime::Runtime::with_text_hosted(
+                state, view, viewport, env, text,
+            ))
+        }
+
+        /// Builds a boxed standalone runtime directly in its heap allocation.
+        #[inline]
+        #[doc(hidden)]
+        pub fn boxed(
+            state: Box<S>,
+            view: fn(&S, &mut Cx<S>) -> crate::El,
+            viewport: (f32, f32),
+            env: Env,
+            text: crate::text::TextSystem,
+        ) -> Box<Self> {
+            crate::ensure_el_hooks();
+            Self::from_inner_box(rune_runtime::Runtime::boxed(
+                state, view, viewport, env, text,
+            ))
+        }
+
+        #[inline]
+        #[doc(hidden)]
+        pub fn from_core(
+            core: RuntimeCore,
+            state: S,
+            view: fn(&S, &mut Cx<S>) -> crate::El,
+        ) -> Self {
+            crate::ensure_el_hooks();
+            Self(rune_runtime::Runtime::from_core(core, state, view))
+        }
+
+        #[inline]
+        #[allow(clippy::type_complexity)]
+        #[doc(hidden)]
+        pub fn from_parts(
+            core: RuntimeCore,
+            state: S,
+            poll: Option<fn(&mut S, f64, &mut crate::el::Tx) -> bool>,
+            on_key: Option<fn(&mut S, &KeyEvent, &mut crate::el::Tx) -> bool>,
+            hooks: RuntimeHooks<S>,
+        ) -> Self {
+            crate::ensure_el_hooks();
+            Self(rune_runtime::Runtime::from_parts(
+                core, state, poll, on_key, hooks,
+            ))
+        }
+
+        #[inline]
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        #[doc(hidden)]
+        pub fn boxed_from_parts(
+            viewport: (f32, f32),
+            env: Env,
+            text: crate::text::TextSystem,
+            state: Box<S>,
+            poll: Option<fn(&mut S, f64, &mut crate::el::Tx) -> bool>,
+            on_key: Option<fn(&mut S, &KeyEvent, &mut crate::el::Tx) -> bool>,
+            hooks: RuntimeHooks<S>,
+        ) -> Box<Self> {
+            crate::ensure_el_hooks();
+            Self::from_inner_box(rune_runtime::Runtime::boxed_from_parts(
+                viewport, env, text, state, poll, on_key, hooks,
+            ))
+        }
+
+        #[inline]
+        #[allow(clippy::type_complexity)]
+        #[doc(hidden)]
+        pub fn into_parts(
+            self,
+        ) -> (
+            RuntimeCore,
+            S,
+            Option<fn(&mut S, f64, &mut crate::el::Tx) -> bool>,
+            Option<fn(&mut S, &KeyEvent, &mut crate::el::Tx) -> bool>,
+            RuntimeHooks<S>,
+        ) {
+            self.0.into_parts()
+        }
+
+        /// Builder variant of [`set_keymap`](rune_runtime::Runtime::set_keymap).
+        #[inline]
+        pub fn with_keymap(self, keymap: Keymap) -> Self {
+            Self(self.0.with_keymap(keymap))
+        }
+
+        /// Opts this runtime into or out of panicking on duplicate sibling keys.
+        #[inline]
+        pub fn strict_keys(self, strict: bool) -> Self {
+            Self(self.0.strict_keys(strict))
+        }
+
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn core(&self) -> &RuntimeCore {
+            self.0.core()
+        }
+
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn core_mut(&mut self) -> &mut RuntimeCore {
+            self.0.core_mut()
+        }
+
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn split(&self) -> (&RuntimeCore, AppRef<'_, S>) {
+            self.0.split()
+        }
+
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn split_mut(&mut self) -> (&mut RuntimeCore, AppRefMut<'_, S>) {
+            self.0.split_mut()
+        }
+
+        #[inline(always)]
+        #[doc(hidden)]
+        pub fn in_turn_scope<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+            self.0.in_turn_scope(|inner| f(Self::from_inner_mut(inner)))
+        }
+
+        /// Drives an open headless secondary shared window keyed `key`.
+        #[inline]
+        pub fn with_window<R>(&mut self, key: &str, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+            self.0
+                .with_window(key, |inner| f(Self::from_inner_mut(inner)))
+        }
+    }
+
+    impl<S: 'static> Deref for Runtime<S> {
+        type Target = rune_runtime::Runtime<S>;
+
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl<S: 'static> DerefMut for Runtime<S> {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use wasm_runtime::Runtime;
+
 #[cfg(test)]
 #[allow(unused_imports)]
 use self::anchor::{

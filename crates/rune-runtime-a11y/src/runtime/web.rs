@@ -249,7 +249,9 @@ pub(crate) fn install_web_hooks() {
     let snapshot_static_html: SnapshotStaticHtmlFn =
         <crate::runtime::RuntimeCore as export::WebExportCoreExt>::snapshot_static_html;
 
-    hooks::register(hooks::WebHooks {
+    #[allow(clippy::needless_update)]
+    #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
+    let mut hooks = hooks::WebHooks {
         #[cfg(any(
             feature = "json",
             target_arch = "wasm32",
@@ -258,9 +260,6 @@ pub(crate) fn install_web_hooks() {
         a11y_json: <crate::runtime::RuntimeCore as a11y::WebA11yCoreExt>::a11y_json,
         page_text_selects:
             <crate::runtime::RuntimeCore as a11y::helpers::WebA11yHelpersCoreExt>::page_text_selects,
-        #[cfg(any(test, feature = "test-helpers"))]
-        scroll_digest_for_test:
-            <crate::runtime::RuntimeCore as a11y::sync::WebA11ySyncCoreExt>::scroll_digest_for_test,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         page_scroll_x:
             <crate::runtime::RuntimeCore as a11y::sync::WebA11ySyncCoreExt>::page_scroll_x,
@@ -308,9 +307,6 @@ pub(crate) fn install_web_hooks() {
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         should_defer_web_mirror_sync:
             <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::should_defer_web_mirror_sync,
-        #[cfg(any(test, feature = "test-helpers"))]
-        web_field_blur:
-            <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_field_blur,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         web_field_blur_with_escape:
             <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_field_blur_with_escape,
@@ -330,5 +326,14 @@ pub(crate) fn install_web_hooks() {
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         web_autofill:
             <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_autofill,
-    });
+        ..hooks::DEFAULT_WEB_HOOKS
+    };
+    #[cfg(any(test, feature = "test-helpers"))]
+    {
+        hooks.scroll_digest_for_test =
+            <crate::runtime::RuntimeCore as a11y::sync::WebA11ySyncCoreExt>::scroll_digest_for_test;
+        hooks.web_field_blur =
+            <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_field_blur;
+    }
+    hooks::register(hooks);
 }

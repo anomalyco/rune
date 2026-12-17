@@ -65,6 +65,8 @@ pub(crate) fn runtime_for_configured<S: 'static>(
         crate::marks::mark("app.setup");
         let ((), setup, scene_windows) = crate::with_scene_setup_windows(|| {
             rt.in_turn_scope(|rt| {
+                #[cfg(target_arch = "wasm32")]
+                let rt: &mut rune_runtime::Runtime<S> = rt;
                 crate::text::lend(&mut rt.text, || {
                     #[cfg(feature = "hot")]
                     if super::tooling_hooks::hot_enabled() {

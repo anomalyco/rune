@@ -504,6 +504,7 @@ impl A11yAuditOptions {
 
 /// Dispatch table routing core runtime accessibility calls to `crate::a11y` (and, after
 /// extraction, `rune-runtime-a11y`).
+#[derive(Clone, Copy)]
 #[allow(clippy::type_complexity)]
 #[doc(hidden)] pub struct A11yHooks {
     #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub activate: fn(&mut SemanticHost<'_>, &str),
@@ -575,7 +576,8 @@ fn noop_covered_step(state: &mut covered::State, _: covered::Event) -> Effects<c
     Effects::none()
 }
 
-static DEFAULT_A11Y: A11yHooks = A11yHooks {
+#[doc(hidden)]
+pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(any(test, feature = "test-helpers"))] activate: |_, _| {},
     activation_build_pending: |_| false,
     clear_activation_build: |_| {},
@@ -626,6 +628,7 @@ static DEFAULT_A11Y: A11yHooks = A11yHooks {
     #[cfg(any(test, feature = "test-helpers"))] lines_box_print: |_, _, _| 0,
 };
 
+static DEFAULT_A11Y_REF: A11yHooks = DEFAULT_A11Y;
 static A11Y_HOOK: OnceLock<A11yHooks> = OnceLock::new();
 static A11Y_HOOK_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
@@ -651,7 +654,7 @@ fn init_a11y_hooks_cold() -> &'static A11yHooks {
     if let Some(boot) = A11Y_HOOK_BOOTSTRAP.get() {
         boot();
     }
-    A11Y_HOOK.get().unwrap_or(&DEFAULT_A11Y)
+    A11Y_HOOK.get().unwrap_or(&DEFAULT_A11Y_REF)
 }
 
 /// Returns the active accessibility hook table, bootstrapping it lazily on first access.

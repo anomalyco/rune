@@ -2,8 +2,8 @@
 //!
 //! Registers lazy `fn()` bootstrap pointers (rather than eagerly populating every hook table) so
 //! apps without share sheets or CPU subtree captures keep dead-stripping intact under Thin LTO.
-//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` and all `App` / shell
-//! entry points) and from a pre-main native constructor so standalone `rune::Runtime::new` calls
+//! Installed both from `crate::init_rune_el_hooks_cold` (covering `wasm32` via `App`,
+//! `platform::web::ensure_target_host_hooks`, and the `wasm32` `Runtime` facade constructors) and from a pre-main native constructor so standalone `rune::Runtime::new` calls
 //! (including unit/integration tests and downstream callers) observe host hooks automatically.
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

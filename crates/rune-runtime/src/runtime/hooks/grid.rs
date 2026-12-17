@@ -63,6 +63,11 @@ static GRID_PAINT_HOOK: OnceLock<GridPaintHooks> = OnceLock::new();
 static GRID_PAINT_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 static GRID_A11Y_HOOK: OnceLock<GridA11yHooks> = OnceLock::new();
 static GRID_A11Y_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+static DEFAULT_GRID_A11Y: GridA11yHooks = GridA11yHooks {
+    a11y_grid_rows: |_, _, _, _, _| {},
+    a11y_hash_grid_node: |_, _| {},
+    a11y_grid_sub_print: |_, _, _, _| 0,
+};
 static GRID_HOOK: HookSlot<GridHooks> = HookSlot::new();
 
 /// Registers the terminal grid paint sub-table; the first registration wins.
@@ -140,6 +145,24 @@ fn register_grid_cold() {
     GRID_HOOK.register(GridHooks);
 }
 
+#[cold]
+#[inline(never)]
+fn grid_a11y_cold() -> &'static GridA11yHooks {
+    ensure_grid_a11y();
+    GRID_A11Y_HOOK.get().unwrap_or(&DEFAULT_GRID_A11Y)
+}
+
+#[inline(always)]
+fn grid_a11y() -> Option<&'static GridA11yHooks> {
+    if let Some(h) = GRID_A11Y_HOOK.get() {
+        return Some(h);
+    }
+    // `GRID_HOOK` only guards whether a grid widget exists; if it was published before
+    // `GRID_A11Y_BOOTSTRAP` was registered, retry the companion slot without poisoning it.
+    grid()?;
+    Some(grid_a11y_cold())
+}
+
 /// Returns the registered terminal grid marker, or `None` if no grid element has been constructed
 /// in this process.
 #[inline(always)]
@@ -205,7 +228,7 @@ pub fn a11y_grid_rows(
     w: &Walk,
     out: &mut Vec<(AkId, AkNode)>,
 ) {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_grid_rows dispatched without grid hook registered"
@@ -218,7 +241,7 @@ pub fn a11y_grid_rows(
 #[inline]
 #[doc(hidden)]
 pub fn a11y_hash_grid_node(g: &crate::el::grid::Grid, hasher: &mut rune_core::fx::FxHasher) {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_hash_grid_node dispatched without grid hook registered"
@@ -236,7 +259,7 @@ pub fn a11y_grid_sub_print(
     g: &crate::el::grid::Grid,
     w: &Walk,
 ) -> u64 {
-    let Some(h) = grid().and_then(|_| GRID_A11Y_HOOK.get()) else {
+    let Some(h) = grid_a11y() else {
         debug_assert!(
             false,
             "a11y_grid_sub_print dispatched without grid hook registered"

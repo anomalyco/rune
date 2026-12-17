@@ -149,7 +149,7 @@ mod a11y_bootstrap {
     };
     use rune_runtime::runtime::semantic::SemanticView;
     use rune_runtime::runtime::semantic::hooks::{
-        A11yHooks, A11yNodeId, ANNOUNCER, ROOT, TOOLTIP, covered, register_a11y,
+        A11yHooks, A11yNodeId, ANNOUNCER, DEFAULT_A11Y, ROOT, TOOLTIP, covered, register_a11y,
         register_a11y_bootstrap, split_id,
     };
 
@@ -218,22 +218,16 @@ mod a11y_bootstrap {
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
-        register_a11y(A11yHooks {
-            #[cfg(any(test, feature = "test-helpers"))]
-            activate: crate::a11y::tree::activate,
+        #[allow(clippy::needless_update)]
+        #[cfg_attr(not(any(test, feature = "test-helpers")), allow(unused_mut))]
+        let mut hooks = A11yHooks {
             activation_build_pending: crate::a11y::tree::activation_build_pending,
             clear_activation_build: crate::a11y::tree::clear_activation_build,
             deactivate: crate::a11y::tree::deactivate,
             view_changed: crate::a11y::tree::view_changed,
             active: crate::a11y::tree::active,
-            #[cfg(any(test, feature = "test-helpers"))]
-            streaming_active: crate::a11y::tree::streaming_active,
             urgent: crate::a11y::tree::urgent,
             changes: crate::a11y::tree::changes,
-            #[cfg(any(test, feature = "test-helpers"))]
-            current_revision: crate::a11y::tree::current_revision,
-            #[cfg(any(test, feature = "test-helpers"))]
-            update: crate::a11y::tree::update,
             accessibility_tree: crate::a11y::tree::accessibility_tree,
             #[cfg(any(
                 feature = "json",
@@ -244,8 +238,6 @@ mod a11y_bootstrap {
             audit: crate::a11y::audit::audit,
             audit_redacted: crate::a11y::audit::audit_redacted,
             action: crate::a11y::actions::action,
-            #[cfg(any(test, feature = "test-helpers"))]
-            action_fenced: crate::a11y::actions::action_fenced,
             verify_queued_fence: crate::a11y::actions::verify_queued_fence,
             action_ancestor: crate::a11y::actions::action_ancestor,
             queue_delegate: crate::a11y::actions::queue_delegate,
@@ -282,19 +274,23 @@ mod a11y_bootstrap {
             text_geometry_lines: crate::a11y::text::runs::geometry_lines,
             resolve_target_node_id: resolve_target_node_id_impl,
             covered_step: covered::step,
-            #[cfg(any(test, feature = "test-helpers"))]
-            stamp_nodes_len: crate::a11y::tree::stamp_nodes_len,
-            #[cfg(any(test, feature = "test-helpers"))]
-            walk_builds_key_index: crate::a11y::tree::walk_builds_key_index,
-            #[cfg(any(test, feature = "test-helpers"))]
-            last_walk_stats: crate::a11y::tree::last_walk_stats,
-            #[cfg(any(test, feature = "test-helpers"))]
-            node_lines: crate::a11y::text::node_lines,
-            #[cfg(any(test, feature = "test-helpers"))]
-            uses_long_field: crate::a11y::text::uses_long_field,
-            #[cfg(any(test, feature = "test-helpers"))]
-            lines_box_print: crate::a11y::text::lines_box_print,
-        });
+            ..DEFAULT_A11Y
+        };
+        #[cfg(any(test, feature = "test-helpers"))]
+        {
+            hooks.activate = crate::a11y::tree::activate;
+            hooks.streaming_active = crate::a11y::tree::streaming_active;
+            hooks.current_revision = crate::a11y::tree::current_revision;
+            hooks.update = crate::a11y::tree::update;
+            hooks.action_fenced = crate::a11y::actions::action_fenced;
+            hooks.stamp_nodes_len = crate::a11y::tree::stamp_nodes_len;
+            hooks.walk_builds_key_index = crate::a11y::tree::walk_builds_key_index;
+            hooks.last_walk_stats = crate::a11y::tree::last_walk_stats;
+            hooks.node_lines = crate::a11y::text::node_lines;
+            hooks.uses_long_field = crate::a11y::text::uses_long_field;
+            hooks.lines_box_print = crate::a11y::text::lines_box_print;
+        }
+        register_a11y(hooks);
     }
 
     pub(crate) fn register() {

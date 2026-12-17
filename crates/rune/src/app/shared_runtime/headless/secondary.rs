@@ -3,7 +3,7 @@
 use super::HeadlessSharedPriv;
 use crate::app::WindowRequest;
 use crate::el::Shell;
-use crate::runtime::Runtime;
+use rune_runtime::Runtime;
 use crate::window::WakeEvent;
 use crate::{CloseResponse, SharedWindowSpec};
 
