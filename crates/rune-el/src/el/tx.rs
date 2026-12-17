@@ -603,12 +603,12 @@ impl Tx {
         self.live_only || self.local_only
     }
 
-    /// A handler that declined its event (`taken` false) takes back its `live_only` and
-    /// `local_only`.
+    /// A handler that declined its event (`taken` false) takes back `live_only`, `local_only`,
+    /// and `retained_only`.
     #[doc(hidden)] pub fn took(taken: bool, tx: &mut Tx) -> bool {
         if !taken {
-            tx.live_only = false;
-            tx.local_only = false;
+            (tx.live_only, tx.local_only) = (false, false);
+            if let Some(cold) = tx.cold.as_deref_mut() { cold.retained_only = false; }
         }
         taken
     }

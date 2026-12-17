@@ -435,6 +435,7 @@ impl RuntimeCore {
                     }
                     let mut live = None;
                     let mut local = None;
+                    let mut retained = None;
                     let mut ran = false;
                     if self.app_ime_composing(app)
                         && self.edit.app_ime_owner.as_deref().is_none_or(|o| o == path)
@@ -445,6 +446,7 @@ impl RuntimeCore {
                         let took = self.app_ime_event(app, &Ime::Commit(text), &mut commit_tx);
                         crate::runtime::fold_live(&mut live, took, &commit_tx);
                         crate::runtime::fold_local(&mut local, took, &commit_tx);
+                        crate::runtime::motion::live_check::fold_retained(&mut retained, took, &commit_tx);
                         if took && commit_tx.live_only {
                             commit_tx.strip_live_only_motion();
                         }
@@ -455,6 +457,7 @@ impl RuntimeCore {
                     let took = self.app_ime_event(app, &Ime::Disabled, &mut disabled_tx);
                     crate::runtime::fold_live(&mut live, took, &disabled_tx);
                     crate::runtime::fold_local(&mut local, took, &disabled_tx);
+                    crate::runtime::motion::live_check::fold_retained(&mut retained, took, &disabled_tx);
                     if took && disabled_tx.live_only {
                         disabled_tx.strip_live_only_motion();
                     }
@@ -462,6 +465,11 @@ impl RuntimeCore {
                     ran |= took;
                     one.live_only = ran && live == Some(true);
                     one.local_only = ran && !one.live_only && local == Some(true);
+                    if ran && !one.live_only && retained == Some(true) {
+                        one.cold_mut().retained_only = true;
+                    } else {
+                        let _ = one.take_cold(|cold| &mut cold.retained_only);
+                    }
                     ran
                 }
             };
@@ -612,6 +620,7 @@ impl RuntimeCore {
         if !app.has_on_ime() { return false; }
         let mut live = None;
         let mut local = None;
+        let mut retained = None;
         let mut cleared = false;
         for effect in self.edit.step_app_ime(ev) {
             match effect {
@@ -621,6 +630,7 @@ impl RuntimeCore {
                     let took = app.on_ime(&Ime::Preedit(String::new(), None, Vec::new()), &mut clear_tx);
                     crate::runtime::fold_live(&mut live, took, &clear_tx);
                     crate::runtime::fold_local(&mut local, took, &clear_tx);
+                    crate::runtime::motion::live_check::fold_retained(&mut retained, took, &clear_tx);
                     if took && clear_tx.live_only {
                         clear_tx.strip_live_only_motion();
                     }
@@ -636,6 +646,7 @@ impl RuntimeCore {
         let took = app.on_ime(ev, &mut ev_tx);
         crate::runtime::fold_live(&mut live, took, &ev_tx);
         crate::runtime::fold_local(&mut local, took, &ev_tx);
+        crate::runtime::motion::live_check::fold_retained(&mut retained, took, &ev_tx);
         if took && ev_tx.live_only {
             ev_tx.strip_live_only_motion();
         }
@@ -643,6 +654,11 @@ impl RuntimeCore {
         let ran = cleared | took;
         one.live_only = ran && live == Some(true);
         one.local_only = ran && !one.live_only && local == Some(true);
+        if ran && !one.live_only && retained == Some(true) {
+            one.cold_mut().retained_only = true;
+        } else {
+            let _ = one.take_cold(|cold| &mut cold.retained_only);
+        }
         ran
     }
 }

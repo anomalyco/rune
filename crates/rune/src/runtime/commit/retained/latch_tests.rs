@@ -105,3 +105,190 @@ fn empty_virtual_splice_checkpoint_methods_are_noops() {
 
     drop(VirtualSpliceCheckpoint::empty());
 }
+
+#[test]
+fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        count: u32,
+        ext: u32,
+        region: RetainedRegion,
+        region2: RetainedRegion,
+        unmounted: RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        col()
+            .size(200.0, 80.0)
+            .child(text(format!("ext={}", s.ext)).key("ext").size(200.0, 20.0))
+            .child(
+                s.region
+                    .view("r", |s: &State, _| {
+                        text(format!("c={}", s.count)).key("cnt").size(200.0, 24.0)
+                    })
+                    .size(200.0, 24.0),
+            )
+            .child(
+                s.region2
+                    .view("r2", |_: &State, _| text("r2").key("cnt2").size(200.0, 20.0))
+                    .size(200.0, 20.0),
+            )
+    }
+
+    let make = || {
+        let root_views = Rc::new(Cell::new(0));
+        let rt = Runtime::new(
+            State {
+                count: 0,
+                ext: 0,
+                region: RetainedRegion::new(),
+                region2: RetainedRegion::new(),
+                unmounted: RetainedRegion::new(),
+                root_views: Rc::clone(&root_views),
+            },
+            view,
+            (200.0, 80.0),
+            Env::new(true, 1.0),
+        );
+        (rt, root_views)
+    };
+
+    let (mut rt, root_views) = make();
+    let (mut rt2, _) = make();
+    rt.frame(0.0);
+    rt2.frame(0.0);
+    assert_eq!(root_views.get(), 1);
+    assert!(!rt.core().commit.dirty);
+
+    // 1. Owned retained-only update keeps root clean and splices on the next frame.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+    });
+    assert!(!rt.core().commit.dirty, "owned retained_only must not dirty root commit");
+    assert!(rt.stale());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 1, "owned retained_only must skip root view()");
+    assert_eq!(rt.retained_stats().splices, 1);
+
+    // 2. Unmounted token alone falls back to dirtying root.
+    rt.update(|s, tx| {
+        s.ext += 1;
+        tx.instant();
+        tx.retained_only(s.unmounted.token());
+    });
+    assert!(rt.core().commit.dirty, "unmounted token must dirty root commit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 2);
+
+    // 3. Owned + unmounted token falls back to dirtying root.
+    rt.update(|s, tx| {
+        s.ext += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.invalidate_region(s.unmounted.token());
+    });
+    assert!(rt.core().commit.dirty, "mixed owned + unmounted tokens must dirty root commit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 3);
+
+    // 4. Owned + foreign-window token falls back to dirtying root.
+    let foreign = rt2.state.region.token();
+    rt.update(|s, tx| {
+        s.ext += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.invalidate_region(foreign);
+    });
+    assert!(rt.core().commit.dirty, "foreign-window token must dirty root commit");
+    rt.frame(1.0 / 60.0);
+    rt2.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 4);
+
+    // 5. Pick read callback without `live_only` dirties root (`picks_dirtied`).
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, |st: &mut State, _, _| {
+            st.ext += 1;
+        });
+    });
+    assert!(rt.core().commit.dirty, "non-live pick read must dirty root commit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 5);
+
+    // 6. `live_only` pick read queueing a foreign token dirties during `latch_after_picks`.
+    let foreign2 = rt2.state.region.token();
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, move |_: &mut State, _, tx| {
+            tx.live_only();
+            tx.invalidate_region(foreign2);
+        });
+    });
+    assert!(rt.core().commit.dirty, "latch-dirtied foreign token must dirty root commit");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 6);
+
+    // 7. `live_only` + owned `retained_only` still keeps root clean and splices.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.live_only();
+        tx.retained_only(s.region.token());
+    });
+    assert!(!rt.core().commit.dirty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 6);
+
+    // 8. `live_only` pick read replacing `tx` and dropping `retained_invalidations` dirties root.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, |_: &mut State, _, tx| {
+            *tx = crate::Tx::default();
+            tx.live_only();
+        });
+    });
+    assert!(rt.core().commit.dirty, "pick read dropping retained_invalidations must dirty root");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 7);
+
+    // 9. `live_only` pick read swapping `retained_invalidations` to a different owned region dirties root.
+    let other_owned = rt.state.region2.token();
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, move |_: &mut State, _, tx| {
+            *tx = crate::Tx::default();
+            tx.live_only();
+            tx.invalidate_region(other_owned);
+        });
+    });
+    assert!(rt.core().commit.dirty, "pick read swapping retained_invalidations must dirty root");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 8);
+
+    // 10. `live_only` pick read keeping the requested owned invalidation stays retained-only.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, |_: &mut State, _, tx| {
+            tx.live_only();
+        });
+    });
+    assert!(!rt.core().commit.dirty, "live_only pick read keeping token stays retained-only");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 8);
+}
