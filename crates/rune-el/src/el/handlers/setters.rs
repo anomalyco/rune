@@ -103,33 +103,48 @@ fn chain_key_capture_fn(slot: &mut Option<InputKeyFn>, next: InputKeyFn) {
 }
 
 macro_rules! el_handler_setters {
-    (@one $(#[$m:meta])* [handlers] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@mark iso) => { rune_core::render_used::mark_layer_isolation() };
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? handlers] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $p: $H) -> Self { self.handlers.$slot = Some($p.0); self }
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            self.handlers.$slot = Some($p.0);
+            self
+        }
     };
-    (@one $(#[$m:meta])* [handlers_tracked($site:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? handlers_tracked($site:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[track_caller] #[inline]
         pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.handlers.$slot = Some($p.0);
             #[cfg(debug_assertions)]
             { self.handlers.sites.$site = Some(std::panic::Location::caller()); }
             self
         }
     };
-    (@one $(#[$m:meta])* [focus] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[inline]
-        pub fn $f(mut self, $p: $H) -> Self { self.cold_mut().focus.$slot = Some($p.0); self }
-    };
-    (@one $(#[$m:meta])* [input] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? focus] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            self.cold_mut().focus.$slot = Some($p.0);
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? input] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+        $(#[$m])* #[inline]
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { inp.$slot = Some($p.0); }
             self
         }
     };
-    (@one $(#[$m:meta])* [boxed($sub:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? boxed($sub:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $p: $H) -> Self { self.handlers.$sub.get_or_insert_default().$slot = Some($p.0); self }
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            self.handlers.$sub.get_or_insert_default().$slot = Some($p.0);
+            self
+        }
     };
     (@one $(#[$m:meta])* [text_cold($Wrap:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[inline]
@@ -138,13 +153,18 @@ macro_rules! el_handler_setters {
             self
         }
     };
-    (@one $(#[$m:meta])* [chain_handlers($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_handlers($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])*
-        pub fn $f(mut self, $p: $H) -> Self { $cf(&mut self.handlers.$slot, $p.0); self }
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            $cf(&mut self.handlers.$slot, $p.0);
+            self
+        }
     };
-    (@one $(#[$m:meta])* [chain_handlers_tracked($site:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_handlers_tracked($site:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])* #[track_caller]
         pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             let h = &mut *self.handlers;
             $cf(&mut h.$slot, $p.0);
             #[cfg(debug_assertions)]
@@ -152,20 +172,29 @@ macro_rules! el_handler_setters {
             self
         }
     };
-    (@one $(#[$m:meta])* [chain_focus($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])*
-        pub fn $f(mut self, $p: $H) -> Self { $cf(&mut self.cold_mut().focus.$slot, $p.0); self }
-    };
-    (@one $(#[$m:meta])* [chain_input($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_focus($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])*
         pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            $cf(&mut self.cold_mut().focus.$slot, $p.0);
+            self
+        }
+    };
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_input($cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+        $(#[$m])*
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             if let Some(inp) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) { $cf(&mut inp.$slot, $p.0); }
             self
         }
     };
-    (@one $(#[$m:meta])* [chain_boxed($sub:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
+    (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_boxed($sub:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
         $(#[$m])*
-        pub fn $f(mut self, $p: $H) -> Self { $cf(&mut self.handlers.$sub.get_or_insert_default().$slot, $p.0); self }
+        pub fn $f(mut self, $p: $H) -> Self {
+            $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
+            $cf(&mut self.handlers.$sub.get_or_insert_default().$slot, $p.0);
+            self
+        }
     };
     ($(
         $(#[$meta:meta])*
@@ -186,23 +215,23 @@ impl El {
         // ── TxHandler slots ──────────────────────────────────────────────────────────────────────
 
         /// [`El::on_hover`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [handlers_tracked(hover)] on_hover_handler(handler: TxHandler) => on_hover;
+        [@iso handlers_tracked(hover)] on_hover_handler(handler: TxHandler) => on_hover;
         /// [`El::on_drag_start`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_drag_start_handler(handler: TxHandler) => on_drag_start;
         /// [`El::on_escape`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [handlers] on_escape_handler(handler: TxHandler) => on_escape;
+        [@iso handlers] on_escape_handler(handler: TxHandler) => on_escape;
         /// [`El::chain_on_escape`] accepting a pre-erased [`TxHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// chains after the previously installed handler, reborrowing state and meeting
         /// `Tx::live_only` / `Tx::local_only` flags.
-        [chain_handlers(chain_press_fn)] chain_on_escape_handler(handler: TxHandler) => on_escape;
+        [@iso chain_handlers(chain_press_fn)] chain_on_escape_handler(handler: TxHandler) => on_escape;
         /// [`El::on_mount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_mount_handler(handler: TxHandler) => on_mount;
         /// [`El::on_unmount`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_unmount_handler(handler: TxHandler) => on_unmount;
         /// [`El::on_growth_settled_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [handlers] on_growth_settled_handler(handler: TxHandler) => on_growth_settled;
+        [@iso handlers] on_growth_settled_handler(handler: TxHandler) => on_growth_settled;
         /// [`El::on_focus_lost`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         ///
         /// Note that [`TxHandler::new`] panics on a state type mismatch; use [`TxHandler::try_new`]
@@ -211,25 +240,25 @@ impl El {
         /// state switch (matching [`El::on_focus_lost`]).
         [focus] on_focus_lost_handler(handler: TxHandler) => focus_lost;
         /// [`El::on_submit`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [input] on_submit_handler(handler: TxHandler) => submit;
+        [@iso input] on_submit_handler(handler: TxHandler) => submit;
         /// [`El::chain_on_submit`] accepting a pre-erased [`TxHandler`].
         ///
         /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
         /// directly into the slot with zero allocation when empty; otherwise chains after the
         /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
         /// `Tx::local_only` flags.
-        [chain_input(chain_press_fn)] chain_on_submit_handler(handler: TxHandler) => submit;
+        [@iso chain_input(chain_press_fn)] chain_on_submit_handler(handler: TxHandler) => submit;
         /// [`El::on_input_change`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [input] on_input_change_handler(handler: TxHandler) => change;
+        [@iso input] on_input_change_handler(handler: TxHandler) => change;
         /// Like [`El::on_input_change_handler`], preserving any previously installed change handler.
         ///
         /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
         /// directly into the slot with zero allocation when empty; otherwise chains after the
         /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
         /// `Tx::local_only` flags.
-        [chain_input(chain_press_fn)] chain_on_input_change_handler(handler: TxHandler) => change;
+        [@iso chain_input(chain_press_fn)] chain_on_input_change_handler(handler: TxHandler) => change;
         /// [`El::on_input_selection`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
-        [input] on_input_selection_handler(handler: TxHandler) => selection_change;
+        [@iso input] on_input_selection_handler(handler: TxHandler) => selection_change;
         /// Like [`El::on_input_selection_handler`], preserving any previously installed selection
         /// handler.
         ///
@@ -237,46 +266,46 @@ impl El {
         /// directly into the slot with zero allocation when empty; otherwise chains after the
         /// previously installed handler, reborrowing state and meeting `Tx::live_only` /
         /// `Tx::local_only` flags.
-        [chain_input(chain_press_fn)] chain_on_input_selection_handler(handler: TxHandler) => selection_change;
+        [@iso chain_input(chain_press_fn)] chain_on_input_selection_handler(handler: TxHandler) => selection_change;
 
         // ── BoolHandler slots ────────────────────────────────────────────────────────────────────
 
         /// [`El::on_focus_change`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-        [handlers] on_focus_change_handler(handler: BoolHandler) => on_focus_change;
+        [@iso handlers] on_focus_change_handler(handler: BoolHandler) => on_focus_change;
         /// [`El::chain_on_focus_change`] accepting a pre-erased [`BoolHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty.
-        [chain_handlers(chain_bool_fn)] chain_on_focus_change_handler(handler: BoolHandler) => on_focus_change;
+        [@iso chain_handlers(chain_bool_fn)] chain_on_focus_change_handler(handler: BoolHandler) => on_focus_change;
         /// [`El::on_focus_within_change`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-        [handlers] on_focus_within_change_handler(handler: BoolHandler) => on_focus_within_change;
+        [@iso handlers] on_focus_within_change_handler(handler: BoolHandler) => on_focus_within_change;
         /// [`El::chain_on_focus_within_change`] accepting a pre-erased [`BoolHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty.
-        [chain_handlers(chain_bool_fn)] chain_on_focus_within_change_handler(handler: BoolHandler) => on_focus_within_change;
+        [@iso chain_handlers(chain_bool_fn)] chain_on_focus_within_change_handler(handler: BoolHandler) => on_focus_within_change;
         /// [`El::on_hover_change`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-        [handlers_tracked(hover_change)] on_hover_change_handler(handler: BoolHandler) => on_hover_change;
+        [@iso handlers_tracked(hover_change)] on_hover_change_handler(handler: BoolHandler) => on_hover_change;
         /// Like [`El::on_hover_change_handler`], preserving any previously installed hover-change
         /// handler.
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// chains after the previously installed handler, reborrowing state and meeting
         /// `Tx::live_only` / `Tx::local_only` flags.
-        [chain_handlers_tracked(hover_change, chain_bool_fn)] chain_on_hover_change_handler(handler: BoolHandler) => on_hover_change;
+        [@iso chain_handlers_tracked(hover_change, chain_bool_fn)] chain_on_hover_change_handler(handler: BoolHandler) => on_hover_change;
         /// [`El::on_pressing_change`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-        [handlers] on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
+        [@iso handlers] on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
         /// Like [`El::on_pressing_change_handler`], preserving any previously installed
         /// pressing-change handler.
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// chains after the previously installed handler, reborrowing state and meeting
         /// `Tx::live_only` / `Tx::local_only` flags.
-        [chain_handlers(chain_bool_fn)] chain_on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
+        [@iso chain_handlers(chain_bool_fn)] chain_on_pressing_change_handler(handler: BoolHandler) => on_pressing_change;
         /// [`El::on_visible`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
         [handlers] on_visible_handler(handler: BoolHandler) => on_visible;
         /// [`El::on_window_focus`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
         [handlers] on_window_focus_handler(handler: BoolHandler) => on_window_focus;
         /// [`El::on_step_limit`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
-        [focus] on_step_limit_handler(handler: BoolHandler) => step_limit;
+        [@iso focus] on_step_limit_handler(handler: BoolHandler) => step_limit;
         /// [`El::on_drop_hover`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
         [boxed(drop)] on_drop_hover_handler(handler: BoolHandler) => on_hover;
         /// [`El::on_drop_rejected_hover`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
@@ -287,43 +316,43 @@ impl El {
         // ── KeyHandler slots ─────────────────────────────────────────────────────────────────────
 
         /// [`El::on_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [focus] on_key_handler(handler: KeyHandler) => key;
+        [@iso focus] on_key_handler(handler: KeyHandler) => key;
         /// [`El::chain_on_key`] accepting a pre-erased [`KeyHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// runs the previously installed (inner/base) handler first and short-circuits on `true`.
-        [chain_focus(chain_key_bubble_fn)] chain_on_key_handler(handler: KeyHandler) => key;
+        [@iso chain_focus(chain_key_bubble_fn)] chain_on_key_handler(handler: KeyHandler) => key;
         /// [`El::on_key_preview`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [focus] on_key_preview_handler(handler: KeyHandler) => key_preview;
+        [@iso focus] on_key_preview_handler(handler: KeyHandler) => key_preview;
         /// [`El::chain_on_key_preview`] accepting a pre-erased [`KeyHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// runs `handler` (outer preview) first and short-circuits on `true`.
-        [chain_focus(chain_key_capture_fn)] chain_on_key_preview_handler(handler: KeyHandler) => key_preview;
+        [@iso chain_focus(chain_key_capture_fn)] chain_on_key_preview_handler(handler: KeyHandler) => key_preview;
         /// [`El::on_key_up`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [focus] on_key_up_handler(handler: KeyHandler) => key_up;
+        [@iso focus] on_key_up_handler(handler: KeyHandler) => key_up;
         /// [`El::chain_on_key_up`] accepting a pre-erased [`KeyHandler`].
         ///
         /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
         /// runs the previously installed (inner/base) handler first and short-circuits on `true`.
-        [chain_focus(chain_key_bubble_fn)] chain_on_key_up_handler(handler: KeyHandler) => key_up;
+        [@iso chain_focus(chain_key_bubble_fn)] chain_on_key_up_handler(handler: KeyHandler) => key_up;
         /// [`El::on_input_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [input] on_input_key_handler(handler: KeyHandler) => key;
+        [@iso input] on_input_key_handler(handler: KeyHandler) => key;
         /// [`El::chain_on_input_key`] accepting a pre-erased [`KeyHandler`].
         ///
         /// No-op when this element is not a [`text_input`](crate::text_input). Moves `handler`'s `Rc`
         /// directly into the slot with zero allocation when empty; otherwise runs the previously
         /// installed (inner/base) handler first and short-circuits on `true`.
-        [chain_input(chain_key_bubble_fn)] chain_on_input_key_handler(handler: KeyHandler) => key;
+        [@iso chain_input(chain_key_bubble_fn)] chain_on_input_key_handler(handler: KeyHandler) => key;
         /// [`El::key_layer`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [handlers] key_layer_handler(handler: KeyHandler) => key_layer;
+        [@iso handlers] key_layer_handler(handler: KeyHandler) => key_layer;
         /// [`El::key_layer_up`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`.
-        [handlers] key_layer_up_handler(handler: KeyHandler) => key_layer_up;
+        [@iso handlers] key_layer_up_handler(handler: KeyHandler) => key_layer_up;
 
         // ── DragHandler & LayoutHandler slots ────────────────────────────────────────────────────
 
         /// [`El::on_drag`] accepting a pre-erased [`DragHandler`] without an extra `Rc`.
-        [handlers] on_drag_handler(handler: DragHandler) => on_drag;
+        [@iso handlers] on_drag_handler(handler: DragHandler) => on_drag;
         /// [`El::on_layout_tx`] accepting a pre-erased [`LayoutHandler`] without an extra `Rc`.
         [handlers_tracked(layout)] on_layout_handler(handler: LayoutHandler) => on_layout;
         /// [`El::chain_on_layout_tx`] accepting a pre-erased [`LayoutHandler`].
@@ -340,7 +369,7 @@ impl El {
         // ── ValueHandler, EditLens, PointerHandler & Gesture slots ───────────────────────────────
 
         /// [`El::on_set_value`] accepting a pre-erased [`ValueHandler`] without an extra `Rc`.
-        [focus] on_set_value_handler(handler: ValueHandler) => set_value;
+        [@iso focus] on_set_value_handler(handler: ValueHandler) => set_value;
         /// [`El::on_edit`] / [`El::on_edit_opt`] accepting a pre-erased [`EditLens`] without an extra `Rc`.
         [input] on_edit_handler(lens: EditLens) => access;
         /// [`El::on_secret_edit`] / [`El::on_secret_edit_opt`] accepting a pre-erased
@@ -350,11 +379,11 @@ impl El {
         /// [`El::on_pointer_move_local`] accepting a pre-erased [`PointerHandler`] without an extra
         /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
         /// `.window()` coordinates).
-        [handlers_tracked(pointer_move)] on_pointer_move_local_handler(handler: PointerHandler) => on_pointer_move;
+        [@iso handlers_tracked(pointer_move)] on_pointer_move_local_handler(handler: PointerHandler) => on_pointer_move;
         /// Like [`El::on_pointer_move_local_handler`], preserving any previously installed
         /// pointer-move handler. Moves `handler`'s `Rc` with zero allocation when empty; otherwise
         /// runs previous then `handler`, meeting `Tx::live_only` / `Tx::local_only` flags.
-        [chain_handlers_tracked(pointer_move, chain_pointer_fn)] chain_on_pointer_move_local_handler(handler: PointerHandler) => on_pointer_move;
+        [@iso chain_handlers_tracked(pointer_move, chain_pointer_fn)] chain_on_pointer_move_local_handler(handler: PointerHandler) => on_pointer_move;
         /// [`El::on_secondary_press_local`] accepting a pre-erased [`PointerHandler`] without an extra
         /// `Rc` allocation. Receives the full [`PointerEvent`](crate::PointerEvent) (local and
         /// `.window()` coordinates).
@@ -379,22 +408,22 @@ impl El {
         /// runs the previous handler first, short-circuiting on `true` (retracting declined flags).
         [chain_focus(chain_physical_fn)] chain_on_physical_input_handler(handler: PhysicalInputHandler) => physical;
         /// [`El::on_wheel`] accepting a pre-erased [`WheelHandler`] without an extra `Rc` allocation.
-        [boxed(gestures)] on_wheel_handler(handler: WheelHandler) => wheel;
+        [@iso boxed(gestures)] on_wheel_handler(handler: WheelHandler) => wheel;
         /// Composable [`El::on_wheel_handler`]: zero-allocation move when empty; otherwise runs the
         /// previous handler first, short-circuiting on `true` (retracting declined flags).
-        [chain_boxed(gestures, chain_wheel_fn)] chain_on_wheel_handler(handler: WheelHandler) => wheel;
+        [@iso chain_boxed(gestures, chain_wheel_fn)] chain_on_wheel_handler(handler: WheelHandler) => wheel;
         /// [`El::on_magnify`] accepting a pre-erased [`MagnifyHandler`] without an extra `Rc`
         /// allocation.
-        [boxed(gestures)] on_magnify_handler(handler: MagnifyHandler) => magnify;
+        [@iso boxed(gestures)] on_magnify_handler(handler: MagnifyHandler) => magnify;
         /// Composable [`El::on_magnify_handler`]: zero-allocation move when empty; otherwise runs the
         /// previous handler first, short-circuiting on `true` (retracting declined flags).
-        [chain_boxed(gestures, chain_magnify_fn)] chain_on_magnify_handler(handler: MagnifyHandler) => magnify;
+        [@iso chain_boxed(gestures, chain_magnify_fn)] chain_on_magnify_handler(handler: MagnifyHandler) => magnify;
         /// [`El::on_a11y_action`] accepting a pre-erased [`A11yActionHandler`] without an extra `Rc`
         /// allocation.
-        [handlers] on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
+        [@iso handlers] on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
         /// Composable [`El::on_a11y_action_handler`]: zero-allocation move when empty; otherwise runs
         /// the previous handler first, short-circuiting on `true` (retracting declined flags).
-        [chain_handlers(chain_a11y_action_fn)] chain_on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
+        [@iso chain_handlers(chain_a11y_action_fn)] chain_on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
         /// [`El::on_back_gesture`] accepting a pre-erased [`BackGestureHandler`] without an extra
         /// `Rc` allocation.
         [handlers] on_back_gesture_handler(handler: BackGestureHandler) => on_back_gesture;
@@ -406,6 +435,7 @@ impl El {
     /// [`El::modal_tx`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
     #[inline]
     pub fn modal_handler(mut self, click_outside: bool, dismiss: TxHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.modal = Some(ModalSpec {
             outside: click_outside,
             wheel_outside: false,
@@ -453,6 +483,7 @@ impl El {
     /// [`El::on_spellcheck`] accepting a pre-erased [`BoolHandler`] without an extra `Rc`.
     #[inline]
     pub fn on_spellcheck_handler(mut self, on: bool, handler: BoolHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         self.handlers.on_spellcheck = Some((on, handler.0));
         self
     }
@@ -483,6 +514,7 @@ impl El {
     /// and default `"group"` to `"slider"` role promotion.
     #[inline]
     pub fn on_step_handler(mut self, handler: StepHandler) -> Self {
+        rune_core::render_used::mark_layer_isolation();
         let focus = &mut self.cold_mut().focus;
         focus.step = Some(handler.0);
         if !focus.opt_out && !focus.disabled {

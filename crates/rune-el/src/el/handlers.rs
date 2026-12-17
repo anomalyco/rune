@@ -15,6 +15,8 @@ mod pointer_tests;
 mod press_drag;
 mod selection_menu;
 mod setters;
+#[cfg(test)]
+mod setters_tests;
 mod system_context_menu;
 #[doc(hidden)] pub mod text;
 

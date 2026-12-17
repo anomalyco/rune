@@ -221,11 +221,11 @@ impl El {
 
         /// [`El::on_input_paste`] accepting a pre-erased [`InputPasteHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
-        [input] on_input_paste_handler(handler: InputPasteHandler) => paste;
+        [@iso input] on_input_paste_handler(handler: InputPasteHandler) => paste;
 
         /// [`El::on_input_copy`] accepting a pre-erased [`InputCopyHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
-        [input] on_input_copy_handler(handler: InputCopyHandler) => copy;
+        [@iso input] on_input_copy_handler(handler: InputCopyHandler) => copy;
 
         /// [`El::on_pill_press`] accepting a pre-erased [`PillPressHandler`] without an extra `Rc`
         /// allocation. No-op when this element is not a [`text_input`](crate::text_input).
