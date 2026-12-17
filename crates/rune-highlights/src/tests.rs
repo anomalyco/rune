@@ -667,8 +667,9 @@ fn twig_and_bsl_highlight_with_dedicated_lexers() {
     let mut h = Highlighter::new();
     let twig_runs = h.highlight(twig, twig_src);
     let bsl_runs = h.highlight(bsl, bsl_src);
-    assert!(twig_runs.iter().any(|(r, t)| &twig_src[r.clone()] == "for" && t.name().starts_with("keyword")));
-    assert!(bsl_runs.iter().any(|(r, t)| &bsl_src[r.clone()] == "Процедура" && t.name().starts_with("keyword")));
+    // RECORDS coalesces trailing whitespace into the preceding token run.
+    assert!(twig_runs.iter().any(|(r, t)| twig_src[r.clone()].trim() == "for" && t.name().starts_with("keyword")));
+    assert!(bsl_runs.iter().any(|(r, t)| bsl_src[r.clone()].trim() == "Процедура" && t.name().starts_with("keyword")));
 
     let mut twig_session = HighlightSession::new(twig, twig_src);
     twig_session.flush();
