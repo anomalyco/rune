@@ -547,17 +547,32 @@ impl PresentDamage {
     (is_layer && surface_presents_rects && !whole_frames).then(PresentDamage::default)
 }
 
-/// Bridge into the vendored `wgpu-hal` Vulkan incremental-present hooks
-/// (`wgpu_hal::vulkan::Surface::{presents_rects, set_present_rects}`), using the `without_patch`
-/// trait fallback so downstream workspaces without `[patch.crates-io]` still compile and stay whole.
+/// Bridge into Rune's Vulkan incremental-present hooks (`Surface::{presents_rects,
+/// set_present_rects}`). Non-Linux Unix targets (such as FreeBSD) use `rune-gpu`'s noop backend
+/// where those methods do not exist and stay whole.
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[doc(hidden)] pub mod vulkan_present {
     #[doc(hidden)] pub fn presents_rects(surface: &rune_gpu::Surface<'_>) -> bool {
-        surface.presents_rects()
+        #[cfg(target_os = "linux")]
+        {
+            surface.presents_rects()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = surface;
+            false
+        }
     }
 
     #[doc(hidden)] pub fn set_present_rects(surface: &rune_gpu::Surface<'_>, rects: &[[i32; 4]]) {
-        surface.set_present_rects(rects);
+        #[cfg(target_os = "linux")]
+        {
+            surface.set_present_rects(rects);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (surface, rects);
+        }
     }
 }
 

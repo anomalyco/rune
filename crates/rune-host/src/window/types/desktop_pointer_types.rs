@@ -256,7 +256,10 @@ const _: fn() = || {
 
 /// Maps an X11 / XI2 raw button detail to Rune's [`PointerButton`], skipping scroll wheel
 /// buttons (`4..=7`).
-#[cfg(any(all(any(test, feature = "test-hooks"), feature = "desktop-shell"), all(target_os = "linux", feature = "x11")))]
+#[cfg(any(
+    all(any(test, feature = "test-hooks"), feature = "desktop-shell"),
+    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"),
+))]
 #[doc(hidden)] pub fn x11_button(detail: u32) -> Option<PointerButton> {
     match detail {
         0 => None,

@@ -1,0 +1,1 @@
+- Fixed FreeBSD (and other non-Linux Unix) builds by gating Vulkan surface hook calls inside `damage::vulkan_present` and `pacing::vulkan_acquire_timeout` on `target_os = "linux"` (falling back to `false` / no-op on targets using `rune-gpu`'s noop surface) and aligning `desktop_pointer_types::x11_button`'s `#[cfg]` gate with `platform::x11::pointer` (Closes #9364).
