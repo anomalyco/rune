@@ -491,13 +491,17 @@ fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_
     }
     overlay.rt.frame(0.0);
     assert!(!overlay.rt.pressing(), "blur must cancel in-flight press");
-    assert!(overlay.rt.pointer().is_none(), "blur must clear runtime pointer position");
-    assert!(!overlay.rt.state.hovered, "blur must leave hover");
+    assert!(
+        overlay.rt.pointer().is_some_and(|(x, y)| (x - 140.0).abs() < 1e-3 && (y - 60.0).abs() < 1e-3),
+        "keyboard blur without pointer leave must keep runtime pointer position",
+    );
+    assert!(overlay.rt.state.hovered, "keyboard blur without pointer leave must keep hover");
+    assert_eq!(overlay.rt.state.hover_events, vec![true]);
     assert_eq!(overlay.rt.state.presses, 0);
     let hover_events_after_blur = overlay.rt.state.hover_events.len();
 
     // 3. Releasing the held button emits only Button(false) with no Move; OverlayCore::surface_input
-    //    ignores the orphaned release and keeps hover off while blurred.
+    //    ignores the orphaned release and keeps hover unchanged while the pointer stays on surface.
     send_btn(&mut ws.server_tx, 5, 140, RELEASED)?;
     host_read_once(&ws.host);
     let release = ws.layer.dispatch().input;
@@ -511,12 +515,15 @@ fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_
     overlay.rt.frame(0.0);
     assert_eq!(overlay.rt.state.presses, 0, "orphaned release must not fire on_press");
     assert!(!overlay.rt.pressing());
-    assert!(overlay.rt.pointer().is_none(), "orphaned release must not restore pointer position");
-    assert!(!overlay.rt.state.hovered, "hover must stay off while blurred");
+    assert!(
+        overlay.rt.pointer().is_some_and(|(x, y)| (x - 140.0).abs() < 1e-3 && (y - 60.0).abs() < 1e-3),
+        "orphaned release must keep runtime pointer position",
+    );
+    assert!(overlay.rt.state.hovered, "hover must stay on while pointer remains on surface");
     assert_eq!(
         overlay.rt.state.hover_events.len(),
         hover_events_after_blur,
-        "orphaned release must not revive hover while blurred"
+        "orphaned release must not emit spurious hover events",
     );
 
     // 4. The next stationary press + release fires on_press through OverlayCore::surface_input.
@@ -544,4 +551,216 @@ fn surface_input_held_press_blur_ignores_orphaned_release_and_allows_stationary_
     drop(server_tx);
     server_thread.join().unwrap();
     Ok(())
+}
+
+#[test]
+fn window_focus_keep_hover_preserves_hover_and_cancels_active_drag() {
+    use std::time::Duration;
+    use crate::{Drag, Phase, col};
+
+    #[derive(Default)]
+    struct S {
+        imm_hover: Vec<bool>,
+        delayed_hover: Vec<bool>,
+        drag_ups: Vec<bool>,
+        presses: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col().size(200.0, 120.0)
+            .child(
+                el().key("imm").size(200.0, 60.0).hit()
+                    .on_hover_change(|s: &mut S, inside, _| s.imm_hover.push(inside))
+                    .on_press(|s: &mut S| s.presses += 1)
+                    .on_drag(|s: &mut S, d: &mut Drag, _| {
+                        if d.phase == Phase::Up { s.drag_ups.push(d.cancelled()); }
+                    }),
+            )
+            .child(
+                el().key("delayed").size(200.0, 60.0).hit()
+                    .on_hover_change(|s: &mut S, inside, _| s.delayed_hover.push(inside))
+                    .hover_delays(Duration::from_millis(40), Duration::from_millis(100)),
+            )
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Immediate hover survives keyboard blur with keep_hover; hover_paused stays false.
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.imm_hover, [true]);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert!(!rt.window_focused());
+    assert!(!rt.core().pointer.hover_paused);
+    assert!(rt.pointer().is_some());
+    assert_eq!(rt.state.imm_hover, [true]);
+
+    // 2. Active drag/press is cancelled on focused blur, and a repeat unfocused blur also cancels
+    //    a newly held button while preserving hover and pointer position.
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.pointer_move(70.0, 20.0);
+    rt.frame(0.0);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert_eq!(rt.state.drag_ups, [true]);
+    assert_eq!(rt.state.presses, 0);
+    assert!(!rt.pressing() && !rt.core().any_button_down() && !rt.pointer_captured());
+    assert!(rt.pointer().is_some());
+    assert_eq!(rt.state.imm_hover, [true]);
+
+    rt.pointer_down(70.0, 20.0);
+    rt.frame(0.0);
+    assert!(rt.pressing());
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert!(!rt.pressing() && !rt.core().any_button_down());
+    assert_eq!(rt.state.presses, 0);
+    assert!(rt.pointer().is_some());
+    assert_eq!(rt.state.imm_hover, [true]);
+
+    // Subsequent pointer_leave fires `false` exactly once.
+    rt.pointer_leave();
+    rt.frame(0.0);
+    assert_eq!(rt.state.imm_hover, [true, false]);
+
+    // 3. Delayed hover: both pending enter wait and active delayed hover survive keep_hover blur,
+    //    and a real pointer_leave fires `false` once.
+    rt.pointer_move(20.0, 80.0);
+    rt.frame(0.02);
+    assert!(rt.state.delayed_hover.is_empty());
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert!(!rt.core().pointer.hover_paused);
+    assert!(rt.state.delayed_hover.is_empty());
+    rt.frame(0.03);
+    assert_eq!(rt.state.delayed_hover, [true]);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.2);
+    assert!(!rt.core().pointer.hover_paused);
+    assert_eq!(rt.state.delayed_hover, [true]);
+    rt.pointer_leave();
+    rt.frame(0.0);
+    rt.frame(0.15);
+    assert_eq!(rt.state.delayed_hover, [true, false]);
+
+    // 4. Regular `window_focus(false)` still ends hover and pauses hover delays.
+    rt.pointer_move(20.0, 80.0);
+    rt.frame(0.05);
+    assert_eq!(rt.state.delayed_hover, [true, false, true]);
+    rt.window_focus(true);
+    rt.window_focus(false);
+    rt.frame(0.0);
+    assert!(rt.core().pointer.hover_paused);
+    assert!(rt.pointer().is_none());
+    assert_eq!(rt.state.delayed_hover, [true, false, true, false]);
+}
+
+#[test]
+fn window_focus_keep_hover_finishes_deferred_pointer_leave_from_capture() {
+    #[derive(Default)]
+    struct S {
+        hover: Vec<bool>,
+        presses: u32,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("btn").size(200.0, 80.0).hit()
+            .on_hover_change(|s: &mut S, inside, _| s.hover.push(inside))
+            .on_press(|s: &mut S| s.presses += 1)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (200.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_move(20.0, 20.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.hover, [true]);
+
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, true));
+    rt.frame(0.0);
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(0.0);
+    assert!(rt.pressing());
+
+    // Leaving during capture retains coordinates, `pointer.left()`, and hover until capture ends.
+    rt.pointer_leave();
+    rt.frame(0.0);
+    assert!(rt.core().pointer_left());
+    assert!(rt.pointer().is_some());
+    assert_eq!(rt.state.hover, [true]);
+
+    // Keyboard blur cancels capture and must finish the deferred leave instead of resurrecting hover.
+    rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
+    rt.frame(0.0);
+    assert!(!rt.pressing() && !rt.core().any_button_down());
+    assert_eq!(rt.state.presses, 0);
+    assert!(!rt.core().pointer_left());
+    assert!(rt.pointer().is_none(), "stale pointer_pos must be cleared after deferred leave");
+    assert!(rt.core().pointer.hovered.is_none());
+    assert_eq!(rt.state.hover, [true, false], "hover must not resurrect after deferred leave");
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[test]
+fn surface_input_focus_blur_keeps_hover_until_leave() {
+    use super::super::{AppSpec, Overlay, OverlayOptions, OverlaySpec, Presence};
+    use crate::platform::layer_shell::Input;
+    use crate::{Drag, OverlayInput, Phase};
+
+    #[derive(Default)]
+    struct S {
+        hover: Vec<bool>,
+        drag_ups: Vec<bool>,
+    }
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        el().key("btn").size(200.0, 80.0).hit()
+            .on_hover_change(|s: &mut S, inside, _| s.hover.push(inside))
+            .on_drag(|s: &mut S, d: &mut Drag, _| {
+                if d.phase == Phase::Up { s.drag_ups.push(d.cancelled()); }
+            })
+    }
+
+    let app = AppSpec::new("layer-hover", (200.0, 80.0), S::default, view);
+    let spec = OverlaySpec::new("layer-hover", app.size, view)
+        .options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
+    let (mut overlay, _) = Overlay::new(spec, S::default(), &app);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    overlay.surface_input(Input::Move(20.0, 20.0));
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.hover, [true]);
+
+    overlay.surface_input(Input::Focus(true));
+    overlay.rt.frame(0.0);
+    overlay.surface_input(Input::Focus(false));
+    overlay.rt.frame(0.0);
+    assert!(!overlay.rt.window_focused());
+    assert!(!overlay.rt.core().pointer.hover_paused);
+    assert_eq!(overlay.rt.state.hover, [true]);
+
+    // Active drag + repeat unfocused `Input::Focus(false)` cancels drag while preserving hover.
+    for ev in [Input::Button(true), Input::Move(70.0, 20.0)] {
+        overlay.surface_input(ev);
+    }
+    overlay.rt.frame(0.0);
+    overlay.surface_input(Input::Focus(false));
+    overlay.rt.frame(0.0);
+    assert_eq!(overlay.rt.state.drag_ups, [true]);
+    assert!(!overlay.rt.pressing());
+    assert!(overlay.rt.pointer().is_some());
+    assert_eq!(overlay.rt.state.hover, [true]);
+
+    overlay.surface_input(Input::Leave);
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.pointer().is_none());
+    assert_eq!(overlay.rt.state.hover, [true, false]);
 }

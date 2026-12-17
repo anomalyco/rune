@@ -33,10 +33,14 @@ impl OverlayCore {
     /// Releases host-side pointer and drag-position ownership on blur. When already unfocused,
     /// cancels any stale pointer interaction or held button and calls `keys_lost` before flushing
     /// deferred input and cursor state.
-    #[doc(hidden)] pub fn finish_blur(&mut self, app: &mut dyn OverlayApp, was_focused: bool) {
+    #[doc(hidden)] pub fn finish_blur(&mut self, app: &mut dyn OverlayApp, was_focused: bool, keep_hover: bool) {
         if !was_focused {
             if app.rt().has_active_pointer_interaction() || app.rt().any_button_down() {
-                app.rt_mut().cancel_pointer();
+                if keep_hover {
+                    app.rt_mut().cancel_pointer_keep_hover();
+                } else {
+                    app.rt_mut().cancel_pointer();
+                }
             }
             app.keys_lost();
         }
@@ -50,7 +54,7 @@ impl OverlayCore {
         let was_focused = app.rt().window_has_focus();
         app.window_focus(focused);
         if !focused {
-            self.finish_blur(app, was_focused);
+            self.finish_blur(app, was_focused, false);
             self.mods &= winit::keyboard::ModifiersState::CAPS_LOCK
                 | winit::keyboard::ModifiersState::NUM_LOCK
                 | winit::keyboard::ModifiersState::SCROLL_LOCK;
