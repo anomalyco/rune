@@ -1,6 +1,7 @@
 //! Active soft-trim expiration, warm-cap policy, high-slot compaction for [`Layers::spare`],
 //! and per-renderer CPU-heap breakdown leases for [`Layers`] and [`rune_staging::Staging`].
 
+use super::LayersRestSuperFxExt as _;
 use super::super::*;
 
 /// Warm spare layer target byte cap during periodic active soft trims (`Renderer::trim_unused`)
@@ -15,18 +16,7 @@ pub const WARM_SPARE_TARGETS: usize = 4;
 /// explicit post-close cold trims (`Renderer::trim_spare_to_warm`).
 pub const IGPU_WARM_SPARE_TARGETS: usize = 2;
 
-/// Drawn frames an unused spare layer target stays warm before frame-cadence expiry or a periodic
-/// active soft trim (`Renderer::trim_unused`) evicts it (`120` frames ≈ `0.73 s` at `165 Hz`,
-/// `2.0 s` at `60 Hz`; frame-cadence sweep on `(stamp & 15) == 0` reclaims within `120–135` frames).
-pub const SPARE_TRIM_GRACE_FRAMES: u64 = 120;
-
-/// Rust-heap breakdown gauge tracking CPU-side [`Layers`] plan/target/bind-group/hazard vectors
-/// (strictly separate from `GpuLogical` texture/slab residency).
-pub static LAYERS_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.layers_cpu");
-
-/// Rust-heap breakdown gauge tracking CPU-side [`rune_staging::Staging`] ring bookkeeping
-/// containers (strictly separate from `GpuLogical` staging buffer residency).
-pub static STAGING_CPU_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.staging_cpu");
+pub use crate::layers_core::{LAYERS_CPU_GAUGE, SPARE_TRIM_GRACE_FRAMES, STAGING_CPU_GAUGE};
 
 /// Scales [`WARM_SPARE_BYTES`] proportionally to `bpp` (`1 MiB` at 4 B/px SDR, `2 MiB` at 8 B/px HDR).
 #[inline]
@@ -234,12 +224,12 @@ impl Layers {
     }
 }
 
-impl Renderer {
+impl LayersRestSpareFxExt for crate::Renderer {
     /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence, trims
     /// integrated-GPU spares exceeding `WARM_SPARE_TARGETS` once they pass
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
-    pub(crate) fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
+    fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
         let stamp = self.layers.frame_stamp;
         if self.layers.spare.is_empty() {
             return false;
@@ -269,7 +259,7 @@ impl Renderer {
 
     /// Advances retained/spare age on kept-layer and pose-only frames, running the same
     /// `(stamp & 15) == 0` spare-expiry sweep and resyncing CPU leases when spares evict.
-    pub(crate) fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
+    fn tick_retained_age_and_expire_spares(&mut self, device: &rune_gpu::Device) {
         self.layers.tick_retained_age();
         if self.maybe_expire_aged_spares(device) {
             self.sync_layers_and_staging_gauges();
@@ -281,13 +271,13 @@ impl Renderer {
     /// GPUs or `<= 2` targets on integrated GPUs) without waiting for `SPARE_TRIM_GRACE_FRAMES` or
     /// `REST_AFTER`, compacts surviving slab slots, and updates layer/staging CPU gauges.
     #[inline]
-    pub fn trim_spare_to_warm(&mut self) {
+    fn trim_spare_to_warm(&mut self) {
         if let Some(h) = super::super::hooks::get() {
             (h.trim_spare_to_warm)(self);
         }
     }
 
-    pub(crate) fn trim_spare_to_warm_impl(&mut self) {
+    fn trim_spare_to_warm_impl(&mut self) {
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         let max_targets = if self.layers.spare_policy == SparePolicy::INTEGRATED_GPU {
             IGPU_WARM_SPARE_TARGETS
@@ -303,7 +293,7 @@ impl Renderer {
 
     /// Syncs this renderer's per-owner `rune.render.staging_cpu` lease from `&self`.
     #[inline]
-    pub fn sync_staging_cpu_gauge(&self) {
+    fn sync_staging_cpu_gauge(&self) {
         if !procwatch::gauges_enabled() {
             return;
         }
@@ -328,7 +318,7 @@ impl Renderer {
     /// Syncs per-renderer `rune.render.layers_cpu` and `rune.render.staging_cpu` CPU-heap
     /// breakdown leases (no-op when `procwatch::gauges_enabled()` is false).
     #[inline]
-    pub fn sync_layers_and_staging_gauges(&mut self) {
+    fn sync_layers_and_staging_gauges(&mut self) {
         if !procwatch::gauges_enabled() {
             return;
         }
@@ -337,8 +327,18 @@ impl Renderer {
     }
 }
 
-impl Renderer {
-    pub(crate) fn invalidate_layer_format_layers_impl(&mut self) {
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersRestSpareFxExt {
+    fn maybe_expire_aged_spares(&mut self, p0: &rune_gpu::Device) -> bool;
+    fn tick_retained_age_and_expire_spares(&mut self, p0: &rune_gpu::Device);
+    fn trim_spare_to_warm(&mut self);
+    fn trim_spare_to_warm_impl(&mut self);
+    fn sync_staging_cpu_gauge(&self);
+    fn sync_layers_and_staging_gauges(&mut self);
+}
+
+impl LayersRestSpare2FxExt for crate::Renderer {
+    fn invalidate_layer_format_layers_impl(&mut self) {
         self.layers.plan.clear();
         self.layers.inline_cutouts.clear();
         self.layers.planner.dispositions.clear();
@@ -364,7 +364,7 @@ impl Renderer {
         self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn give_back_layers_pre_impl(
+    fn give_back_layers_pre_impl(
         &mut self,
         all: bool,
         evict_active_caches: bool,
@@ -421,7 +421,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn give_back_layers_post_impl(&mut self, all: bool) {
+    fn give_back_layers_post_impl(&mut self, all: bool) {
         if !all {
             self.layers.blur_atlas.scratch.clear_and_shrink();
         }
@@ -432,7 +432,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn trim_unused_layers_pre_impl(
+    fn trim_unused_layers_pre_impl(
         &mut self,
         resident: &mut std::collections::HashMap<u64, u64>,
     ) {
@@ -464,7 +464,7 @@ impl Renderer {
         }
     }
 
-    pub(crate) fn trim_unused_layers_post_impl(&mut self, bpp: u64, trimmed_unfocused: bool) {
+    fn trim_unused_layers_post_impl(&mut self, bpp: u64, trimmed_unfocused: bool) {
         if !trimmed_unfocused {
             let stamp = self.layers.frame_stamp;
             self.layers.trim_spare_aged(
@@ -476,6 +476,15 @@ impl Renderer {
         }
         self.trim_layer_slabs_impl();
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersRestSpare2FxExt {
+    fn invalidate_layer_format_layers_impl(&mut self);
+    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut std::collections::HashMap<u64, u64>);
+    fn give_back_layers_post_impl(&mut self, p0: bool);
+    fn trim_unused_layers_pre_impl(&mut self, p0: &mut std::collections::HashMap<u64, u64>);
+    fn trim_unused_layers_post_impl(&mut self, p0: u64, p1: bool);
 }
 
 #[cfg(test)]

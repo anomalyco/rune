@@ -7,9 +7,8 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
-use crate::render::{BackdropFilterDraw, EffectBackdropDraw};
 use rune_image::pixels::ImageAtlas;
-use rune_paint::Instance;
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance};
 use rune_text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =

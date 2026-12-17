@@ -1,6 +1,7 @@
 //! Offscreen strip capture (Pass 0), fade-axis blur (Pass 1), and main-pass composite
 //! (interior + Pass 2 cross-axis blur & fade + exempt sticky subtrees).
 
+use crate::layers::drop_shadow::encode::LayersDropShadowEncodeLayerFxExt as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,10 +15,10 @@ use super::{
 };
 use crate::{ActivePass, BatchBind, BlendMode, EffectBackdropHook, NO_CLIP, Renderer};
 
-impl Renderer {
+impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
     /// Encodes Pass 0 (source capture into `src`) and Pass 1 (fade-axis blur into `tmp`) for every
     /// active non-skipped strip of `layer_index`.
-    pub fn encode_scroll_fade_blur_layer(
+    fn encode_scroll_fade_blur_layer(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
         layer_index: usize,
@@ -128,6 +129,135 @@ impl Renderer {
             self.layers.encode_tracker.record_encoder(encoder, recorded);
         }
     }
+
+    /// Draws a `Disposition::ScrollFadeBlur` scope into `pass`:
+    /// 1. Unblurred interior drawn directly with exact integer scissor (skipping exempt sticky ranges).
+    /// 2. Each active blurred strip composited with Pass 2 (cross-axis progressive Gaussian + fade alpha).
+    /// 3. Any nested exempt sticky ranges painted sharp above the blurred strips.
+    fn draw_scroll_fade_blur_layer(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        layer_index: usize,
+        target: Option<usize>,
+        hook: &mut EffectBackdropHook<'_>,
+    ) {
+        let l = self.layers.plan[layer_index];
+        let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else {
+            self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
+            return;
+        };
+        let (origin, raw_size) = self.target_frame(target);
+        let size = active_pass_size(pass, raw_size);
+        if size[0] == 0 || size[1] == 0 || !origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let raw_outer = pass.scissor();
+        let restore_outer = match raw_outer {
+            Some(o) => match clamp_scissor_rect(o, size) {
+                Some(c) => Some(c),
+                None => return,
+            },
+            None => None,
+        };
+        let clamped_bound = match pass.bound() {
+            Some(b) => match clamp_scissor_rect(b, size) {
+                Some(c) => Some(c),
+                None => return,
+            },
+            None => None,
+        };
+        if let (Some(o), Some(b)) = (restore_outer, clamped_bound)
+            && intersect_scissor_rects(o, b).is_none()
+        {
+            return;
+        }
+        if restore_outer != raw_outer {
+            pass.set_scissor(restore_outer, size);
+        }
+
+        // 1. Direct sharp interior (zero offscreen texture for the middle of the viewport).
+        if let Some(int_rect) = active.layout.interior
+            && let Some(int_scissor) = scissor_for_rect_bounded(int_rect, origin, size, restore_outer, clamped_bound)
+        {
+            pass.set_scissor(Some(int_scissor), size);
+            for_each_non_exempt_span(l.begin + 1..l.end, &active.exempt_ranges, None, |span| {
+                self.draw_layer_range(pass, format, span, target, hook);
+            });
+            pass.set_scissor(restore_outer, size);
+        }
+
+        // 2. Blurred strip composites (cross-axis Gaussian + `clip_alpha_stops` after blur).
+        let blend_mode = if !l.blend_mode.is_normal() {
+            l.blend_mode
+        } else {
+            BlendMode::from(self.layer_blend(target))
+        };
+        if let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref()
+            && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
+        {
+            for st in active.strips.iter().flatten() {
+                if st.tmp.width() == 0
+                    || st.tmp.height() == 0
+                    || scissor_for_rect_bounded(
+                        st.geom.vis_rect,
+                        origin,
+                        size,
+                        restore_outer,
+                        clamped_bound,
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
+                // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
+                // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
+                // `Owned`'s render pass is active).
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &st.composite, &[]);
+                pass.set_bind_group(1, &st.pass2_bind, &[]);
+                pass.set_vertex_buffer(0, st.quad.slice(..));
+                self.frame_draw_counters.add_draws(1);
+                pass.draw(0..4, 0..1);
+            }
+        } else {
+            debug_assert!(false, "prepared scroll fade blur composite pipeline");
+        }
+
+        // 3. Nested exempt sticky subtrees painted sharp on top of the blurred strips.
+        if !active.exempt_ranges.is_empty() {
+            let vp = active.layout.viewport_bounds;
+            for ex in &active.exempt_ranges {
+                let mut clip = vp;
+                if (ex.edge_mask & (1 << 0)) == 0 && let Some(s) = active.layout.strips[0] {
+                    clip[0] = clip[0].max(s.vis_rect[2]);
+                }
+                if (ex.edge_mask & (1 << 1)) == 0 && let Some(s) = active.layout.strips[1] {
+                    clip[1] = clip[1].max(s.vis_rect[3]);
+                }
+                if (ex.edge_mask & (1 << 2)) == 0 && let Some(s) = active.layout.strips[2] {
+                    clip[2] = clip[2].min(s.vis_rect[0]);
+                }
+                if (ex.edge_mask & (1 << 3)) == 0 && let Some(s) = active.layout.strips[3] {
+                    clip[3] = clip[3].min(s.vis_rect[1]);
+                }
+                if let Some(sc) = scissor_for_rect_bounded(clip, origin, size, restore_outer, clamped_bound) {
+                    pass.set_scissor(Some(sc), size);
+                    self.draw_layer_range(pass, format, ex.start..ex.end, target, hook);
+                    pass.set_scissor(restore_outer, size);
+                }
+            }
+        }
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScrollFadeBlurEncodeFxExt {
+    fn encode_scroll_fade_blur_layer(&self, p0: &mut rune_gpu::CommandEncoder, p1: usize, p2: &mut bool, p3: Option<&rune_gpu::RenderPassTimestampWrites<'_>>);
+    fn draw_scroll_fade_blur_layer(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: usize, p3: Option<usize>, p4: &mut EffectBackdropHook<'_>);
+}
+
+impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_strip_range(
@@ -343,126 +473,12 @@ impl Renderer {
         }
         self.frame_draw_counters.add_draws(local_draws);
     }
+}
 
-    /// Draws a `Disposition::ScrollFadeBlur` scope into `pass`:
-    /// 1. Unblurred interior drawn directly with exact integer scissor (skipping exempt sticky ranges).
-    /// 2. Each active blurred strip composited with Pass 2 (cross-axis progressive Gaussian + fade alpha).
-    /// 3. Any nested exempt sticky ranges painted sharp above the blurred strips.
-    pub fn draw_scroll_fade_blur_layer(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        layer_index: usize,
-        target: Option<usize>,
-        hook: &mut EffectBackdropHook<'_>,
-    ) {
-        let l = self.layers.plan[layer_index];
-        let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else {
-            self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
-            return;
-        };
-        let (origin, raw_size) = self.target_frame(target);
-        let size = active_pass_size(pass, raw_size);
-        if size[0] == 0 || size[1] == 0 || !origin.iter().all(|v| v.is_finite()) {
-            return;
-        }
-        let raw_outer = pass.scissor();
-        let restore_outer = match raw_outer {
-            Some(o) => match clamp_scissor_rect(o, size) {
-                Some(c) => Some(c),
-                None => return,
-            },
-            None => None,
-        };
-        let clamped_bound = match pass.bound() {
-            Some(b) => match clamp_scissor_rect(b, size) {
-                Some(c) => Some(c),
-                None => return,
-            },
-            None => None,
-        };
-        if let (Some(o), Some(b)) = (restore_outer, clamped_bound)
-            && intersect_scissor_rects(o, b).is_none()
-        {
-            return;
-        }
-        if restore_outer != raw_outer {
-            pass.set_scissor(restore_outer, size);
-        }
-
-        // 1. Direct sharp interior (zero offscreen texture for the middle of the viewport).
-        if let Some(int_rect) = active.layout.interior
-            && let Some(int_scissor) = scissor_for_rect_bounded(int_rect, origin, size, restore_outer, clamped_bound)
-        {
-            pass.set_scissor(Some(int_scissor), size);
-            for_each_non_exempt_span(l.begin + 1..l.end, &active.exempt_ranges, None, |span| {
-                self.draw_layer_range(pass, format, span, target, hook);
-            });
-            pass.set_scissor(restore_outer, size);
-        }
-
-        // 2. Blurred strip composites (cross-axis Gaussian + `clip_alpha_stops` after blur).
-        let blend_mode = if !l.blend_mode.is_normal() {
-            l.blend_mode
-        } else {
-            BlendMode::from(self.layer_blend(target))
-        };
-        if let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref()
-            && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
-        {
-            for st in active.strips.iter().flatten() {
-                if st.tmp.width() == 0
-                    || st.tmp.height() == 0
-                    || scissor_for_rect_bounded(
-                        st.geom.vis_rect,
-                        origin,
-                        size,
-                        restore_outer,
-                        clamped_bound,
-                    )
-                    .is_none()
-                {
-                    continue;
-                }
-                // Reader tracking for `st.skip_render` runs in `encode_scroll_fade_blur_layer`
-                // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
-                // `Owned`'s render pass is active).
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &st.composite, &[]);
-                pass.set_bind_group(1, &st.pass2_bind, &[]);
-                pass.set_vertex_buffer(0, st.quad.slice(..));
-                self.frame_draw_counters.add_draws(1);
-                pass.draw(0..4, 0..1);
-            }
-        } else {
-            debug_assert!(false, "prepared scroll fade blur composite pipeline");
-        }
-
-        // 3. Nested exempt sticky subtrees painted sharp on top of the blurred strips.
-        if !active.exempt_ranges.is_empty() {
-            let vp = active.layout.viewport_bounds;
-            for ex in &active.exempt_ranges {
-                let mut clip = vp;
-                if (ex.edge_mask & (1 << 0)) == 0 && let Some(s) = active.layout.strips[0] {
-                    clip[0] = clip[0].max(s.vis_rect[2]);
-                }
-                if (ex.edge_mask & (1 << 1)) == 0 && let Some(s) = active.layout.strips[1] {
-                    clip[1] = clip[1].max(s.vis_rect[3]);
-                }
-                if (ex.edge_mask & (1 << 2)) == 0 && let Some(s) = active.layout.strips[2] {
-                    clip[2] = clip[2].min(s.vis_rect[0]);
-                }
-                if (ex.edge_mask & (1 << 3)) == 0 && let Some(s) = active.layout.strips[3] {
-                    clip[3] = clip[3].min(s.vis_rect[1]);
-                }
-                if let Some(sc) = scissor_for_rect_bounded(clip, origin, size, restore_outer, clamped_bound) {
-                    pass.set_scissor(Some(sc), size);
-                    self.draw_layer_range(pass, format, ex.start..ex.end, target, hook);
-                    pass.set_scissor(restore_outer, size);
-                }
-            }
-        }
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScrollFadeBlurEncodePrivFxExt {
+    fn draw_strip_range(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: Range<u32>, p3: usize, p4: &StripTarget, p5: &[ScrollFadeExemptRange], p6: u8, p7: [f32; 2], p8: [u32; 2], p9: Option<[u32; 4]>);
+    fn draw_strip_instances(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: Range<u32>, p3: usize, p4: &Target, p5: u32);
 }
 
 #[inline]

@@ -6,15 +6,14 @@
 //! hash + sigma so pans re-blur 0 times), and composites each tinted, offset shadow underneath
 //! the sharp layer in one composite draw.
 
-mod encode;
-mod gpu;
+pub(crate) mod encode;
+pub(crate) mod gpu;
 mod pipelines;
 #[cfg(test)]
 mod tests;
 mod wgsl;
 
 use std::cmp::Reverse;
-use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::ops::Range;
 
@@ -27,13 +26,9 @@ pub use pipelines::{drop_shadow_alpha_blur_abi_hash, drop_shadow_composite_abi_h
 pub(crate) use pipelines::{compile_blur_wgsl_now, compile_composite_wgsl_now};
 pub use wgsl::{ALPHA_BLUR_WGSL, COMPOSITE_WGSL, composite_source};
 
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying alpha-cast drop
-/// shadows (distinct from `0.0` plain, `1.0` `El::cache`, `2.0` `El::shader`, `3.0` affine,
-/// `4.0` linear alpha mask, `5.0` perspective, `6.0` motion blur, and `7.0` scroll-fade blur).
-pub const LAYER_DROP_SHADOW_PARAM: f32 = 8.0;
-
-/// Maximum alpha-cast drop shadows carried on a single element (`u16` bitmask).
-pub const MAX_DROP_SHADOWS: usize = 16;
+pub use rune_paint::effects_pod::{
+    DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS,
+};
 
 /// Maximum distinct non-zero blur sigmas bound simultaneously in one composite draw.
 pub const MAX_DROP_SHADOW_BLUR_SLOTS: usize = 4;
@@ -66,11 +61,6 @@ pub(super) const MAX_WORK_R8_RETAIN_BYTES: u64 = 2 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
 pub(super) const MAX_WORK_R8_RETAIN_BYTES: u64 = 1024 * 1024;
 const MAX_BLUR_JOBS_POOL: usize = 64;
-
-#[inline]
-fn clean_f32(v: f32) -> f32 {
-    if v.is_finite() && v != 0.0 { v } else { 0.0 }
-}
 
 #[inline]
 fn canon_bits(v: f32) -> u32 {
@@ -123,165 +113,6 @@ pub(super) fn checked_accum_extent(rect: [f32; 4], reach_px: [f32; 4], max_dim: 
 #[inline]
 pub(super) fn should_retain_work_r8(bytes: u64, last_used: u64, stamp: u64, in_flight: bool) -> bool {
     !in_flight && bytes <= MAX_WORK_R8_RETAIN_BYTES && stamp.saturating_sub(last_used) < WORK_R8_IDLE_FRAMES
-}
-
-/// One resolved alpha-cast drop shadow entry in device pixels and target blend-space colour.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DropShadowEntry {
-    /// Shadow offset `[dx, dy]` in device pixels.
-    pub offset_px: [f32; 2],
-    /// Gaussian standard deviation in device pixels (`blur * eff_scale * 0.5`, clamped to `0.0..=MAX_DROP_SHADOW_SIGMA`).
-    pub sigma_px: f32,
-    /// Premultiplied tint colour `[r, g, b, a]` in the active blend space (`srgb_blend`).
-    pub color: [f32; 4],
-}
-
-impl Default for DropShadowEntry {
-    fn default() -> Self { Self { offset_px: [0.0; 2], sigma_px: 0.0, color: [0.0; 4] } }
-}
-
-impl DropShadowEntry {
-    #[inline]
-    pub fn sanitized(self) -> Option<Self> {
-        let color = self.color.map(clean_f32);
-        if color[3] <= 0.0 { return None; }
-        let offset_px = self.offset_px.map(clean_f32);
-        let sigma_px = if self.sigma_px.is_finite() && self.sigma_px > 0.0 { self.sigma_px.min(MAX_DROP_SHADOW_SIGMA) } else { 0.0 };
-        Some(Self { offset_px, sigma_px, color })
-    }
-}
-
-/// Hashes translation-invariant shadow state (`box_size`, active entries, outward `reach_px`).
-/// Absolute `box_rect[0..2]` lives on `marker.rect` (hashed relative to enclosing origins by
-/// `Instance::hash_relative`), keeping `state_hash` and `marker.uv` invariant under uniform pan.
-fn hash_drop_shadow_state(
-    box_size: [f32; 2], count: u8, shadows: &[DropShadowEntry; MAX_DROP_SHADOWS], reach_px: [f32; 4],
-) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    for v in box_size { h.write_u32(canon_bits(v)); }
-    h.write_u8(count);
-    for sh in &shadows[..usize::from(count).min(MAX_DROP_SHADOWS)] {
-        for v in sh.offset_px { h.write_u32(canon_bits(v)); }
-        h.write_u32(canon_bits(sh.sigma_px));
-        for v in sh.color { h.write_u32(canon_bits(v)); }
-    }
-    for v in reach_px { h.write_u32(canon_bits(v)); }
-    h.finish()
-}
-
-/// Per-layer alpha-cast drop shadow record emitted beside `Runtime::instances`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerDropShadowDraw {
-    /// Index of the opening `Kind::Layer` marker in the frame's `Instance` stream.
-    pub layer_instance: u32,
-    /// Element border box `[x, y, w, h]` in window/local device pixels.
-    pub box_rect: [f32; 4],
-    /// Number of active entries in [`Self::shadows`] (`1..=MAX_DROP_SHADOWS`).
-    pub count: u8,
-    /// Active alpha-cast shadow entries in painter order (entry 0 deepest; last entry closest
-    /// underneath the sharp element). Entries `>= count` are zeroed.
-    pub shadows: [DropShadowEntry; MAX_DROP_SHADOWS],
-    /// Maximum outward reach `[left, top, right, bottom]` in device pixels extending past the
-    /// sharp layer (`|offset| + 3*sigma`).
-    pub reach_px: [f32; 4],
-    /// Translation-invariant canonical bitwise hash (`box_rect[2..4]`, active shadows, `reach_px`)
-    /// packed into the opening `Kind::Layer` marker's `uv` so instance diffing detects every shadow
-    /// change immediately without breaking pan-invariant relative hashing.
-    pub state_hash: u64,
-}
-
-impl LayerDropShadowDraw {
-    /// Builds a sanitized `LayerDropShadowDraw`, or returns `None` if no entry has positive alpha.
-    pub fn new(layer_instance: u32, box_rect: [f32; 4], raw: &[DropShadowEntry]) -> Option<Self> {
-        let box_rect = box_rect.map(clean_f32);
-        let mut shadows = [DropShadowEntry::default(); MAX_DROP_SHADOWS];
-        let mut count = 0usize;
-        let mut reach_px = [0.0f32; 4];
-        for entry in raw.iter().copied() {
-            if count >= MAX_DROP_SHADOWS {
-                break;
-            }
-            let Some(clean) = entry.sanitized() else {
-                continue;
-            };
-            let pad = (3.0 * clean.sigma_px).ceil();
-            reach_px[0] = reach_px[0].max((-clean.offset_px[0]).max(0.0) + pad);
-            reach_px[1] = reach_px[1].max((-clean.offset_px[1]).max(0.0) + pad);
-            reach_px[2] = reach_px[2].max(clean.offset_px[0].max(0.0) + pad);
-            reach_px[3] = reach_px[3].max(clean.offset_px[1].max(0.0) + pad);
-            shadows[count] = clean;
-            count += 1;
-        }
-        if count == 0 {
-            return None;
-        }
-        let count_u8 = count as u8;
-        let state_hash = hash_drop_shadow_state([box_rect[2], box_rect[3]], count_u8, &shadows, reach_px);
-        Some(Self { layer_instance, box_rect, count: count_u8, shadows, reach_px, state_hash })
-    }
-
-    /// Active shadow entries in painter order.
-    #[inline]
-    pub fn entries(&self) -> &[DropShadowEntry] {
-        &self.shadows[..usize::from(self.count).min(MAX_DROP_SHADOWS)]
-    }
-
-    /// Translates the element box in device pixels (used by isolated subtree captures).
-    /// `state_hash` is translation-invariant (position lives in `box_rect[0..2]` / `marker.rect`).
-    pub fn translate(&mut self, dx: f32, dy: f32) {
-        self.box_rect[0] = clean_f32(self.box_rect[0] + dx);
-        self.box_rect[1] = clean_f32(self.box_rect[1] + dy);
-    }
-
-    /// Hashes this draw's box and shadow parameters relative to `origin` (1/64 px quantization
-    /// matching `Instance::hash_relative`) so an enclosing layer's blur cache key stays invariant
-    /// under uniform pans while invalidating on relative moves, resizes, or shadow parameter edits.
-    pub(super) fn hash_relative<H: Hasher>(&self, origin: [f32; 2], h: &mut H) {
-        let q = |v: f32| (v * 64.0).round() as i64;
-        h.write_i64(q(self.box_rect[0] - origin[0]));
-        h.write_i64(q(self.box_rect[1] - origin[1]));
-        h.write_i64(q(self.box_rect[2]));
-        h.write_i64(q(self.box_rect[3]));
-        h.write_u8(self.count);
-        for sh in self.entries() {
-            for v in sh.offset_px { h.write_u32(canon_bits(v)); }
-            h.write_u32(canon_bits(sh.sigma_px));
-            for v in sh.color { h.write_u32(canon_bits(v)); }
-        }
-        for v in self.reach_px { h.write_u32(canon_bits(v)); }
-    }
-
-    /// Shifts `layer_instance` when earlier instances are inserted at `at`.
-    #[inline]
-    pub fn shift_instances_from(&mut self, at: u32, delta: u32) {
-        if self.layer_instance >= at {
-            self.layer_instance = self.layer_instance.saturating_add(delta);
-        }
-    }
-
-    /// Deduplicates every distinct non-zero blur sigma (up to [`MAX_DROP_SHADOWS`]) without
-    /// cap-aliasing and maps each shadow entry to either `-1` (sharp / `sigma == 0`) or
-    /// `0..distinct_len`.
-    pub fn resolve_sigma_slots(&self) -> ([f32; MAX_DROP_SHADOWS], usize, [i8; MAX_DROP_SHADOWS]) {
-        let mut sigmas = [0.0f32; MAX_DROP_SHADOWS];
-        let mut distinct = 0usize;
-        let mut map = [-1i8; MAX_DROP_SHADOWS];
-        for (i, sh) in self.entries().iter().enumerate() {
-            if sh.sigma_px <= 0.0 {
-                map[i] = -1;
-                continue;
-            }
-            let bits = canon_bits(sh.sigma_px);
-            if let Some(slot) = (0..distinct).find(|&k| canon_bits(sigmas[k]) == bits) {
-                map[i] = slot as i8;
-            } else {
-                sigmas[distinct] = sh.sigma_px;
-                map[i] = distinct as i8;
-                distinct += 1;
-            }
-        }
-        (sigmas, distinct, map)
-    }
 }
 
 /// Computes the padded blur extent `[padded_w, padded_h]` and reduced intermediate dimensions

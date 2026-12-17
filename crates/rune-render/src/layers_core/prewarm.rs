@@ -73,7 +73,7 @@ impl PrewarmEffects {
 impl From<bool> for PrewarmEffects {
     fn from(all: bool) -> Self {
         if all {
-            super::hooks::register_effect_warm();
+            crate::effect_warm::hooks::register_effect_warm();
             Self::ALL
         } else {
             Self::NONE

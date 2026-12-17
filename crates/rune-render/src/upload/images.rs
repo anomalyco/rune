@@ -324,7 +324,7 @@ impl Renderer {
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
                 if let Some(blur) = &mut self.backdrop_blur {
-                    blur.prepared_prefix_sig = None;
+                    blur.invalidate_prefix_sig();
                 }
             }
         }
@@ -350,7 +350,7 @@ impl Renderer {
         if self.layers.page_bindings.image_mutation_gen() != img_gen_before
             && let Some(blur) = &mut self.backdrop_blur
         {
-            blur.prepared_prefix_sig = None;
+            blur.invalidate_prefix_sig();
         }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
@@ -446,7 +446,7 @@ impl Renderer {
             self.layers.clear_images();
             if had { self.layers.bump_image_structural_gen(); }
             if let Some(blur) = &mut self.backdrop_blur {
-                blur.prepared_prefix_sig = None;
+                blur.invalidate_prefix_sig();
             }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
@@ -565,7 +565,7 @@ impl Renderer {
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_structural_gen();
             if let Some(blur) = &mut self.backdrop_blur {
-                blur.prepared_prefix_sig = None;
+                blur.invalidate_prefix_sig();
             }
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]

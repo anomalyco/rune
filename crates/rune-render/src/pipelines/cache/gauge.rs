@@ -302,6 +302,7 @@ impl DevicePipelineCache {
     }
 
     /// Looks up a cached [`crate::layer_blur::Pipeline`] from the type-erased `layer_blur` family.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub fn get_layer_blur(
         &self,
@@ -312,6 +313,7 @@ impl DevicePipelineCache {
     }
 
     /// Inserts a [`crate::layer_blur::Pipeline`] into the type-erased `layer_blur` family.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub fn put_layer_blur(
         &self,
@@ -324,6 +326,7 @@ impl DevicePipelineCache {
 
     /// Looks up a cached [`crate::layers::blur_atlas::BlurAtlasPipelines`] from the type-erased
     /// `blur_atlas` family.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub fn get_blur_atlas(
         &self,
@@ -336,6 +339,7 @@ impl DevicePipelineCache {
 
     /// Inserts a [`crate::layers::blur_atlas::BlurAtlasPipelines`] into the type-erased
     /// `blur_atlas` family.
+    #[cfg(any(feature = "layer-effects", test))]
     #[inline]
     pub fn put_blur_atlas(
         &self,

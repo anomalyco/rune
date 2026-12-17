@@ -7,97 +7,13 @@
 //! (`Instance::params[2] == BACKDROP_FILTER_PARAM`) lazily allocate [`BackdropFilterGpu`] and
 //! evaluate the exact same straight-sRGB `ColorMatrix` math as `rune_core::ColorMatrix::apply_premul`
 //! on the blurred backdrop sample before coverage/tint compositing.
-use std::hash::{Hash, Hasher};
-use std::mem::{align_of, offset_of, size_of};
+use std::mem::size_of;
 
 use super::*;
 
-/// Sentinel placed in `Instance::params[2]` on a `Kind::BackdropBlur` record carrying a
-/// non-identity 5×4 sRGB [`ColorMatrix`](rune_core::ColorMatrix) vibrancy filter.
-pub const BACKDROP_FILTER_PARAM: f32 = 1.0;
-
-/// Per-record 5×4 sRGB colour-matrix filter emitted beside `Runtime::instances` for a
-/// `Kind::BackdropBlur` record whose filter is non-identity.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BackdropFilterDraw {
-    /// Index of the `Kind::BackdropBlur` record in the frame's `Instance` stream.
-    pub instance: u32,
-    /// Composed 5×4 sRGB colour matrix (always finite and non-identity).
-    pub matrix: rune_core::ColorMatrix,
-    /// Canonical bitwise hash of `matrix`, packed into `Instance::uv` so instance diffing
-    /// detects any filter change automatically.
-    pub state_hash: u64,
-}
-
-impl BackdropFilterDraw {
-    /// Builds a normalized `BackdropFilterDraw` for `instance` and `matrix`.
-    #[inline]
-    pub fn new(instance: u32, matrix: rune_core::ColorMatrix) -> Self {
-        let matrix = matrix.canonicalize();
-        let mut h = rune_motion::Fx::default();
-        matrix.hash(&mut h);
-        Self { instance, matrix, state_hash: h.finish() }
-    }
-}
-
-/// Uniform block bound at `@group(1) @binding(2)` by [`FILTER_COMPOSITE_WGSL`]:
-/// pyramid placement plus the 5×4 sRGB [`ColorMatrix`](rune_core::ColorMatrix) packed as six
-/// 16-byte std140/WGSL `vec4<f32>` fields (96 bytes total, fits inside one 256-byte [`SLOT`]).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BackdropCompositeUniform {
-    /// Where the pyramid sits, in window device pixels: origin `xy`, extent `zw`.
-    pub place: [f32; 4],
-    /// Row 0 linear weights `[m00, m01, m02, m03]` (R output).
-    pub r_row: [f32; 4],
-    /// Row 1 linear weights `[m10, m11, m12, m13]` (G output).
-    pub g_row: [f32; 4],
-    /// Row 2 linear weights `[m20, m21, m22, m23]` (B output).
-    pub b_row: [f32; 4],
-    /// Row 3 linear weights `[m30, m31, m32, m33]` (A output).
-    pub a_row: [f32; 4],
-    /// Constant offsets `[m04, m14, m24, m34]`.
-    pub bias: [f32; 4],
-}
-
-const _: () = {
-    assert!(size_of::<BackdropCompositeUniform>() == 96);
-    assert!(size_of::<BackdropCompositeUniform>() <= SLOT as usize);
-    assert!(align_of::<BackdropCompositeUniform>() <= 16);
-    assert!(offset_of!(BackdropCompositeUniform, place) == 0);
-    assert!(offset_of!(BackdropCompositeUniform, r_row) == 16);
-    assert!(offset_of!(BackdropCompositeUniform, g_row) == 32);
-    assert!(offset_of!(BackdropCompositeUniform, b_row) == 48);
-    assert!(offset_of!(BackdropCompositeUniform, a_row) == 64);
-    assert!(offset_of!(BackdropCompositeUniform, bias) == 80);
+pub use rune_paint::backdrop_math::{
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw,
 };
-crate::pod::impl_pod_zeroable!(BackdropCompositeUniform {
-    place: [f32; 4], r_row: [f32; 4], g_row: [f32; 4], b_row: [f32; 4], a_row: [f32; 4], bias: [f32; 4],
-});
-
-impl BackdropCompositeUniform {
-    /// Packs `place` and a 5×4 row-major [`ColorMatrix`](rune_core::ColorMatrix) into the
-    /// std140/WGSL uniform layout.
-    #[inline]
-    pub fn from_matrix(place: [f32; 4], matrix: rune_core::ColorMatrix) -> Self {
-        let m = matrix.to_array();
-        Self {
-            place,
-            r_row: [m[0], m[1], m[2], m[3]],
-            g_row: [m[5], m[6], m[7], m[8]],
-            b_row: [m[10], m[11], m[12], m[13]],
-            a_row: [m[15], m[16], m[17], m[18]],
-            bias: [m[4], m[9], m[14], m[19]],
-        }
-    }
-
-    /// Returns `true` when row 3 leaves alpha unchanged (`a' == a`), so an opaque target can
-    /// composite in a single `SourceOver` draw instead of `erase + add`.
-    #[inline]
-    pub fn preserves_alpha(&self) -> bool {
-        self.a_row == [0.0, 0.0, 0.0, 1.0] && self.bias[3] == 0.0
-    }
-}
 
 /// Filtered backdrop composite shader body appended to `clip.wgsl` (`CLIP_WGSL`).
 ///

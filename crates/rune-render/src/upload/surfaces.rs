@@ -283,7 +283,7 @@ impl Renderer {
         {
             self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
             if let Some(blur) = &mut self.backdrop_blur {
-                blur.prepared_prefix_sig = None;
+                blur.invalidate_prefix_sig();
             }
             if let Some(s) = &mut self.surfaces {
                 s.set_punched(keys);
@@ -337,7 +337,7 @@ impl Renderer {
             self.surfaces_building = None;
             self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
             if let Some(blur) = &mut self.backdrop_blur {
-                blur.prepared_prefix_sig = None;
+                blur.invalidate_prefix_sig();
             }
         }
         if self.surfaces.is_none() && self.surfaces_building.is_some() {
@@ -384,7 +384,7 @@ impl Renderer {
             if !s.changed_before_instances().is_empty() {
                 self.surface_content_gen = self.surface_content_gen.wrapping_add(1);
                 if let Some(blur) = &mut self.backdrop_blur {
-                    blur.prepared_prefix_sig = None;
+                    blur.invalidate_prefix_sig();
                 }
             }
             self.invalidate_layers_for_changed_surfaces();
@@ -396,7 +396,7 @@ impl Renderer {
         if self.uploads.occlusion.heap_bytes() != occ_before {
             self.uploads.sync_gauge();
         }
-        if self.layers.targets.iter().any(Option::is_some) {
+        if self.layers.has_materialized_targets() {
             self.position_layer_surfaces(queue);
         }
     }
@@ -410,28 +410,7 @@ impl Renderer {
         if changed.is_empty() {
             return;
         }
-        let mut invalidate_ba = false;
-        let mut invalidate_sfb = false;
-        let mut invalidate_ds = false;
-        for (idx, l) in self.layers.plan.iter().enumerate() {
-            if changed.iter().any(|&b| b > l.begin && b <= l.end) {
-                if let Some(t) = self.layers.targets.get_mut(idx).and_then(Option::as_mut) {
-                    t.invalidate_render_reuse();
-                }
-                invalidate_ba |= l.blur_atlas || l.blur > 0.0;
-                invalidate_sfb |= l.scroll_fade_blur.is_some();
-                invalidate_ds |= l.drop_shadow.is_some();
-            }
-        }
-        if invalidate_ba {
-            self.layers.blur_atlas.invalidate_render_reuse();
-        }
-        if invalidate_sfb {
-            self.layers.scroll_fade_blur.invalidate_render_reuse();
-        }
-        if invalidate_ds {
-            self.layers.drop_shadow.invalidate_render_reuse();
-        }
+        self.layers.invalidate_for_changed_surfaces(changed);
     }
 
     /// Earliest `before_instance` anchor among any native surfaces that changed, moved, reordered,

@@ -3,58 +3,7 @@
 /// The pass's shader (`surface_alpha.wgsl`).
 pub const WGSL: &str = super::uber_wgsl::SURFACE_ALPHA;
 
-/// Render targets of `*Srgb` formats hold sRGB-encoded premultiplied linear colour. PNG uses
-/// straight sRGB colour, so un-premultiply in linear light, not in the encoded byte domain.
-pub fn straight_alpha(pixels: &mut [u8]) {
-    let decode = srgb_decode_lut();
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = f32::from(pixel[3]) / 255.0;
-        if alpha == 0.0 {
-            pixel[..3].fill(0);
-        } else if alpha < 1.0 {
-            for c in &mut pixel[..3] {
-                let linear = decode[usize::from(*c)] / alpha;
-                *c = (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            }
-        }
-    }
-}
-
-/// `srgb_decode(c / 255)` for every byte `c`, built once and bit-identical to the direct call:
-/// a table read replaces a `powf` on each channel of every translucent pixel.
-fn srgb_decode_lut() -> &'static [f32; 256] {
-    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    LUT.get_or_init(|| std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0)))
-}
-
-/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
-/// pixels suitable for `Pixels::set`.
-///
-/// On `*Srgb` targets (`srgb_target == true`), the bytes hold `srgb_encode(linear_rgb * a)` and
-/// are un-premultiplied in linear light. On non-sRGB targets (`srgb_blend == true` and
-/// `CpuPainter`), the bytes hold `srgb_encode(linear_rgb) * a` and divide directly in the encoded
-/// domain.
-pub fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
-    if bgra {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            p.swap(0, 2);
-        }
-    }
-    if srgb_target {
-        straight_alpha(pixels);
-    } else {
-        for p in pixels.as_chunks_mut::<4>().0 {
-            let a = p[3];
-            if a == 0 {
-                p[..3].fill(0);
-            } else if a != 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                }
-            }
-        }
-    }
-}
+pub use rune_paint::subtree_capture::{premul_to_straight_rgba, straight_alpha};
 
 pub struct AlphaSurface {
     pub view: rune_gpu::TextureView,

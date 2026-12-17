@@ -7,11 +7,11 @@ use super::super::super::plan::Planned;
 use super::super::has_visible_in_range;
 use crate::{BatchBind, NO_CLIP, Renderer};
 
-impl Renderer {
+impl LayersTilesGpuDrawFxExt for crate::Renderer {
     /// Draws an instance range inside a single tiled cache target, preserving inline hardware
     /// scissor clips relative to `tile_origin`/`tile_size` and submitting only `visible_runs`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_tile_range(
+    fn draw_tile_range(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -101,6 +101,14 @@ impl Renderer {
             range.end,
         );
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersTilesGpuDrawFxExt {
+    fn draw_tile_range(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: Range<u32>, p3: usize, p4: &Target, p5: &[Range<u32>], p6: [f32; 2], p7: [u32; 2], p8: Option<[u32; 4]>);
+}
+
+impl LayersTilesGpuDrawPrivFxExt for crate::Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_tile_instances(
@@ -195,6 +203,11 @@ impl Renderer {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersTilesGpuDrawPrivFxExt {
+    fn draw_tile_instances(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: Range<u32>, p3: usize, p4: &Target, p5: &[Range<u32>], p6: u32);
 }
 
 /// Clamps a scissor rect `[x, y, width, height]` against `target_size` using saturating

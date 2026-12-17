@@ -338,7 +338,7 @@ impl Renderer {
                     break;
                 }
             }
-            if need_layers && (has_layer || !self.layers.blur_atlas.cohort.is_empty()) {
+            if need_layers && (has_layer || !self.layers.blur_cohort().is_empty()) {
                 layers::register_layer_effects();
             }
             if need_bb && has_bb {

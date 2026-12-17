@@ -1,3 +1,4 @@
+use super::rebind::LayersBlurAtlasRebindSuperFxExt as _;
 use std::mem::size_of;
 
 use bytemuck::Zeroable;

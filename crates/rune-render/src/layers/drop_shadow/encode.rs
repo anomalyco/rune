@@ -10,12 +10,51 @@ use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
 use crate::{BlendMode, Renderer};
 
-impl Renderer {
+impl LayersDropShadowEncodeFxExt for crate::Renderer {
+
+    /// Composites a drop-shadow isolated layer (shadows under sharp layer) into `pass`.
+    fn draw_drop_shadow_layer(
+        &self,
+        pass: &mut ActivePass<'_, '_>,
+        format: rune_gpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        layer_index: usize,
+    ) {
+        let pass_tracked = pass.has_tracked_encoder();
+        let drew = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
+        // Internal borrowed passes (non-backdrop `Renderer::draw`, `draw_armed`, pose) opt into
+        // `tracked_encoder = true` after `flush_uploads`. External `draw_range` passes stay
+        // `false` so an unrelated outstanding internal encoder cannot mask a held external pass.
+        if drew && (!pass_tracked || !self.drop_shadow_encoder_tracked(layer_index)) {
+            self.mark_borrowed_drop_shadow_read(layer_index);
+        }
+    }
+
+    fn draw_drop_shadow_pass(
+        &self,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        layer_index: usize,
+    ) {
+        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersDropShadowEncodeFxExt {
+    fn draw_drop_shadow_layer(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
+    fn draw_drop_shadow_pass(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
+}
+
+impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
     /// Runs any cache-missed alpha-blur passes (registering each `R8Unorm` target in
     /// `recorded_targets` so it only becomes cache-reusable once this command encoder passes
     /// through `before_submit` and is not dropped) and any >4-sigma shadow accumulation batches
     /// for drop-shadow layer `layer_index` right after its sharp subtree rendered into `target.view`.
-    pub(in crate::layers) fn encode_drop_shadow_blurs(
+    fn encode_drop_shadow_blurs(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
         layer_index: usize,
@@ -134,6 +173,27 @@ impl Renderer {
         self.record_drop_shadow_readers(encoder, active, &written_cache[..written_len], wrote_accum);
     }
 
+    fn draw_drop_shadow_pass_with_bind(
+        &self,
+        pass: &mut rune_gpu::RenderPass<'_>,
+        format: rune_gpu::TextureFormat,
+        blend: BlendMode,
+        target: &Target,
+        group0_bind: &rune_gpu::BindGroup,
+        layer_index: usize,
+    ) {
+        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, group0_bind, layer_index);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(in crate::layers) trait LayersDropShadowEncodeLayerFxExt {
+    fn encode_drop_shadow_blurs(&self, p0: &mut rune_gpu::CommandEncoder, p1: usize, p2: &Target, p3: &mut Vec<(Arc<TargetEncodeSync>, u64)>);
+    fn draw_drop_shadow_pass_with_bind(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: &rune_gpu::BindGroup, p5: usize);
+}
+
+impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
+
     fn record_drop_shadow_readers(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
@@ -226,48 +286,6 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
-    /// Composites a drop-shadow isolated layer (shadows under sharp layer) into `pass`.
-    pub fn draw_drop_shadow_layer(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        blend: BlendMode,
-        target: &Target,
-        layer_index: usize,
-    ) {
-        let pass_tracked = pass.has_tracked_encoder();
-        let drew = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
-        // Internal borrowed passes (non-backdrop `Renderer::draw`, `draw_armed`, pose) opt into
-        // `tracked_encoder = true` after `flush_uploads`. External `draw_range` passes stay
-        // `false` so an unrelated outstanding internal encoder cannot mask a held external pass.
-        if drew && (!pass_tracked || !self.drop_shadow_encoder_tracked(layer_index)) {
-            self.mark_borrowed_drop_shadow_read(layer_index);
-        }
-    }
-
-    pub(crate) fn draw_drop_shadow_pass(
-        &self,
-        pass: &mut rune_gpu::RenderPass<'_>,
-        format: rune_gpu::TextureFormat,
-        blend: BlendMode,
-        target: &Target,
-        layer_index: usize,
-    ) {
-        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, &target.composite, layer_index);
-    }
-
-    pub(in crate::layers) fn draw_drop_shadow_pass_with_bind(
-        &self,
-        pass: &mut rune_gpu::RenderPass<'_>,
-        format: rune_gpu::TextureFormat,
-        blend: BlendMode,
-        target: &Target,
-        group0_bind: &rune_gpu::BindGroup,
-        layer_index: usize,
-    ) {
-        let _ = self.draw_drop_shadow_pass_inner(pass, format, blend, target, group0_bind, layer_index);
-    }
-
     fn draw_drop_shadow_pass_inner(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
@@ -324,4 +342,13 @@ impl Renderer {
         pass.draw(0..4, 0..1);
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersDropShadowEncodePrivFxExt {
+    fn record_drop_shadow_readers(&self, p0: &mut rune_gpu::CommandEncoder, p1: &ActiveDropShadow, p2: &[usize], p3: bool);
+    fn drop_shadow_encoder_tracked(&self, p0: usize) -> bool;
+    fn mark_borrowed_drop_shadow_read(&self, p0: usize);
+    fn run_alpha_blur_pass(p0: &mut rune_gpu::CommandEncoder, p1: &rune_gpu::RenderPipeline, p2: &rune_gpu::TextureView, p3: &rune_gpu::BindGroup, p4: u32, p5: [f32; 2]);
+    fn draw_drop_shadow_pass_inner(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: &rune_gpu::BindGroup, p5: usize) -> bool;
 }

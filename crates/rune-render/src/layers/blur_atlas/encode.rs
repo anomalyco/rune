@@ -13,11 +13,11 @@ use super::super::encode::TargetEncodeSync;
 use super::super::*;
 use super::{ATLAS_PARENT_ID, BlurAtlasQuad, BlurCompositeSource, CaptureCmd, PageCaptureMode};
 
-impl Renderer {
+impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
     /// Encodes all active blur-atlas pages at nesting `depth` with O(pages) state switches.
     /// Never writes blur passes back into `page.view`, keeping `page.texture` an immutable sharp
     /// capture cache across every configuration.
-    pub fn encode_blur_atlas_depth(
+    fn encode_blur_atlas_depth(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
         depth: u16,
@@ -327,60 +327,9 @@ impl Renderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_blur_atlas_pass(
-        &self,
-        encoder: &mut rune_gpu::CommandEncoder,
-        label: &'static str,
-        view: &rune_gpu::TextureView,
-        load: rune_gpu::LoadOp<rune_gpu::Color>,
-        viewport: [f32; 2],
-        pipeline: &rune_gpu::RenderPipeline,
-        bind: &rune_gpu::BindGroup,
-        quads: rune_gpu::BufferSlice<'_>,
-        count: u32,
-        first: &mut bool,
-        timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
-    ) {
-        self.frame_draw_counters.add_pass();
-        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: if *first {
-                timestamps.map(|t| rune_gpu::RenderPassTimestampWrites {
-                    query_set: t.query_set,
-                    beginning_of_pass_write_index: t.beginning_of_pass_write_index,
-                    end_of_pass_write_index: None,
-                })
-            } else {
-                None
-            },
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        *first = false;
-        pass.set_viewport(0.0, 0.0, viewport[0], viewport[1], 0.0, 1.0);
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        #[cfg(any(test, feature = "test-hooks"))]
-        {
-            self.layers.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
-            self.layers.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
-        }
-        pass.set_vertex_buffer(0, quads);
-        self.frame_draw_counters.add_draws(1);
-        pass.draw(0..4, 0..count);
-    }
-
     /// Composites a contiguous run of same-source [`Disposition::BlurAtlas`] tiles `slot_range`
     /// from `page_idx` into `pass` in ONE instanced draw call.
-    pub fn draw_blur_atlas_run(
+    fn draw_blur_atlas_run(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -426,7 +375,7 @@ impl Renderer {
 
     /// Composites a non-atlas offscreen child `Target` (`Render` or `Cached`) into an enclosing
     /// `BlurAtlas` Pass 0 capture using the hosting tile's `TileCaptureSlot` projection.
-    pub(crate) fn draw_child_target_into_atlas(
+    fn draw_child_target_into_atlas(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -484,4 +433,70 @@ impl Renderer {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasEncodeFxExt {
+    fn encode_blur_atlas_depth(&self, p0: &mut rune_gpu::CommandEncoder, p1: u16, p2: &mut bool, p3: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, p4: &mut Vec<(Arc<TargetEncodeSync>, u64)>);
+    fn draw_blur_atlas_run(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: usize, p3: Range<u32>, p4: BlurCompositeSource, p5: Option<usize>);
+    fn draw_child_target_into_atlas(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: usize, p3: Blend);
+}
+
+impl LayersBlurAtlasEncodePrivFxExt for crate::Renderer {
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_blur_atlas_pass(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        label: &'static str,
+        view: &rune_gpu::TextureView,
+        load: rune_gpu::LoadOp<rune_gpu::Color>,
+        viewport: [f32; 2],
+        pipeline: &rune_gpu::RenderPipeline,
+        bind: &rune_gpu::BindGroup,
+        quads: rune_gpu::BufferSlice<'_>,
+        count: u32,
+        first: &mut bool,
+        timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
+    ) {
+        self.frame_draw_counters.add_pass();
+        let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations { load, store: rune_gpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: if *first {
+                timestamps.map(|t| rune_gpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: t.beginning_of_pass_write_index,
+                    end_of_pass_write_index: None,
+                })
+            } else {
+                None
+            },
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        *first = false;
+        pass.set_viewport(0.0, 0.0, viewport[0], viewport[1], 0.0, 1.0);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.layers.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
+            self.layers.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
+        }
+        pass.set_vertex_buffer(0, quads);
+        self.frame_draw_counters.add_draws(1);
+        pass.draw(0..4, 0..count);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersBlurAtlasEncodePrivFxExt {
+    fn encode_blur_atlas_pass(&self, p0: &mut rune_gpu::CommandEncoder, p1: &'static str, p2: &rune_gpu::TextureView, p3: rune_gpu::LoadOp<rune_gpu::Color>, p4: [f32; 2], p5: &rune_gpu::RenderPipeline, p6: &rune_gpu::BindGroup, p7: rune_gpu::BufferSlice<'_>, p8: u32, p9: &mut bool, p10: Option<&rune_gpu::RenderPassTimestampWrites<'_>>);
 }

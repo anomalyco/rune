@@ -4,8 +4,8 @@ use std::num::NonZeroU8;
 
 use super::*;
 
-mod keep;
-mod reuse;
+pub(crate) mod keep;
+pub(crate) mod reuse;
 
 /// Whether `i` is a `Kind::Layer` record requiring `LAYER_SHADER_EFFECTS_HOOK` (blur, mask,
 /// motion blur, scroll-fade blur, drop shadow, circular cutout, affine, or perspective).
@@ -130,10 +130,10 @@ fn element_shader_eq(
             .all(|(x, y)| x.map(f32::to_bits) == y.map(f32::to_bits))
 }
 
-impl Renderer {
+impl LayersScanFxExt for crate::Renderer {
     /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices
     /// into `self.layers`, skipping any slice whose pending records already match.
-    pub fn sync_effect_slices(
+    fn sync_effect_slices(
         &mut self,
         shaders: &[element_shader::ElementShaderDraw],
         masks: &[mask::LayerMaskDraw],
@@ -173,7 +173,7 @@ impl Renderer {
         }
     }
 
-    pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
+    fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
         let lost_gen = self
             .uploads
             .staging
@@ -182,7 +182,42 @@ impl Renderer {
         self.layer_plan_guard_with_lost(instance_len, viewport, lost_gen)
     }
 
-    pub(super) fn layer_plan_guard_with_lost(
+    /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
+    /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
+    fn scan_layer_instance(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
+    }
+
+    /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
+    /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
+    fn scan_layer_instance_inner(
+        &mut self,
+        index: usize,
+        i: &Instance,
+        viewport: (u32, u32),
+        record_top_scopes: bool,
+    ) {
+        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScanFxExt {
+    fn sync_effect_slices(&mut self, p0: &[element_shader::ElementShaderDraw], p1: &[mask::LayerMaskDraw], p2: &[motion_blur::LayerMotionBlurDraw], p3: &[scroll_fade_blur::LayerScrollFadeBlurDraw], p4: &[drop_shadow::LayerDropShadowDraw], p5: &[backdrop_blur::BackdropFilterDraw]);
+    fn layer_plan_guard(&self, p0: usize, p1: (u32, u32)) -> PlanGuard;
+    fn scan_layer_instance(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+    fn scan_layer_instance_inner(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
+}
+
+impl LayersScanSuperFxExt for crate::Renderer {
+
+    fn layer_plan_guard_with_lost(
         &self,
         instance_len: usize,
         viewport: (u32, u32),
@@ -369,30 +404,14 @@ impl Renderer {
             surface_hash: [h1, h2],
         }
     }
+}
 
-    /// Scans one instance into `self.layers.plan`, registering `LAYER_EFFECTS_HOOK` (or
-    /// `LAYER_SHADER_EFFECTS_HOOK` for shader-backed layers) when a `Kind::Layer` is pushed.
-    pub fn scan_layer_instance(
-        &mut self,
-        index: usize,
-        i: &Instance,
-        viewport: (u32, u32),
-        record_top_scopes: bool,
-    ) {
-        self.scan_layer_instance_impl::<true>(index, i, viewport, record_top_scopes);
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersScanSuperFxExt {
+    fn layer_plan_guard_with_lost(&self, p0: usize, p1: (u32, u32), p2: u64) -> PlanGuard;
+}
 
-    /// Internal non-registering form called from `prepare_layers_inner_impl` (already behind
-    /// `LAYER_EFFECTS_HOOK`) so isolation-only paths never root `register_layer_effects()`.
-    pub(crate) fn scan_layer_instance_inner(
-        &mut self,
-        index: usize,
-        i: &Instance,
-        viewport: (u32, u32),
-        record_top_scopes: bool,
-    ) {
-        self.scan_layer_instance_impl::<false>(index, i, viewport, record_top_scopes);
-    }
+impl LayersScanPrivFxExt for crate::Renderer {
 
     fn scan_layer_instance_impl<const REGISTER: bool>(
         &mut self,
@@ -710,4 +729,9 @@ impl Renderer {
             union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScanPrivFxExt {
+    fn scan_layer_instance_impl<const REGISTER: bool>(&mut self, p0: usize, p1: &Instance, p2: (u32, u32), p3: bool);
 }

@@ -95,7 +95,175 @@ impl Layers {
     }
 }
 
-impl Renderer {
+impl LayersScanReuseFxExt for crate::Renderer {
+
+    fn update_layer_render_reuse(
+        &mut self,
+        instances: &[Instance],
+        staging: &rune_staging::Staging,
+    ) {
+        let ctx = self.descriptor_ctx(staging);
+        self.layers.encode_tracker.prune_finished();
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        for index in 0..self.layers.plan.len() {
+            let rect = match self.layers.planner.dispositions.get(index).copied() {
+                Some(Disposition::Render { rect, cache: None }) => rect,
+                Some(Disposition::Cached { .. }) => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.clear_uncached_render_reuse();
+                    }
+                    continue;
+                }
+                _ => {
+                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
+                        t.invalidate_render_reuse();
+                    }
+                    continue;
+                }
+            };
+            if self.ancestor_skip_render(index) {
+                if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }
+                continue;
+            }
+            let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
+            let layers = &mut self.layers;
+            if let Some(t) = layers.targets[index].as_mut() {
+                let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
+                if sig.is_some()
+                    && t.rendered_sig == sig
+                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, unsubmitted_flush)
+                {
+                    t.skip_render = true;
+                } else {
+                    t.skip_render = false;
+                    t.rendered_sig = sig;
+                    t.rendered_image_mask = image_mask;
+                    t.encoded_lost_gen = ctx.lost_gen;
+                    t.encoded_error_gen = ctx.error_gen;
+                    t.encode_sync.invalidate();
+                }
+            }
+        }
+    }
+
+    /// Refreshes `skip_render` on the unchanged-layer fast path (`layers_kept == true`) so
+    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations or
+    /// unconfirmed descriptors (e.g. held/late-submitted encoders) re-upload and re-render.
+    fn sync_kept_layer_reuse(&mut self, staging: &rune_staging::Staging) {
+        let format = self.layer_format();
+        let srgb_blend = self.srgb_blend;
+        let fade_stops = [
+            hash_bits::f32_bits(self.fade_stops[0]),
+            hash_bits::f32_bits(self.fade_stops[1]),
+        ];
+        let bindings = self.layers.bindings;
+        let atlas_gen = self.layers.atlas_content_gen;
+        let image_gen = self.layers.image_content_gen;
+        let ctx = self.descriptor_ctx(staging);
+        self.layers.encode_tracker.prune_finished();
+        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        for index in 0..self.layers.plan.len() {
+            match self.layers.planner.dispositions.get(index).copied() {
+                Some(Disposition::Cached { .. }) => {
+                    let layers = &mut self.layers;
+                    if let Some(t) = layers.targets[index].as_ref() {
+                        layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut layers.descriptor_commit);
+                    }
+                }
+                Some(Disposition::Render { cache: None, .. }) => {
+                    let ancestor_skip = self.ancestor_skip_render(index);
+                    let layers = &mut self.layers;
+                    let Some(t) = layers.targets[index].as_mut() else { continue; };
+                    let slot = t.slab_slot.index();
+                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, unsubmitted_flush);
+                    if ancestor_skip {
+                        t.skip_render = true;
+                    } else {
+                        let expected_img = layers.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
+                        let valid = t.rendered_sig.is_some_and(|sig| {
+                            sig.matches_format_and_srgb(format, srgb_blend)
+                                && sig.fade_stops == fade_stops
+                                && sig.bindings == bindings
+                                && (sig.atlas_gen == 0 || sig.atlas_gen == atlas_gen)
+                                && sig.image_gen == expected_img
+                        });
+                        if valid && confirmed {
+                            t.skip_render = true;
+                        } else if valid {
+                            t.skip_render = false;
+                            t.encoded_lost_gen = ctx.lost_gen;
+                            t.encoded_error_gen = ctx.error_gen;
+                            t.encode_sync.invalidate();
+                        } else {
+                            t.invalidate_render_reuse();
+                        }
+                    }
+                    if !t.skip_render {
+                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
+                    }
+                    layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
+                }
+                _ => {}
+            }
+        }
+        let active_pages = self.layers.blur_atlas.active_pages;
+        for page_idx in 0..active_pages {
+            let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
+            let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
+            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let valid = page.capture_valid
+                && page.rendered_fade_stops == fade_stops
+                && page.composite_binding == bindings;
+            let confirmed = valid
+                && proj_ok
+                && page.encode_sync.is_confirmed()
+                && !unsubmitted_flush
+                && !ctx.device_lost
+                && page.encoded_lost_gen == ctx.lost_gen
+                && page.encoded_error_gen == ctx.error_gen;
+            if confirmed {
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
+                page.skip_blur = true;
+            } else if valid {
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
+                page.skip_blur = false;
+                page.encoded_lost_gen = ctx.lost_gen;
+                page.encoded_error_gen = ctx.error_gen;
+                page.encode_sync.invalidate();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+            } else {
+                page.invalidate_render_reuse();
+                self.layers.slabs.reupload_projection_if_unconfirmed(
+                    slot_idx,
+                    ctx,
+                    &mut self.layers.descriptor_commit,
+                );
+            }
+            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
+                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
+                    self.layers.slabs.reupload_projection_if_unconfirmed(
+                        ts.slab_slot.index(),
+                        ctx,
+                        &mut self.layers.descriptor_commit,
+                    );
+                }
+            }
+        }
+        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScanReuseFxExt {
+    fn update_layer_render_reuse(&mut self, p0: &[Instance], p1: &rune_staging::Staging);
+    fn sync_kept_layer_reuse(&mut self, p0: &rune_staging::Staging);
+}
+
+impl LayersScanReusePrivFxExt for crate::Renderer {
     /// Computes the exact content fingerprint for an uncached isolated `Disposition::Render`
     /// layer, returning `None` when effects, native surfaces, custom shaders/masks/motion blur,
     /// or nested caches require a fresh offscreen render every frame.
@@ -269,165 +437,13 @@ impl Renderer {
             && t.encoded_error_gen == ctx.error_gen
             && slabs.projection_is_submitted(slot, ctx)
     }
+}
 
-    pub fn update_layer_render_reuse(
-        &mut self,
-        instances: &[Instance],
-        staging: &rune_staging::Staging,
-    ) {
-        let ctx = self.descriptor_ctx(staging);
-        self.layers.encode_tracker.prune_finished();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        for index in 0..self.layers.plan.len() {
-            let rect = match self.layers.planner.dispositions.get(index).copied() {
-                Some(Disposition::Render { rect, cache: None }) => rect,
-                Some(Disposition::Cached { .. }) => {
-                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                        t.clear_uncached_render_reuse();
-                    }
-                    continue;
-                }
-                _ => {
-                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                        t.invalidate_render_reuse();
-                    }
-                    continue;
-                }
-            };
-            if self.ancestor_skip_render(index) {
-                if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }
-                continue;
-            }
-            let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
-            let layers = &mut self.layers;
-            if let Some(t) = layers.targets[index].as_mut() {
-                let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
-                if sig.is_some()
-                    && t.rendered_sig == sig
-                    && Self::target_render_confirmed(t, t.slab_slot.index(), ctx, &layers.slabs, unsubmitted_flush)
-                {
-                    t.skip_render = true;
-                } else {
-                    t.skip_render = false;
-                    t.rendered_sig = sig;
-                    t.rendered_image_mask = image_mask;
-                    t.encoded_lost_gen = ctx.lost_gen;
-                    t.encoded_error_gen = ctx.error_gen;
-                    t.encode_sync.invalidate();
-                }
-            }
-        }
-    }
-
-    /// Refreshes `skip_render` on the unchanged-layer fast path (`layers_kept == true`) so
-    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations or
-    /// unconfirmed descriptors (e.g. held/late-submitted encoders) re-upload and re-render.
-    pub fn sync_kept_layer_reuse(&mut self, staging: &rune_staging::Staging) {
-        let format = self.layer_format();
-        let srgb_blend = self.srgb_blend;
-        let fade_stops = [
-            hash_bits::f32_bits(self.fade_stops[0]),
-            hash_bits::f32_bits(self.fade_stops[1]),
-        ];
-        let bindings = self.layers.bindings;
-        let atlas_gen = self.layers.atlas_content_gen;
-        let image_gen = self.layers.image_content_gen;
-        let ctx = self.descriptor_ctx(staging);
-        self.layers.encode_tracker.prune_finished();
-        let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        for index in 0..self.layers.plan.len() {
-            match self.layers.planner.dispositions.get(index).copied() {
-                Some(Disposition::Cached { .. }) => {
-                    let layers = &mut self.layers;
-                    if let Some(t) = layers.targets[index].as_ref() {
-                        layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut layers.descriptor_commit);
-                    }
-                }
-                Some(Disposition::Render { cache: None, .. }) => {
-                    let ancestor_skip = self.ancestor_skip_render(index);
-                    let layers = &mut self.layers;
-                    let Some(t) = layers.targets[index].as_mut() else { continue; };
-                    let slot = t.slab_slot.index();
-                    let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, unsubmitted_flush);
-                    if ancestor_skip {
-                        t.skip_render = true;
-                    } else {
-                        let expected_img = layers.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
-                        let valid = t.rendered_sig.is_some_and(|sig| {
-                            sig.matches_format_and_srgb(format, srgb_blend)
-                                && sig.fade_stops == fade_stops
-                                && sig.bindings == bindings
-                                && (sig.atlas_gen == 0 || sig.atlas_gen == atlas_gen)
-                                && sig.image_gen == expected_img
-                        });
-                        if valid && confirmed {
-                            t.skip_render = true;
-                        } else if valid {
-                            t.skip_render = false;
-                            t.encoded_lost_gen = ctx.lost_gen;
-                            t.encoded_error_gen = ctx.error_gen;
-                            t.encode_sync.invalidate();
-                        } else {
-                            t.invalidate_render_reuse();
-                        }
-                    }
-                    if !t.skip_render {
-                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
-                    }
-                    layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
-                }
-                _ => {}
-            }
-        }
-        let active_pages = self.layers.blur_atlas.active_pages;
-        for page_idx in 0..active_pages {
-            let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
-            let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
-            let page = &mut self.layers.blur_atlas.pages[page_idx];
-            let valid = page.capture_valid
-                && page.rendered_fade_stops == fade_stops
-                && page.composite_binding == bindings;
-            let confirmed = valid
-                && proj_ok
-                && page.encode_sync.is_confirmed()
-                && !unsubmitted_flush
-                && !ctx.device_lost
-                && page.encoded_lost_gen == ctx.lost_gen
-                && page.encoded_error_gen == ctx.error_gen;
-            if confirmed {
-                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
-                page.skip_blur = true;
-            } else if valid {
-                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
-                page.skip_blur = false;
-                page.encoded_lost_gen = ctx.lost_gen;
-                page.encoded_error_gen = ctx.error_gen;
-                page.encode_sync.invalidate();
-                self.layers.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut self.layers.descriptor_commit,
-                );
-            } else {
-                page.invalidate_render_reuse();
-                self.layers.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut self.layers.descriptor_commit,
-                );
-            }
-            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
-                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
-                    self.layers.slabs.reupload_projection_if_unconfirmed(
-                        ts.slab_slot.index(),
-                        ctx,
-                        &mut self.layers.descriptor_commit,
-                    );
-                }
-            }
-        }
-        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersScanReusePrivFxExt {
+    fn compute_layer_render_sig(&self, p0: usize, p1: [f32; 4], p2: &[Instance]) -> Option<(LayerRenderSig, u64)>;
+    fn ancestor_skip_render(&self, p0: usize) -> bool;
+    fn target_render_confirmed(p0: &Target, p1: u32, p2: descriptor::DescriptorCtx, p3: &slab::LayerSlabs, p4: bool) -> bool;
 }
 
 #[cfg(test)]

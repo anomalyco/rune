@@ -714,12 +714,12 @@ pub(in super::super) fn try_reuse_depth0_pages_into<'a>(
     false
 }
 
-impl Renderer {
+impl LayersBlurAtlasPlanReuseSuperFxExt for crate::Renderer {
     /// Attempts to reuse existing depth-0 cohort or captured-tile page layout(s) so pure scale /
     /// opacity / shrinking-σ frames and waking staggered cohort tiles never repack or re-capture
     /// existing tiles, while shrinking immediately whenever actual `reserved_padded_area` drops
     /// past `1.25×` of physical texture area.
-    pub(super) fn try_reuse_depth0_pages(
+    fn try_reuse_depth0_pages(
         &self,
         active: &[(usize, [i32; 4])],
         atlas_max_dim: u32,
@@ -762,7 +762,7 @@ impl Renderer {
     /// Packs depth-0 active tiles together with ALL viewport-visible delayed cohort reservations
     /// (preserving delayed-only pages too!) so Frame 1 allocates the full cohort once with zero
     /// mid-entrance reallocations.
-    pub(super) fn pack_depth0_with_cohort(
+    fn pack_depth0_with_cohort(
         &self,
         active: &[(usize, [i32; 4])],
         atlas_max_dim: u32,
@@ -780,4 +780,10 @@ impl Renderer {
             pages,
         );
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) trait LayersBlurAtlasPlanReuseSuperFxExt {
+    fn try_reuse_depth0_pages(&self, p0: &[(usize, [i32; 4])], p1: u32, p2: &mut BlurAtlasScratch, p3: &mut Vec<PackedPage>) -> bool;
+    fn pack_depth0_with_cohort(&self, p0: &[(usize, [i32; 4])], p1: u32, p2: &mut BlurAtlasScratch, p3: &mut Vec<PackedPage>);
 }

@@ -4,151 +4,14 @@
 //! Runs directly on the layer's composite quad without touching `shader.wgsl` (so precompiled
 //! Metal `.metallib` and DX12 `.dxbc` uber blobs remain fresh) and without allocating an extra
 //! scratch texture or render pass.
-use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
 use super::plan::Planned;
 use super::*;
 
-/// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a linear-gradient
-/// alpha mask (distinct from `0.0` plain, `1.0` `El::cache`, `2.0` `El::shader`, and `3.0` affine).
-pub const LAYER_MASK_PARAM: f32 = 4.0;
-
-/// Maximum `(position, alpha)` stops supported by a linear alpha mask.
 pub use rune_paint::MAX_MASK_STOPS;
-
-
-/// Per-layer linear-gradient alpha mask record emitted beside `Runtime::instances`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerMaskDraw {
-    /// Index of the opening `Kind::Layer` marker in the frame's `Instance` stream.
-    pub layer_instance: u32,
-    /// Element border box `[x, y, w, h]` in window/local device pixels over which the gradient runs.
-    pub box_rect: [f32; 4],
-    /// CSS gradient angle in radians (`0.0` bottom-to-top, `FRAC_PI_2` left-to-right, `PI` top-to-bottom).
-    pub angle: f32,
-    /// Active stop count (`2..=MAX_MASK_STOPS`).
-    pub stop_count: u8,
-    /// Sorted `(position, alpha)` stops in `0.0..=1.0`; entries `>= stop_count` are zeroed.
-    pub stops: [[f32; 2]; MAX_MASK_STOPS],
-    /// Canonical bitwise hash of `box_rect`, `angle`, and active `stops`, packed into the opening
-    /// `Kind::Layer` marker's `uv` so instance diffing detects any mask change immediately.
-    pub state_hash: u64,
-}
-
-#[inline]
-fn canon_bits(v: f32) -> u32 {
-    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
-}
-
-fn hash_mask_state(box_rect: [f32; 4], angle: f32, stop_count: u8, stops: &[[f32; 2]; MAX_MASK_STOPS]) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    for v in box_rect {
-        h.write_u32(canon_bits(v));
-    }
-    h.write_u32(canon_bits(angle));
-    h.write_u8(stop_count);
-    for &[t, a] in &stops[..usize::from(stop_count).min(MAX_MASK_STOPS)] {
-        h.write_u32(canon_bits(t));
-        h.write_u32(canon_bits(a));
-    }
-    h.finish()
-}
-
-impl LayerMaskDraw {
-    /// Builds a normalized `LayerMaskDraw` from sorted `(position, alpha)` stops.
-    pub fn new(layer_instance: u32, box_rect: [f32; 4], angle: f32, raw_stops: &[(f32, f32)]) -> Self {
-        let angle = if angle.is_finite() {
-            if angle == 0.0 { 0.0 } else { angle }
-        } else {
-            0.0
-        };
-        let box_rect = box_rect.map(|v| if v.is_finite() { v } else { 0.0 });
-        let count = raw_stops.len().min(MAX_MASK_STOPS);
-        let mut stops = [[0.0f32; 2]; MAX_MASK_STOPS];
-        for (dst, &(t, a)) in stops.iter_mut().zip(raw_stops.iter().take(count)) {
-            let tc = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
-            let ac = if a.is_nan() { 0.0 } else { a.clamp(0.0, 1.0) };
-            *dst = [if tc == 0.0 { 0.0 } else { tc }, if ac == 0.0 { 0.0 } else { ac }];
-        }
-        let stop_count = count as u8;
-        let state_hash = hash_mask_state(box_rect, angle, stop_count, &stops);
-        Self { layer_instance, box_rect, angle, stop_count, stops, state_hash }
-    }
-
-    /// Translates the element gradient box in device pixels (used by isolated subtree captures).
-    pub fn translate(&mut self, dx: f32, dy: f32) {
-        self.box_rect[0] += dx;
-        self.box_rect[1] += dy;
-        self.state_hash = hash_mask_state(self.box_rect, self.angle, self.stop_count, &self.stops);
-    }
-
-    /// Returns `(center, axis)` matching `El::linear_gradient`'s CSS gradient line formula:
-    /// `t = 0.5 + dot(pos - center, axis)`.
-    #[inline]
-    pub fn center_and_axis(&self) -> ([f32; 2], [f32; 2]) {
-        let [x, y, w, h] = self.box_rect;
-        let (sin, cos) = self.angle.sin_cos();
-        let (dx, dy) = (sin, -cos);
-        let span = (dx.abs() * w.max(0.0) + dy.abs() * h.max(0.0)).max(1e-3);
-        ([x + w * 0.5, y + h * 0.5], [dx / span, dy / span])
-    }
-
-    /// Packs this mask into its 160-byte GPU uniform block.
-    pub fn to_uniforms(&self) -> MaskUniforms {
-        let (center, axis) = self.center_and_axis();
-        let mut packed = [[0.0f32; 4]; MAX_MASK_STOPS / 2];
-        let count = usize::from(self.stop_count).min(MAX_MASK_STOPS);
-        for (i, &[t, a]) in self.stops[..count].iter().enumerate() {
-            let slot = &mut packed[i >> 1];
-            if (i & 1) == 0 {
-                slot[0] = t;
-                slot[1] = a;
-            } else {
-                slot[2] = t;
-                slot[3] = a;
-            }
-        }
-        MaskUniforms {
-            box_center_axis: [center[0], center[1], axis[0], axis[1]],
-            mask_meta: [count as u32, 0, 0, 0],
-            stops: packed,
-        }
-    }
-
-    /// Evaluates the mask alpha at device-pixel coordinate `pos`, matching WGSL `eval_mask_alpha`.
-    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
-    pub fn eval_alpha(&self, pos: [f32; 2]) -> f32 {
-        let count = usize::from(self.stop_count).min(MAX_MASK_STOPS);
-        if count == 0 {
-            return 1.0;
-        }
-        let first = self.stops[0];
-        if count == 1 {
-            return first[1].clamp(0.0, 1.0);
-        }
-        let (center, axis) = self.center_and_axis();
-        let t = 0.5 + (pos[0] - center[0]) * axis[0] + (pos[1] - center[1]) * axis[1];
-        if t < first[0] {
-            return first[1].clamp(0.0, 1.0);
-        }
-        let last = self.stops[count - 1];
-        if t >= last[0] {
-            return last[1].clamp(0.0, 1.0);
-        }
-        let mut prev = first;
-        for &next in &self.stops[1..count] {
-            if t < next[0] {
-                let span = next[0] - prev[0];
-                let u = if span > 1e-6 { ((t - prev[0]) / span).clamp(0.0, 1.0) } else { 0.0 };
-                return (prev[1] + (next[1] - prev[1]) * u).clamp(0.0, 1.0);
-            }
-            prev = next;
-        }
-        last[1].clamp(0.0, 1.0)
-    }
-}
+pub use rune_paint::effects_pod::{LAYER_MASK_PARAM, LayerMaskDraw};
 
 /// GPU uniform block matching `MaskUniforms` in [`WGSL`].
 #[repr(C)]
@@ -160,6 +23,30 @@ pub struct MaskUniforms {
     pub mask_meta: [u32; 4],
     /// Packed `(t0, a0, t1, a1)` pairs for up to 16 stops.
     pub stops: [[f32; 4]; MAX_MASK_STOPS / 2],
+}
+
+impl MaskUniforms {
+    /// Packs `draw` into its 160-byte GPU uniform block.
+    pub fn from_draw(draw: &LayerMaskDraw) -> Self {
+        let (center, axis) = draw.center_and_axis();
+        let mut packed = [[0.0f32; 4]; MAX_MASK_STOPS / 2];
+        let count = usize::from(draw.stop_count).min(MAX_MASK_STOPS);
+        for (i, &[t, a]) in draw.stops[..count].iter().enumerate() {
+            let slot = &mut packed[i >> 1];
+            if (i & 1) == 0 {
+                slot[0] = t;
+                slot[1] = a;
+            } else {
+                slot[2] = t;
+                slot[3] = a;
+            }
+        }
+        Self {
+            box_center_axis: [center[0], center[1], axis[0], axis[1]],
+            mask_meta: [count as u32, 0, 0, 0],
+            stops: packed,
+        }
+    }
 }
 
 const _: () = {
@@ -625,7 +512,7 @@ impl MaskPipelines {
             self.upload_meta.reset();
         }
         for (idx, draw) in masks.iter().enumerate() {
-            let u = draw.to_uniforms();
+            let u = MaskUniforms::from_draw(draw);
             let offset = u64::from(self.stride) * (idx as u64);
             staging.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(&u));
         }
@@ -648,10 +535,10 @@ impl MaskPipelines {
     }
 }
 
-impl Renderer {
+impl LayersMaskFxExt for crate::Renderer {
     /// Ensures the lazy linear-mask composite pipeline exists for every active target format when
     /// the current frame contains at least one visible masked layer.
-    pub fn ensure_mask_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
+    fn ensure_mask_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         // Runs every frame with an isolated layer: dedup the (at most `BlendMode::COUNT`) modes
         // on the stack in first-seen order instead of allocating a `Vec`.
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
@@ -696,7 +583,7 @@ impl Renderer {
     }
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
-    pub fn upload_layer_masks(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
+    fn upload_layer_masks(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
         if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
             let ctx = self.descriptor_ctx(staging);
             let layers = &mut self.layers;
@@ -707,7 +594,7 @@ impl Renderer {
     }
 
     /// Composites a masked isolated layer into `pass` using `MaskPipelines`.
-    pub fn draw_masked_layer(
+    fn draw_masked_layer(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -718,7 +605,7 @@ impl Renderer {
         self.draw_masked_pass(pass, format, blend, target, mask_idx);
     }
 
-    pub(crate) fn draw_masked_pass(
+    fn draw_masked_pass(
         &self,
         pass: &mut rune_gpu::RenderPass<'_>,
         format: rune_gpu::TextureFormat,
@@ -743,4 +630,12 @@ impl Renderer {
         pass.set_vertex_buffer(0, quad);
         pass.draw(0..4, 0..1);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersMaskFxExt {
+    fn ensure_mask_layer_pipelines(&mut self, p0: &rune_gpu::Device, p1: bool);
+    fn upload_layer_masks(&mut self, p0: &rune_gpu::Device, p1: &rune_staging::Staging);
+    fn draw_masked_layer(&self, p0: &mut ActivePass<'_, '_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
+    fn draw_masked_pass(&self, p0: &mut rune_gpu::RenderPass<'_>, p1: rune_gpu::TextureFormat, p2: BlendMode, p3: &Target, p4: usize);
 }

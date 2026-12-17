@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use super::encode::LayersDropShadowEncodeLayerFxExt as _;
 use bytemuck::Zeroable;
 
 use super::gpu::{PendingBlurJob, can_hit_cached_blur, can_park_sync};

@@ -3,6 +3,7 @@
 
 pub(super) mod reuse;
 
+use self::reuse::LayersBlurAtlasPlanReuseSuperFxExt as _;
 use super::super::plan::{Planned, rect_of};
 use super::super::*;
 use super::pack::{bucket_dim, pack_depth_pages_into, pack_reduced_layout_into};
@@ -164,20 +165,12 @@ pub(super) fn finalize_packed_range(
     }
 }
 
-impl Renderer {
-    #[inline]
-    fn effective_atlas_max_dim(&self) -> u32 {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ov) = self.layers.blur_atlas.max_atlas_dim_override {
-            return ov.min(self.max_texture_dim);
-        }
-        self.max_texture_dim.min(MAX_ATLAS_DIM)
-    }
+impl LayersBlurAtlasPlanFxExt for crate::Renderer {
 
     /// Identifies all eligible blurred layers (`N >= 1`, explicit `El::blur`, `Transition::blur`,
     /// real tiles with non-plain descendants, axis-aligned positive scale turns, nested blurred
     /// layers, and Frame-1 delayed cohort reservations) and packs them depth-by-depth (inner first).
-    pub fn plan_blur_atlas(&mut self, isolate: bool) -> BlurAtlasPlan {
+    fn plan_blur_atlas(&mut self, isolate: bool) -> BlurAtlasPlan {
         let has_cohort = !self.layers.blur_atlas.cohort.is_empty();
         if !isolate
             || self.layers.blur.is_none()
@@ -367,7 +360,7 @@ impl Renderer {
 
     /// Validates that `Disposition::BlurAtlas` layer `index` has valid, format/fade-matched atlas,
     /// scratch-pool, composite, and pipeline state on the `can_keep_unchanged_layers` fast path.
-    pub(crate) fn can_keep_blur_atlas_layer(&self, index: usize) -> bool {
+    fn can_keep_blur_atlas_layer(&self, index: usize) -> bool {
         let layers = &self.layers;
         let layer_fmt = self.layer_format();
         if !self.breakers.blur_atlas.working()
@@ -431,4 +424,26 @@ impl Renderer {
         }
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasPlanFxExt {
+    fn plan_blur_atlas(&mut self, p0: bool) -> BlurAtlasPlan;
+    fn can_keep_blur_atlas_layer(&self, p0: usize) -> bool;
+}
+
+impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {
+    #[inline]
+    fn effective_atlas_max_dim(&self) -> u32 {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(ov) = self.layers.blur_atlas.max_atlas_dim_override {
+            return ov.min(self.max_texture_dim);
+        }
+        self.max_texture_dim.min(MAX_ATLAS_DIM)
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+trait LayersBlurAtlasPlanPrivFxExt {
+    fn effective_atlas_max_dim(&self) -> u32;
 }

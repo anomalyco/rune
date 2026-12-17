@@ -171,7 +171,7 @@ pub(crate) trait ErasedWarmedEffects: std::any::Any + Send {
     fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool);
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "layer-effects", test)))]
 impl ErasedWarmedEffects for crate::effect_warm::WarmedEffects {
     fn is_empty(&self) -> bool { Self::is_empty(self) }
     fn prune(&mut self, built: crate::effect_warm::PrewarmEffects, blur_atlas: bool) { Self::prune(self, built, blur_atlas); }
@@ -488,20 +488,28 @@ pub(crate) fn harvest_retained_effects_into(
     built: crate::effect_warm::PrewarmEffects,
     has_blur_atlas: bool,
 ) -> bool {
-    if !matches!(effect_warm.state, crate::effect_warm::State::Idle) || effect_warm.wanted.is_empty() {
-        return false;
+    #[cfg(any(feature = "layer-effects", test))]
+    {
+        if !matches!(effect_warm.state, crate::effect_warm::State::Idle) || effect_warm.wanted.is_empty() {
+            return false;
+        }
+        let Some(mut warmed) = coord.take_warmed_effects_for(format, layer_format) else {
+            return false;
+        };
+        warmed.prune(built, has_blur_atlas);
+        effect_warm.state = if warmed.is_empty() {
+            crate::effect_warm::State::Consumed
+        } else {
+            let Ok(warmed) = warmed.into_any().downcast::<crate::effect_warm::WarmedEffects>() else { return false };
+            crate::effect_warm::State::Ready(*warmed)
+        };
+        true
     }
-    let Some(mut warmed) = coord.take_warmed_effects_for(format, layer_format) else {
-        return false;
-    };
-    warmed.prune(built, has_blur_atlas);
-    effect_warm.state = if warmed.is_empty() {
-        crate::effect_warm::State::Consumed
-    } else {
-        let Ok(warmed) = warmed.into_any().downcast::<crate::effect_warm::WarmedEffects>() else { return false };
-        crate::effect_warm::State::Ready(*warmed)
-    };
-    true
+    #[cfg(not(any(feature = "layer-effects", test)))]
+    {
+        let _ = (coord, effect_warm, format, layer_format, built, has_blur_atlas);
+        false
+    }
 }
 
 /// Copyable snapshot of `EffectWarm` configuration passed to the background Windfoil worker so
@@ -526,46 +534,54 @@ fn run_chained_effect_warm(
     plan: DeferredEffectPlan,
     cancel: &Arc<AtomicBool>,
 ) -> Option<RetainedWarmedEffects> {
-    if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
-        return None;
+    #[cfg(not(any(feature = "layer-effects", test)))]
+    {
+        let _ = (device, built, uber_key, plan, cancel);
+        None
     }
-    let hooks = crate::effect_warm::hooks::get()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let job = crate::effect_warm::WarmJob {
-        device: device.clone(),
-        layout: built.layout.clone(),
-        bind_layout: built.bind_layout.clone(),
-        shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
-        uber_key,
-        format: plan.format,
-        layer_format: plan.layer_format,
-        vertex_entry: "vs",
-        plan: plan.wanted,
-        cancel: Arc::clone(cancel),
-        link: Arc::new(crate::effect_warm::pace::Link::default()),
-        rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
-        sender,
-        timing: Arc::new(Mutex::new(None)),
-        observer_id: plan.observer_id,
-        #[cfg(any(test, feature = "test-hooks"))]
-        refuse: None,
-        #[cfg(any(test, feature = "test-hooks"))]
-        on_step: None,
-        #[cfg(any(test, feature = "test-hooks"))]
-        on_build: None,
-    };
-    (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
-    let mut merged = crate::effect_warm::WarmedEffects::default();
-    while let Ok(part) = receiver.try_recv() {
-        merged.merge(part);
+    #[cfg(any(feature = "layer-effects", test))]
+    {
+        if plan.wanted.is_empty() || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let hooks = crate::effect_warm::hooks::get()?;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let job = crate::effect_warm::WarmJob {
+            device: device.clone(),
+            layout: built.layout.clone(),
+            bind_layout: built.bind_layout.clone(),
+            shader: plan.wanted.needs_uber_shader().then(|| built.shader.clone()).flatten(),
+            uber_key,
+            format: plan.format,
+            layer_format: plan.layer_format,
+            vertex_entry: "vs",
+            plan: plan.wanted,
+            cancel: Arc::clone(cancel),
+            link: Arc::new(crate::effect_warm::pace::Link::default()),
+            rest: (std::time::Duration::ZERO, std::time::Duration::ZERO),
+            sender,
+            timing: Arc::new(Mutex::new(None)),
+            observer_id: plan.observer_id,
+            #[cfg(any(test, feature = "test-hooks"))]
+            refuse: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_step: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            on_build: None,
+        };
+        (hooks.run_worker_for_cache)(job, plan.prefer_backdrop_blit);
+        let mut merged = crate::effect_warm::WarmedEffects::default();
+        while let Ok(part) = receiver.try_recv() {
+            merged.merge(part);
+        }
+        drop(receiver);
+        cache::flush_pipeline_cache_async(&device);
+        (!cancel.load(Ordering::Acquire)).then(|| RetainedWarmedEffects {
+            format: plan.format,
+            layer_format: plan.layer_format,
+            effects: Box::new(merged),
+        })
     }
-    drop(receiver);
-    cache::flush_pipeline_cache_async(&device);
-    (!cancel.load(Ordering::Acquire)).then(|| RetainedWarmedEffects {
-        format: plan.format,
-        layer_format: plan.layer_format,
-        effects: Box::new(merged),
-    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]

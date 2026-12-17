@@ -262,6 +262,58 @@ pub fn register_layer_effects() {
     register_layer_shader_effects();
 }
 
+/// Publishes the FX companion `FxMakeHooks` table before the primary `FxBootstrap` handle into
+/// `crate::layers_core::fx_hooks` without eagerly activating any lazy effect hook.
+#[doc(hidden)]
+pub fn install_fx_bootstrap() {
+    crate::layers_core::register_fx_bootstrap(
+        crate::layers_core::FxBootstrap {
+            register_layer_isolation,
+            register_layer_shader_effects,
+            register_backdrop_blur: crate::backdrop_blur::register_backdrop_blur,
+            register_effect_warm: crate::effect_warm::register_effect_warm,
+        },
+        crate::layers_core::FxMakeHooks {
+            make_backdrop_filter_composite: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::backdrop_blur::filter::compile_wgsl_now(d, l, f);
+            },
+            make_affine_layer: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::affine::compile_wgsl_now(d, l, f);
+            },
+            make_layer_mask: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::mask::compile_wgsl_now(d, l, f);
+            },
+            make_scroll_fade_blur_pass1: |d, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::scroll_fade_blur::compile_pass1_wgsl_now(d, f);
+            },
+            make_scroll_fade_blur_composite: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::scroll_fade_blur::compile_composite_wgsl_now(d, l, f);
+            },
+            make_drop_shadow_alpha_blur: |d| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::drop_shadow::compile_blur_wgsl_now(d);
+            },
+            make_drop_shadow_composite: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::drop_shadow::compile_composite_wgsl_now(d, l, f);
+            },
+            make_cutout: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::cutout::compile_wgsl_now(d, l, f);
+            },
+            make_motion_blur: |d, l, f| {
+                rune_gpu::register_effects_metallib();
+                crate::layers::motion_blur::compile_wgsl_now(d, l, f);
+            },
+        },
+    );
+}
+
 fn ensure_shader_layer_pipelines_impl(
     renderer: &mut Renderer,
     device: &rune_gpu::Device,
@@ -463,11 +515,11 @@ impl Layers {
     }
 }
 
-impl Renderer {
+impl LayersHooksFxExt for crate::Renderer {
     /// Drops the composite pipelines (`breaker`), and with `targets` every target, which no
     /// frame will draw into again.
     #[inline]
-    pub fn drop_layer_pipelines(&mut self, targets: bool) {
+    fn drop_layer_pipelines(&mut self, targets: bool) {
         if let Some(h) = get() {
             (h.drop_layer_pipelines)(self, targets);
         }
@@ -475,11 +527,17 @@ impl Renderer {
 
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     #[inline]
-    pub fn drop_layer_blur(&mut self) {
+    fn drop_layer_blur(&mut self) {
         if let Some(h) = get() {
             (h.drop_layer_blur)(self);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersHooksFxExt {
+    fn drop_layer_pipelines(&mut self, p0: bool);
+    fn drop_layer_blur(&mut self);
 }
 
 #[cfg(test)]
