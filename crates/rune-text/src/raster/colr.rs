@@ -26,26 +26,6 @@ pub(crate) fn rasterize(
     Some((pixels, at))
 }
 
-/// Y-up pixel bounding box of COLR v1/v0 `glyph` at `size` px, or `None` when `font` has no
-/// COLR entry (or no clip box / outline layers) for it.
-///
-/// Temporary DEP-6 Wave 2 signature bridge for `crate::layout::symbol_spacing` (ported in parallel
-/// PR 8); delegates directly to [`Colr::glyph_bounds`] and drops the `skrifa` wrapper in PR 10
-/// once `symbol_spacing` cuts over.
-#[allow(dead_code)] // Removed once PR 10 drops skrifa.
-pub(crate) fn bounds(
-    font: &skrifa::FontRef<'_>,
-    glyph: u32,
-    size: f32,
-    location: skrifa::instance::LocationRef<'_>,
-) -> Option<skrifa::metrics::BoundingBox> {
-    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
-    let font = FontRef::from_index(font.data().as_bytes(), font.ttc_index().unwrap_or(0)).ok()?;
-    let coords: Vec<F2Dot14> = location.coords().iter().map(|c| F2Dot14::from_raw(c.to_bits())).collect();
-    let r = Colr::glyph_bounds(&font, gid, Some(size), &coords)?;
-    Some(skrifa::metrics::BoundingBox { x_min: r.x_min, y_min: r.y_min, x_max: r.x_max, y_max: r.y_max })
-}
-
 /// Glyph `glyph` of `font` as COLR v1 or v0 RGBA8 bytes at `size` px.
 pub(crate) fn rasterize_rgba(
     font: &FontRef<'_>,
