@@ -1,0 +1,1 @@
+- Guard `rune-core` against wedged `Latest` slots on worker/timer or drainer-respawn refusal (including Wasm panic and spawn-error settlement), non-finite or overflowing `page_clock::Monotonic` reads and `Duration` conversions, non-finite timestamps and invalid durations in `Tween::linear`, and `0 * inf` / extreme-exponent precision loss in SVG path number parsing.

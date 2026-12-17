@@ -462,7 +462,10 @@ fn a_refused_worker_leaves_the_request_for_the_next_submit() {
     let (waker, wakes) = counter();
     let search = Latest::on(limiter.clone(), Some(waker));
     search.request((), |_| 7);
-    assert!(search.is_pending(), "no worker ran the request");
+    assert!(
+        !search.is_pending() && !search.has_ready() && !search.is_busy(),
+        "refused worker settles the request instead of leaving it pending"
+    );
     assert_eq!(wakes.load(Ordering::SeqCst), 0);
     assert_eq!((limiter.active(), limiter.dispatched()), (0, 0), "no task dispatched");
 
@@ -726,6 +729,7 @@ fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
             panic!("direct Drive unwind");
         }
         fn on_debounce(self: Arc<Self>, _: u64, _: &Arc<Limiter>) {}
+        fn abort_queued(self: Arc<Self>) {}
     }
     struct SignalDrive(mpsc::Sender<()>);
     impl Drive for SignalDrive {
@@ -733,6 +737,7 @@ fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
             self.0.send(()).ok();
         }
         fn on_debounce(self: Arc<Self>, _: u64, _: &Arc<Limiter>) {}
+        fn abort_queued(self: Arc<Self>) {}
     }
 
     let limiter = Limiter::new(1);

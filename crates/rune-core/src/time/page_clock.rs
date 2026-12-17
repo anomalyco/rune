@@ -24,6 +24,18 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant(Duration);
 
+/// Largest finite millisecond reading whose `ms / 1000.0` stays strictly below `Duration::MAX`.
+const MAX_MONOTONIC_MS: f64 = 1.844_674_407_370_954e22;
+
+#[inline]
+fn ms_to_duration(ms: f64) -> Duration {
+    if !ms.is_finite() || ms <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX)
+    }
+}
+
 #[inline]
 fn read_source_ms(source_ms: f64) -> Instant {
     let ms = CLOCK.with(|clock| {
@@ -32,7 +44,7 @@ fn read_source_ms(source_ms: f64) -> Instant {
         clock.set(monotonic);
         ms
     });
-    Instant(Duration::from_secs_f64(ms / 1000.0))
+    Instant(ms_to_duration(ms))
 }
 
 /// Reads the live page clock through `CLOCK` and monotonically advances any active `TURN_NOW`
@@ -151,9 +163,22 @@ impl Monotonic {
     pub(crate) const fn new() -> Self { Monotonic { last: 0.0, offset: 0.0 } }
 
     pub(crate) fn read(&mut self, source: f64) -> f64 {
-        if !source.is_finite() { return self.last; }
+        if !source.is_finite() {
+            return self.last;
+        }
         let t = source + self.offset;
-        if t < self.last { self.offset = self.last - source; } else { self.last = t; }
+        if t.is_finite() {
+            if t < self.last {
+                let next_offset = self.last - source;
+                if next_offset.is_finite() {
+                    self.offset = next_offset;
+                }
+            } else {
+                self.last = t.clamp(0.0, MAX_MONOTONIC_MS);
+            }
+        } else if t.is_infinite() && t.is_sign_positive() {
+            self.last = MAX_MONOTONIC_MS;
+        }
         self.last
     }
 
