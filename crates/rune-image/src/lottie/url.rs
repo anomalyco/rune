@@ -11,7 +11,7 @@ mod remote;
 
 use std::path::PathBuf;
 
-use rune_core::LottieError;
+use rune_vector::LottieError;
 
 use crate::from_url::is_unc_or_device_path;
 

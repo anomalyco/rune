@@ -4,9 +4,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use rune_core::{
-    DotLottieLimits, LottieAnimation, LottieControl, LottieError, LottieImageAsset, Waker,
-};
+use rune_core::Waker;
+use rune_vector::{DotLottieLimits, LottieAnimation, LottieControl, LottieError, LottieImageAsset};
 
 use crate::{Image, ImageCache, ImageLimits};
 

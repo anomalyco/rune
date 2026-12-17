@@ -23,6 +23,7 @@ text-full = [
     "dep:rune-motion",
     "dep:rune-objc",
     "dep:rune-paint",
+    "dep:rune-shape",
     "dep:rune-svg",
     "dep:rune-text-types",
     "dep:rune-unicode",
@@ -55,6 +56,7 @@ lite-api = [
     "dep:rune-image",
     "dep:rune-motion",
     "dep:rune-paint",
+    "dep:rune-shape",
     "dep:rune-text-types",
 ]
 # Opt-in lean OS-native text shaper (`text-system-core`) paired with the non-`text-full`
@@ -115,6 +117,7 @@ rune-image = { workspace = true, optional = true }
 rune-justify = { workspace = true, optional = true }
 rune-motion = { workspace = true, optional = true }
 rune-paint = { workspace = true, optional = true }
+rune-shape = { workspace = true, optional = true }
 rune-svg = { workspace = true, optional = true }
 rune-text-types = { workspace = true, optional = true }
 # Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.

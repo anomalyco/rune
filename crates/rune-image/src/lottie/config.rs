@@ -1,6 +1,6 @@
 //! Configuration and statistics types for [`LottieCache`](super::LottieCache).
 
-use rune_core::DotLottieLimits;
+use rune_vector::DotLottieLimits;
 
 use crate::ImageLimits;
 

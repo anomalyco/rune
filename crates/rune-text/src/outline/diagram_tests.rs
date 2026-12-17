@@ -1,4 +1,4 @@
-use rune_core::shape::{
+use rune_shape::{
     DiagramPaintKind, DiagramPathSpec, DiagramPathTransform, FillRule, PathBackendChoice,
     PathBudget, PathCommand, PathFallbackReason,
 };

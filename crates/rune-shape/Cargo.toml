@@ -1,0 +1,12 @@
+[package]
+name = "rune-shape"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Renderer-agnostic vector shapes, paths, compound areas, gradients, styled stroke expansion, triangulation, and LiveShape handles for Rune."
+
+[dependencies]
+rune-core = { workspace = true }
+
+[lints]
+workspace = true

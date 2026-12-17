@@ -89,6 +89,7 @@ libc = { workspace = true }
 rune-win32 = { workspace = true }
 
 [dev-dependencies]
+rune-shape = { workspace = true }
 rune-text = { workspace = true, features = ["embedded-fonts"] }
 
 [lints]

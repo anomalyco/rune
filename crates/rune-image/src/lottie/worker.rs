@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 
-use rune_core::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset, Waker};
+use rune_core::Waker;
+use rune_vector::{DotLottieLimits, LottieAnimation, LottieError, LottieImageAsset};
 
 use crate::{Image, ImageCache, ImageLimits};
 

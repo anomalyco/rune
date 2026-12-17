@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
-use rune_core::LottieError;
+use rune_vector::LottieError;
 
 use super::{LottieUrlPolicy, LottieUrlTarget, has_parent_traversal};
 

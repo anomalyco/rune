@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rune_core::{DotLottieLimits, LottieError};
+use rune_vector::{DotLottieLimits, LottieError};
 
 use crate::ImageLimits;
 use crate::decode::hash_limits;

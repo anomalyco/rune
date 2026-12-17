@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
-use rune_core::{DotLottieLimits, LottieError};
+use rune_vector::{DotLottieLimits, LottieError};
 
 use super::{LottieCache, LottieCacheConfig, LottieStatus, LottieUrlPolicy};
 use crate::{ImageCache, ImageLimits};
@@ -547,7 +547,7 @@ fn file_and_url_loading_and_ssrf_scheme_security_policy() {
 
     // Tight limits on load_with_limits never poison a full-budget load of the same bytes.
     let tight = DotLottieLimits {
-        lottie: rune_core::LottieLimits { max_bytes: 16, ..rune_core::LottieLimits::default() },
+        lottie: rune_vector::LottieLimits { max_bytes: 16, ..rune_vector::LottieLimits::default() },
         ..DotLottieLimits::default()
     };
     let rejected = cache.load_with_limits(MOVING_RECT_JSON.as_bytes(), tight);
@@ -643,9 +643,9 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
     assert!(png_64.len() < 1024, "solid 64x64 PNG compresses under 1 KB");
     let png_json = r#"{"w":64,"h":64,"fr":30,"ip":0,"op":10,"assets":[{"id":"p","w":64,"h":64,"u":"i/","p":"p.png","e":0}],"layers":[]}"#;
     let png_arc: Arc<[u8]> = Arc::from(png_64);
-    let resolved_anim = rune_core::LottieAnimation::from_json_with_resolver(
+    let resolved_anim = rune_vector::LottieAnimation::from_json_with_resolver(
         png_json.as_bytes(),
-        &rune_core::LottieLimits::default(),
+        &rune_vector::LottieLimits::default(),
         |_| Some(Arc::clone(&png_arc)),
     )
     .expect("resolve 64x64 png");

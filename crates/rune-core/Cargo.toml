@@ -3,12 +3,12 @@ name = "rune-core"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, vector shapes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
+description = "Zero-GPU, zero-windowing foundation primitives for Rune: colour, design tokens, themes, state machines, clocks, off-UI tasks, tracked reads, growth curves, live values, latest-wins requests, launch marks, app directories, and preferences."
 
 [features]
 default = ["jspi", "json"]
-# JSON serialization and parsing (`rune-json`): `prefs::Prefs`, `Theme::from_json` /
-# `Theme::from_value`, and Bodymovin/dotLottie JSON parsing.
+# JSON serialization and parsing (`rune-json`): `prefs::Prefs`, `Theme::from_json`, and
+# `Theme::from_value`.
 # On by default; disable with `default-features = false` so lower-level crates (`rune-gpu`,
 # `rune-image`, `rune-paint`, `rune-present`, `rune-render`, `rune-spell`, `rune-text`) build
 # without `rune-json` (`handoff::ReadyReceipt` keeps working either way).
@@ -36,7 +36,6 @@ wayland-core = []
 x11 = []
 
 [dependencies]
-rune-deflate = { workspace = true, default-features = false }
 rune-json = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 

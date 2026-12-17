@@ -1,6 +1,6 @@
 //! Budget checks and packing for closed diagram outlines.
 
-use rune_core::shape::{DiagramPathSpec, PathBudget, PathFallbackReason};
+use rune_shape::{DiagramPathSpec, PathBudget, PathFallbackReason};
 use rune_svg::Command;
 
 use super::{

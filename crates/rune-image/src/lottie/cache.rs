@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use rune_core::{DotLottieLimits, Waker};
+use rune_core::Waker;
+use rune_vector::DotLottieLimits;
 
 use crate::ImageCache;
 

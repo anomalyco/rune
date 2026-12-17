@@ -140,21 +140,29 @@ pub mod text {
     }
 }
 
+pub mod live {
+    pub use rune_core::live::*;
+    pub use rune_shape::LiveShape;
+}
 pub use rune_core::{
-    Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, Color, ColorMatrix, DateFieldFormat,
-    DateOrder, DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard,
-    DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
-    DotLottieLimits, DotLottieManifest, DotLottieVersion, GpuResourceUsage, Gradient, HourCycle,
-    LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits, LottieMarker,
-    LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath, NetworkKind,
-    NetworkStatus, RenderTier, RendererKind, ResolvedPaint, Selector, SelectorInvalidator,
-    ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip, VectorFill,
-    VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode, VectorNode,
-    VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep, VectorStroke,
-    Waker, Weekday, back_gesture, blend_mode, color, color_matrix, diagnostic, dirs, env, gradient,
-    growth, hex, hour_cycle, is_dotlottie_bytes, latest, live, locale, machine, marks, network,
-    oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide, prefs, selector, shape,
-    sync, task, theme, time, tok, tracked, vector,
+    BackGestureEvent, BackSwipeEdge, BlendMode, Color, ColorMatrix, DateFieldFormat, DateOrder,
+    DateSep, DecimalSymbols, Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity,
+    DiagnosticSubsystem, GpuResourceUsage, Gradient, HourCycle, NetworkKind, NetworkStatus,
+    RenderTier, RendererKind, Selector, SelectorInvalidator, Waker, Weekday, back_gesture,
+    blend_mode, color, color_matrix, diagnostic, dirs, env, gradient, growth, hex, hour_cycle,
+    latest, locale, machine, marks, network, oklch, oklch_mapped, oklch_wide, oklcha,
+    oklcha_mapped, oklcha_wide, prefs, selector, sync, task, theme, time, tok, tracked,
+};
+pub use rune_shape as shape;
+pub use rune_vector as vector;
+pub use rune_vector::{
+    Affine2, DotLottieAnimationInfo, DotLottieArchive, DotLottieLimits, DotLottieManifest,
+    DotLottieVersion, LottieAnimation, LottieControl, LottieError, LottieImageAsset, LottieLimits,
+    LottieMarker, LottiePlayer, LottieStep, LottieWarning, LottieWarningKind, MorphPath,
+    ResolvedPaint, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey, Transform2D, VectorClip,
+    VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp, VectorMatte, VectorMatteMode,
+    VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape, VectorSink, VectorStep,
+    VectorStroke, is_dotlottie_bytes,
 };
 pub use rune_core::system_prefs::{ScrollBars, ShortcutsInhibitStatus, SystemAccent, SystemContrast};
 pub use rune_image::{
