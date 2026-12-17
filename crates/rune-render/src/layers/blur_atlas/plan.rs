@@ -382,8 +382,8 @@ impl Renderer {
             return false;
         };
         let fade_stops = [
-            crate::damaged::f32_bits(self.fade_stops[0]),
-            crate::damaged::f32_bits(self.fade_stops[1]),
+            crate::hash_bits::f32_bits(self.fade_stops[0]),
+            crate::hash_bits::f32_bits(self.fade_stops[1]),
         ];
         if page.format != layer_fmt
             || !page.capture_valid

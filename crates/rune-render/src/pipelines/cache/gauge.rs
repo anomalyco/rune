@@ -6,6 +6,51 @@ use std::mem::size_of;
 use super::{BoundedList, BoundedLru, DevicePipelineCache, Store};
 use crate::dxbc;
 
+/// Type-erased cached pipeline entry carrying its GPU handle counts for `rune.gpu.wgpu_cpu`
+/// accounting so [`Store`] stays decoupled from optional effect-pipeline types.
+#[derive(Clone)]
+pub struct ErasedCachedEntry {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub value: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    #[cfg(target_arch = "wasm32")]
+    pub value: std::rc::Rc<dyn std::any::Any>,
+    pub pipelines: usize,
+    pub layouts: usize,
+    pub samplers: usize,
+}
+
+impl ErasedCachedEntry {
+    /// Wraps `value` together with the pipeline, layout, and sampler counts it retains.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn new<T: std::any::Any + Send + Sync>(
+        value: T,
+        pipelines: usize,
+        layouts: usize,
+        samplers: usize,
+    ) -> Self {
+        Self { value: std::sync::Arc::new(value), pipelines, layouts, samplers }
+    }
+
+    /// Wraps `value` together with the pipeline, layout, and sampler counts it retains.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub fn new<T: std::any::Any>(
+        value: T,
+        pipelines: usize,
+        layouts: usize,
+        samplers: usize,
+    ) -> Self {
+        Self { value: std::rc::Rc::new(value), pipelines, layouts, samplers }
+    }
+
+    /// Downcasts the erased payload to `T` and returns a clone when the type matches.
+    #[inline]
+    pub fn downcast_clone<T: Clone + 'static>(&self) -> Option<T> {
+        self.value.downcast_ref::<T>().cloned()
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -126,8 +171,8 @@ impl Store {
                 .iter()
                 .map(|(_, v)| 1 + usize::from(v.atlas.is_some()))
                 .sum::<usize>()
-            + self.layer_blur.entries.len() * 5
-            + self.blur_atlas.entries.iter().map(|(_, ba)| ba.pipeline_count()).sum::<usize>()
+            + self.layer_blur.entries.iter().map(|(_, e)| e.pipelines).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.pipelines).sum::<usize>()
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_pipelines.entries.len() * 3
             + self.backdrop_blit.entries.len()
@@ -188,8 +233,8 @@ impl Store {
         let shader_modules = shader_modules + usize::from(self.csd_corners_shader.is_some());
 
         let layouts = self.ubers.entries.len() * 2
-            + self.layer_blur.entries.len()
-            + self.blur_atlas.entries.len() * 3
+            + self.layer_blur.entries.iter().map(|(_, e)| e.layouts).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.layouts).sum::<usize>()
             + self.backdrop_blur_base.entries.len() * 2
             + self.backdrop_composite_base.entries.len()
             + usize::from(self.backdrop_blit_base.is_some()) * 2
@@ -199,8 +244,8 @@ impl Store {
             + self.compact.layout_count()
             + usize::from(self.element_shader_base.is_some()) * 2;
 
-        let samplers = self.layer_blur.entries.len()
-            + self.blur_atlas.entries.len()
+        let samplers = self.layer_blur.entries.iter().map(|(_, e)| e.samplers).sum::<usize>()
+            + self.blur_atlas.entries.iter().map(|(_, e)| e.samplers).sum::<usize>()
             + self.backdrop_blur_base.entries.len()
             + usize::from(self.element_shader_base.is_some());
 
@@ -254,5 +299,57 @@ impl DevicePipelineCache {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn wgpu_cpu_leased_bytes(&self) -> usize {
         self.inspect_store(|s| s.gauge.bytes())
+    }
+
+    /// Looks up a cached [`crate::layer_blur::Pipeline`] from the type-erased `layer_blur` family.
+    #[inline]
+    pub fn get_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+    ) -> Option<crate::layer_blur::Pipeline> {
+        self.get_layer_blur_erased(format, precompiled)?.downcast_clone()
+    }
+
+    /// Inserts a [`crate::layer_blur::Pipeline`] into the type-erased `layer_blur` family.
+    #[inline]
+    pub fn put_layer_blur(
+        &self,
+        format: rune_gpu::TextureFormat,
+        precompiled: bool,
+        value: crate::layer_blur::Pipeline,
+    ) {
+        self.put_layer_blur_erased(format, precompiled, ErasedCachedEntry::new(value, 5, 1, 1));
+    }
+
+    /// Looks up a cached [`crate::layers::blur_atlas::BlurAtlasPipelines`] from the type-erased
+    /// `blur_atlas` family.
+    #[inline]
+    pub fn get_blur_atlas(
+        &self,
+        uber: super::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+    ) -> Option<crate::layers::blur_atlas::BlurAtlasPipelines> {
+        self.get_blur_atlas_erased(uber, layer_format, surface_format)?.downcast_clone()
+    }
+
+    /// Inserts a [`crate::layers::blur_atlas::BlurAtlasPipelines`] into the type-erased
+    /// `blur_atlas` family.
+    #[inline]
+    pub fn put_blur_atlas(
+        &self,
+        uber: super::UberKey,
+        layer_format: rune_gpu::TextureFormat,
+        surface_format: rune_gpu::TextureFormat,
+        value: crate::layers::blur_atlas::BlurAtlasPipelines,
+    ) {
+        let pipelines = value.pipeline_count();
+        self.put_blur_atlas_erased(
+            uber,
+            layer_format,
+            surface_format,
+            ErasedCachedEntry::new(value, pipelines, 3, 1),
+        );
     }
 }

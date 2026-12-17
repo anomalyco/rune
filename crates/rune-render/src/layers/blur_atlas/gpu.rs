@@ -135,8 +135,8 @@ impl Renderer {
             .unsubmitted_flush
             .load(std::sync::atomic::Ordering::Acquire);
         let fade_stops = [
-            crate::damaged::f32_bits(self.fade_stops[0]),
-            crate::damaged::f32_bits(self.fade_stops[1]),
+            crate::hash_bits::f32_bits(self.fade_stops[0]),
+            crate::hash_bits::f32_bits(self.fade_stops[1]),
         ];
 
         scratch.inner_sigs.clear();
@@ -346,12 +346,12 @@ impl Renderer {
                 scratch.comp_scratch.push(quad);
                 let (csig, _, _) = scratch.tile_sigs[slot_idx];
                 let (mut oh1, mut oh2) = csig;
-                crate::damaged::mix_words(
+                crate::hash_bits::mix_words(
                     &mut oh1,
                     &mut oh2,
                     &[
-                        crate::damaged::f32_bits(l.blur),
-                        crate::damaged::f32_bits(l.opacity),
+                        crate::hash_bits::f32_bits(l.blur),
+                        crate::hash_bits::f32_bits(l.opacity),
                     ],
                 );
                 scratch.inner_sigs[tile.layer_index] = Some((oh1, oh2));

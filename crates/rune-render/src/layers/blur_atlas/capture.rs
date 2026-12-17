@@ -82,7 +82,7 @@ impl Renderer {
         instances: &[Instance],
         inner_sigs: &[Option<(u64, u64)>],
     ) -> ((u64, u64), u64, bool) {
-        use crate::damaged::{f32_bits, f32x4_bits, hash_instances, mix_words};
+        use crate::hash_bits::{f32_bits, f32x4_bits, hash_instances, mix_words};
         let l = self.layers.plan[layer_index];
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
