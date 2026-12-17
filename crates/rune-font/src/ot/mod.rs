@@ -8,6 +8,7 @@ pub(crate) mod fallback;
 pub(crate) mod features;
 pub(crate) mod gdef;
 pub(crate) mod gpos;
+mod gpos_pair;
 pub(crate) mod gsub;
 pub(crate) mod lang;
 pub(crate) mod layout;
@@ -21,6 +22,8 @@ pub(crate) mod value;
 mod aat_tests;
 #[cfg(test)]
 mod context_digest_tests;
+#[cfg(test)]
+mod gpos_pair_tests;
 #[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
