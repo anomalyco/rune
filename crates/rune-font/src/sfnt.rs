@@ -627,23 +627,47 @@ pub(crate) fn round_half_up_i32(x: f32) -> i32 {
     if y < f64::from(t) { t - 1 } else { t }
 }
 
+const MAX_FIXED_PPEM: f32 = 33_554_432.0; // (i32::MAX as f32) / 64.0
+
 #[derive(Clone, Copy, Debug)]
-struct FixedScaleFactor(i32);
+enum FixedScaleFactor {
+    Unscaled,
+    Scaled { factor: Option<i32>, ppem: f32, upem: u16 },
+}
 
 impl FixedScaleFactor {
     #[inline]
-    fn new(ppem: Option<f32>, units_per_em: u16) -> Self {
-        match ppem {
-            Some(p) if units_per_em > 0 => {
-                Self(div_16dot16((p * 64.0) as i32, i32::from(units_per_em)))
-            }
-            _ => Self(0x0001_0000 * 64),
+    fn new(ppem: Option<f32>, upem: u16) -> Option<Self> {
+        let Some(p) = ppem else { return Some(Self::Unscaled) };
+        if !p.is_finite() || p < 0.0 {
+            return None;
         }
+        if upem == 0 {
+            return Some(Self::Unscaled);
+        }
+        let factor = if p < MAX_FIXED_PPEM {
+            let (a, u) = ((p * 64.0) as i32, u64::from(upem));
+            ((((a as u64) << 16) + (u >> 1)) / u <= i32::MAX as u64)
+                .then(|| div_16dot16(a, i32::from(upem)))
+        } else {
+            None
+        };
+        Some(Self::Scaled { factor, ppem: p, upem })
     }
 
     #[inline]
-    fn apply(self, value: i32) -> f32 {
-        Fixed(mul_div(self.0, value, 64)).to_f32()
+    fn apply(self, value: i32) -> Option<f32> {
+        let Self::Scaled { factor, ppem, upem } = self else {
+            return Some(Fixed(mul_div(0x0001_0000 * 64, value, 64)).to_f32());
+        };
+        if let Some(f) = factor
+            && (u64::from(f.unsigned_abs()) * u64::from(value.unsigned_abs()) + 32) / 64
+                <= i32::MAX as u64
+        {
+            return Some(Fixed(mul_div(f, value, 64)).to_f32());
+        }
+        let out = (f64::from(value) * f64::from(ppem) / f64::from(upem)) as f32;
+        out.is_finite().then_some(out)
     }
 }
 
@@ -673,7 +697,7 @@ fn scaled_h_metric(
         value = value.wrapping_add(delta);
     }
     let upem = font.head().map_or(0, |h| h.units_per_em);
-    Some(FixedScaleFactor::new(ppem, upem).apply(value))
+    FixedScaleFactor::new(ppem, upem)?.apply(value)
 }
 
 fn gvar_phantom_h_deltas(font: &FontRef<'_>, gid: GlyphId, coords: &[F2Dot14]) -> Option<[i32; 2]> {

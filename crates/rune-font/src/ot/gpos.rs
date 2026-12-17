@@ -5,7 +5,7 @@ use crate::be::{F2Dot14, slice_at, tags, tail_at, u16_at};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
 use crate::ot::context::{
-    ContextFilter, ContextMatch, OuterContext, match_chain_context, match_context,
+    ContextFilter, ContextMatch, OuterContext, match_chain_context_budgeted, match_context_budgeted,
 };
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::gsub::MAX_NESTING_DEPTH;
@@ -165,8 +165,17 @@ impl<'a> Gpos<'a> {
                 GPOS_MARK_TO_MARK => {
                     apply_mark_to_mark(sub, pos, gdef, header, ivs, coords, glyphs)
                 }
-                GPOS_CONTEXT => match_context(sub, glyphs, pos, limit, filter, gdef, header).map(
-                    |m| {
+                GPOS_CONTEXT | GPOS_CHAIN_CONTEXT => {
+                    let matched = if kind == GPOS_CONTEXT {
+                        match_context_budgeted(
+                            sub, glyphs, pos, limit, filter, gdef, header, budget,
+                        )
+                    } else {
+                        match_chain_context_budgeted(
+                            sub, glyphs, outer, pos, limit, filter, gdef, header, budget,
+                        )
+                    };
+                    matched.map(|m| {
                         self.apply_context(
                             m,
                             filter,
@@ -181,27 +190,7 @@ impl<'a> Gpos<'a> {
                             budget,
                             depth,
                         )
-                    },
-                ),
-                GPOS_CHAIN_CONTEXT => {
-                    match_chain_context(sub, glyphs, outer, pos, limit, filter, gdef, header).map(
-                        |m| {
-                            self.apply_context(
-                                m,
-                                filter,
-                                direction,
-                                gdef,
-                                outer,
-                                ivs,
-                                coords,
-                                prev_non_mark,
-                                glyphs,
-                                attach_stack,
-                                budget,
-                                depth,
-                            )
-                        },
-                    )
+                    })
                 }
                 _ => None,
             };

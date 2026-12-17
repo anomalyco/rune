@@ -590,7 +590,17 @@ pub(crate) fn scaled_metrics(
         units_per_em,
         ..Default::default()
     };
+    if let Ok(maxp) = font.maxp() {
+        metrics.glyph_count = maxp.num_glyphs;
+    }
+    let post = font.post().ok();
+    if let Some(p) = post {
+        metrics.is_monospace = p.is_fixed_pitch;
+        metrics.italic_angle = (p.italic_angle.to_raw() as f64 / 65536.0) as f32;
+    }
     let scale = match ppem {
+        Some(p) if !p.is_finite() || p < 0.0 => return metrics,
+        Some(p) if p == 0.0 => 0.0,
         Some(p) if units_per_em != 0 => p / units_per_em as f32,
         _ => 1.0,
     };
@@ -602,15 +612,10 @@ pub(crate) fn scaled_metrics(
             y_max: h.y_max as f32 * scale,
         });
     }
-    if let Ok(maxp) = font.maxp() {
-        metrics.glyph_count = maxp.num_glyphs;
-    }
-    if let Ok(post) = font.post() {
-        metrics.is_monospace = post.is_fixed_pitch;
-        metrics.italic_angle = (post.italic_angle.to_raw() as f64 / 65536.0) as f32;
+    if let Some(p) = post {
         metrics.underline = Some(Decoration {
-            offset: post.underline_position as f32 * scale,
-            thickness: post.underline_thickness as f32 * scale,
+            offset: p.underline_position as f32 * scale,
+            thickness: p.underline_thickness as f32 * scale,
         });
     }
     let hhea = font.hhea().ok();
