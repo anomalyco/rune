@@ -628,3 +628,203 @@ fn rejected_hint_is_not_persisted_into_keyed_across_two_transitions() {
         "subsequent valid preedit hint should resume hinted Keyed metadata cleanly"
     );
 }
+fn isolated_local_text_system() -> TextSystem {
+    TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER, INTER_SEMI, PLEX])
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    )
+}
+
+fn register_synthetic_cjk_fallback(ts: &mut TextSystem) {
+    let blob = crate::FontBlob::from_vec(
+        crate::fonts::system_fonts::tests::make_test_font("Test CJK Settled IME", &['に', '日', '漢', '字'], false),
+    );
+    assert!(ts.register_cjk_entries(vec![(std::path::PathBuf::from("test-cjk-settled-ime-7264.ttf"), blob)]));
+    ts.invalidate_for_system_fallback();
+}
+
+fn count_notdef(layout: &BrokenParagraph) -> usize {
+    let mut n = 0;
+    for line in layout.lines() {
+        for item in line.items() {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
+                n += gr.glyphs().filter(|g| g.id == 0).count();
+            }
+        }
+    }
+    n
+}
+
+fn cold_settled_with_cjk(content: &str, spans: &[Span], style: TextStyle, scale: f32, max_w: Option<f32>) -> Rc<ParagraphLayout> {
+    let mut ts = isolated_local_text_system();
+    register_synthetic_cjk_fallback(&mut ts);
+    let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(content, spans, style), true, scale, max_w, Alignment::Start, None) else {
+        panic!("expected cold ParagraphLayout");
+    };
+    settle(&mut ts, pl)
+}
+
+#[test]
+fn settled_direct_layout_ime_preedit_preserves_clean_paragraphs_across_fallback_epoch_bump() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 1.0;
+    let max_w = Some(440.0);
+    let edit_line = 24usize;
+
+    // Part A: Pure-ASCII settled direct layout with active CJK IME preedit across a `shaped_epoch`
+    // bump: committing keeps untouched prefix/suffix `Rc::ptr_eq`, zero content copy, and 1 shape.
+    let (doc0, ranges) = build_doc_sep(80, "\n", |i| format!("paragraph {i:03} settled ime epoch payload"));
+    let edit_at = ranges[edit_line].0 + 10;
+    let doc_pre = splice_str(&doc0, edit_at, edit_at, "に");
+    let doc_commit = splice_str(&doc0, edit_at, edit_at, "日");
+    let h0 = keying::fx_hash_bytes(doc0.as_bytes());
+    let h_pre = keying::fx_hash_bytes(doc_pre.as_bytes());
+    let h_commit = keying::fx_hash_bytes(doc_commit.as_bytes());
+    let cold_commit = cold_settled_with_cjk(&doc_commit, &[], style, scale, max_w);
+
+    for (mode_idx, use_owned) in [false, true].into_iter().enumerate() {
+        let label = if use_owned { "ascii-owned" } else { "ascii-borrowed" };
+        let model = 7_264_501_u64 + mode_idx as u64;
+        let mut ts = isolated_local_text_system();
+
+        ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
+        let TextLayout::Paragraphs(pl0_raw) = ts.layout_text(&editor_input(&doc0, &[], style), true, scale, max_w, Alignment::Start, None) else {
+            panic!("{label}: expected initial ParagraphLayout");
+        };
+        let pl0 = settle(&mut ts, pl0_raw);
+        let prefix_rc = pl0.paragraphs[5].layout.clone();
+        let suffix_rc = pl0.paragraphs[60].layout.clone();
+
+        let sk_pre = 0x7264_0501_0000_0001u64 + mode_idx as u64;
+        ParagraphLayout::note_preedit_hint(doc_pre.as_ptr().addr(), doc_pre.len(), model, 1, h0, (h_pre, edit_at as u32, 0, "に".len() as u32), None);
+        ParagraphLayout::certify_edit_hint_shape(doc_pre.as_ptr().addr(), doc_pre.len(), h_pre, sk_pre);
+        let mut spec_pre = editor_input(&doc_pre, &[], style);
+        spec_pre.shape_key = Some(sk_pre);
+        let pl_pre = relayout(&mut ts, &spec_pre, scale, max_w, pl0, use_owned, label);
+        assert!(!pl_pre.waiting() && count_notdef(&pl_pre.paragraphs[edit_line].layout) > 0);
+        assert!(pl_pre.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_some()));
+        let pre_rc = pl_pre.paragraphs[edit_line].layout.clone();
+
+        let ep0 = ts.text_epoch();
+        register_synthetic_cjk_fallback(&mut ts);
+        assert_eq!(ts.text_epoch(), ep0 + 1);
+
+        ParagraphLayout::note_edit_hint(
+            doc_commit.as_ptr().addr(),
+            doc_commit.len(),
+            model,
+            2,
+            h_commit,
+            Some((1, 2, h0, h_commit, edit_at as u32, 0, "日".len() as u32)),
+        );
+        let shaped_before = ts.shaped;
+        let pl_commit = relayout(&mut ts, &editor_input(&doc_commit, &[], style), scale, max_w, pl_pre, use_owned, label);
+        assert!(!pl_commit.waiting() && pl_commit.lazy.is_none(), "{label}: commit must remain settled");
+        assert_eq!(pl_commit.shaped_epoch.get(), ts.text_epoch(), "{label}: epoch must advance");
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: only committed line should shape");
+        assert!(pl_commit.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_none()));
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[5].layout, &prefix_rc));
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[60].layout, &suffix_rc));
+        assert!(!Rc::ptr_eq(&pl_commit.paragraphs[edit_line].layout, &pre_rc));
+        assert_eq!(count_notdef(&pl_commit.paragraphs[edit_line].layout), 0);
+        assert_cold_parity(&pl_commit, &cold_commit, label);
+    }
+
+    // Part B: Mixed settled direct layout containing a boot-ASCII bold span (line 3) and `.notdef`
+    // CJK paragraphs in both prefix (line 10) and suffix (line 65). Updating preedit across a
+    // `shaped_epoch` bump reshapes only lines 10, 24, and 65 while preserving lines 3, 5, and 60
+    // with zero content copy and no demotion to `Lazy`.
+    let (mdoc0, mranges) = build_doc_sep(80, "\n", |i| match i {
+        3 => "paragraph 003 bold ascii payload".to_owned(),
+        10 => "paragraph 010 with 漢字 fallback".to_owned(),
+        65 => "paragraph 065 with 漢字 fallback".to_owned(),
+        _ => format!("paragraph {i:03} settled ime payload"),
+    });
+    let mspans = vec![Span::new(mranges[3].0, mranges[3].0 + 9).bold()];
+    let medit_at = mranges[edit_line].0 + 10;
+    let mdoc_pre1 = splice_str(&mdoc0, medit_at, medit_at, "に");
+    let mdoc_pre2 = splice_str(&mdoc0, medit_at, medit_at, "にに");
+    let mdoc_commit = splice_str(&mdoc0, medit_at, medit_at, "日");
+    let mh0 = keying::fx_hash_bytes(mdoc0.as_bytes());
+    let mh_pre1 = keying::fx_hash_bytes(mdoc_pre1.as_bytes());
+    let mh_pre2 = keying::fx_hash_bytes(mdoc_pre2.as_bytes());
+    let mh_commit = keying::fx_hash_bytes(mdoc_commit.as_bytes());
+    let mcold_pre2 = cold_settled_with_cjk(&mdoc_pre2, &mspans, style, scale, max_w);
+    let mcold_commit = cold_settled_with_cjk(&mdoc_commit, &mspans, style, scale, max_w);
+
+    for (mode_idx, use_owned) in [false, true].into_iter().enumerate() {
+        let label = if use_owned { "mixed-owned" } else { "mixed-borrowed" };
+        let model = 7_264_601_u64 + mode_idx as u64;
+        let mut ts = isolated_local_text_system();
+
+        ParagraphLayout::note_edit_hint(mdoc0.as_ptr().addr(), mdoc0.len(), model, 1, mh0, None);
+        let TextLayout::Paragraphs(pl0_raw) = ts.layout_text(&editor_input(&mdoc0, &mspans, style), true, scale, max_w, Alignment::Start, None) else {
+            panic!("{label}: expected initial ParagraphLayout");
+        };
+        let pl0 = settle(&mut ts, pl0_raw);
+        assert!(count_notdef(&pl0.paragraphs[10].layout) > 0 && count_notdef(&pl0.paragraphs[65].layout) > 0);
+        let bold_rc = pl0.paragraphs[3].layout.clone();
+        let prefix_rc = pl0.paragraphs[5].layout.clone();
+        let notdef_pre_rc = pl0.paragraphs[10].layout.clone();
+        let suffix_rc = pl0.paragraphs[60].layout.clone();
+        let notdef_suf_rc = pl0.paragraphs[65].layout.clone();
+
+        let sk1 = 0x7264_0601_0000_0001u64 + mode_idx as u64;
+        ParagraphLayout::note_preedit_hint(mdoc_pre1.as_ptr().addr(), mdoc_pre1.len(), model, 1, mh0, (mh_pre1, medit_at as u32, 0, "に".len() as u32), None);
+        ParagraphLayout::certify_edit_hint_shape(mdoc_pre1.as_ptr().addr(), mdoc_pre1.len(), mh_pre1, sk1);
+        let mut spec1 = editor_input(&mdoc_pre1, &mspans, style);
+        spec1.shape_key = Some(sk1);
+        let pl_pre1 = relayout(&mut ts, &spec1, scale, max_w, pl0, use_owned, label);
+        let pre1_rc = pl_pre1.paragraphs[edit_line].layout.clone();
+        let snap = (!use_owned).then(|| pl_pre1.clone());
+
+        let ep0 = ts.text_epoch();
+        register_synthetic_cjk_fallback(&mut ts);
+
+        let sk2 = 0x7264_0602_0000_0001u64 + mode_idx as u64;
+        ParagraphLayout::note_preedit_hint(mdoc_pre2.as_ptr().addr(), mdoc_pre2.len(), model, 1, mh0, (mh_pre2, medit_at as u32, 0, "にに".len() as u32), None);
+        ParagraphLayout::certify_edit_hint_shape(mdoc_pre2.as_ptr().addr(), mdoc_pre2.len(), mh_pre2, sk2);
+        let mut spec2 = editor_input(&mdoc_pre2, &mspans, style);
+        spec2.shape_key = Some(sk2);
+        let shaped_before = ts.shaped;
+        let pl_pre2 = relayout(&mut ts, &spec2, scale, max_w, pl_pre1, use_owned, label);
+        assert!(!pl_pre2.waiting() && pl_pre2.lazy.is_none(), "{label}: preedit update must stay settled");
+        assert_eq!(pl_pre2.shaped_epoch.get(), ts.text_epoch(), "{label}: epoch must advance");
+        assert_eq!(ts.shaped - shaped_before, 3, "{label}: only prefix/suffix .notdef + edited line should shape");
+        assert!(pl_pre2.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_some()));
+        assert!(Rc::ptr_eq(&pl_pre2.paragraphs[3].layout, &bold_rc), "{label}: boot-ASCII bold span preserved");
+        assert!(Rc::ptr_eq(&pl_pre2.paragraphs[5].layout, &prefix_rc));
+        assert!(Rc::ptr_eq(&pl_pre2.paragraphs[60].layout, &suffix_rc));
+        assert!(!Rc::ptr_eq(&pl_pre2.paragraphs[10].layout, &notdef_pre_rc) && count_notdef(&pl_pre2.paragraphs[10].layout) == 0);
+        assert!(!Rc::ptr_eq(&pl_pre2.paragraphs[edit_line].layout, &pre1_rc) && count_notdef(&pl_pre2.paragraphs[edit_line].layout) == 0);
+        assert!(!Rc::ptr_eq(&pl_pre2.paragraphs[65].layout, &notdef_suf_rc) && count_notdef(&pl_pre2.paragraphs[65].layout) == 0);
+        if let Some(s) = snap {
+            assert_eq!(s.shaped_epoch.get(), ep0, "{label}: borrowed snapshot must stay immutable");
+            assert!(count_notdef(&s.paragraphs[10].layout) > 0, "{label}: borrowed snapshot glyphs untouched");
+        }
+        assert_cold_parity(&pl_pre2, &mcold_pre2, label);
+
+        // Subsequent commit preserves the newly refreshed lines and shapes only line 24.
+        let fixed_pre_rc = pl_pre2.paragraphs[10].layout.clone();
+        let fixed_suf_rc = pl_pre2.paragraphs[65].layout.clone();
+        ParagraphLayout::note_edit_hint(
+            mdoc_commit.as_ptr().addr(),
+            mdoc_commit.len(),
+            model,
+            2,
+            mh_commit,
+            Some((1, 2, mh0, mh_commit, medit_at as u32, 0, "日".len() as u32)),
+        );
+        let shaped_before = ts.shaped;
+        let pl_commit = relayout(&mut ts, &editor_input(&mdoc_commit, &mspans, style), scale, max_w, pl_pre2, use_owned, label);
+        assert!(!pl_commit.waiting() && pl_commit.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.preedit.is_none()));
+        assert_eq!(ts.shaped - shaped_before, 1, "{label}: follow-up commit shapes only edited line");
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[5].layout, &prefix_rc));
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[10].layout, &fixed_pre_rc));
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[60].layout, &suffix_rc));
+        assert!(Rc::ptr_eq(&pl_commit.paragraphs[65].layout, &fixed_suf_rc));
+        assert_cold_parity(&pl_commit, &mcold_commit, label);
+    }
+}
