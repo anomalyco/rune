@@ -20,6 +20,7 @@ use super::*;
 #[doc(hidden)] pub mod edit;
 #[doc(hidden)] pub mod grid;
 #[doc(hidden)] pub mod icon;
+#[doc(hidden)] pub mod paint;
 #[doc(hidden)] pub mod selection;
 #[doc(hidden)] pub mod shader;
 #[doc(hidden)] pub mod shell;
@@ -63,8 +64,8 @@ use super::*;
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use icon::{icon_slots_ready, predict_icon_slots, sample_icon_slots};
 #[cfg(any(test, feature = "test-helpers"))]
-#[doc(hidden)] pub use paint::native_view::native_view_paint_hook_registered;
-#[doc(hidden)] pub use paint::native_view::register_native_view_paint;
+#[doc(hidden)] pub use self::paint::native_view_paint_hook_registered;
+#[doc(hidden)] pub use self::paint::register_native_view_paint;
 #[doc(hidden)] pub use selection::{register_selection, selection_registered};
 #[doc(hidden)] pub use shader::register_shader;
 #[doc(hidden)] pub use shader::emit_element_shader_layer;
@@ -120,14 +121,14 @@ impl<T> HookSlot<T> {
         [f32; 2],
         f32,
         f32,
-        paint::shape::RectSnap,
+        super::paint::shape::RectSnap,
         Option<(f32, [f32; 2])>,
         f32,
         bool,
         [f32; 4],
         [f32; 4],
         Option<&mut crate::text::outline::OutlineStore>,
-    ) -> paint::shape::ShapeEmitFlags,
+    ) -> super::paint::shape::ShapeEmitFlags,
     #[doc(hidden)] pub push_rotated_box: fn(
         &mut Vec<Instance>,
         [f32; 4],
@@ -143,11 +144,11 @@ impl<T> HookSlot<T> {
     #[doc(hidden)] pub emit_shape_instances: fn(
         &mut Vec<Instance>,
         &crate::Shape,
-        &paint::content::shape_patch::ShapeEmitArgs,
+        &super::paint::content::shape_patch::ShapeEmitArgs,
         f32,
         bool,
         Option<&mut crate::text::outline::OutlineStore>,
-    ) -> paint::shape::ShapeEmitFlags,
+    ) -> super::paint::shape::ShapeEmitFlags,
     #[doc(hidden)] pub begin_stroke_frame: fn(),
     #[doc(hidden)] pub end_stroke_frame: fn(),
     #[doc(hidden)] pub clear_stroke_cache: fn(),
@@ -156,11 +157,11 @@ impl<T> HookSlot<T> {
     #[doc(hidden)] pub try_splice_dirty_versioned_shapes: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub try_splice_passive_frame: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub plan_loop_shape_splices:
-        fn(&mut RuntimeCore) -> Result<paint::content::shape_patch::LoopShapePlan, &'static str>,
+        fn(&mut RuntimeCore) -> Result<super::paint::content::shape_patch::LoopShapePlan, &'static str>,
     #[doc(hidden)] pub predict_loop_shape_splices:
-        fn(&mut RuntimeCore, paint::content::shape_patch::LoopShapePlan, &mut [Instance]),
+        fn(&mut RuntimeCore, super::paint::content::shape_patch::LoopShapePlan, &mut [Instance]),
     #[doc(hidden)] pub apply_loop_shape_splices:
-        fn(&mut RuntimeCore, paint::content::shape_patch::LoopShapePlan),
+        fn(&mut RuntimeCore, super::paint::content::shape_patch::LoopShapePlan),
     #[doc(hidden)] pub mount_shape_link:
         fn(&crate::el::ShapeBuilder) -> Option<Rc<crate::el::ShapeBuilder>>,
 }
@@ -170,20 +171,21 @@ static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 #[cold]
 #[inline(never)]
 fn register_vector_cold() {
+    let vp = self::paint::vector_paint();
     VECTOR_HOOK.register(VectorHooks {
-        push_shape: paint::shape::push_shape,
-        push_rotated_box: paint::shape::push_rotated_box,
-        emit_shape_instances: paint::content::shape_patch::emit_shape_instances,
-        begin_stroke_frame: paint::shape::begin_stroke_frame,
-        end_stroke_frame: paint::shape::end_stroke_frame,
-        clear_stroke_cache: paint::shape::clear_stroke_cache,
-        trim_stroke_cache: paint::shape::trim_stroke_cache,
-        try_splice_active_shapes: RuntimeCore::try_splice_active_shapes_impl,
-        try_splice_dirty_versioned_shapes: RuntimeCore::try_splice_dirty_versioned_shapes_impl,
-        try_splice_passive_frame: RuntimeCore::try_splice_passive_frame_impl,
-        plan_loop_shape_splices: RuntimeCore::plan_loop_shape_splices_impl,
-        predict_loop_shape_splices: RuntimeCore::predict_loop_shape_splices_impl,
-        apply_loop_shape_splices: RuntimeCore::apply_loop_shape_splices_impl,
+        push_shape: vp.push_shape,
+        push_rotated_box: vp.push_rotated_box,
+        emit_shape_instances: vp.emit_shape_instances,
+        begin_stroke_frame: vp.begin_stroke_frame,
+        end_stroke_frame: vp.end_stroke_frame,
+        clear_stroke_cache: vp.clear_stroke_cache,
+        trim_stroke_cache: vp.trim_stroke_cache,
+        try_splice_active_shapes: vp.try_splice_active_shapes,
+        try_splice_dirty_versioned_shapes: vp.try_splice_dirty_versioned_shapes,
+        try_splice_passive_frame: vp.try_splice_passive_frame,
+        plan_loop_shape_splices: vp.plan_loop_shape_splices,
+        predict_loop_shape_splices: vp.predict_loop_shape_splices,
+        apply_loop_shape_splices: vp.apply_loop_shape_splices,
         mount_shape_link: crate::el::ShapeBuilder::mount_link,
     });
 }
@@ -211,17 +213,17 @@ fn register_vector_cold() {
     k: [f32; 2],
     k_px: f32,
     stroke_k_px: f32,
-    rect_snap: paint::shape::RectSnap,
+    rect_snap: super::paint::shape::RectSnap,
     direct_turn: Option<(f32, [f32; 2])>,
     opacity: f32,
     srgb: bool,
     clip: [f32; 4],
     fade: [f32; 4],
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) -> paint::shape::ShapeEmitFlags {
+) -> super::paint::shape::ShapeEmitFlags {
     let Some(h) = vector() else {
         debug_assert!(false, "push_shape dispatched without vector hook registered");
-        return paint::shape::ShapeEmitFlags::default();
+        return super::paint::shape::ShapeEmitFlags::default();
     };
     (h.push_shape)(
         out,
@@ -267,17 +269,17 @@ fn register_vector_cold() {
 #[doc(hidden)] pub fn emit_shape_instances(
     out: &mut Vec<Instance>,
     shape: &crate::Shape,
-    args: &paint::content::shape_patch::ShapeEmitArgs,
+    args: &super::paint::content::shape_patch::ShapeEmitArgs,
     s: f32,
     srgb: bool,
     outlines: Option<&mut crate::text::outline::OutlineStore>,
-) -> paint::shape::ShapeEmitFlags {
+) -> super::paint::shape::ShapeEmitFlags {
     let Some(h) = vector() else {
         debug_assert!(
             false,
             "emit_shape_instances dispatched without vector hook registered"
         );
-        return paint::shape::ShapeEmitFlags::default();
+        return super::paint::shape::ShapeEmitFlags::default();
     };
     (h.emit_shape_instances)(out, shape, args, s, srgb, outlines)
 }
@@ -364,7 +366,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn plan_loop_shape_splices(
         &mut self,
-    ) -> Result<paint::content::shape_patch::LoopShapePlan, &'static str> {
+    ) -> Result<super::paint::content::shape_patch::LoopShapePlan, &'static str> {
         let Some(h) = vector() else {
             debug_assert!(
                 !self.tree.has_versioned_shapes(),
@@ -378,7 +380,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn predict_loop_shape_splices(
         &mut self,
-        plan: paint::content::shape_patch::LoopShapePlan,
+        plan: super::paint::content::shape_patch::LoopShapePlan,
         predicted: &mut [Instance],
     ) {
         let Some(h) = vector() else {
@@ -394,7 +396,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn apply_loop_shape_splices(
         &mut self,
-        plan: paint::content::shape_patch::LoopShapePlan,
+        plan: super::paint::content::shape_patch::LoopShapePlan,
     ) {
         let Some(h) = vector() else {
             debug_assert!(
@@ -412,9 +414,9 @@ impl RuntimeCore {
 #[cfg(feature = "media")]
 #[doc(hidden)] pub struct VideoHooks {
     #[doc(hidden)] pub paint_surface: fn(
-        paint::content::video::SurfacePaintCtx<'_>,
+        super::paint::content::video::SurfacePaintCtx<'_>,
         &rune_core::hosted_surface::HostedSurface,
-        paint::content::video::SurfaceLeafArgs,
+        super::paint::content::video::SurfaceLeafArgs,
         crate::video::Clock,
         &mut u64,
     ),
@@ -457,13 +459,14 @@ static VIDEO_HOOK: HookSlot<VideoHooks> = HookSlot::new();
 #[cold]
 #[inline(never)]
 fn register_video_cold() {
+    let vp = self::paint::video_paint();
     crate::el::used::mark_video();
     VIDEO_HOOK.register(VideoHooks {
-        paint_surface: paint::content::video::paint_surface_leaf,
-        snapshot_surface: paint::content::video::snapshot_surface_leaf,
-        fold_unpulled: paint::content::video::fold_unpulled,
-        has_pull_video: paint::content::video::has_pull_video,
-        inspect_videos: paint::content::video::inspect_videos,
+        paint_surface: vp.paint_surface,
+        snapshot_surface: vp.snapshot_surface,
+        fold_unpulled: vp.fold_unpulled,
+        has_pull_video: vp.has_pull_video,
+        inspect_videos: vp.inspect_videos,
         #[cfg(target_os = "windows")]
         video_layer: crate::video::layer,
         #[cfg(target_os = "windows")]
@@ -505,9 +508,9 @@ fn register_video_cold() {
 #[cfg(feature = "media")]
 #[inline]
 #[doc(hidden)] pub fn paint_surface_leaf(
-    ctx: paint::content::video::SurfacePaintCtx<'_>,
+    ctx: super::paint::content::video::SurfacePaintCtx<'_>,
     surface: &rune_core::hosted_surface::HostedSurface,
-    args: paint::content::video::SurfaceLeafArgs,
+    args: super::paint::content::video::SurfaceLeafArgs,
     video_clock: crate::video::Clock,
     video_signature: &mut u64,
 ) {

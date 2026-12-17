@@ -124,7 +124,7 @@ impl<S: 'static> Runtime<S> {
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn upload_prefix_proof(&self) -> Option<crate::render::UploadPrefixProof> {
-        self.core().upload_prefix_proof(false)
+        hooks::paint::upload_prefix_proof(self.core(), false)
     }
 
     /// Returns disjoint borrows of the runtime's render buffers and atlases (`instances`, `marks`,

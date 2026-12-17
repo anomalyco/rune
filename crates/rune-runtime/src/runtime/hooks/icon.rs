@@ -54,32 +54,18 @@ use crate::runtime::{RuntimeCore, paint, types};
 
 static ICON_HOOK: HookSlot<IconHooks> = HookSlot::new();
 
-#[allow(clippy::too_many_arguments)]
-fn paint_inline_icon_impl(
-    mut paint: paint::content::icon::IconPaint<'_>,
-    icon: &'static crate::text::Icon,
-    px: u32,
-    drawn: f32,
-    at: [f32; 2],
-    fg: Color,
-    rate: crate::AnimRate,
-    playback: crate::AnimPlayback,
-    scope_id: u64,
-) {
-    paint.inline(icon, px, drawn, at, fg, rate, playback, scope_id);
-}
-
 #[cold]
 #[inline(never)]
 fn register_icon_cold() {
+    let ip = super::paint::icon_paint();
     ICON_HOOK.register(IconHooks {
-        paint_leaf_icon: RuntimeCore::paint_leaf_icon,
-        paint_inline_icon: paint_inline_icon_impl,
+        paint_leaf_icon: ip.paint_leaf_icon,
+        paint_inline_icon: ip.paint_inline_icon,
         draw_tip_icon: RuntimeCore::draw_tip_icon_impl,
-        icon_slots_ready: RuntimeCore::icon_slots_ready_impl,
-        predict_icon_slots: RuntimeCore::predict_icon_slots_impl,
-        sample_icon_slots: RuntimeCore::sample_icon_slots_impl,
-        node_has_live_animated_icon: RuntimeCore::node_has_live_animated_icon_impl,
+        icon_slots_ready: ip.icon_slots_ready,
+        predict_icon_slots: ip.predict_icon_slots,
+        sample_icon_slots: ip.sample_icon_slots,
+        node_has_live_animated_icon: ip.node_has_live_animated_icon,
         icon_kind_source: crate::text::TextSystem::icon_kind_source,
         icon_kind: crate::text::TextSystem::icon_kind,
     });

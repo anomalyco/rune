@@ -620,7 +620,7 @@ impl RuntimeCore {
         if let Some(virtual_selection) = virtual_selection {
             tx.cold_mut().virtual_selection = Some(virtual_selection);
         }
-        if let Some((x, y)) = crate::app_drag::is_globally_active().then(|| self.app_drag_window_pointer()).flatten() {
+        if let Some((x, y)) = crate::app_drag::is_globally_active().then(|| hooks::paint::app_drag_window_pointer(self)).flatten() {
             tx.cold_mut().app_drag_pointer = Some([x, y]);
         }
         if self.tracing() { tx.cold_mut().trace = Some(crate::el::TraceCalls::default()); }

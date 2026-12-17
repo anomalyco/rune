@@ -122,7 +122,7 @@ impl RuntimeCore {
             self.host.window_focused,
             self.host.nonactivating_overlay,
             self.host.window_resting,
-            self.paint.material_flags_bits(),
+            crate::runtime::hooks::paint::material_flags_bits(&self.paint),
             self.paint.max_native_materials(),
             self.text.smoothing,
         )
@@ -281,7 +281,7 @@ impl RuntimeCore {
             {
                 sh.write_u64(n.id.0);
                 if painted {
-                    match self.shape_painted_rev(n.id, n.epoch) {
+                    match crate::runtime::hooks::paint::shape_painted_rev(self, n.id, n.epoch) {
                         Some(rev) => {
                             sh.write_u8(1);
                             sh.write_u64(rev);

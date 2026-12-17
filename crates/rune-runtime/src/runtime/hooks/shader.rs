@@ -30,9 +30,10 @@ static SHADER_HOOK: HookSlot<ShaderHooks> = HookSlot::new();
 #[cold]
 #[inline(never)]
 fn register_shader_cold() {
+    let sp = super::paint::shader_paint();
     crate::el::used::mark_shader();
     SHADER_HOOK.register(ShaderHooks {
-        emit_layer: paint::content::shader::emit_element_shader_layer,
+        emit_layer: sp.emit_layer,
     });
 }
 

@@ -13,16 +13,9 @@
 //! Debug builds paint a subtree they would copy and say on stderr where the copy would differ.
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use super::*;
 
-static EPOCH: AtomicU32 = AtomicU32::new(1);
-
-/// A new commit epoch for a node built from its element.
-#[doc(hidden)] pub fn next_epoch() -> u32 { EPOCH.fetch_add(1, Ordering::Relaxed) }
-#[inline]
-#[doc(hidden)] pub fn current_epoch() -> u32 { EPOCH.load(Ordering::Relaxed) }
+#[doc(hidden)] pub use super::state::{current_epoch, next_epoch, shrink_live_vec};
 
 #[doc(hidden)] pub const NONE: u32 = u32::MAX;
 
@@ -636,7 +629,6 @@ use copy::should_panic_on_mismatch;
 #[doc(hidden)] pub mod shift;
 #[path = "slide.rs"]
 #[doc(hidden)] pub mod slide;
-#[doc(hidden)] pub use reclip::shrink_live_vec;
 #[doc(hidden)] pub use reclip::{
     rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };

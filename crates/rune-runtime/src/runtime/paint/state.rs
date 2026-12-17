@@ -7,7 +7,10 @@ use super::*;
 #[doc(hidden)] pub mod scratch;
 
 #[doc(hidden)] pub use bitvec::BitVec;
-#[doc(hidden)] pub use scratch::PooledRanges;
+#[doc(hidden)] pub use scratch::{
+    PooledRanges, caret_center_offset_px, caret_pixel_rect, caret_radius_px, caret_vertical_span,
+    caret_width_px, current_epoch, highlight_caret_style, next_epoch, shrink_live_vec,
+};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use scratch::clear_range_pool_for_test;
 
