@@ -16,8 +16,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
     test,
 ))]
 use std::sync::{Arc, Mutex};
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
+    test,
+))]
+use std::ops::ControlFlow;
 
 use crate::TextSystem;
+use crate::fonts::shaped_runs::ShapedLayoutRuns;
 
 /// Callback invoked when bundled cut-Inter demand latches after the web host is ready to fetch.
 #[cfg(any(
@@ -125,7 +131,7 @@ impl TextSystem {
     ))]
     pub(crate) fn check_embedded_inter_demand(
         &self,
-        layout: &crate::BrokenParagraph,
+        layout: &impl ShapedLayoutRuns,
         text: &str,
         style: rune_core::tok::TextStyle,
         spans: &[crate::Span],
@@ -165,7 +171,7 @@ impl TextSystem {
     #[inline]
     pub(crate) fn check_embedded_inter_demand(
         &self,
-        _layout: &crate::BrokenParagraph,
+        _layout: &impl ShapedLayoutRuns,
         _text: &str,
         _style: rune_core::tok::TextStyle,
         _spans: &[crate::Span],
@@ -179,7 +185,7 @@ impl TextSystem {
     ))]
     fn layout_demands_embedded_inter(
         &self,
-        layout: &crate::BrokenParagraph,
+        layout: &impl ShapedLayoutRuns,
         text: &str,
         style: rune_core::tok::TextStyle,
         spans: &[crate::Span],
@@ -188,32 +194,25 @@ impl TextSystem {
         if text.is_empty() {
             return false;
         }
-        for line in layout.lines() {
-            for item in line.items() {
-                let crate::PositionedItem::GlyphRun(gr) = item else {
-                    continue;
-                };
-                let run = gr.run();
-                if crate::is_hidden_size(run.font_size()) {
-                    continue;
-                }
-                let font = run.font();
-                if crate::fonts::default_fonts::is_embedded_inter_font(font) {
-                    return true;
-                }
-                // Run resolved to a non-Inter face (another registered font such as bundled
-                // IBM Plex Mono, `.notdef`, or web `platform_face`): promote to full Inter
-                // whenever the caller's explicit un-suffixed family names `"Inter"`.
-                let range = run.text_range();
-                if !range.is_empty()
-                    && range.start < text.len()
-                    && self.explicit_family_names_inter(range.start, style, spans, flat_styles)
-                {
-                    return true;
-                }
+        let mut demanded = false;
+        layout.for_each_visible_run(|range, _font_size, blob, _index| {
+            if crate::fonts::default_fonts::is_embedded_inter_blob_id(blob.id()) {
+                demanded = true;
+                return ControlFlow::Break(());
             }
-        }
-        false
+            // Run resolved to a non-Inter face (another registered font such as bundled
+            // IBM Plex Mono, `.notdef`, or web `platform_face`): promote to full Inter
+            // whenever the caller's explicit un-suffixed family names `"Inter"`.
+            if !range.is_empty()
+                && range.start < text.len()
+                && self.explicit_family_names_inter(range.start, style, spans, flat_styles)
+            {
+                demanded = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        demanded
     }
 
     #[cfg(any(

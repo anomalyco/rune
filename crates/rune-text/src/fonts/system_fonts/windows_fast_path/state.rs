@@ -437,8 +437,8 @@ pub(in super::super) struct SpanStyleLookup<'a> {
     spans: &'a [crate::Span],
     has_weight_spans: bool,
     has_italic_spans: bool,
-    weights: Option<crate::layout::span_map::SpanMap<f32>>,
-    italics: Option<crate::layout::span_map::SpanMap<()>>,
+    weights: Option<rune_text_types::span::map::SpanMap<f32>>,
+    italics: Option<rune_text_types::span::map::SpanMap<()>>,
     pub(in super::super) all_msyh: MsyhWeights,
     pub(in super::super) all_segoe: SegoeStyles,
 }
@@ -488,7 +488,7 @@ impl<'a> SpanStyleLookup<'a> {
             return self.base_weight;
         }
         let map = self.weights.get_or_insert_with(|| {
-            crate::layout::span_map::SpanMap::new(
+            rune_text_types::span::map::SpanMap::new(
                 self.spans
                     .iter()
                     .filter_map(|s| s.weight.map(|w| (s.start as usize..s.end as usize, w))),
@@ -503,7 +503,7 @@ impl<'a> SpanStyleLookup<'a> {
             self.base_italic
         } else {
             let map = self.italics.get_or_insert_with(|| {
-                crate::layout::span_map::SpanMap::new(
+                rune_text_types::span::map::SpanMap::new(
                     self.spans
                         .iter()
                         .filter(|s| s.italic)

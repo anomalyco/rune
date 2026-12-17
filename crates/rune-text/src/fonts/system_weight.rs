@@ -9,9 +9,10 @@
 //! DirectWrite wouldn't pick, with the weight of the face it would, and the text shapes again
 //! with those weights, which CSS then matches exactly.
 
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use crate::BrokenParagraph;
+use super::shaped_runs::ShapedLayoutRuns;
 use super::blob::BlobBytes;
 use super::collection::{FamilyId, FontCollection};
 use super::locale::{FontStyle, FontWidth};
@@ -85,7 +86,7 @@ impl Faces {
         let scratch = if let Some(mut set) = spilled {
             let keep = set.len();
             set.clear();
-            if set.capacity() > crate::hash_usable_cap(keep) {
+            if set.capacity() > rune_core::hash_usable_cap(keep) {
                 set.shrink_to(keep);
             }
             set.capacity() * (std::mem::size_of::<usize>() + 1)
@@ -106,7 +107,7 @@ pub(crate) fn corrections(
     faces: &mut Faces,
     fonts: &FontCollection,
     files: &LoadedFiles,
-    layout: &BrokenParagraph,
+    layout: &impl ShapedLayoutRuns,
     wanted: impl Fn(usize) -> f32,
 ) -> Vec<(std::ops::Range<usize>, f32)> {
     if faces.files != files.len() {
@@ -117,23 +118,21 @@ pub(crate) fn corrections(
         faces.files = files.len();
     }
     let mut out: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
-    for line in layout.lines() {
-        for run in line.runs() {
-            let range = run.text_range();
-            if range.is_empty() {
-                continue;
-            }
-            let font = run.font();
-            let Some((siblings, face)) = family_of(faces, fonts, files, &font.blob, font.index) else { continue };
-            let wanted = wanted(range.start);
-            let near = nearest(wanted, siblings.iter().filter(|s| s.style == face.style && s.width == face.width).map(|s| s.weight));
-            let Some(weight) = near.filter(|&w| w != face.weight) else { continue };
-            match out.last_mut() {
-                Some((last, w)) if last.end == range.start && *w == weight => last.end = range.end,
-                _ => out.push((range, weight)),
-            }
+    layout.for_each_nonempty_run(|range, blob, index| {
+        let Some((siblings, face)) = family_of(faces, fonts, files, blob, index) else {
+            return ControlFlow::Continue(());
+        };
+        let wanted = wanted(range.start);
+        let near = nearest(wanted, siblings.iter().filter(|s| s.style == face.style && s.width == face.width).map(|s| s.weight));
+        let Some(weight) = near.filter(|&w| w != face.weight) else {
+            return ControlFlow::Continue(());
+        };
+        match out.last_mut() {
+            Some((last, w)) if last.end == range.start && *w == weight => last.end = range.end,
+            _ => out.push((range, weight)),
         }
-    }
+        ControlFlow::Continue(())
+    });
     out
 }
 
@@ -145,28 +144,27 @@ pub(crate) fn synthetic_bold(
     faces: &mut Faces,
     fonts: &FontCollection,
     files: &LoadedFiles,
-    layout: &BrokenParagraph,
+    layout: &impl ShapedLayoutRuns,
     wanted: impl Fn(usize) -> f32,
 ) -> Vec<std::ops::Range<usize>> {
     const BOLD: f32 = 600.0;
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    for line in layout.lines() {
-        for run in line.runs() {
-            let range = run.text_range();
-            if range.is_empty() || wanted(range.start) < BOLD {
-                continue;
-            }
-            let font = run.font();
-            let Some((_, face)) = family_of(faces, fonts, files, &font.blob, font.index) else { continue };
-            if face.weight >= BOLD {
-                continue;
-            }
-            match out.last_mut() {
-                Some(last) if last.end == range.start => last.end = range.end,
-                _ => out.push(range),
-            }
+    layout.for_each_nonempty_run(|range, blob, index| {
+        if wanted(range.start) < BOLD {
+            return ControlFlow::Continue(());
         }
-    }
+        let Some((_, face)) = family_of(faces, fonts, files, blob, index) else {
+            return ControlFlow::Continue(());
+        };
+        if face.weight >= BOLD {
+            return ControlFlow::Continue(());
+        }
+        match out.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => out.push(range),
+        }
+        ControlFlow::Continue(())
+    });
     out
 }
 

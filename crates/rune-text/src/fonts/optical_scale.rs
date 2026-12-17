@@ -6,13 +6,15 @@
 //! factor here lets shaping resize runs resolved to that family by the platform-prescribed ratio
 //! so Tibetan and similar scripts render at full legible optical size beside Latin UI text.
 
+#[cfg(any(windows, test))]
+use std::ops::ControlFlow;
 use std::ops::Range;
 #[cfg(any(windows, test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::{OnceLock, RwLock};
 
-use crate::BrokenParagraph;
+use super::shaped_runs::ShapedLayoutRuns;
 #[cfg(any(windows, test))]
 use super::blob::BlobBytes;
 #[cfg(any(windows, test))]
@@ -169,12 +171,12 @@ impl crate::TextSystem {
     #[cfg(not(any(windows, test)))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        _layout: &BrokenParagraph,
+        _layout: &impl ShapedLayoutRuns,
         _text: &str,
         _layout_scale: f32,
         _base_family: rune_core::tok::Family,
         _flat_styles: &[crate::SpanStyle],
-        _mono_spans: &crate::layout::span_map::SpanMap<()>,
+        _mono_spans: &rune_text_types::span::map::SpanMap<()>,
         _script_runs: &[(Range<usize>, [u8; 4])],
     ) -> Vec<(Range<usize>, f32)> {
         Vec::new()
@@ -193,12 +195,12 @@ impl crate::TextSystem {
     #[cfg(any(windows, test))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        layout: &BrokenParagraph,
+        layout: &impl ShapedLayoutRuns,
         text: &str,
         layout_scale: f32,
         base_family: rune_core::tok::Family,
         flat_styles: &[crate::SpanStyle],
-        mono_spans: &crate::layout::span_map::SpanMap<()>,
+        mono_spans: &rune_text_types::span::map::SpanMap<()>,
         script_runs: &[(Range<usize>, [u8; 4])],
     ) -> Vec<(Range<usize>, f32)> {
         if !HAS_SCALES.load(Ordering::Acquire) || !layout_scale.is_finite() || layout_scale <= 0.0 {
@@ -208,88 +210,84 @@ impl crate::TextSystem {
         let mut out: Vec<(Range<usize>, f32)> = Vec::new();
         let mut cuts: Vec<usize> = Vec::new();
         let mut last_unscaled_face: Option<(u64, u32)> = None;
-        for line in layout.lines() {
-            for run in line.runs() {
-                let range = run.text_range();
-                let font_px = run.font_size();
-                if range.is_empty() || crate::is_hidden_size(font_px) {
+        layout.for_each_visible_run(|range, font_px, blob, index| {
+            if range.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let face = (blob.id(), index);
+            if last_unscaled_face == Some(face) {
+                return ControlFlow::Continue(());
+            }
+            let Some((factor, family_key)) = font_scale_and_family(blob, index) else {
+                last_unscaled_face = Some(face);
+                return ControlFlow::Continue(());
+            };
+            cuts.clear();
+            cuts.push(range.start);
+            for s in flat_styles {
+                if s.span_family().is_none() {
                     continue;
                 }
-                let font = run.font();
-                let face = (font.blob.id(), font.index);
-                if last_unscaled_face == Some(face) {
+                let start = (s.start() as usize).min(len);
+                let end = (s.end() as usize).min(len);
+                if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
                     continue;
                 }
-                let Some((factor, family_key)) = font_scale_and_family(&font.blob, font.index) else {
-                    last_unscaled_face = Some(face);
-                    continue;
-                };
-                cuts.clear();
-                cuts.push(range.start);
-                for s in flat_styles {
-                    if s.span_family().is_none() {
-                        continue;
-                    }
-                    let start = (s.start() as usize).min(len);
-                    let end = (s.end() as usize).min(len);
-                    if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
-                        continue;
-                    }
-                    if start > range.start && start < range.end {
-                        cuts.push(start);
-                    }
-                    if end > range.start && end < range.end {
-                        cuts.push(end);
-                    }
+                if start > range.start && start < range.end {
+                    cuts.push(start);
                 }
-                if !mono_spans.is_empty() {
-                    mono_spans.for_each_in(range.clone(), |sub, _| {
-                        if sub.start > range.start && text.is_char_boundary(sub.start) {
-                            cuts.push(sub.start);
-                        }
-                        if sub.end < range.end && text.is_char_boundary(sub.end) {
-                            cuts.push(sub.end);
-                        }
-                    });
-                }
-                for (r, _) in script_runs {
-                    if r.start > range.start && r.start < range.end && text.is_char_boundary(r.start) {
-                        cuts.push(r.start);
-                    }
-                    if r.end > range.start && r.end < range.end && text.is_char_boundary(r.end) {
-                        cuts.push(r.end);
-                    }
-                }
-                cuts.push(range.end);
-                if cuts.len() > 2 {
-                    rune_core::sort::sort_usize(&mut cuts);
-                    cuts.dedup();
-                }
-                let scaled_pt = (font_px / layout_scale) * factor;
-                for w in cuts.windows(2) {
-                    let sub = w[0]..w[1];
-                    if self.is_explicit_family_at(
-                        sub.start,
-                        text,
-                        &family_key,
-                        base_family,
-                        flat_styles,
-                        mono_spans,
-                        script_runs,
-                    ) {
-                        continue;
-                    }
-                    match out.last_mut() {
-                        Some((last, sz))
-                            if last.end == sub.start && sz.to_bits() == scaled_pt.to_bits() =>
-                        {
-                            last.end = sub.end;
-                        }
-                        _ => out.push((sub, scaled_pt)),
-                    }
+                if end > range.start && end < range.end {
+                    cuts.push(end);
                 }
             }
-        }
+            if !mono_spans.is_empty() {
+                mono_spans.for_each_in(range.clone(), |sub, _| {
+                    if sub.start > range.start && text.is_char_boundary(sub.start) {
+                        cuts.push(sub.start);
+                    }
+                    if sub.end < range.end && text.is_char_boundary(sub.end) {
+                        cuts.push(sub.end);
+                    }
+                });
+            }
+            for (r, _) in script_runs {
+                if r.start > range.start && r.start < range.end && text.is_char_boundary(r.start) {
+                    cuts.push(r.start);
+                }
+                if r.end > range.start && r.end < range.end && text.is_char_boundary(r.end) {
+                    cuts.push(r.end);
+                }
+            }
+            cuts.push(range.end);
+            if cuts.len() > 2 {
+                rune_core::sort::sort_usize(&mut cuts);
+                cuts.dedup();
+            }
+            let scaled_pt = (font_px / layout_scale) * factor;
+            for w in cuts.windows(2) {
+                let sub = w[0]..w[1];
+                if self.is_explicit_family_at(
+                    sub.start,
+                    text,
+                    &family_key,
+                    base_family,
+                    flat_styles,
+                    mono_spans,
+                    script_runs,
+                ) {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((last, sz))
+                        if last.end == sub.start && sz.to_bits() == scaled_pt.to_bits() =>
+                    {
+                        last.end = sub.end;
+                    }
+                    _ => out.push((sub, scaled_pt)),
+                }
+            }
+            ControlFlow::Continue(())
+        });
         out
     }
 
@@ -306,7 +304,7 @@ impl crate::TextSystem {
         family_key: &str,
         base_family: rune_core::tok::Family,
         flat_styles: &[crate::SpanStyle],
-        mono_spans: &crate::layout::span_map::SpanMap<()>,
+        mono_spans: &rune_text_types::span::map::SpanMap<()>,
         script_runs: &[(Range<usize>, [u8; 4])],
     ) -> bool {
         fn matches_name(

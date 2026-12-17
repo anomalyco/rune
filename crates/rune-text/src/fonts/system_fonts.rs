@@ -334,7 +334,7 @@ impl TextSystem {
         if slot_resolves(collection, aliases, &self.sans) && slot_resolves(collection, aliases, &self.mono) {
             return;
         }
-        let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
+        let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
         #[cfg(windows)]
         if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
             self.fallbacks.slot_fallback = true;
@@ -430,7 +430,7 @@ impl TextSystem {
     pub(crate) fn load_symbol_fonts(&mut self) {
         let text = "\u{2318}\u{2713}\u{FE0F}\u{1F600}";
         let routes = fallback::routes(text);
-        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &crate::layout::span_map::SpanMap::empty(), &[], &routes, None);
+        self.load_fallbacks(text, rune_core::tok::TextStyle::new(14.0, 400.0), &[], &rune_text_types::span::map::SpanMap::empty(), &[], &routes, None);
     }
 }
 
