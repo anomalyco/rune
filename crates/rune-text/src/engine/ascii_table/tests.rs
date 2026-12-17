@@ -702,6 +702,7 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
     let mut fallback_next_mask = [0_u128; ASCII_COUNT];
     fallback_next_mask[slot(b'-')] |= bit(b'>');
     let table = AsciiShapeTable {
+        id: None,
         eligible_mask: PRINTABLE_MASK,
         non_ascii_context_unsafe_mask: 0,
         edge_context_unsafe_mask: 0,

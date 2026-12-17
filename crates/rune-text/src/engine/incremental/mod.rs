@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use rune_unicode::{BidiClass, BidiPairedBracketType, GeneralCategory, Script};
@@ -12,7 +13,7 @@ use crate::fonts::collection::FontCollection;
 use super::analyze::{Analysis, Analyzer, LineBreakConfig, dict_language};
 use super::bidi::needs_bidi_resolution;
 use super::shaped::{L1Class, ShapedParagraph, ShapedParagraphBuilder};
-use super::shaper::Shaper;
+use super::shaper::{AsciiCert, Shaper};
 use super::spans::SpanInput;
 use super::unicode::{
     UnicodeData, is_cjk_common_char, is_neutral_script, is_zero_width_format_control,
@@ -46,6 +47,7 @@ pub(crate) struct IncrementalShapeOutcome {
     pub(crate) cluster_delta: isize,
     pub(crate) run_delta: isize,
     pub(crate) window_has_notdef: bool,
+    pub(crate) certified_ascii_table: Option<NonZeroU64>,
 }
 
 /// Inputs for Stage-1 incremental shaping over an edited single paragraph.
@@ -65,6 +67,7 @@ pub(crate) struct IncrementalShapeParams<'a> {
     pub(crate) has_bidi: bool,
     pub(crate) has_brackets_or_explicit: bool,
     pub(crate) verified_faces: Option<&'a [VerifiedFace]>,
+    pub(crate) old_certified_ascii_table: Option<NonZeroU64>,
 }
 
 /// Returns whether `ch` is an explicit UAX #9 directional embedding/override/isolate control.
@@ -228,12 +231,12 @@ pub(crate) fn try_shape_incremental(
             break;
         }
     }
-    let require_ascii_table = if any_contextual_face {
+    let (require_ascii_table, certified_ascii_table) = if any_contextual_face {
         if !p.whole_text_is_plain_ascii || p.has_bidi || old.base_level.is_rtl() || old.faces.len() != 1 || old.runs.len() != 1 {
             return None;
         }
         let face = &old.faces[0];
-        if !shaper.ascii_table_certifies_texts(
+        let AsciiCert::Certified(cert_id) = shaper.ascii_table_certifies_texts(
             face.blob.id(),
             face.blob.data(),
             face.index,
@@ -242,12 +245,13 @@ pub(crate) fn try_shape_incremental(
             p.old_text,
             p.new_text,
             Some((p.edit_start, p.old_edit_end, p.new_edit_end)),
-        ) {
+            p.old_certified_ascii_table,
+        ) else {
             return None;
-        }
-        true
+        };
+        (true, cert_id)
     } else {
-        false
+        (false, None)
     };
 
     let data = UnicodeData::new();
@@ -374,6 +378,7 @@ pub(crate) fn try_shape_incremental(
             cluster_delta,
             run_delta,
             window_has_notdef,
+            certified_ascii_table,
         });
     }
     None

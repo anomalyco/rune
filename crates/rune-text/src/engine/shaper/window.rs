@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::ops::Range;
 
 use rune_font::{Direction, FontRef, Language as FontLanguage, ShapePlan, ShaperData, ShaperInstance};
@@ -28,6 +29,32 @@ use super::{AsciiTableState, Shaper, build_shaper_features, variations_iter};
 pub(super) struct WindowPolicy<'a> {
     pub(super) verified_faces: Option<&'a [VerifiedFace]>,
     pub(super) require_ascii_table: bool,
+}
+
+/// Outcome of [`Shaper::ascii_table_certifies_texts`].
+///
+/// `Certified(Some(id))` records the non-recycled identity of the immutable `AsciiShapeTable`
+/// that certified `new_text` when the edit bounds were verified and narrowed; full-length
+/// fallbacks conservatively yield `Certified(None)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AsciiCert {
+    Rejected,
+    Certified(Option<NonZeroU64>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static OLD_CERTIFY_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_old_certify_scan_bytes(len: usize) {
+    OLD_CERTIFY_SCAN_BYTES.with(|c| c.set(c.get() + len));
+}
+
+#[cfg(test)]
+pub(crate) fn take_old_certify_scan_bytes() -> usize {
+    OLD_CERTIFY_SCAN_BYTES.with(|c| c.replace(0))
 }
 
 impl Shaper {
@@ -114,6 +141,10 @@ impl Shaper {
     /// [`MAX_CONTEXT_PAD`]-padded edit window (still with `whole_text = true`) because `old_text`
     /// is checked in full and `can_shape` predicates are strictly positive, contiguous, and
     /// anchor-free. Any bounds or prefix/suffix mismatch falls back to checking all of `new_text`.
+    /// When `old_certified` matches the cached immutable table's non-recycled identity and the edit
+    /// was narrowed (bounds and retained prefix/suffix verified), skips rescanning `old_text`
+    /// (cross-checked in `debug_assertions`). Returns `AsciiCert::Certified(table.id())` only on
+    /// narrowed checks; any full-length fallback returns `AsciiCert::Certified(None)`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ascii_table_certifies_texts(
         &mut self,
@@ -125,16 +156,15 @@ impl Shaper {
         old_text: &str,
         new_text: &str,
         edit: Option<(usize, usize, usize)>,
-    ) -> bool {
+        old_certified: Option<NonZeroU64>,
+    ) -> AsciiCert {
         if !self.ascii_fast_path {
-            return false;
+            return AsciiCert::Rejected;
         }
         let old_bytes = old_text.as_bytes();
-        let new_check = new_check_slice(old_bytes, new_text.as_bytes(), edit);
-        let (Some(old_mask), Some(new_mask)) =
-            (scan_plain_ascii(old_bytes), scan_plain_ascii(new_check))
-        else {
-            return false;
+        let (new_check, narrowed) = new_check_slice(old_bytes, new_text.as_bytes(), edit);
+        let Some(new_mask) = scan_plain_ascii(new_check) else {
+            return AsciiCert::Rejected;
         };
         build_shaper_features(style, blob_data, face_index, &mut self.features_scratch);
         let script = Script::from_bytes(*b"Latn");
@@ -154,14 +184,38 @@ impl Shaper {
         if let Some(state) = self.ascii_cache.get_mut(plan_key) {
             return match state {
                 AsciiTableState::Ready(table) => {
-                    table.can_shape(old_bytes, old_mask, true, true)
-                        && table.can_shape(new_check, new_mask, true, true)
+                    let table_id = table.id();
+                    if narrowed && old_certified.is_some() && table_id == old_certified {
+                        debug_assert!(
+                            scan_plain_ascii(old_bytes)
+                                .is_some_and(|m| table.can_shape(old_bytes, m, true, true)),
+                            "cached ASCII certification stamp disagreed with full old_text check",
+                        );
+                    } else {
+                        #[cfg(test)]
+                        record_old_certify_scan_bytes(old_bytes.len());
+                        let Some(old_mask) = scan_plain_ascii(old_bytes) else {
+                            return AsciiCert::Rejected;
+                        };
+                        if !table.can_shape(old_bytes, old_mask, true, true) {
+                            return AsciiCert::Rejected;
+                        }
+                    }
+                    if !table.can_shape(new_check, new_mask, true, true) {
+                        return AsciiCert::Rejected;
+                    }
+                    AsciiCert::Certified(if narrowed { table_id } else { None })
                 }
-                AsciiTableState::Ineligible | AsciiTableState::Cold(_) => false,
+                AsciiTableState::Ineligible | AsciiTableState::Cold(_) => AsciiCert::Rejected,
             };
         }
+        #[cfg(test)]
+        record_old_certify_scan_bytes(old_bytes.len());
+        let Some(old_mask) = scan_plain_ascii(old_bytes) else {
+            return AsciiCert::Rejected;
+        };
         let Ok(font_ref) = FontRef::from_index(blob_data, face_index) else {
-            return false;
+            return AsciiCert::Rejected;
         };
         let hb_script = script_to_opentype(script);
         let hb_lang = style.locale.and_then(|l| l.as_str().parse::<FontLanguage>().ok());
@@ -182,7 +236,7 @@ impl Shaper {
                 &self.features_scratch,
             )
         }) else {
-            return false;
+            return AsciiCert::Rejected;
         };
         let buffer = self.buffer.take().unwrap_or_default();
         let (built, returned) = super::super::ascii_table::AsciiShapeTable::build(
@@ -195,10 +249,15 @@ impl Shaper {
             buffer,
         );
         self.buffer = Some(returned);
-        let certified = built.as_ref().is_some_and(|t| {
-            t.can_shape(old_bytes, old_mask, true, true)
-                && t.can_shape(new_check, new_mask, true, true)
-        });
+        let certified = match built.as_deref() {
+            Some(t)
+                if t.can_shape(old_bytes, old_mask, true, true)
+                    && t.can_shape(new_check, new_mask, true, true) =>
+            {
+                AsciiCert::Certified(if narrowed { t.id() } else { None })
+            }
+            _ => AsciiCert::Rejected,
+        };
         self.ascii_cache.insert(
             plan_key,
             built.map_or(AsciiTableState::Ineligible, |t| AsciiTableState::Ready(std::sync::Arc::from(t))),
@@ -212,9 +271,9 @@ fn new_check_slice<'a>(
     old: &[u8],
     new: &'a [u8],
     edit: Option<(usize, usize, usize)>,
-) -> &'a [u8] {
+) -> (&'a [u8], bool) {
     let Some((start, old_end, new_end)) = edit else {
-        return new;
+        return (new, false);
     };
     if start <= old_end
         && old_end <= old.len()
@@ -224,9 +283,12 @@ fn new_check_slice<'a>(
         && old[..start] == new[..start]
         && old[old_end..] == new[new_end..]
     {
-        &new[start.saturating_sub(MAX_CONTEXT_PAD)..new_end.saturating_add(MAX_CONTEXT_PAD).min(new.len())]
+        (
+            &new[start.saturating_sub(MAX_CONTEXT_PAD)..new_end.saturating_add(MAX_CONTEXT_PAD).min(new.len())],
+            true,
+        )
     } else {
-        new
+        (new, false)
     }
 }
 
@@ -363,11 +425,30 @@ pub(super) fn itemize_segments_into(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CONTEXT_PAD, Shaper, new_check_slice};
+    use rune_core::tok::TextStyle;
+
+    use super::{
+        AsciiCert, MAX_CONTEXT_PAD, Shaper, new_check_slice, take_old_certify_scan_bytes,
+    };
     use crate::engine::{FamilyStack, SpanInput};
     use crate::fonts::locale::Synthesis;
+    use crate::layout::shape::incremental::take_incremental_hits;
+    use crate::paragraphs::ParagraphLayout;
+    use crate::paragraphs::keying::hints::fx_hash_bytes;
+    use crate::{FontConfig, TextSystem};
 
     const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+
+    fn note_hint(text: &str, model: u64, rev: u64) {
+        ParagraphLayout::note_edit_hint(
+            text.as_ptr().addr(),
+            text.len(),
+            model,
+            rev,
+            fx_hash_bytes(text.as_bytes()),
+            None,
+        );
+    }
 
     #[test]
     fn new_check_slice_narrows_valid_edits_and_falls_back_on_mismatch() {
@@ -377,49 +458,57 @@ mod tests {
         new.push(b'Z');
         new.extend_from_slice(&old[40..]);
 
-        let narrowed = new_check_slice(&old, &new, Some((40, 40, 41)));
+        let (narrowed, ok) = new_check_slice(&old, &new, Some((40, 40, 41)));
+        assert!(ok);
         assert_eq!(narrowed.as_ptr(), new[40 - MAX_CONTEXT_PAD..].as_ptr());
         assert_eq!(narrowed.len(), 1 + 2 * MAX_CONTEXT_PAD);
 
         // None falls back to full slice.
-        let full = new_check_slice(&old, &new, None);
+        let (full, ok) = new_check_slice(&old, &new, None);
+        assert!(!ok);
         assert_eq!(full.as_ptr(), new.as_ptr());
         assert_eq!(full.len(), new.len());
 
         // Clamping at start and end.
         let mut near_start = vec![b'b'; 40];
         near_start.insert(3, b'Q');
-        let ns = new_check_slice(&[b'b'; 40], &near_start, Some((3, 3, 4)));
+        let (ns, ok) = new_check_slice(&[b'b'; 40], &near_start, Some((3, 3, 4)));
+        assert!(ok);
         assert_eq!(ns.as_ptr(), near_start.as_ptr());
         assert_eq!(ns.len(), 4 + MAX_CONTEXT_PAD);
 
         let mut near_end = vec![b'c'; 40];
         near_end.insert(38, b'R');
-        let ne = new_check_slice(&[b'c'; 40], &near_end, Some((38, 38, 39)));
+        let (ne, ok) = new_check_slice(&[b'c'; 40], &near_end, Some((38, 38, 39)));
+        assert!(ok);
         assert_eq!(ne.as_ptr(), near_end[38 - MAX_CONTEXT_PAD..].as_ptr());
         assert_eq!(ne.len(), near_end.len() - (38 - MAX_CONTEXT_PAD));
 
         // Pure deletion.
         let mut deleted = old.to_vec();
         deleted.drain(40..42);
-        let del = new_check_slice(&old, &deleted, Some((40, 42, 40)));
+        let (del, ok) = new_check_slice(&old, &deleted, Some((40, 42, 40)));
+        assert!(ok);
         assert_eq!(del.as_ptr(), deleted[40 - MAX_CONTEXT_PAD..].as_ptr());
         assert_eq!(del.len(), 2 * MAX_CONTEXT_PAD);
 
         // Invalid / out-of-range bounds fall back to full slice.
         for bad in [(45, 40, 46), (40, 99, 41), (45, 45, 44), (40, 40, 99), (40, 41, 41)] {
-            let got = new_check_slice(&old, &new, Some(bad));
+            let (got, ok) = new_check_slice(&old, &new, Some(bad));
+            assert!(!ok, "bad edit {bad:?} must not report narrowed");
             assert_eq!(got.len(), new.len(), "bad edit {bad:?} must fall back");
         }
 
         // Hidden changes outside claimed edit span fall back to full slice.
         let mut bad_prefix = new.clone();
         bad_prefix[2] = b'!';
-        assert_eq!(new_check_slice(&old, &bad_prefix, Some((40, 40, 41))).len(), bad_prefix.len());
+        let (got, ok) = new_check_slice(&old, &bad_prefix, Some((40, 40, 41)));
+        assert!(!ok && got.len() == bad_prefix.len());
 
         let mut bad_suffix = new.clone();
         bad_suffix[79] = b'!';
-        assert_eq!(new_check_slice(&old, &bad_suffix, Some((40, 40, 41))).len(), bad_suffix.len());
+        let (got, ok) = new_check_slice(&old, &bad_suffix, Some((40, 40, 41)));
+        assert!(!ok && got.len() == bad_suffix.len());
     }
 
     #[test]
@@ -429,43 +518,156 @@ mod tests {
         let pad = "amber lantern orchard quiet harbor ".repeat(2);
         let mut warm = Shaper::new();
 
-        let check = |shaper: &mut Shaper, old: &str, new: &str, edit: Option<(usize, usize, usize)>| {
-            shaper.ascii_table_certifies_texts(1, INTER, 0, &synth, &style, old, new, edit)
+        let check = |shaper: &mut Shaper,
+                     old: &str,
+                     new: &str,
+                     edit: Option<(usize, usize, usize)>,
+                     cert: Option<std::num::NonZeroU64>| {
+            shaper.ascii_table_certifies_texts(1, INTER, 0, &synth, &style, old, new, edit, cert)
         };
+        let is_ok = |c: AsciiCert| matches!(c, AsciiCert::Certified(_));
 
         // Clean plain-ASCII edit passes on both cold (build) and warm (cached) paths.
         let clean_old = format!("{pad}hello{pad}");
         let clean_new = format!("{pad}hallo{pad}");
         let e_pos = pad.len() + 1;
-        assert!(check(&mut Shaper::new(), &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1))));
-        assert!(check(&mut warm, &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1))));
+        assert!(is_ok(check(&mut Shaper::new(), &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1)), None)));
+        let _ = take_old_certify_scan_bytes();
+        let AsciiCert::Certified(Some(id)) = check(&mut warm, &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1)), None) else {
+            panic!("expected narrowed warm certification to return table id");
+        };
+        assert_eq!(take_old_certify_scan_bytes(), clean_old.len());
+
+        // Passing the matching id on the next narrowed edit skips `old_text` scanning.
+        let clean_next = format!("{pad}hillo{pad}");
+        assert_eq!(
+            check(&mut warm, &clean_new, &clean_next, Some((e_pos, e_pos + 1, e_pos + 1)), Some(id)),
+            AsciiCert::Certified(Some(id)),
+        );
+        assert_eq!(take_old_certify_scan_bytes(), 0);
+
+        // Full-length fallback (None edit / invalid bounds / hidden mismatch) returns Certified(None).
+        assert_eq!(check(&mut warm, &clean_old, &clean_new, None, Some(id)), AsciiCert::Certified(None));
+        assert_eq!(take_old_certify_scan_bytes(), clean_old.len());
+        assert_eq!(check(&mut warm, &clean_old, &clean_new, Some((999, 999, 1000)), Some(id)), AsciiCert::Certified(None));
+        assert_eq!(take_old_certify_scan_bytes(), clean_old.len());
 
         // Real Inter contextual arrow `-->` formed by deleting `'x'` from `"--x>"` is rejected.
         let pre_arrow = format!("{pad}a --x> b{pad}");
         let post_arrow = format!("{pad}a --> b{pad}");
         let x_pos = pad.len() + 4;
-        assert!(check(&mut warm, &pre_arrow, &pre_arrow, Some((x_pos, x_pos, x_pos))));
-        assert!(!check(&mut Shaper::new(), &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos))));
-        assert!(!check(&mut warm, &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos))));
+        assert!(is_ok(check(&mut warm, &pre_arrow, &pre_arrow, Some((x_pos, x_pos, x_pos)), None)));
+        assert!(!is_ok(check(&mut Shaper::new(), &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos)), None)));
+        assert!(!is_ok(check(&mut warm, &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos)), Some(id))));
 
         // Non-ASCII insertion inside the edit window is rejected.
         let non_ascii = format!("{pad}h\u{00E9}llo{pad}");
-        assert!(!check(&mut warm, &clean_old, &non_ascii, Some((e_pos, e_pos + 1, e_pos + 2))));
+        assert!(!is_ok(check(&mut warm, &clean_old, &non_ascii, Some((e_pos, e_pos + 1, e_pos + 2)), Some(id))));
 
         // Out-of-range bounds still reject a dirty `new_text` via full fallback.
-        assert!(!check(&mut warm, "hello", &post_arrow, Some((999, 999, 1001))));
+        assert!(!is_ok(check(&mut warm, "hello", &post_arrow, Some((999, 999, 1001)), Some(id))));
 
-        // Hidden change far outside the claimed edit span falls back and rejects.
+        // Hidden change far outside the claimed edit span falls back and rejects even with stamp.
         let hidden_old = format!("a --x> b {pad}hello");
         let hidden_new = format!("a -->  b {pad}hallo");
         let he = hidden_old.len() - 4;
         assert_eq!(hidden_old.len(), hidden_new.len());
-        assert!(!check(&mut warm, &hidden_old, &hidden_new, Some((he, he + 1, he + 1))));
+        let _ = take_old_certify_scan_bytes();
+        assert!(!is_ok(check(&mut warm, &hidden_old, &hidden_new, Some((he, he + 1, he + 1)), Some(id))));
+        assert_eq!(take_old_certify_scan_bytes(), hidden_old.len());
 
         // Unchanged failing `old_text` is still rejected even when `new_text` edits a clean tail.
         let dirty_old = format!("a --> b {pad}hello");
         let dirty_new = format!("a --> b {pad}hallo");
         let de = dirty_old.len() - 4;
-        assert!(!check(&mut warm, &dirty_old, &dirty_new, Some((de, de + 1, de + 1))));
+        assert!(!is_ok(check(&mut warm, &dirty_old, &dirty_new, Some((de, de + 1, de + 1)), None)));
+    }
+
+    #[test]
+    fn incremental_slot_seeds_and_invalidates_ascii_certification_stamp() {
+        let mut ts = TextSystem::with_config(
+            FontConfig::new()
+                .fonts(&[INTER])
+                .bundled_fonts(false)
+                .families("Inter", "Inter")
+                .system_fonts(false),
+        );
+        let style = TextStyle::new(14.0, 400.0);
+        let base = "amber lantern orchard quiet harbor ".repeat(16); // 560 bytes >= MIN_INCR_TEXT_BYTES
+        let m1 = 0x5EED_9454_0001;
+
+        // Opening cold direct-ASCII layout seeds the slot so edit 1 skips scanning `old_text`.
+        note_hint(&base, m1, 1);
+        let _l0 = ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
+        let _ = take_old_certify_scan_bytes();
+        let _ = take_incremental_hits();
+
+        let e1 = format!("{base}a");
+        note_hint(&e1, m1, 2);
+        let _l1 = ts.layout_rich(&e1, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1, "edit 1 must hit incremental");
+        assert_eq!(take_old_certify_scan_bytes(), 0, "seeded opening edit must skip old_text scan");
+
+        // Consecutive certified edit also skips scanning `old_text`.
+        let e2 = format!("{e1}b");
+        note_hint(&e2, m1, 3);
+        let _l2 = ts.layout_rich(&e2, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1, "edit 2 must hit incremental");
+        assert_eq!(take_old_certify_scan_bytes(), 0, "consecutive edit must skip old_text scan");
+
+        // Clearing shaper caches forces a full `old_text` re-scan and re-stamps with the new id.
+        ts.engine_scratch.shaper.clear_caches();
+        let e3 = format!("{e2}c");
+        note_hint(&e3, m1, 4);
+        let _l3 = ts.layout_rich(&e3, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1, "edit 3 must hit incremental after cache clear");
+        assert_eq!(take_old_certify_scan_bytes(), e2.len(), "cache clear must force full old_text scan");
+
+        let e4 = format!("{e3}d");
+        note_hint(&e4, m1, 5);
+        let _l4 = ts.layout_rich(&e4, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1);
+        assert_eq!(take_old_certify_scan_bytes(), 0, "edit after rebuild must skip old_text scan");
+
+        // Size change misses incremental slot reuse.
+        let big = TextStyle::new(16.0, 400.0);
+        let e5 = format!("{e4}e");
+        note_hint(&e5, m1, 6);
+        let _l5 = ts.layout_rich(&e5, &[], big, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0, "size change must miss incremental slot");
+
+        // Segmented/ordinary shaping (`-->`) must NOT seed; inserting `-->` rejects and removing
+        // it rechecks the full `old_text`.
+        let m2 = 0x5EED_9454_0002;
+        let dirty0 = format!("{base}a --> b");
+        note_hint(&dirty0, m2, 1);
+        let _a0 = ts.layout_rich(&dirty0, &[], style, 1.0, Some(300.0));
+        assert!(ts.engine_scratch.shaper.take_last_certified_ascii_table().is_none());
+        let _ = take_old_certify_scan_bytes();
+        let _ = take_incremental_hits();
+
+        let clean1 = format!("{base}a --x> b");
+        note_hint(&clean1, m2, 2);
+        let _a1 = ts.layout_rich(&clean1, &[], style, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0, "removing --> must reject incremental on dirty old");
+        assert_eq!(take_old_certify_scan_bytes(), dirty0.len(), "unseeded dirty old must be scanned");
+
+        let clean2 = format!("{clean1}!");
+        note_hint(&clean2, m2, 3);
+        let _a2 = ts.layout_rich(&clean2, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1);
+        assert_eq!(take_old_certify_scan_bytes(), 0, "re-seeded clean text must skip old_text scan");
+
+        let dirty2 = format!("{clean2} -->");
+        note_hint(&dirty2, m2, 4);
+        let _a3 = ts.layout_rich(&dirty2, &[], style, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0, "inserting --> must reject incremental");
+        let _ = take_old_certify_scan_bytes();
+
+        let clean3 = format!("{clean2} --x");
+        note_hint(&clean3, m2, 5);
+        let _a4 = ts.layout_rich(&clean3, &[], style, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0);
+        assert_eq!(take_old_certify_scan_bytes(), dirty2.len(), "post-reject edit must recheck old_text");
     }
 }

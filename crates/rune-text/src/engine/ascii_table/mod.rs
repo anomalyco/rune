@@ -13,6 +13,9 @@ pub mod segment;
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use rune_font::audit::{Gdef, Gpos, Gsub};
 use rune_font::{
     BufferClusterLevel, Direction, F2Dot14, Feature, FontRef, GlyphId, Language, ShapeOptions,
@@ -51,6 +54,15 @@ pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
 pub(crate) const MAX_CONTEXT_PAD: usize =
     context::MAX_CTX_BACK + context::MAX_CTX_REST + context::MAX_CTX_LOOK;
 
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_table_id() -> Option<NonZeroU64> {
+    NEXT_TABLE_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+        .ok()
+        .and_then(NonZeroU64::new)
+}
+
 #[inline]
 pub(crate) const fn slot_to_byte(slot: usize) -> u8 {
     match slot {
@@ -82,6 +94,7 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
 
 /// Verified per-`ShapePlan` lookup table guaranteeing 0-ULP equivalence with `rune-font`.
 pub struct AsciiShapeTable {
+    id: Option<NonZeroU64>,
     pub(crate) eligible_mask: u128,
     pub(crate) non_ascii_context_unsafe_mask: u128,
     pub(crate) edge_context_unsafe_mask: u128,
@@ -104,6 +117,13 @@ pub struct AsciiShapeTable {
 }
 
 impl AsciiShapeTable {
+    /// Non-recycled identity for this immutable table (`None` if the counter is exhausted or on
+    /// synthetic test tables).
+    #[inline]
+    pub(crate) fn id(&self) -> Option<NonZeroU64> {
+        self.id
+    }
+
     /// Returns whether `bytes` can be shaped bit-for-bit identically to `rune-font` directly.
     #[inline]
     pub fn can_shape(
@@ -271,6 +291,7 @@ impl AsciiShapeTable {
         }
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).expect("kern_right fits u16");
         Self {
+            id: next_table_id(),
             eligible_mask: self.eligible_mask,
             non_ascii_context_unsafe_mask: self.non_ascii_context_unsafe_mask,
             edge_context_unsafe_mask: self.edge_context_unsafe_mask,
@@ -492,6 +513,7 @@ fn build_inner(
     };
 
     Some(Box::new(AsciiShapeTable {
+        id: next_table_id(),
         eligible_mask: st.eligible,
         non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
         edge_context_unsafe_mask: st.edge_unsafe & st.eligible,

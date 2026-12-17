@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -235,6 +236,7 @@ struct IncrementalSlot {
     has_brackets_or_explicit: bool,
     top2_width: Option<[Top2Width; 2]>,
     same_commit_diff: Option<SameCommitDiff>,
+    certified_ascii_table: Option<NonZeroU64>,
 }
 
 impl IncrementalSlot {
@@ -418,6 +420,7 @@ impl TextSystem {
         key: u64,
         layout: &BrokenParagraph,
         default_span: OwnedDefaultSpan,
+        certified_ascii_table: Option<NonZeroU64>,
     ) {
         let text = spec.content;
         if keep == Keep::Secret
@@ -479,7 +482,7 @@ impl TextSystem {
         self.incremental_edit.slots[target_idx] = Some(IncrementalSlot {
             config, default_span, verified_default_faces, shape_key, last_key: key, layout_id,
             text: Zeroizing::new(owned), text_hash, model_id, is_plain_ascii, has_bidi,
-            has_brackets_or_explicit, top2_width, same_commit_diff: None,
+            has_brackets_or_explicit, top2_width, same_commit_diff: None, certified_ascii_table,
         });
         self.incremental_edit.sync_gauge();
     }
@@ -633,6 +636,7 @@ impl TextSystem {
                 has_bidi: matched.has_bidi_now,
                 has_brackets_or_explicit: matched.has_brackets_now,
                 verified_faces: Some(&slot.verified_default_faces),
+                old_certified_ascii_table: slot.certified_ascii_table,
             };
             self.engine_scratch.shaper.ascii_font_hint = slot.default_span.ascii_font_hint;
             let res = self.engine_scratch.try_shape_incremental(&self.font_state.fonts, &params);
@@ -717,6 +721,7 @@ impl TextSystem {
             slot.shape_key = shape_key;
             slot.last_key = key;
             slot.layout_id = new_layout_id;
+            slot.certified_ascii_table = s1.certified_ascii_table;
             if cache && max_width == Some(0.0) && matched.old_was_definite
                 && let Some(prev_def_key) = old_cache_key
             {

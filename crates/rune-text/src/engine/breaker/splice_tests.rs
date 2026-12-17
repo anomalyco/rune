@@ -172,6 +172,7 @@ fn stage2_alignments_indents_and_fractional_scales_0ulp_parity() {
                     has_bidi,
                     has_brackets_or_explicit: has_brack,
                     verified_faces: None,
+                    old_certified_ascii_table: None,
                 };
                 let s1 = scratch.try_shape_incremental(&fonts, &s1_params).expect("s1 hit");
                 let diff = IncrementalBreakDiff {
@@ -267,6 +268,7 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
                 has_bidi: false,
                 has_brackets_or_explicit: false,
                 verified_faces: None,
+                old_certified_ascii_table: None,
             },
         )
         .expect("s1 hit");
@@ -341,6 +343,7 @@ fn stage2_inline_glyph_overflow_above_32768_clears_and_shrinks() {
                 has_bidi: false,
                 has_brackets_or_explicit: false,
                 verified_faces: None,
+                old_certified_ascii_table: None,
             },
         )
         .expect("s1 hit");
@@ -407,6 +410,7 @@ fn stage2_rejects_mismatched_first_or_hanging_indent() {
                 has_bidi: false,
                 has_brackets_or_explicit: false,
                 verified_faces: None,
+                old_certified_ascii_table: None,
             },
         )
         .expect("s1 hit");
