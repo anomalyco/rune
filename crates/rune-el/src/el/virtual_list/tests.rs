@@ -245,3 +245,52 @@ fn shared_viewport_tail_unpins_sets_passed_and_unmounts_past_overscan() {
     assert_eq!(v.locate(0.0, true), (0.0, true));
     assert!(!v.passed());
 }
+#[test]
+fn non_sole_virtual_list_without_tail_never_passes_and_clamps_stale_offset() {
+    let mut v = VirtualList {
+        viewport: 200.0,
+        indexed: true,
+        sole_scroll_child: false,
+        ..Default::default()
+    };
+    v.set_estimate(20.0);
+    v.set_overscan(clamp_virtual_overscan(0.0, 0.0));
+    v.set_keys((0..200).map(|i| format!("r{i}")).collect(), 0, None);
+    v.tail = 0.0;
+    v.select(3800.0, true, None);
+    assert_eq!(v.extent(), 4000.0);
+
+    // Dramatic shrink (4000 -> 500) with stale pre-clamp unpinned scroll offset (3800).
+    v.set_keys((0..25).map(|i| format!("r{i}")).collect(), 1, None);
+    assert_eq!(v.extent(), 500.0);
+    assert!(!v.passes_at(3800.0, false));
+    assert!(!v.passes_at(3800.0, true));
+    assert_eq!(v.locate(3800.0, false), (3800.0, false));
+    assert!(!v.passed(), "non-nested list with tail == 0.0 cannot be scrolled past");
+    v.select(3800.0, false, None);
+    assert_eq!(v.range, 15..25, "stale offset must clamp to camera_max_offset (300..500)");
+    assert!(!v.viewport_uncovered(3800.0, false));
+    assert_eq!(v.unfilled(3800.0, false), 0);
+    assert_eq!(v.spare(3800.0, false), 0.0);
+    assert!(!v.needs_window(3800.0, false));
+    v.hold(3800.0, false);
+    assert_eq!(v.anchor_offset, Some(300.0));
+
+    // With a small footer (tail = 50, camera_max_offset = 350), stale offset still clamps instead of blanking.
+    v.tail = 50.0;
+    assert!(v.passes_at(3800.0, false));
+    v.locate(3800.0, false);
+    v.select(3800.0, false, None);
+    assert_eq!(v.range, 17..25);
+    assert!(!v.viewport_uncovered(3800.0, false));
+    assert_eq!(v.unfilled(3800.0, false), 0);
+
+    // Nested lists remain allowed to pass beyond their own extent.
+    v.nested = true;
+    v.tail = 0.0;
+    assert!(v.passes_at(3800.0, false));
+    v.locate(3800.0, false);
+    assert!(v.passed());
+    v.select(3800.0, false, None);
+    assert!(v.range.is_empty());
+}

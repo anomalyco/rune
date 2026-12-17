@@ -385,7 +385,11 @@ impl RuntimeCore {
                 self.scroll.scroll_motion_frame = frame_id;
             }
             if handled_stop {
+                let before = self.scroll.scrolls.get(&id).map_or(0.0, |st| st.offset);
                 self.step_pinned_with_stop(i, laid, was_direct);
+                if self.scroll.scrolls.get(&id).is_some_and(|st| (st.offset - before).abs() > 1e-6) {
+                    self.scroll.clamp_pending = true;
+                }
             }
             let stack_growing = laid.is_some() && self.viewport_growing(i);
             // Carry the remaining distance, not yesterday's offset, through
@@ -405,6 +409,7 @@ impl RuntimeCore {
             let was_rest = matches!(st.mode, ScrollMode::Rest(_));
             let mut hand_frame = false;
             let mut stepped_motion = false;
+            let mut clamped_offset = false;
             let elastic_y = st.coast_elastic[1]
                 && matches!(st.mode, ScrollMode::Momentum { .. } | ScrollMode::Rest(_));
             if !elastic_y {
@@ -460,6 +465,9 @@ impl RuntimeCore {
                         st.offset = st
                             .collapse_tail_end(laid, stack_growing)
                             .map_or(st.max, |end| st.max.min(end));
+                        if (st.offset - before).abs() > 1e-6 {
+                            clamped_offset = true;
+                        }
                         note_offset_source(st, before, crate::ScrollSource::Programmatic);
                     }
                     ScrollMode::Glide { direct, to, .. } => {
@@ -591,6 +599,7 @@ impl RuntimeCore {
                         st.let_down = true;
                     }
                     st.offset = clamped;
+                    clamped_offset = true;
                     st.note_source(crate::ScrollSource::Programmatic);
                 } else if was_rest
                     && !was_pinned
@@ -636,6 +645,9 @@ impl RuntimeCore {
                 self.disarm_stop_if_past(i);
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
+            }
+            if clamped_offset {
+                self.scroll.clamp_pending = true;
             }
             if stepped_motion {
                 self.scroll.scroll_motion_frame = frame_id;

@@ -3,6 +3,9 @@ use super::*;
 
 #[doc(hidden)] pub mod cold;
 
+pub(super) const SCROLL_TELL_PENDING: u8 = 0x80;
+const SCROLL_TELL_CAP: u8 = 4;
+
 impl RuntimeCore {
     /// Effective reduced-motion flag from the last commit (seeded from
     /// [`Self::set_system_reduced_motion`] and optionally overridden by [`Cx::reduced_motion`]).
@@ -227,6 +230,59 @@ impl RuntimeCore {
         self.scene.present();
     }
 
+    #[cold]
+    #[inline(never)]
+    fn recommit_after_scroll_tell_cold(
+        &mut self,
+        app: &mut dyn AppDriver,
+        completions_queued: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) -> bool {
+        let mut pending_dirty = true;
+        for _ in 0..crate::runtime::layout_read::PASSES {
+            if !self.layout_feedback_open() {
+                break;
+            }
+            self.count_layout_echo(true, false);
+            let follow_tx = Tx {
+                commit: if self.settled {
+                    crate::el::Commit::SettleKeepScroll
+                } else {
+                    crate::el::Commit::Instant
+                },
+                preserve_scroll_slack: true,
+                ..Tx::default()
+            };
+            self.commit.dirty = false;
+            self.commit.set_state_unchanged(false);
+            self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
+            self.apply_keeps(app);
+            self.step_scroll(0.0);
+            if std::mem::take(&mut self.scroll.clamp_pending)
+                && !self.commit.virtuals.is_empty()
+                && self.virtual_viewport_uncovered()
+            {
+                self.commit_uncovered_virtual_scroll_cold(app);
+            }
+            let dirty_before = self.commit.dirty;
+            let reads_held = self.commit.record_view_reads && self.view_reads_unchanged();
+            let retold = self.tell_scroll_offsets(true);
+            pending_dirty = retold
+                && ((!dirty_before && self.commit.dirty)
+                    || (reads_held && !self.view_reads_unchanged()));
+            if !pending_dirty {
+                break;
+            }
+        }
+        self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+        self.paint
+            .record_moved(self.scene.paint_changed().iter().copied());
+        self.commit.sync_scene_gauge(&self.scene);
+        pending_dirty
+    }
+
     #[doc(hidden)] pub fn step_motion(
         &mut self,
         app: &mut dyn AppDriver,
@@ -319,12 +375,13 @@ impl RuntimeCore {
         };
         let growth_anim = self.step_growth(step as f32);
         let mut scroll_anim = self.step_scroll(step as f32);
+        let scroll_clamped = std::mem::take(&mut self.scroll.clamp_pending);
         self.settle_stick_bottom_stops(app);
         scroll_anim |= self.step_glide_reveal(app);
         // A hand scroll can stop before a launch reaches the visible window.
         // Release its offscreen row even when there is no further scroll.
         let release = pruned && self.commit.virtuals.iter().any(|(path, v)| self.motion.launches().has_expired_pin(path, v));
-        if release || ((growth_anim || scroll_anim)
+        if release || ((growth_anim || scroll_anim || scroll_clamped)
             && !self.commit.virtuals.is_empty()
             && self.virtual_viewport_uncovered())
         {
@@ -343,15 +400,29 @@ impl RuntimeCore {
             animating |= source(reveals, AnimSource::REVEAL);
         }
         // Values set from `on_scroll_offset` show in the frame that scrolled.
+        let dirty_before_tell = self.commit.dirty;
+        let reads_held_before_tell = self.commit.record_view_reads && self.view_reads_unchanged();
         let told_scroll = self.tell_scroll_offsets(instant_scroll);
+        let mut scroll_tell_followup = false;
         if told_scroll {
-            self.sync_scroll_updates(
-                app,
-                completions_queued,
-                &mut sources,
-                &mut waits,
-                &mut animating,
-            );
+            let scroll_tell_dirtied = (!dirty_before_tell && self.commit.dirty)
+                || (reads_held_before_tell && !self.view_reads_unchanged());
+            let pending_dirty = if scroll_tell_dirtied && self.layout_feedback_open() {
+                self.recommit_after_scroll_tell_cold(app, completions_queued, &mut sources, &mut waits, &mut animating)
+            } else {
+                self.sync_scroll_updates(app, completions_queued, &mut sources, &mut waits, &mut animating);
+                scroll_tell_dirtied
+            };
+            if pending_dirty {
+                let count = self.scroll.tell_followups & !SCROLL_TELL_PENDING;
+                if count < SCROLL_TELL_CAP {
+                    self.scroll.tell_followups = SCROLL_TELL_PENDING | (count + 1);
+                    self.commit.dirty = true;
+                    scroll_tell_followup = true;
+                }
+            } else {
+                self.scroll.tell_followups = 0;
+            }
         }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
@@ -380,6 +451,7 @@ impl RuntimeCore {
             && waits.is_none()
             && !growth_anim
             && !scroll_anim
+            && !scroll_clamped
             && !snap_anim
             && !snap_moved
             && hold_wake.is_none()
@@ -398,7 +470,7 @@ impl RuntimeCore {
         {
             return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
         }
-        let scroll_moved = scroll_anim || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
+        let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
             && hooks::paint::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, &mut sources, &mut waits, &mut animating);
         self.paint.begin_frame();
@@ -417,7 +489,7 @@ impl RuntimeCore {
         self.finish_keeps();
         self.paint.drawn_rect_wrote = self.write_drawn_rects();
         self.step_placeholder_clearance();
-        let mut post_anim = build_anim | self.paint.drawn_rect_wrote | pre_obs_dirty;
+        let mut post_anim = build_anim | self.paint.drawn_rect_wrote | pre_obs_dirty | scroll_tell_followup;
         // A selection's edge scroll stepped: it follows the pointer over this layout, and shows.
         let edge = self.laid_edge_scroll(app);
         if edge.repaint {
@@ -651,8 +723,10 @@ impl RuntimeCore {
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
+        let scroll_tell_pending = self.scroll.tell_followups & SCROLL_TELL_PENDING != 0;
         let animating = ((motion_anim || extra) && self.time_scale > 0.0)
-            || self.text.has_retired_paragraphs();
+            || self.text.has_retired_paragraphs()
+            || scroll_tell_pending;
         self.animating |= animating;
         animating
     }

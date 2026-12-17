@@ -311,13 +311,22 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
+        let scroll_tell_deferred = self.scroll.tell_followups & super::motion::SCROLL_TELL_PENDING != 0;
+        self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
         let besides = self.commit.dirty
             || self.commit.relayout
             || settling
             || retained_dirty
             || (shifted && !defer_shift);
         let other = ran || besides;
-        self.count_layout_echo(ran_layout || read_moved, other);
+        let non_scroll_tell_other = other && (!scroll_tell_deferred || ran || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift));
+        if non_scroll_tell_other {
+            self.scroll.tell_followups = 0;
+        }
+        self.count_layout_echo(
+            ran_layout || read_moved || (scroll_tell_deferred && !non_scroll_tell_other),
+            non_scroll_tell_other,
+        );
         if other || ran_layout || read_moved {
             if self.commit.relayout && !ran && !self.commit.dirty {
                 if self.commit.is_viewport_stepped() {
@@ -587,6 +596,7 @@ impl RuntimeCore {
         );
         let filling = self.virtual_filling();
         let retiring_text = self.text.has_retired_paragraphs();
+        let scroll_tell_pending = self.scroll.tell_followups & super::motion::SCROLL_TELL_PENDING != 0;
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
@@ -601,7 +611,11 @@ impl RuntimeCore {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
             self.motion.or_non_text_fill_animating(true);
         }
-        self.animating = (animating && self.time_scale > 0.0) || filling || retiring_text;
+        if scroll_tell_pending {
+            self.motion.or_non_text_fill_animating(true);
+        }
+        self.animating =
+            (animating && self.time_scale > 0.0) || filling || retiring_text || scroll_tell_pending;
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,
