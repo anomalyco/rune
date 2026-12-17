@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -186,6 +186,13 @@ web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
 # backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
 web-video = ["media", "rune-media?/web-video"]
+# Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
+# browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG via
+# `rune-image/animated`. On by default and not implied by `png`, `gif`, `webp`, or `web-browser`;
+# `default-features = false` builds enabling those codecs without `animated` skip the animated
+# playback stack and decode frame 0 via the still paths while keeping `AnimationControl` as a
+# lightweight stateful handle stub.
+animated = ["rune-image/animated"]
 # PNG, APNG, and ICNS PNG decoding and straight-alpha RGBA8 PNG encoding (`encode_png_rgba8`,
 # `png`), plus PNG-backed desktop helpers (`TrayIcon::from_png`, `Cursor::Image`, `set_app_icon`,
 # `rune-text` bitmap strikes, and desktop `arboard/image-data` / `ClipboardImage::to_rgba`).
