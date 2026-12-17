@@ -25,7 +25,7 @@ use crate::wgsl::{WgslError, WgslStage};
 
 const MAX_WALK_DEPTH: usize = 256;
 
-const ALIAS_PTR_ERR: &str = "SPIR-V: potentially aliasing pointer arguments share the same root variable";
+const ALIAS_PTR_ERR: &str = "SPIR-V: potentially aliasing pointer arguments cannot use sub-object copy-back";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChainStep { Const(u32), Dyn }
@@ -640,7 +640,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if let Some(paths) = &paths
             && ptr_args.iter().enumerate().any(|(i, a)| {
                 !a.is_mem_obj && ptr_args.iter().enumerate().any(|(j, b)| {
-                    b.is_mem_obj && a.sc == b.sc && path_rel(&paths[i], &paths[j]) != PathRel::Disjoint
+                    b.is_mem_obj
+                        && a.sc == b.sc
+                        && path_rel(&paths[i], &paths[j], a.sc, &self.param_ptr_roots) != PathRel::Disjoint
                 })
             })
         {
@@ -654,7 +656,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 continue;
             }
             if let Some(paths) = &paths
-                && let Some(tmp_ptr) = find_or_reject_alias(&copy_backs, arg.sc, &paths[i])?
+                && let Some(tmp_ptr) = find_or_reject_alias(&copy_backs, arg.sc, &paths[i], &self.param_ptr_roots)?
             {
                 arg_ids[arg.arg_idx] = tmp_ptr;
                 continue;
@@ -681,9 +683,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     }
 }
 
-fn find_or_reject_alias(cbs: &[PtrCopyBack], sc: u32, path: &AccessPath) -> Result<Option<u32>, WgslError> {
+fn find_or_reject_alias(
+    cbs: &[PtrCopyBack],
+    sc: u32,
+    path: &AccessPath,
+    param_roots: &HashSet<u32>,
+) -> Result<Option<u32>, WgslError> {
     for cb in cbs.iter().filter(|cb| cb.sc == sc) {
-        match path_rel(&cb.path, path) {
+        match path_rel(&cb.path, path, sc, param_roots) {
             PathRel::Same => return Ok(Some(cb.tmp_ptr)),
             PathRel::Overlap => return Err(WgslError::msg(ALIAS_PTR_ERR)),
             PathRel::Disjoint => {}
@@ -723,9 +730,14 @@ fn trace_access_path(b: &SpvBuilder<'_>, ac_map: &HashMap<u32, (u32, &[u32])>, p
     AccessPath { root: cur, steps }
 }
 
-fn path_rel(a: &AccessPath, b: &AccessPath) -> PathRel {
+fn path_rel(a: &AccessPath, b: &AccessPath, sc: u32, param_roots: &HashSet<u32>) -> PathRel {
     if a.root != b.root {
-        return PathRel::Disjoint;
+        let (pa, pb) = (param_roots.contains(&a.root), param_roots.contains(&b.root));
+        return if (pa && pb) || ((pa || pb) && sc == SC_PRIVATE) {
+            PathRel::Overlap
+        } else {
+            PathRel::Disjoint
+        };
     }
     let mut all_const_eq = a.steps.len() == b.steps.len();
     for (&sa, &sb) in a.steps.iter().zip(&b.steps) {

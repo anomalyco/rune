@@ -707,6 +707,7 @@ fn cs() { take(&g_arr[0u], bump0()); }
     let dedup_src = r#"
 struct S { x: u32, y: u32 }
 fn two(a: ptr<function, u32>, b: ptr<function, u32>) { *a = *a + 1u; *b = *b + 2u; }
+fn ok_param_disjoint(a: ptr<function, S>) { var loc: S; two(&a.x, &a.y); two(&a.x, &loc.x); }
 @compute @workgroup_size(1)
 fn cs(@builtin(local_invocation_index) i: u32) {
     var s: S;
@@ -741,6 +742,11 @@ fn cs(@builtin(local_invocation_index) i: u32) {
         ("nested prefix", "struct I { x: u32 } struct O { i: I } fn f(a: ptr<function, I>, b: ptr<function, u32>) {} @compute @workgroup_size(1) fn cs() { var o: O; f(&o.i, &o.i.x); }"),
         ("whole and field", "struct S { x: u32 } fn f(a: ptr<function, S>, b: ptr<function, u32>) {} @compute @workgroup_size(1) fn cs() { var s: S; f(&s, &s.x); }"),
         ("field and whole", "struct S { x: u32 } fn f(a: ptr<function, u32>, b: ptr<function, S>) {} @compute @workgroup_size(1) fn cs() { var s: S; f(&s.x, &s); }"),
+        ("two fn ptr params", "struct S { x: u32 } fn h(a: ptr<function, u32>, b: ptr<function, u32>) {} fn g(a: ptr<function, S>, b: ptr<function, S>) { h(&a.x, &b.x); } @compute @workgroup_size(1) fn cs() {}"),
+        ("two fn ptr params via let", "struct S { x: u32 } fn h(a: ptr<function, u32>, b: ptr<function, u32>) {} fn g(a: ptr<function, S>, b: ptr<function, S>) { let qa = a; let qb = &(*b).x; h(&qa.x, qb); } @compute @workgroup_size(1) fn cs() {}"),
+        ("fn ptr param sub and whole", "struct S { x: u32 } fn h(a: ptr<function, u32>, b: ptr<function, S>) {} fn g(a: ptr<function, S>, b: ptr<function, S>) { h(&a.x, b); } @compute @workgroup_size(1) fn cs() {}"),
+        ("priv ptr param and global", "struct S { x: u32 } var<private> pg: S; fn h(a: ptr<private, u32>, b: ptr<private, u32>) {} fn g(a: ptr<private, S>) { h(&a.x, &pg.x); } @compute @workgroup_size(1) fn cs() {}"),
+        ("priv ptr param whole and global sub", "struct S { x: u32 } var<private> pg: S; fn h(a: ptr<private, S>, b: ptr<private, u32>) {} fn g(a: ptr<private, S>) { h(a, &pg.x); } @compute @workgroup_size(1) fn cs() {}"),
     ] {
         let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
         assert!(

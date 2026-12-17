@@ -60,6 +60,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    pub(super) param_ptr_roots: HashSet<u32>,
     pub(super) const_visiting: HashSet<String>,
     pub(super) const_memo: HashMap<String, Val>,
     pub(super) cur_label: u32,
@@ -101,6 +102,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut header = Vec::new();
     push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
+    let mut param_ptr_roots = HashSet::new();
     for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
@@ -108,6 +110,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         let slot = if is_handle_type(&pt) {
             LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
         } else if let Type::Ptr { space, inner, .. } = pt {
+            param_ptr_roots.insert(pid);
             LocalSlot::Ptr { ptr_id: pid, sc: ptr_wg::ptr_param_storage_class(space)?, ty: *inner, is_mem_obj: true }
         } else {
             LocalSlot::Value(Val { id: pid, ty: pt })
@@ -123,6 +126,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        param_ptr_roots,
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
         cur_label: entry_label,
@@ -309,6 +313,7 @@ pub(crate) fn emit_entry_point(
         vars: Vec::new(),
         body: preload,
         locals,
+        param_ptr_roots: HashSet::new(),
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
         cur_label: entry_label,
