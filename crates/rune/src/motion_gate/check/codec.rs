@@ -395,13 +395,29 @@ pub(super) fn dec_range(v: &Value) -> Result<Option<(usize, usize)>, String> {
 impl Recording {
     /// Serializes this recording into a versioned, lossless JSON document.
     pub fn to_json(&self) -> String {
-        let mut buf = Vec::new();
-        self.write_json(&mut buf).expect("in-memory Recording::write_json");
-        String::from_utf8(buf).expect("valid UTF-8 JSON")
+        rune_json::to_string(&self.encode_json()).expect("in-memory Recording::to_json")
     }
 
     /// Streams a versioned, lossless JSON document of this recording into `out`.
     pub fn write_json(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        struct IoSink<'a> { out: &'a mut dyn Write, err: Option<std::io::Error> }
+        impl rune_json::JsonSink for IoSink<'_> {
+            fn push_str(&mut self, s: &str) {
+                if self.err.is_none() { self.err = self.out.write_all(s.as_bytes()).err(); }
+            }
+            fn push_char(&mut self, ch: char) { self.push_str(ch.encode_utf8(&mut [0u8; 4])); }
+        }
+        let mut sink = IoSink { out, err: None };
+        let res = {
+            let mut w = rune_json::JsonWriter::compact(&mut sink);
+            match w.value(&self.encode_json()) { Ok(()) => w.finish(), Err(e) => Err(e) }
+        };
+        if let Some(err) = sink.err { return Err(err); }
+        res.map_err(std::io::Error::other)?;
+        sink.out.flush()
+    }
+
+    fn encode_json(&self) -> Value {
         fn enc_arc_pool<T>(items: &[Option<Arc<T>>], mut enc: impl FnMut(&T) -> Value) -> (Vec<Value>, Vec<Value>) {
             let (mut pool, mut ids, mut refs) = (Vec::new(), HashMap::new(), Vec::with_capacity(items.len()));
             for opt in items {
@@ -427,9 +443,7 @@ impl Recording {
             json!({ "w": lf.w, "h": lf.h, "luma": enc_hex(&lf.luma) })
         });
 
-        let enc_pairs = |ps: &[(usize, String)]| {
-            ps.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>()
-        };
+        let enc_pairs = |ps: &[(usize, String)]| ps.iter().map(|(k, s)| json!([k, s])).collect::<Vec<_>>();
         let tracks: Vec<Value> = self
             .tracks
             .iter()
@@ -483,9 +497,7 @@ impl Recording {
             "witnesses": enc_witnesses(&self.witnesses),
             "invariants": self.invariants.iter().map(|(a, b, c, d)| json!([a, b, c, d])).collect::<Vec<_>>(),
         });
-        let bytes = rune_json::to_vec(&doc).map_err(std::io::Error::other)?;
-        out.write_all(&bytes)?;
-        out.flush()
+        doc
     }
 
     /// Deserializes a versioned JSON recording for offline [`check`] replay.

@@ -92,6 +92,12 @@ enum FrameState {
     let mut map =
         std::collections::HashMap::with_capacity_and_hasher(entries.len(), Default::default());
     for (old, new) in entries {
+        let canonical = old == "0"
+            || (old.as_bytes().first().is_some_and(|&b| (b'1'..=b'9').contains(&b))
+                && old.bytes().all(|b| b.is_ascii_digit()));
+        if !canonical {
+            return None;
+        }
         map.insert(old.parse::<u64>().ok()?, new.as_u64()?);
     }
     Some(subsecond::JumpTable {
