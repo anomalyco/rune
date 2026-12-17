@@ -10,16 +10,17 @@
 
 use std::sync::Arc;
 
-use rune_motion::{NodeId, Scene, Vec2};
+use rune_motion::{NodeId, Vec2};
 
 use super::super::round1;
 use crate::LiveRegion;
 use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
 use crate::present::{HitQuery, LayerSample, PresentBridge, PresentedFrame};
+use crate::runtime::motion::tracks::size_frac;
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
-use crate::runtime::{Node, P_H_FRAC, P_PRESS_OX, P_PRESS_OY, P_W_FRAC, RuntimeCore, types};
+use crate::runtime::{P_PRESS_OX, P_PRESS_OY, RuntimeCore};
 
 /// Inherited pose propagated top-down when computing web mirror boxes in `f64`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,33 +44,6 @@ impl Default for MirrorPose {
             force_drawn: false,
         }
     }
-}
-
-/// Reads active or retired `[w_frac, h_frac]` bindings directly from `Scene` so `web::a11y`
-/// does not depend on `paint::build::pose` (until `motion::tracks::size_frac` lands).
-#[inline(always)]
-pub(crate) fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
-    let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) else { return [None, None] };
-    if rare.live.is_empty() && rare.retired_size_frac == 0 {
-        return [None, None];
-    }
-    let mut mask = rare.retired_size_frac;
-    for b in &rare.live {
-        match b.property {
-            crate::live::Property::WidthFrac => mask |= types::NodeRare::RETIRED_W_FRAC,
-            crate::live::Property::HeightFrac => mask |= types::NodeRare::RETIRED_H_FRAC,
-            _ => {}
-        }
-    }
-    if mask == 0 {
-        return [None, None];
-    }
-    [
-        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0)
-            .then(|| scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
-        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0)
-            .then(|| scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
-    ]
 }
 
 /// Matches `paint::retained::latch::present_event_time_s` using core `RuntimeCore` fields so

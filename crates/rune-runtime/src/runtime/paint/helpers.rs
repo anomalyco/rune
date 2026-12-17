@@ -1,4 +1,6 @@
 //! Free paint helpers for rich-text block decorations, field carets, glyphs and rects.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod decorations;
@@ -221,14 +223,14 @@ fn geometry_caret(
     ].into_iter().filter(|&b| b).count()
 }
 
-impl RuntimeCore {
+impl PaintHelpersCoreExt for RuntimeCore {
     /// How many separate things node `i` actively paints on this frame (live or animating fill,
     /// border, gradient, shape, grid/dot-cycle, image, shadows, words, or glyph effects).
     /// Unlike static [`own_paints`], configured-but-inert `hover_fill`/`hover_border`,
     /// `press_fill`/`press_border`, and `group_fill`/`group_border` are counted only while their
     /// interaction track is active (`> 0.0`) or color-animating, avoiding unnecessary
     /// `soft_fade_isolate` offscreen layers on resting interactive rows.
-    #[doc(hidden)] pub fn live_own_paints(&self, i: usize, pinh_group: f32) -> usize {
+    fn live_own_paints(&self, i: usize, pinh_group: f32) -> usize {
         let n = &self.tree.nodes[i];
         let v = &n.vis;
         let store = self.scene.store();
@@ -316,6 +318,11 @@ impl RuntimeCore {
         .filter(|&b| b)
         .count()
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintHelpersCoreExt {
+    fn live_own_paints(&self, i: usize, pinh_group: f32) -> usize;
 }
 
 /// Whether `rect` (edges) lies a pixel or more inside the rounded rectangle `mask` (edges) with

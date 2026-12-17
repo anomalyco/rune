@@ -286,7 +286,7 @@ fn extract_html_pills_impl(html: &str) -> Vec<(std::ops::Range<usize>, String)> 
 #[cold]
 #[inline(never)]
 fn register_edit_cold() {
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     register_selection();
     crate::runtime::host_hooks::register_clipboard();
     crate::runtime::host_hooks::register_popup_menu();

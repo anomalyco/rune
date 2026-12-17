@@ -530,7 +530,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
             h = mix64(h ^ ((u64::from(r.w.to_bits()) << 32) | u64::from(r.h.to_bits())));
         }
         h = mix64(h ^ u64::from(self.paint.drawn_scale_at(i).to_bits()));
-        let frac = super::tree::pose::size_frac(&self.scene, n);
+        let frac = crate::runtime::motion::tracks::size_frac(&self.scene, n);
         let f0 = frac[0].map_or(u32::MAX, f32::to_bits);
         let f1 = frac[1].map_or(u32::MAX, f32::to_bits);
         mix64(h ^ ((u64::from(f0) << 32) | u64::from(f1)))
