@@ -11,7 +11,7 @@
 //! so, as Chromium's multilingual checking does. macOS picks each text's language itself.
 //! Apps normally reach this crate through `rune::spell`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -168,9 +168,15 @@ thread_local! {
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
     /// already `FxHasher` digests, so re-hashing them with SipHash buys nothing.
     static CHECKED: RefCell<CheckedCache> = RefCell::new(CheckedCache::default());
+    /// Whether this thread has initialized [`WORDS`], so [`arrivals`] never allocates an inbox on
+    /// threads that have never run word-based spellchecking.
+    static WORDS_INIT: Cell<bool> = const { Cell::new(false) };
+    /// Monotonic count of marked worker batches observed on this thread, kept non-destructive so
+    /// [`pause::tick`] and [`revision`] never consume each other's notifications.
+    static THREAD_ARRIVALS: Cell<u64> = const { Cell::new(0) };
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
-    static WORDS: RefCell<Words> = RefCell::new(Words::default());
+    static WORDS: RefCell<Words> = RefCell::new(Words::init_thread());
 }
 
 /// The dictionaries a field's Spellcheck Languages menu offers, as language tags (`en-US`).
@@ -561,8 +567,8 @@ struct Words {
     /// Words on the checker thread.
     asked: std::collections::HashSet<Box<str>>,
     asked_payload_bytes: usize,
-    /// Per-thread worker delivery queue so sibling threads never steal each other's replies.
-    inbox: worker::Inbox,
+    /// Per-thread worker delivery inbox so sibling threads never steal each other's replies.
+    inbox: Arc<worker::Inbox>,
     gauge: procwatch::Lease,
 }
 
@@ -573,6 +579,11 @@ impl Default for Words {
 }
 
 impl Words {
+    fn init_thread() -> Self {
+        WORDS_INIT.try_with(|c| c.set(true)).ok();
+        Self::default()
+    }
+
     fn for_generation(generation: u64) -> Self {
         Self {
             generation,
@@ -582,13 +593,13 @@ impl Words {
             lines_payload_bytes: 0,
             asked: std::collections::HashSet::default(),
             asked_payload_bytes: 0,
-            inbox: Arc::new(Mutex::new(worker::DoneQueue::new())),
+            inbox: worker::Inbox::new(),
             gauge: procwatch::Lease::empty(&SPELL_CACHES_GAUGE),
         }
     }
 
     fn reset(&mut self, generation: u64) {
-        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+        self.inbox.take_all();
         *self = Self::for_generation(generation);
     }
 
@@ -665,7 +676,7 @@ impl Words {
             self.reset(current);
             return;
         }
-        let done = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).take_all();
+        let done = self.inbox.take_all();
         if done.is_empty() { return; }
         let current = generation();
         if self.generation != current {
@@ -683,12 +694,31 @@ impl Words {
     }
 }
 
-/// How many times the checker thread (or native async spell checker) has brought results back.
-pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
+#[cfg(any(test, target_os = "macos", target_os = "android"))]
+static ASYNC_ARRIVED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times the checker thread delivered marked words to this thread (plus native async
+/// spell checker arrivals on macOS and Android).
+pub(crate) fn arrivals() -> u64 {
+    let mut local = THREAD_ARRIVALS.try_with(Cell::get).unwrap_or(0);
+    if WORDS_INIT.try_with(Cell::get).unwrap_or(false)
+        && WORDS
+            .try_with(|cell| cell.try_borrow().is_ok_and(|w| w.inbox.take_arrived()))
+            .unwrap_or(false)
+    {
+        local = local.wrapping_add(1);
+        THREAD_ARRIVALS.try_with(|c| c.set(local)).ok();
+    }
+    #[cfg(any(test, target_os = "macos", target_os = "android"))]
+    {
+        local = local.wrapping_add(ASYNC_ARRIVED.load(Ordering::Acquire));
+    }
+    local
+}
 
 #[cfg(any(test, target_os = "macos", target_os = "android"))]
 pub(crate) fn note_async_arrival() {
-    worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
+    ASYNC_ARRIVED.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The misspelled word of `text` at UTF-8 byte offset `at` (inside the word or at its end),
@@ -736,6 +766,11 @@ pub fn learn(word: &str) {
     WORDS.with_borrow_mut(|w| w.reset(next));
     revision::note_learned();
 }
+
+/// Serializes unit tests that mutate process-global spellcheck state (`GENERATION`,
+/// `ASYNC_ARRIVED`, or Android session globals).
+#[cfg(test)]
+pub(crate) static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod android_tests;

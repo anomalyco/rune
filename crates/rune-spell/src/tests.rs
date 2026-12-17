@@ -100,6 +100,7 @@ fn dialect_names_normalize_case_and_underscores() {
 
 #[test]
 fn pause_typing_schedules_one_wake_and_settles_at_deadline() {
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut watch = None;
     // Newly focused field starts settled with no wake.
     assert_eq!(pause::observe(&mut watch, "field", "hello", (5, 5), 1.0), None);
@@ -130,6 +131,7 @@ fn pause_typing_schedules_one_wake_and_settles_at_deadline() {
 
 #[test]
 fn pause_selection_and_field_switch_stay_settled() {
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut watch = None;
     assert_eq!(pause::observe(&mut watch, "a", "teh", (3, 3), 1.0), None);
     assert_eq!(pause::observe(&mut watch, "a", "tehh", (4, 4), 1.5), Some(4));
@@ -144,6 +146,7 @@ fn pause_selection_and_field_switch_stay_settled() {
 #[test]
 fn pause_caret_moved_clears_pending_wake_and_stale_attempt_is_ignored() {
     use rune_core::machine::Seq;
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // Watch-level regression: typing schedules a wake, then CaretMoved cancels the pause before
     // tick runs; tick must NOT return the stale scheduled wake.
@@ -243,6 +246,7 @@ fn web_dict_waiters_survive_sibling_dict_completing_and_deduplicate() {
 
 #[test]
 fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let checked_before = CHECKED.with_borrow(|checked| checked.entries.len());
     let words_before = WORDS.with_borrow(|w| (w.known.len(), w.lines.len(), w.asked.len()));
     // Snapshot process-global Windows worker/COM counters before the test so assertions stay
@@ -267,7 +271,7 @@ fn non_checkable_inputs_short_circuit_without_worker_or_com_init() {
 
     learn("");
     learn("   \t\n ");
-    worker::ask(0, Vec::new(), &Arc::new(Mutex::new(worker::DoneQueue::new())), None);
+    worker::ask(0, Vec::new(), &worker::Inbox::new(), None);
 
     CHECKED.with_borrow(|checked| {
         assert_eq!(checked.entries.len(), checked_before, "non-checkable queries must not populate CHECKED");
@@ -585,25 +589,13 @@ fn web_dict_store_parks_for_module_fails_cleanly_and_handles_trap_and_reset() {
 #[test]
 fn web_dict_store_all_ready_and_deselected_eviction_prevent_slot_exhaustion() {
     let mut store = web::DictStore::<i32>::default();
-    assert_eq!(
-        store.prepare(&s(&["en-US", "de-DE"]), None),
-        (false, s(&["en-US", "de-DE"]))
-    );
+    assert_eq!(store.prepare(&s(&["en-US", "de-DE"]), None), (false, s(&["en-US", "de-DE"])));
     store.finish("en-US", Some(0));
     store.finish("de-DE", Some(1));
-
-    // `all_ready` exposes every loaded dictionary regardless of active filter so `learn` updates
-    // all loaded dicts consistently.
     assert_eq!(store.active_ready(&s(&["de-DE"])), vec![&1]);
     assert_eq!(store.all_ready(), vec![&0, &1]);
-
-    // Switching languages evicts deselected Ready handles (for `free_dict`) and wakes any
-    // evicted in-flight waiters.
     let (w_fr, c_fr) = make_wake();
-    assert_eq!(
-        store.prepare(&s(&["fr-FR"]), Some(&w_fr)),
-        (false, s(&["fr-FR"]))
-    );
+    assert_eq!(store.prepare(&s(&["fr-FR"]), Some(&w_fr)), (false, s(&["fr-FR"])));
     let (evicted, woken) = store.evict_deselected(&s(&["de-DE"]));
     assert_eq!(evicted, vec![0]);
     assert_eq!(woken.len(), 1);
@@ -840,10 +832,8 @@ fn uax29_word_bounds_split_cjk_into_single_chars_skipped_by_checked() {
 
 #[test]
 fn worker_process_batch_isolates_inboxes_dedups_and_drops_stale_generations() {
-    use std::sync::atomic::AtomicUsize;
-
-    let new_inbox = || Arc::new(Mutex::new(worker::DoneQueue::new()));
-    let (inbox_a, inbox_b, inbox_stale) = (new_inbox(), new_inbox(), new_inbox());
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (inbox_a, inbox_b, inbox_stale) = (worker::Inbox::new(), worker::Inbox::new(), worker::Inbox::new());
     let ((wake_a, hits_a), (wake_b, hits_b), (wake_stale, hits_stale)) = (make_wake(), make_wake(), make_wake());
     let jobs = vec![
         worker::Job { generation: 5, words: s(&["teh", "ok"]), inbox: Arc::clone(&inbox_a), wake: Some(Arc::downgrade(&wake_a)) },
@@ -851,60 +841,61 @@ fn worker_process_batch_isolates_inboxes_dedups_and_drops_stale_generations() {
         worker::Job { generation: 4, words: s(&["stale"]), inbox: Arc::clone(&inbox_stale), wake: Some(Arc::downgrade(&wake_stale)) },
     ];
     let mut seen = Vec::new();
-    let arrived = AtomicUsize::new(0);
-    worker::process_batch(
-        jobs,
-        || 5,
-        |words| {
-            seen = words.iter().map(|&w| w.to_owned()).collect();
-            words.iter().map(|&w| {
-                let parts: Parts = if w == "teh" { Box::from(&[(0u32, 3u32)][..]) } else { Parts::default() };
-                (Box::<str>::from(w), parts)
-            }).collect()
-        },
-        || { arrived.fetch_add(1, Ordering::AcqRel); },
-    );
+    worker::process_batch(jobs, || 5, |words| {
+        seen = words.iter().map(|&w| w.to_owned()).collect();
+        words.iter().map(|&w| {
+            let parts: Parts = if w == "teh" { Box::from(&[(0u32, 3u32)][..]) } else { Parts::default() };
+            (Box::<str>::from(w), parts)
+        }).collect()
+    });
     assert_eq!(seen, s(&["ok", "teh"]));
-    assert_eq!((arrived.load(Ordering::Acquire), hits_a.load(Ordering::Relaxed), hits_b.load(Ordering::Relaxed), hits_stale.load(Ordering::Relaxed)), (1, 1, 0, 0));
-    let got_a = inbox_a.lock().unwrap().take_all();
-    let got_b = inbox_b.lock().unwrap().take_all();
+    assert_eq!((hits_a.load(Ordering::Relaxed), hits_b.load(Ordering::Relaxed), hits_stale.load(Ordering::Relaxed)), (1, 0, 0));
+    assert_eq!((inbox_a.take_arrived(), inbox_a.take_arrived(), inbox_b.take_arrived(), inbox_stale.take_arrived()), (true, false, false, false));
+    let (got_a, got_b) = (inbox_a.take_all(), inbox_b.take_all());
     assert_eq!(got_a.len(), 2);
     assert_eq!((got_a[0].0, &*got_a[0].1, &*got_a[0].2), (5, "teh", &[(0, 3)][..]));
     assert_eq!((got_a[1].0, &*got_a[1].1, &*got_a[1].2), (5, "ok", &[][..]));
     assert_eq!(got_b.len(), 1);
     assert_eq!((got_b[0].0, &*got_b[0].1, &*got_b[0].2), (5, "ok", &[][..]));
-    assert!(inbox_stale.lock().unwrap().take_all().is_empty());
+    assert!(inbox_stale.take_all().is_empty());
 
-    // Generation advancing mid-check drops the whole batch without pushing, marking arrival, or waking.
-    let (inbox_mid, (wake_mid, hits_mid)) = (new_inbox(), make_wake());
+    // Generation advancing mid-check drops the whole batch without pushing, flagging arrival, or waking.
+    let (inbox_mid, (wake_mid, hits_mid)) = (worker::Inbox::new(), make_wake());
     let cur_gen = AtomicU64::new(7);
-    let mid_arrived = AtomicUsize::new(0);
     worker::process_batch(
         vec![worker::Job { generation: 7, words: s(&["teh"]), inbox: Arc::clone(&inbox_mid), wake: Some(Arc::downgrade(&wake_mid)) }],
         || cur_gen.load(Ordering::Acquire),
-        |_| {
-            cur_gen.store(8, Ordering::Release);
-            vec![(Box::<str>::from("teh"), Box::from(&[(0u32, 3u32)][..]))]
-        },
-        || { mid_arrived.fetch_add(1, Ordering::AcqRel); },
+        |_| { cur_gen.store(8, Ordering::Release); vec![(Box::<str>::from("teh"), Box::from(&[(0u32, 3u32)][..]))] },
     );
-    assert!(inbox_mid.lock().unwrap().take_all().is_empty());
-    assert_eq!((mid_arrived.load(Ordering::Acquire), hits_mid.load(Ordering::Relaxed)), (0, 0));
+    assert!(inbox_mid.take_all().is_empty() && !inbox_mid.take_arrived() && hits_mid.load(Ordering::Relaxed) == 0);
 
-    // Clean-only batch still delivers into its inbox without waking or incrementing arrivals.
-    let (inbox_clean, (wake_clean, hits_clean)) = (new_inbox(), make_wake());
+    // Clean-only batch still delivers into its inbox without waking or setting the arrival flag.
+    let (inbox_clean, (wake_clean, hits_clean)) = (worker::Inbox::new(), make_wake());
     worker::process_batch(
         vec![worker::Job { generation: 8, words: s(&["ok"]), inbox: Arc::clone(&inbox_clean), wake: Some(Arc::downgrade(&wake_clean)) }],
         || cur_gen.load(Ordering::Acquire),
         |_| vec![(Box::<str>::from("ok"), Parts::default())],
-        || { mid_arrived.fetch_add(1, Ordering::AcqRel); },
     );
-    assert_eq!(inbox_clean.lock().unwrap().take_all().len(), 1);
-    assert_eq!((mid_arrived.load(Ordering::Acquire), hits_clean.load(Ordering::Relaxed)), (0, 0));
+    assert!(inbox_clean.take_all().len() == 1 && !inbox_clean.take_arrived() && hits_clean.load(Ordering::Relaxed) == 0);
+
+    // Thread A's arrival flag never wakes or is consumed by Thread B, and survives re-entrant borrows.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let a0 = arrivals();
+        let inbox_a_tls = WORDS.with_borrow(|w| Arc::clone(&w.inbox));
+        WORDS.with_borrow_mut(|_| { inbox_a_tls.mark_arrived(); assert_eq!(arrivals(), a0); });
+        std::thread::spawn(|| {
+            let b0 = arrivals();
+            WORDS.with_borrow(|_| assert_eq!(arrivals(), b0));
+            assert_eq!(arrivals(), b0);
+        }).join().unwrap();
+        assert_eq!((arrivals(), arrivals()), (a0.wrapping_add(1), a0.wrapping_add(1)));
+    }
 }
 
 #[test]
 fn learn_trims_bumps_generation_and_resets_stale_words_and_inboxes() {
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = with_test_misspelled(|_| Vec::new());
     let (g0, c0) = (generation(), thread_learn_count());
     learn("");
@@ -916,7 +907,7 @@ fn learn_trims_bumps_generation_and_resets_stale_words_and_inboxes() {
         w.reset(g0);
         w.insert_known(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]));
         w.insert_asked(Box::from("qzask"));
-        w.inbox.lock().unwrap().push_batch(g0, vec![(Box::from("qzask"), Box::from(&[(0u32, 5u32)][..]))]);
+        w.inbox.push_batch(g0, vec![(Box::from("qzask"), Box::from(&[(0u32, 5u32)][..]))]);
         Arc::clone(&w.inbox)
     });
 
@@ -924,10 +915,9 @@ fn learn_trims_bumps_generation_and_resets_stale_words_and_inboxes() {
     let g1 = generation();
     assert!(g1 > g0 && thread_learn_count() == c0 + 1);
     let cg = CHECKED.with_borrow(|c| { assert!(c.entries.is_empty()); c.generation });
-    assert!(cg > g0 && cg <= g1);
-    assert!(old_inbox.lock().unwrap().take_all().is_empty());
+    assert!(cg > g0 && cg <= g1 && old_inbox.take_all().is_empty());
     // A late delivery into the replaced inbox must never enter the fresh cache.
-    old_inbox.lock().unwrap().push_batch(cg, vec![(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]))]);
+    old_inbox.push_batch(cg, vec![(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]))]);
     WORDS.with_borrow_mut(|w| {
         assert!(w.generation == cg && w.known.is_empty() && w.asked.is_empty() && !Arc::ptr_eq(&w.inbox, &old_inbox));
         w.take_done();
@@ -939,16 +929,16 @@ fn learn_trims_bumps_generation_and_resets_stale_words_and_inboxes() {
     sibling.insert_known(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]));
     sibling.insert_asked(Box::from("qzword"));
     let sib_old = Arc::clone(&sibling.inbox);
-    sib_old.lock().unwrap().push_batch(g0, vec![(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]))]);
+    sib_old.push_batch(g0, vec![(Box::from("qzword"), Box::from(&[(0u32, 6u32)][..]))]);
     sibling.take_done();
     assert!(sibling.generation >= g1 && sibling.known.is_empty() && sibling.asked.is_empty());
-    assert!(!Arc::ptr_eq(&sibling.inbox, &sib_old) && sib_old.lock().unwrap().take_all().is_empty());
+    assert!(!Arc::ptr_eq(&sibling.inbox, &sib_old) && sib_old.take_all().is_empty());
 }
 
 #[test]
 fn pause_guards_non_finite_timestamps_without_dropping_pending_wake() {
     use rune_core::machine::Seq;
-
+    let _lock = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut seq = Seq::default();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert_eq!(pause::step(&mut seq, pause::Pause::Settled, pause::Event::Typed { caret: 2, now: bad }), (pause::Pause::Settled, None));
@@ -971,9 +961,12 @@ fn pause_guards_non_finite_timestamps_without_dropping_pending_wake() {
     assert_eq!(pause::observe(&mut watch, "f", "tehhh", (5, 5), f64::NAN), None);
     assert_eq!(watch.as_ref().unwrap().wake, None);
 
-    // Non-finite tick still surfaces async arrivals without clearing the pending finite wake.
+    // Non-finite tick surfaces per-inbox and async arrivals without clearing the pending finite wake.
     assert_eq!(pause::observe(&mut watch, "f", "tehhhh", (6, 6), 3.0), Some(6));
-    note_async_arrival();
+    WORDS.with_borrow(|w| w.inbox.mark_arrived());
     assert_eq!(pause::tick(&mut watch, f64::NAN), (None, true));
+    assert_eq!(pause::tick(&mut watch, f64::NAN), (None, false));
+    note_async_arrival();
+    assert_eq!(pause::tick(&mut watch, f64::INFINITY), (None, true));
     assert_eq!(watch.as_ref().unwrap().wake, Some(3.0 + pause::PAUSE));
 }

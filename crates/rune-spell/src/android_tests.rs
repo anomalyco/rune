@@ -2,15 +2,13 @@
 //! conversion (ASCII, multi-byte UTF-8, astral emoji surrogate pairs, out-of-bounds clamping),
 //! suggestion deduplication/capping, learned words, and stale `request_id` discarding.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::android::{
     MAX_IN_FLIGHT, RawAndroidSpan, SessionState, Utf16SpanMapper, normalize_suggestions,
 };
-use super::MAX_SUGGESTIONS;
-
-static GLOBAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+use super::{GLOBAL_TEST_LOCK, MAX_SUGGESTIONS};
 
 fn span(offset_utf16: i32, length_utf16: i32, suggestions: &[&str]) -> RawAndroidSpan {
     RawAndroidSpan {

@@ -1,17 +1,45 @@
 //! Background spellcheck worker thread and per-thread result queues.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
-/// Per-thread delivery queue shared between a thread's `Words` cache and in-flight worker jobs.
-pub(super) type Inbox = Arc<Mutex<DoneQueue>>;
+/// Per-thread delivery inbox shared between a thread's `Words` cache and in-flight worker jobs.
+pub(crate) struct Inbox {
+    arrived: AtomicBool,
+    queue: Mutex<DoneQueue>,
+}
+
+impl Inbox {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            arrived: AtomicBool::new(false),
+            queue: Mutex::new(DoneQueue::new()),
+        })
+    }
+
+    pub(super) fn push_batch(&self, generation: u64, found: Vec<(Box<str>, super::Parts)>) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).push_batch(generation, found);
+    }
+
+    pub(super) fn take_all(&self) -> Vec<(u64, Box<str>, super::Parts)> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).take_all()
+    }
+
+    pub(super) fn mark_arrived(&self) {
+        self.arrived.store(true, Ordering::Release);
+    }
+
+    pub(super) fn take_arrived(&self) -> bool {
+        self.arrived.load(Ordering::Acquire) && self.arrived.swap(false, Ordering::AcqRel)
+    }
+}
 
 /// Words to check: the generation they're for, the caller's inbox, and the window to wake.
 pub(super) struct Job {
     pub(super) generation: u64,
     pub(super) words: Vec<String>,
-    pub(super) inbox: Inbox,
+    pub(super) inbox: Arc<Inbox>,
     pub(super) wake: Option<Weak<rune_core::live::Wake>>,
 }
 
@@ -55,13 +83,12 @@ impl DoneQueue {
     }
 }
 
-pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
 static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
 #[cfg(all(test, target_os = "windows"))]
 pub(super) fn is_started() -> bool { JOBS.get().is_some() }
 
-pub(super) fn ask(generation: u64, words: Vec<String>, inbox: &Inbox, wake: Option<&Arc<rune_core::live::Wake>>) {
+pub(super) fn ask(generation: u64, words: Vec<String>, inbox: &Arc<Inbox>, wake: Option<&Arc<rune_core::live::Wake>>) {
     if words.is_empty() { return; }
     let jobs = JOBS.get_or_init(|| {
         let (send, take) = mpsc::channel::<Job>();
@@ -74,12 +101,11 @@ pub(super) fn ask(generation: u64, words: Vec<String>, inbox: &Inbox, wake: Opti
 
 /// Drops jobs older than `current_generation()`, deduplicates remaining words for one `check`
 /// call, routes each live job's results into its own inbox preserving `job.generation`, and
-/// calls `on_arrived` + wakes only jobs that received misspelled spans.
+/// sets the per-inbox arrival flag and wakes only jobs that received misspelled spans.
 pub(super) fn process_batch(
     mut jobs: Vec<Job>,
     current_generation: impl Fn() -> u64,
     check: impl FnOnce(&[&str]) -> Vec<(Box<str>, super::Parts)>,
-    on_arrived: impl FnOnce(),
 ) {
     let before = current_generation();
     jobs.retain(|j| j.generation >= before && !j.words.is_empty());
@@ -90,10 +116,8 @@ pub(super) fn process_batch(
     let results: HashMap<Box<str>, super::Parts> = check(&unique).into_iter().collect();
     let latest = current_generation();
     // A word still out draws unmarked, as a correct one does: only an answer that marks one
-    // changes what a window shows, so only that draws it again. The others are taken when the
-    // window next builds (`take_done`).
-    let mut any_marks = false;
-    let mut wakes: Vec<Arc<rune_core::live::Wake>> = Vec::new();
+    // changes what a window shows, so only that flags arrival and draws it again. The others are
+    // taken when the window next builds (`take_done`).
     for job in jobs {
         if job.generation < latest { continue; }
         let mut batch = Vec::with_capacity(job.words.len());
@@ -105,16 +129,12 @@ pub(super) fn process_batch(
             }
         }
         if !batch.is_empty() {
-            job.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_batch(job.generation, batch);
+            job.inbox.push_batch(job.generation, batch);
         }
         if marks {
-            any_marks = true;
-            if let Some(wake) = job.wake.and_then(|w| w.upgrade()) { wakes.push(wake); }
+            job.inbox.mark_arrived();
+            if let Some(wake) = job.wake.and_then(|w| w.upgrade()) { wake.notify(); }
         }
-    }
-    if any_marks {
-        on_arrived();
-        for wake in wakes { wake.notify(); }
     }
 }
 
@@ -123,10 +143,6 @@ fn run(take: mpsc::Receiver<Job>) {
         // A burst of keys asks for each word they made: check what's waiting in one call.
         let mut jobs = vec![first];
         jobs.extend(take.try_iter());
-        process_batch(jobs, super::generation, |words| super::check_words(words), || {
-            // The count a window's next frame compares to draw again (`pause::tick`): only what
-            // marks a word counts.
-            ARRIVED.fetch_add(1, Ordering::AcqRel);
-        });
+        process_batch(jobs, super::generation, |words| super::check_words(words));
     }
 }
