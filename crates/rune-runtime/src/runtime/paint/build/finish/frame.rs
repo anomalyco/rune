@@ -70,8 +70,8 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         let video_clock = {
             let now = crate::time::now();
             match self.wall_start {
-                None => crate::video::Clock::Virtual(self.clock),
-                Some(_) => crate::video::Clock::Display(self.frame.frame_target().filter(|t| *t > now).unwrap_or(now)),
+                None => crate::native_surface::Clock::Virtual(self.clock),
+                Some(_) => crate::native_surface::Clock::Display(self.frame.frame_target().filter(|t| *t > now).unwrap_or(now)),
             }
         };
         #[cfg(not(feature = "media"))]

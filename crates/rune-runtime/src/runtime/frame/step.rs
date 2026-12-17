@@ -71,11 +71,7 @@ impl RuntimeCore {
         }
         if self.wall_start.is_none() {
             #[cfg(feature = "media")]
-            {
-                crate::video::headless_frame(self.clock);
-                // Fake recorders publish this frame's level to bound meters, drawn this frame.
-                crate::recorder::headless_frame(self.clock);
-            }
+            crate::runtime::host_hooks::media_headless_frame(self.clock);
             live_woke |= self.take_live_wake();
         }
         if let Some((deadline, animation_time)) = self.motion.loop_wake()

@@ -20,10 +20,7 @@ impl RuntimeCore {
             crate::runtime::host_hooks::install_text_profile_hook();
             crate::runtime::tooling_hooks::perf_warn_warm();
             #[cfg(feature = "media")]
-            {
-                crate::recorder::headless_reset();
-                crate::video::headless_reset();
-            }
+            crate::runtime::host_hooks::media_headless_reset();
         }
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);

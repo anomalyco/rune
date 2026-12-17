@@ -8,7 +8,7 @@ use super::*;
 #[doc(hidden)] pub use frame::StickyFrameTable;
 
 #[cfg(feature = "media")]
-#[doc(hidden)] pub type VideoClock = crate::video::Clock;
+#[doc(hidden)] pub type VideoClock = crate::native_surface::Clock;
 #[cfg(not(feature = "media"))]
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct VideoClock;

@@ -319,7 +319,7 @@ impl RuntimeCore {
 
     #[cfg(feature = "media")]
     #[inline]
-    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
+    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
         self.tree.videos()
     }
 

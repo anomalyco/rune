@@ -11,6 +11,8 @@ use std::any::Any;
 use std::cell::RefCell;
 
 use rune_core::system_prefs::SystemScrollBars;
+#[cfg(feature = "media")]
+use rune_runtime::runtime::host_hooks::MediaHeadlessHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use rune_runtime::runtime::host_hooks::ShareHostHooks;
 use rune_runtime::runtime::host_hooks::{
@@ -233,6 +235,29 @@ pub(crate) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
     })
 }
 
+#[cfg(feature = "media")]
+fn media_headless_reset() {
+    crate::recorder::headless_reset();
+    crate::video::headless_reset();
+}
+
+#[cfg(feature = "media")]
+fn media_headless_frame(clock: f64) {
+    crate::video::headless_frame(clock);
+    // Fake recorders publish this frame's level to bound meters, drawn this frame.
+    crate::recorder::headless_frame(clock);
+}
+
+#[cfg(feature = "media")]
+#[cold]
+#[inline(never)]
+pub(crate) fn ensure_media_headless() -> &'static MediaHeadlessHooks {
+    rune_runtime::runtime::host_hooks::register_media_headless(MediaHeadlessHooks {
+        headless_reset: media_headless_reset,
+        headless_frame: media_headless_frame,
+    })
+}
+
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
@@ -299,6 +324,8 @@ pub(crate) fn register_bootstraps() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     host_hooks::register_share_host_bootstrap(ensure_share_host);
     host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
+    #[cfg(feature = "media")]
+    host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
     #[cfg(any(
