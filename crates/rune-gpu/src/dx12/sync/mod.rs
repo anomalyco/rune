@@ -482,7 +482,12 @@ impl Drop for Dx12SyncState {
             return;
         }
         match self.wait_for_queue_idle() {
-            Ok(_) => self.reap_and_run_callbacks(self.fence.last_submitted()),
+            Ok(_) => {
+                self.reap_and_run_callbacks(self.fence.last_submitted());
+                // Fail any `map_buffer_on_submit` callbacks queued for `> last_submitted` that
+                // never received a subsequent submission before teardown.
+                self.fail_and_run_pending_maps_on_loss();
+            }
             Err(err) => {
                 // Reap strictly through the hardware-proven completed serial, never `last_submitted`.
                 let done = self.fence.reached(&self.device).unwrap_or_else(|| self.fence.completed());

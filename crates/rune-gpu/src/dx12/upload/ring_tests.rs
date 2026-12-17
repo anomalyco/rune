@@ -601,3 +601,62 @@ fn unpolled_submitted_buffer_copy_drops_sync_state_without_cycle() {
     assert_eq!(dst.map_state(), BufferMapState::Destroyed);
     drop((dst, staged, instance));
 }
+
+#[test]
+fn pending_map_on_submit_fails_cleanly_when_device_drops_without_submit() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::dx12::{BufferMapState, Dx12Instance};
+    use crate::types::{
+        BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, MapMode,
+        RequestAdapterOptions,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_pending_map_teardown"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let sync_weak = Arc::downgrade(&device.sync);
+
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create readback buffer");
+    let pending_res = Arc::new(Mutex::new(None));
+    let pending_res_cb = Arc::clone(&pending_res);
+    buf.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *pending_res_cb.lock().unwrap() = Some(res);
+    });
+    assert!(matches!(buf.map_state(), BufferMapState::PendingMap { .. }));
+    assert!(pending_res.lock().unwrap().is_none());
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    // Drop device and queue with no subsequent submission; teardown must drop Dx12SyncState and
+    // fail the unsubmitted map callback instead of leaving `buf` stuck in `PendingMap`.
+    drop((device, queue));
+    assert_eq!(Weak::strong_count(&sync_weak), 0);
+    assert_eq!(*pending_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(buf.map_state(), BufferMapState::Unmapped);
+
+    let after_res = Arc::new(Mutex::new(None));
+    let after_res_cb = Arc::clone(&after_res);
+    buf.map_async(MapMode::Read, 0..64, move |res| {
+        *after_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*after_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(buf.map_state(), BufferMapState::Unmapped);
+    drop((buf, instance));
+}
