@@ -191,6 +191,10 @@ fn stepper_config_fps_bounds_and_seek_step_cap() {
     assert!(HeadlessStepperConfig::default().size(10.0, f32::NAN).validate().is_err());
 
     assert_eq!(super::stepper::checked_seek_steps(0.0, 10_000_000.0, 1.0).unwrap().1, 10_000_000);
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.5, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(1.0, 10_000_001.5, 1.0).is_err());
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.0 / 60.0, 1.0 / 60.0).is_ok());
+    assert!(super::stepper::checked_seek_steps(0.0, 10_000_000.0 / 60.0 + 0.01, 1.0 / 60.0).is_err());
     assert!(super::stepper::checked_seek_steps(0.0, 10_000_001.0, 1.0).is_err());
     assert!(super::stepper::checked_seek_steps(0.0, f64::MAX, 1.0 / 60.0).is_err());
     assert!(super::stepper::checked_seek_steps(-f64::MAX, f64::MAX, 1.0).is_err());
@@ -664,6 +668,7 @@ mod gpu_tests {
         )
         .expect("create shuttered stepper");
         assert!(shuttered.seek_to_time(200_000.0).is_err());
+        assert!(shuttered.seek_to_time(10_000_000.0 / 60.0 + 0.01).is_err());
         assert!(shuttered.seek_to_time(f64::MAX).is_err());
         assert_eq!((encoded.load(Ordering::Relaxed), obs_encoded.load(Ordering::Relaxed)), (0, 0));
 
@@ -686,6 +691,7 @@ mod gpu_tests {
         )
         .expect("create plain stepper");
         assert!(plain.seek_to_time(200_000.0).is_err());
+        assert!(plain.seek_to_time(10_000_000.0 / 60.0 + 0.01).is_err());
         assert!(plain.seek_to_time(f64::MAX).is_err());
     }
 }

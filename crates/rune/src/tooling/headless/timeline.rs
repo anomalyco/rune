@@ -128,6 +128,9 @@ impl Timeline {
             }
         };
         let fps = args.fps;
+        if !fps.is_finite() || !(1e-4..=100_000.0).contains(&fps) {
+            return Err("--fps must be finite and in 1e-4..=100000".into());
+        }
         let dt = 1.0 / fps;
         if !dt.is_finite() || dt <= 0.0 {
             return Err("--fps is too small to compute a finite frame step".into());
@@ -230,6 +233,9 @@ impl Timeline {
         if at.is_none() { snap_frame = snap_frame.min(last_frame); }
         if args.video.is_some() && frames == 0 {
             return Err("--video needs at least one frame in the capture range".into());
+        }
+        if !((last_frame as f64) * dt).is_finite() {
+            return Err(timeline_overflow_err("timeline"));
         }
         Ok(Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame })
     }

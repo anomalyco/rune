@@ -74,6 +74,19 @@ pub(super) fn swipe(
     check_event_budget(out.len(), steps.saturating_add(1 + usize::from(fling)), max_events)?;
     let dx = finite_f32(e, "scroll", "dx")?;
     let dy = finite_f32(e, "scroll", "dy")?;
+    let fling_vel = if fling {
+        let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
+        let (vx, vy) = (v(dx), v(dy));
+        if !vx.is_finite() {
+            return Err(bad_delta("scroll", "dx", f64::from(vx)));
+        }
+        if !vy.is_finite() {
+            return Err(bad_delta("scroll", "dy", f64::from(vy)));
+        }
+        Some((vx, vy))
+    } else {
+        None
+    };
     out.push(Ev { t, kind: Kind::Move, pos: pos.clone() });
     let mut prev = (0.0, 0.0);
     for s in 1..=steps {
@@ -82,9 +95,8 @@ pub(super) fn swipe(
         out.push(Ev { t: t + dur * s as f64 / steps as f64, kind: Kind::Wheel(dx * f - prev.0, dy * f - prev.1), pos: pos.clone() });
         prev = (dx * f, dy * f);
     }
-    if fling {
-        let v = |d: f32| 2.0 * d / dur as f32 * 0.25;
-        out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(v(dx), v(dy)), pos });
+    if let Some((vx, vy)) = fling_vel {
+        out.push(Ev { t: t + dur + 1e-4, kind: Kind::Fling(vx, vy), pos });
     }
     Ok(())
 }
@@ -205,14 +217,22 @@ mod tests {
 
     #[test]
     fn swipe_rejects_non_finite_f32_and_step_resize_clamps_bounds() {
-        for bad in [json!({ "dx": 1e40, "dur": 0.05 }), json!({ "dy": -1e300, "dur": 0.05 })] {
+        for bad in [
+            json!({ "dx": 1e40, "dur": 0.05 }),
+            json!({ "dy": -1e300, "dur": 0.05 }),
+            json!({ "dx": 1e38, "dur": 0.05, "fling": true }),
+            json!({ "dy": -1e38, "dur": 0.05, "fling": true }),
+        ] {
             let mut out = Vec::new();
             assert!(swipe(&mut out, &bad, 0.0, Pos::Rel(0.0, 0.0), None).is_err(), "{bad}");
             assert!(out.is_empty());
         }
         let mut out = Vec::new();
-        swipe(&mut out, &json!({ "dx": 12.0, "dy": -24.0, "dur": 0.05 }), 0.0, Pos::Rel(0.0, 0.0), None).unwrap();
-        assert!(out.iter().all(|ev| match ev.kind { Kind::Wheel(x, y) => x.is_finite() && y.is_finite(), _ => true }));
+        swipe(&mut out, &json!({ "dx": 12.0, "dy": -24.0, "dur": 0.05, "fling": true }), 0.0, Pos::Rel(0.0, 0.0), None).unwrap();
+        assert!(out.iter().all(|ev| match ev.kind {
+            Kind::Wheel(x, y) | Kind::Fling(x, y) => x.is_finite() && y.is_finite(),
+            _ => true,
+        }));
 
         let mut resized = Vec::new();
         resize(&mut resized, &json!({ "dw": 1e300, "dh": -1e300, "dur": 0.05 }), 0.0, None).unwrap();

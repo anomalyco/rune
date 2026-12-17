@@ -245,12 +245,10 @@ impl<S: 'static> HeadlessStepper<S> {
         }
         let dt = 1.0 / self.inner.config.fps;
         let from_s = if self.inner.rendered_any { self.inner.time_s } else { 0.0 };
-        let (_, full_steps) = super::super::stepper::checked_seek_steps(from_s, target_time_s, dt)?;
+        let (_, full_steps, _, has_remainder) = super::super::stepper::checked_seek_steps(from_s, target_time_s, dt)?;
         if !self.inner.rendered_any {
             self.step_intermediate(0.0, 0, 0.0, true)?;
         }
-        let remainder = target_time_s - (self.inner.time_s + full_steps as f64 * dt);
-        let has_remainder = remainder > 1e-9;
         if full_steps == 0 {
             let next_idx = self.inner.frame_index.saturating_add(1);
             return self.execute_shuttered_frame(shutter, next_idx, target_time_s, false);

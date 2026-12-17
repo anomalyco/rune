@@ -761,6 +761,13 @@ fn cli_numeric_and_usize_flags_reject_invalid_values() {
     let (ok, _) = parse(&["--frames", "0", "--cols", "1", "--every", "1", "--cpu-boot-threads", "1"]).unwrap();
     assert_eq!((ok.frames, ok.cols, ok.every, ok.cpu_boot_threads), (Some(0), 1, 1, 1));
     assert!(parse(&["--fps", "abc"]).unwrap_err().message().contains("not a number"));
+    assert!(parse(&["--fps", "0"]).unwrap_err().message().contains("--fps must be finite"));
+    for ok_fps in ["0.0001", "100000"] {
+        assert!(parse(&["--fps", ok_fps]).is_ok(), "--fps {ok_fps}");
+    }
+    for bad_fps in ["1e-308", "1e-30", "0.00005", "100001"] {
+        assert!(parse(&["--fps", bad_fps]).is_err(), "--fps {bad_fps}");
+    }
     for bad_f in ["NaN", "inf", "-inf", "Infinity"] {
         for flag in ["--fps", "--at", "--start", "--duration"] {
             assert!(parse(&[flag, bad_f]).is_err(), "{flag} {bad_f}");
@@ -791,6 +798,10 @@ fn timeline_validates_args_and_rejects_frame_overflow() {
         Args { duration: Some(Length::Seconds(1e12)), ..Args::defaults() },
         Args { fps: 0.0, ..Args::defaults() },
         Args { fps: 1e-320, ..Args::defaults() },
+        Args { fps: 1e-308, ..Args::defaults() },
+        Args { fps: 1e-30, ..Args::defaults() },
+        Args { fps: 0.5e-4, ..Args::defaults() },
+        Args { fps: 100_001.0, ..Args::defaults() },
         Args { at: Some(1e12), ..Args::defaults() },
         Args { start: 1e12, ..Args::defaults() },
         Args { max_duration: Some(1e12), ..Args::defaults() },
@@ -810,4 +821,6 @@ fn timeline_validates_args_and_rejects_frame_overflow() {
     assert_eq!(zero.frames, 0);
     let ok = Timeline::of(&Args { frames: Some(100), start: 1.0, fps: 10.0, ..Args::defaults() }, &[]).unwrap();
     assert_eq!((ok.start_frame, ok.frames, ok.last_frame), (10, 100, 109));
+    assert!(Timeline::of(&Args { fps: 1e-4, ..Args::defaults() }, &[]).is_ok());
+    assert!(Timeline::of(&Args { fps: 100_000.0, ..Args::defaults() }, &[]).is_ok());
 }
