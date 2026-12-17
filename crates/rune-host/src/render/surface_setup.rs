@@ -113,7 +113,7 @@ impl SurfaceSetupError {
     /// Apple native Metal backend could not initialize on this driver (for example, no
     /// `MTLSharedEvent`): switch to wgpu's instance and pick/enumerate fresh without excluding
     /// the same GPU name.
-    #[cfg_attr(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"), not(any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(all(target_vendor = "apple", not(any(test, feature = "test-hooks"))), allow(dead_code))]
     SwitchBackend(rune_gpu::Instance),
 }
 
@@ -149,6 +149,71 @@ impl Gpu {
         Self::wgpu_instance()
     }
 
+    /// Whether `kind` permits switching from Rune's native Metal backend to an alternate GPU
+    /// backend instance. Always `false` on Apple because `wgpu` is retired (`wgpu-metal-fallback`
+    /// is a deprecated no-op alias), so switching would retry the same Metal instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub const fn allows_native_metal_backend_switch(
+        is_apple: bool,
+        can_switch_backend: bool,
+        kind: crate::gpu::fallback::Failure,
+    ) -> bool {
+        use crate::gpu::fallback::Failure;
+        !is_apple
+            && can_switch_backend
+            && matches!(
+                kind,
+                Failure::DeviceCreate
+                    | Failure::SurfaceUnsupported
+                    | Failure::SurfaceRefused
+                    | Failure::ShaderRejected
+            )
+    }
+
+    /// Whether exhausting the adapter fallback chain on Apple should latch Rune's native Metal
+    /// backend unavailable process-wide.
+    ///
+    /// Returns `true` only when every enumerated adapter on a native Metal instance failed
+    /// `request_device` under an automatic (unpinned, non-terminal) policy. Adapter-selection
+    /// failures (such as a missing `WGPU_ADAPTER_NAME` or `GpuLossPolicy::Terminal`), pinned
+    /// adapters, and post-device or transient failures never latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub const fn should_latch_metal_unavailable(
+        is_apple: bool,
+        is_native_metal: bool,
+        policy: crate::gpu::fallback::Policy,
+        exhausted_adapters: bool,
+        all_device_create_failed: bool,
+        kind: crate::gpu::fallback::Failure,
+    ) -> bool {
+        use crate::gpu::fallback::{Failure, Policy};
+        is_apple
+            && is_native_metal
+            && matches!(policy, Policy::Automatic)
+            && exhausted_adapters
+            && all_device_create_failed
+            && matches!(kind, Failure::DeviceCreate)
+    }
+
+    /// Whether `candidates` is non-empty, every pair of candidates has a distinct
+    /// [`crate::gpu::fallback::Candidate::same_adapter`] identity, and every candidate was tried.
+    ///
+    /// Fails closed when two enumerated adapters share the same `same_adapter` identity (for
+    /// example, identical-model Metal GPUs without distinct PCI IDs), because `order_fallbacks`
+    /// and `first_candidate` deduplicate by `same_adapter` and cannot prove every device was tried.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn all_distinct_candidates_tried(
+        candidates: &[crate::gpu::fallback::Candidate],
+        tried: &[crate::gpu::fallback::Candidate],
+    ) -> bool {
+        !candidates.is_empty()
+            && tried.len() == candidates.len()
+            && candidates.iter().enumerate().all(|(i, candidate)| {
+                !candidates[i + 1..].iter().any(|other| candidate.same_adapter(other))
+                    && tried.iter().any(|seen| seen.same_adapter(candidate))
+            })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn next_instance_fallback(
         can_switch_backend: bool,
@@ -156,22 +221,11 @@ impl Gpu {
         kind: crate::gpu::fallback::Failure,
         reason: &str,
     ) -> Option<InstanceFallback> {
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
-        {
-            use crate::gpu::fallback::Failure;
-            if can_switch_backend
-                && matches!(
-                    kind,
-                    Failure::DeviceCreate
-                        | Failure::SurfaceUnsupported
-                        | Failure::SurfaceRefused
-                        | Failure::ShaderRejected
-                )
-            {
-                return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
-            }
+        #[cfg(not(target_vendor = "apple"))]
+        if Self::allows_native_metal_backend_switch(false, can_switch_backend, kind) {
+            return Some(InstanceFallback::SwitchBackend(Self::fallback_from_native_metal(reason)));
         }
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         let _ = (can_switch_backend, kind);
         if can_widen {
             return Some(InstanceFallback::Widen(Self::widen_to_unlimited_instance(reason)));
@@ -191,9 +245,6 @@ impl Gpu {
         instance: &rune_gpu::Instance,
         allow_software_gl: bool,
     ) -> impl FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback> + use<> {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
-        let can_switch = false;
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
         let can_switch = crate::gpu::backend::native_instance(instance);
         let can_widen = Self::is_direct_driver_instance(instance);
         #[cfg(target_os = "linux")]

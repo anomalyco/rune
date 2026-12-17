@@ -21,9 +21,9 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
-        #[cfg(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback")))]
+        #[cfg(target_vendor = "apple")]
         let fallback = false;
-        #[cfg(not(all(target_vendor = "apple", not(feature = "wgpu-metal-fallback"))))]
+        #[cfg(not(target_vendor = "apple"))]
         let fallback = surface.is_none() && crate::gpu::backend::native_instance(&instance);
         Self::try_picked_with_fallback_for(
             instance,

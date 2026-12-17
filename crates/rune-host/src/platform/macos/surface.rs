@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune_objc::app_kit::{NSColorSpace, NSWindow};
 use rune_objc::core_graphics::{CGColorSpace, CGColorSpaceRef};
 use rune_objc::foundation::NSDictionary;
+#[cfg(not(feature = "metal-backend"))]
 use rune_objc::metal::{copy_all_devices, create_system_default_device};
 use rune_objc::quartz_core::{
     kCAGravityBottom, kCAGravityBottomLeft, kCAGravityBottomRight, kCAGravityCenter,
@@ -200,7 +201,17 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
 /// adapters without paying `MTLCreateSystemDefaultDevice`'s extra window-server query on Macs
 /// with a GPU), then falls back to `MTLCreateSystemDefaultDevice()`.
 #[doc(hidden)] pub fn has_metal_device() -> bool {
-    !copy_all_devices().is_empty() || create_system_default_device().is_some()
+    if crate::gpu::backend::unavailable_reason().is_some() {
+        return false;
+    }
+    #[cfg(feature = "metal-backend")]
+    {
+        crate::gpu::metal::has_shared_event_device()
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        !copy_all_devices().is_empty() || create_system_default_device().is_some()
+    }
 }
 
 /// Updates `CALayer.contentsGravity` on `layer` to match `anchor`, accounting for flipped

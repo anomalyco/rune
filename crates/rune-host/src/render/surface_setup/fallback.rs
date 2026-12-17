@@ -27,6 +27,7 @@ impl Gpu {
             instance,
             state,
             first_kind,
+            false,
             None,
             vec![excluded],
             first_info,
@@ -302,7 +303,7 @@ impl Gpu {
             let first_candidate = Self::candidate_info(0, &adapter, surface_ref(&surface));
             let mut state = State::first(policy);
             let made = Self::create_device_serialized(&adapter, wanted);
-            let (fail_kind, fail_msg, kept_surface) = match made {
+            let (fail_kind, fail_msg, kept_surface, first_device_create_failed) = match made {
                 Ok((device, queue)) => {
                     crate::marks::mark("gpu.device");
                     let draws_surfaces = surface_ref(&surface).is_some();
@@ -318,11 +319,11 @@ impl Gpu {
                             // so any partial DirectComposition target or swap chain is released
                             // first.
                             drop((surface, gpu));
-                            (err.kind, err.message, None)
+                            (err.kind, err.message, None, false)
                         }
                     }
                 }
-                Err(error) => (Failure::DeviceCreate, error, Some(surface)),
+                Err(error) => (Failure::DeviceCreate, error, Some(surface), true),
             };
             if should_refresh_stale_instance(
                 refreshed_stale,
@@ -356,6 +357,7 @@ impl Gpu {
                         instance,
                         state,
                         fail_kind,
+                        first_device_create_failed,
                         kept_surface,
                         vec![first_candidate],
                         first_info,
@@ -394,6 +396,7 @@ impl Gpu {
         mut instance: rune_gpu::Instance,
         mut state: crate::gpu::fallback::State,
         first_kind: crate::gpu::fallback::Failure,
+        first_device_create_failed: bool,
         mut pending_surface: Option<S>,
         mut tried: Vec<crate::gpu::fallback::Candidate>,
         first_info: rune_gpu::AdapterInfo,
@@ -433,6 +436,10 @@ impl Gpu {
         let mut last_stopped = false;
         let mut widened = false;
         let mut switched_backend = false;
+        #[cfg(target_vendor = "apple")]
+        let mut all_device_create_failed = first_device_create_failed;
+        #[cfg(not(target_vendor = "apple"))]
+        let _ = first_device_create_failed;
         loop {
             let mut next_event = None;
             for effect in fallback::step(&mut state, event) {
@@ -445,6 +452,10 @@ impl Gpu {
                                 Err(message) => {
                                     last_kind = Failure::SurfaceCreate;
                                     last_stopped = true;
+                                    #[cfg(target_vendor = "apple")]
+                                    {
+                                        all_device_create_failed = false;
+                                    }
                                     next_event = Some(Event::Failed { kind: Failure::SurfaceCreate, error: message });
                                     continue;
                                 }
@@ -453,6 +464,10 @@ impl Gpu {
                         let candidate = &adapters[index];
                         match Self::create_device_serialized(candidate, wanted) {
                             Ok((device, queue)) => {
+                                #[cfg(target_vendor = "apple")]
+                                {
+                                    all_device_create_failed = false;
+                                }
                                 let draws_surfaces = surface_ref(&surface).is_some();
                                 let gpu = Gpu::made(instance.clone(), candidate.clone(), device, queue, draws_surfaces);
                                 match setup(&gpu, &surface) {
@@ -534,6 +549,19 @@ impl Gpu {
                             state = State::need_fallbacks(message);
                             next_event = Some(Event::Candidates(ordered));
                             continue;
+                        }
+                        #[cfg(target_vendor = "apple")]
+                        if Self::should_latch_metal_unavailable(
+                            true,
+                            crate::gpu::backend::native_instance(&instance),
+                            Policy::Automatic,
+                            !last_stopped
+                                && !widened
+                                && Self::all_distinct_candidates_tried(&candidates, &tried),
+                            all_device_create_failed,
+                            kind,
+                        ) {
+                            crate::gpu::backend::mark_metal_unavailable(message.as_str());
                         }
                         return Err(SurfaceSetupError { kind, message });
                     }

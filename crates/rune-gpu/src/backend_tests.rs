@@ -148,6 +148,7 @@ fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
         assert_eq!(item.0, DiagnosticSubsystem::Gpu);
         assert_eq!(item.1, DiagnosticSeverity::Degraded);
         assert_eq!(item.3, None);
+        assert!(!item.4.contains("wgpu"), "got {}", item.4);
     }
 }
 
