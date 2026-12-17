@@ -344,6 +344,32 @@ fragment float4 fs_main() {
     });
     assert!(rune_core::task::block_on(scope_vf.pop()).is_some());
 
+    // Non-color-renderable WebGPU target formats must report Validation before Metal PSO creation.
+    for (slot_idx, bad_fmt) in [
+        (0usize, TextureFormat::Rgba8Snorm), (0, TextureFormat::R8Snorm),
+        (0, TextureFormat::Rg8Snorm), (0, TextureFormat::Rgb9e5Ufloat),
+        (0, TextureFormat::Rg11b10Ufloat), (0, TextureFormat::Depth32Float),
+        (0, TextureFormat::Bc7RgbaUnorm), (0, TextureFormat::NV12),
+        (1, TextureFormat::Rgba8Snorm),
+    ] {
+        let ct = ColorTargetState { format: bad_fmt, blend: None, write_mask: ColorWrites::ALL };
+        let one = [Some(ct.clone())];
+        let two = [None, Some(ct)];
+        let scope_ct = device.push_error_scope(ErrorFilter::Validation);
+        let bad_ct = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: Some("bad_ct"), layout: Some(&pl),
+            vertex: exports::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: PipelineCompilationOptions::default(), buffers: &[] },
+            primitive: PrimitiveState::default(), depth_stencil: None, multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState { module: &shader, entry_point: Some("fs_main"), compilation_options: PipelineCompilationOptions::default(), targets: if slot_idx == 1 { two.as_slice() } else { one.as_slice() } }),
+            multiview_mask: None, cache: None,
+        });
+        assert!(bad_ct.raw().is_none(), "{bad_fmt:?} must return an invalid render pipeline");
+        let msg = rune_core::task::block_on(scope_ct.pop())
+            .unwrap_or_else(|| panic!("{bad_fmt:?} must report a validation error"))
+            .to_string();
+        assert!(msg.contains("bad_ct") && msg.contains("not color-renderable"), "{bad_fmt:?}: {msg}");
+    }
+
     // P1-5: Depth-stencil pipeline creation succeeds with real MTLDepthStencilDescriptor!
     let _ds_pipe = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
         label: Some("ds_tri"),
@@ -925,4 +951,35 @@ fn metal_exports_texture_view_validation_oom_and_invalid_parent() {
     assert!(orphan.raw.raw.raw.is_none());
     assert!(rune_core::task::block_on(quiet_oom.pop()).is_none());
     assert!(rune_core::task::block_on(quiet_val.pop()).is_none());
+}
+
+#[test]
+fn is_color_renderable_rejects_non_renderable_and_non_color_formats() {
+    use crate::types::{AstcBlock, AstcChannel, Features};
+    use super::pipeline_direct::is_color_renderable;
+
+    for fmt in [
+        TextureFormat::R8Snorm, TextureFormat::Rg8Snorm, TextureFormat::Rgba8Snorm,
+        TextureFormat::R16Snorm, TextureFormat::Rg16Snorm, TextureFormat::Rgba16Snorm,
+        TextureFormat::R16Unorm, TextureFormat::Rg16Unorm, TextureFormat::Rgba16Unorm,
+        TextureFormat::Rgb9e5Ufloat, TextureFormat::R64Uint, TextureFormat::Stencil8,
+        TextureFormat::Depth16Unorm, TextureFormat::Depth24Plus, TextureFormat::Depth24PlusStencil8,
+        TextureFormat::Depth32Float, TextureFormat::Depth32FloatStencil8,
+        TextureFormat::Bc1RgbaUnorm, TextureFormat::Bc7RgbaUnormSrgb,
+        TextureFormat::Etc2Rgb8Unorm, TextureFormat::EacR11Unorm,
+        TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        TextureFormat::NV12, TextureFormat::P010,
+    ] {
+        assert!(!is_color_renderable(fmt, Features::all()), "{fmt:?} must not be color-renderable");
+    }
+    assert!(!is_color_renderable(TextureFormat::Rg11b10Ufloat, Features::empty()));
+    assert!(is_color_renderable(TextureFormat::Rg11b10Ufloat, Features::RG11B10UFLOAT_RENDERABLE));
+    for fmt in [
+        TextureFormat::R8Unorm, TextureFormat::Rg8Unorm, TextureFormat::Rgba8Unorm,
+        TextureFormat::Rgba8UnormSrgb, TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgb10a2Unorm, TextureFormat::Rgba16Float, TextureFormat::R32Float,
+        TextureFormat::Rgba32Float, TextureFormat::Rgba8Uint,
+    ] {
+        assert!(is_color_renderable(fmt, Features::empty()), "{fmt:?} must be color-renderable");
+    }
 }
