@@ -1,4 +1,7 @@
-use super::{ErrorLog, Note, cached_instance, cached_instance_unlocked, with_error_scopes_using};
+use super::{
+    ErrorLog, Note, PollFailed, cached_instance, cached_instance_unlocked, poll_using,
+    with_error_scopes_using,
+};
 #[cfg(target_os = "windows")]
 use super::instance_is_current;
 
@@ -380,6 +383,94 @@ fn cached_instance_unlocked_skips_insert_when_generation_advances_during_create(
     );
     drop(stale);
     assert_eq!(drops.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn poll_reports_loss_observed_before_or_during_poll() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Already lost before polling: return `Lost` without invoking `device.poll`.
+    let calls = AtomicUsize::new(0);
+    let pre_lost = poll_using(
+        || true,
+        || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::PollStatus::QueueEmpty)
+        },
+    );
+    assert!(matches!(pre_lost, Err(PollFailed::Lost)));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // Loss recorded during `device.poll` (for example a Metal command-buffer hang or deferred
+    // `destroy()`): backend returns `Ok(_)`, yet `health::poll` must return `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_ok = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Ok(crate::PollStatus::WaitSucceeded)
+        },
+    );
+    assert!(matches!(mid_lost_ok, Err(PollFailed::Lost)));
+
+    // Loss recorded alongside a backend `PollError` (such as `Timeout`) also maps to `Lost`.
+    let lost = AtomicBool::new(false);
+    let mid_lost_err = poll_using(
+        || lost.load(Ordering::Relaxed),
+        || {
+            lost.store(true, Ordering::Relaxed);
+            Err(crate::PollError::Timeout)
+        },
+    );
+    assert!(matches!(mid_lost_err, Err(PollFailed::Lost)));
+
+    // Healthy device preserves both `Ok(status)` and `Err(PollError)`.
+    assert!(matches!(
+        poll_using(|| false, || Ok(crate::PollStatus::QueueEmpty)),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+    assert!(matches!(
+        poll_using(|| false, || Err(crate::PollError::Timeout)),
+        Err(PollFailed::Wait(crate::PollError::Timeout)),
+    ));
+}
+
+#[cfg(all(feature = "test-gpu-noop", not(target_arch = "wasm32")))]
+#[test]
+fn removed_and_poll_report_loss_after_destroy_on_noop_device() {
+    use super::{poll, removed};
+
+    let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+    desc.backends = crate::Backends::NOOP;
+    desc.backend_options.noop.enable = true;
+    let instance = crate::Instance::new(desc);
+    let adapter = rune_core::task::block_on(
+        instance.request_adapter(&crate::RequestAdapterOptions::default()),
+    )
+    .expect("noop adapter");
+    let (device, _queue) =
+        rune_core::task::block_on(adapter.request_device(&crate::DeviceDescriptor::default()))
+            .expect("noop device");
+
+    assert!(!removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Ok(crate::PollStatus::QueueEmpty),
+    ));
+
+    // `destroy()` defers `is_lost()` until `poll()`; the first poll completes that transition and
+    // returns `Ok(_)` from the noop backend, which `health::poll` must report as `Lost`.
+    device.destroy();
+    assert!(!removed(&device), "destroy defers is_lost() until poll");
+    assert!(matches!(
+        poll(&device, crate::PollType::wait_indefinitely()),
+        Err(PollFailed::Lost),
+    ));
+    assert!(removed(&device));
+    assert!(matches!(
+        poll(&device, crate::PollType::Poll),
+        Err(PollFailed::Lost)
+    ));
 }
 
 #[cfg(target_os = "windows")]
