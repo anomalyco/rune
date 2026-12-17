@@ -214,7 +214,7 @@ pub(super) struct Windows {
     /// Platform system sleep/wake and screen-lock watcher for `App::on_power`.
     pub(super) power_watch: crate::window::shell_hooks::PowerWatch,
     /// Opt-in platform clipboard change watcher for `App::on_clipboard_change`.
-    pub(super) clipboard_watch: crate::clipboard::watch::ClipboardWatch,
+    pub(super) clipboard_watch: crate::overlay::runtime_hooks::shell_presenters::ClipboardWatch,
     /// Desktop OS memory-pressure monitor driving `rest::low_memory()` and `App::on_memory_warning`.
     pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
     /// Lazy desktop OS network reachability monitor driving `Cx::network_status` and `App::on_network_change`.

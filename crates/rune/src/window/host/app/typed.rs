@@ -11,6 +11,7 @@ use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults};
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
 #[cfg(all(test, target_os = "windows"))]
 use crate::runtime::Runtime;
+use crate::overlay::runtime_hooks::shell_presenters::{NativeMenuGuard, OnClipboardChange, OnShare};
 use crate::window::shell_hooks::{OnOpenArgs, ShortcutsGuard};
 
 /// The only per-state-type structure owned by a native window host.
@@ -33,10 +34,10 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(in crate::window::host) keep_visible_during_quit_cleanup: bool,
     pub(in crate::window::host) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(in crate::window::host) on_power: Option<crate::app::OnPower<S>>,
-    pub(in crate::window::host) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
+    pub(in crate::window::host) on_clipboard_change: Option<OnClipboardChange<S>>,
     pub(in crate::window::host) on_open_args: Option<OnOpenArgs<S>>,
     pub(in crate::window::host) on_spotlight_open: Option<crate::app::OnSpotlightOpen<S>>,
-    pub(in crate::window::host) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(in crate::window::host) on_share: Option<OnShare<S>>,
     pub(in crate::window::host) on_services: crate::app::service::ServiceHandlers<S>,
     pub(in crate::window::host) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(in crate::window::host) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
@@ -495,7 +496,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.rt.update_if(|s, tx| f(s, headroom, tx));
     }
 
-    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard) {
+    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) {
         crate::window::host::events::startup_updates(&self.shared, shortcuts, |f| {
             self.rt.update_if(f);
             menus.drain();
@@ -537,7 +538,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         super::sync_native_menubar_startup(self.rt.core_mut(), menus);
     }
 
-    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
+    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool) {
         shortcuts.drain();
         menus.drain();
         let (mut had_updates, mut updated) = (false, false);

@@ -81,7 +81,7 @@ pub(in crate::window) enum CloseDecision {
 /// starting a quit or hiding the window. Flushes clipboard updates produced by the hook.
 pub(in crate::window) fn quit_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     finished: bool,
     exiting: bool,
     reason: crate::QuitReason,
@@ -102,7 +102,7 @@ pub(in crate::window) fn quit_request_core(
 /// itself for a fast-exiting last window.
 pub(in crate::window) fn close_request_core(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     closes: bool,
     exiting: bool,
     ends_app: &mut bool,
@@ -528,7 +528,7 @@ impl Host {
                 let window = shown.map(|w| &w.window);
                 if self.app.popup_open(&mut self.popup, window, paints) && let Some(w) = shown { w.request_redraw(); }
                 if !self.file_dialog.virtual_dialogs() && self.file_dialog.open_core(self.app.rt_mut(), window.map(|w| &**w)) && let Some(w) = shown { w.request_redraw(); }
-                if crate::share::show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
+                if crate::overlay::runtime_hooks::shell_presenters::share_show_in_window(self.app.rt_mut(), window.map(|w| &**w), || super::setup_waker(&self.shared)) && let Some(w) = shown { w.request_redraw(); }
                 #[cfg(target_os = "macos")]
                 if let Some(req) = self.app.rt_mut().host.take_look_up_requests().pop() && let Some(w) = shown { crate::platform::macos::lookup::show_definition_deferred(&w.window, req); }
                 if crate::runtime::hooks::user_presence_registered() && self.app.rt_mut().refuse_user_presence() && let Some(w) = shown { w.request_redraw(); }

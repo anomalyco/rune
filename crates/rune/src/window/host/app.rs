@@ -12,6 +12,7 @@ use crate::el::Tx;
 use crate::app::shared_runtime::HostRuntime;
 #[cfg(test)]
 use crate::runtime::Runtime;
+use crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard;
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::window::DriverBridge;
 use crate::window::shell_hooks::ShortcutsGuard;
@@ -45,7 +46,7 @@ pub(super) fn keep_layout_core(
 #[inline(never)]
 pub(super) fn drain_startup_queue<T>(
     shortcuts: &ShortcutsGuard,
-    menus: &mut crate::native_menu::MenuGuard,
+    menus: &mut dyn NativeMenuGuard,
     items: Vec<T>,
     dispatch: &mut dyn FnMut(T) -> bool,
 ) {
@@ -63,7 +64,7 @@ pub(super) fn drain_startup_queue<T>(
 #[inline(never)]
 pub(super) fn sync_native_menubar_startup(
     core: &mut RuntimeCore,
-    menus: &mut crate::native_menu::MenuGuard,
+    menus: &mut dyn NativeMenuGuard,
 ) {
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
     core.set_has_native_menubar(menus.has_native_menubar());
@@ -73,7 +74,7 @@ pub(super) fn sync_native_menubar_startup(
 #[inline(never)]
 pub(super) fn sync_native_menubar_after_drain(
     core: &mut RuntimeCore,
-    menus: &mut crate::native_menu::MenuGuard,
+    menus: &mut dyn NativeMenuGuard,
 ) -> bool {
     #[allow(unused_mut)]
     let mut dirtied = menus.sync_app_menu_title(core);
@@ -220,8 +221,8 @@ pub(crate) trait WindowApp {
     fn watches_edr(&self) -> bool;
     /// Runs `App::on_edr_headroom` synchronously right before a frame's commit.
     fn run_on_edr(&mut self, headroom: crate::EdrHeadroom);
-    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard);
-    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool);
+    fn drain_startup(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard);
+    fn drain_window(&mut self, shortcuts: &ShortcutsGuard, menus: &mut dyn NativeMenuGuard) -> (WindowRequests, bool, bool);
     fn has_updates(&self) -> bool;
     /// Syncs this window's dirty flag against any shared-state mutation from a peer window.
     fn sync_shared_state(&mut self) -> bool;

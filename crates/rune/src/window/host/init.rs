@@ -53,7 +53,7 @@ impl HostWaker {
         let crate::window::Start { proxy, slot, gpu: gpu_pool, wayland, .. } = cx;
         // Before the menu guard, so custom items in Edit or Window join these menus.
         #[cfg(target_os = "macos")]
-        crate::native_menu::hooks::install_standard_menus(standard_menus);
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_install_standard_menus(standard_menus);
         #[cfg(not(target_os = "macos"))]
         let _ = standard_menus;
         native_handle.bind(proxy.clone(), slot, extract_startup_token);
@@ -137,7 +137,7 @@ pub(super) struct HostInit {
     pub(super) open_inactive: bool,
     pub(super) open_as: crate::windows::OpenAs,
     pub(super) shortcuts: ShortcutsGuard,
-    pub(super) menus: crate::native_menu::MenuGuard,
+    pub(super) menus: crate::overlay::runtime_hooks::shell_presenters::MenuGuard,
     pub(super) slot: usize,
     pub(super) initial_gpu: Option<Arc<Gpu>>,
     pub(super) gpu_pool: Rc<RefCell<Weak<Gpu>>>,
@@ -328,7 +328,7 @@ impl Host {
         if let Some(seed) = layout_seed.clone() { rt.core_mut().offer_layout_seed(seed); }
         shared.core.connect(prepared.waker.clone());
         let shortcuts = ShortcutsGuard::attach(&shared, prepared.waker.clone(), false, wayland);
-        let mut menus = crate::native_menu::hooks::attach(&shared, false);
+        let mut menus = crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&shared, false);
         menus.sync_app_menu_title(rt.core_mut());
         let shared_core = shared.core.clone();
         let geometry = SpecGeometry { title: spec.title, size: spec.size, min_size: spec.min_size };
@@ -575,7 +575,7 @@ impl Host {
             if interactive {
                 rt.enable_async_system_fallbacks();
             }
-            rt.set_os_drag(crate::drag_out::supported(wayland));
+            rt.set_os_drag(rune_transfer::drag_out::supported(wayland));
             rt.transparent = options.transparent;
             rt.track_marks = has_comp;
             rt.wall_start = Some(crate::time::now());
@@ -593,11 +593,10 @@ impl Host {
         let mut terminal_loss = crate::render::loss_latch::TerminalLoss::new(gpu_loss_policy, gpu_loss_latch);
         terminal_loss.connect_wake(gpu_loss::publish_and_wake(shared.clone(), waker.clone()));
         let recover_wake = gpu_loss::RecoverLossWake::new(&shared);
-        let mut clipboard = crate::clipboard::Client::default();
-        clipboard.connect(waker.clone());
+        let clipboard = crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot::new(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
-        let popup = crate::popup_menu::Presenter::new(waker.clone());
+        let popup = crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot::new(waker.clone());
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_active = inspect_socket || args.inspect_socket.is_some();
         #[cfg(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)))]
@@ -605,11 +604,11 @@ impl Host {
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_background_lock =
             inspect_active && args.inspect_background && super::tooling_hooks::dev_tooling_enabled();
-        let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
+        let virtual_file_dialogs = crate::overlay::runtime_hooks::shell_presenters::virtual_file_dialogs_for(
             super::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         );
-        let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
+        let file_dialog = crate::overlay::runtime_hooks::shell_presenters::FileDialogSlot::new(waker.clone())
             .with_virtual_dialogs(virtual_file_dialogs);
         shared.set_native_window(Some(Arc::downgrade(&native_handle.native)));
         native_handle.native.click_through.store(options.click_through, std::sync::atomic::Ordering::Release);

@@ -54,20 +54,8 @@ struct NativeMenuVtable {
         crate::Mods,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)>,
     drop_guard: fn(&mut MenuGuard),
-    #[cfg(all(target_os = "linux", feature = "dbus"))]
-    shutdown: fn(),
-    #[cfg(target_os = "macos")]
-    bar_ready: fn() -> bool,
-    #[cfg(target_os = "macos")]
-    list_window: fn(&winit::window::Window),
     #[cfg(target_os = "macos")]
     promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
-    #[cfg(target_os = "macos")]
-    install_standard_menus: fn(bool),
-    #[cfg(target_os = "macos")]
-    adopt_standard_view: fn(),
-    #[cfg(target_os = "macos")]
-    take_unhandled: fn(&crate::KeyEvent) -> Option<crate::runtime::Unhandled>,
 }
 
 static NATIVE_MENU_HOOK: crate::runtime::hooks::HookSlot<NativeMenuVtable> =
@@ -101,6 +89,10 @@ fn register_native_menu_cold() {
             #[cfg(target_os = "macos")]
             bar_ready: super::guard::bar_ready_impl,
             #[cfg(target_os = "macos")]
+            list_window: super::guard::list_window_impl,
+            #[cfg(target_os = "macos")]
+            install_standard_menus: standard_macos::install,
+            #[cfg(target_os = "macos")]
             settle_standard_menus: standard_macos::settle,
             #[cfg(target_os = "macos")]
             adopt_standard_view: standard_macos::adopt,
@@ -133,20 +125,8 @@ fn register_native_menu_cold() {
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         match_accelerator: MenuGuard::match_accelerator_impl,
         drop_guard: MenuGuard::drop_guard_impl,
-        #[cfg(all(target_os = "linux", feature = "dbus"))]
-        shutdown: linux::shutdown,
-        #[cfg(target_os = "macos")]
-        bar_ready: super::guard::bar_ready_impl,
-        #[cfg(target_os = "macos")]
-        list_window: super::guard::list_window_impl,
         #[cfg(target_os = "macos")]
         promote_default_menu: super::guard::promote_default_menu_impl,
-        #[cfg(target_os = "macos")]
-        install_standard_menus: standard_macos::install,
-        #[cfg(target_os = "macos")]
-        adopt_standard_view: standard_macos::adopt,
-        #[cfg(target_os = "macos")]
-        take_unhandled: standard_macos::take_unhandled,
     });
 }
 
@@ -269,35 +249,6 @@ pub(super) fn drop_guard(guard: &mut MenuGuard) {
     }
 }
 
-/// Tears down any process-wide native menu worker before exit (Linux `com.canonical.dbusmenu`
-/// session bus connection).
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn shutdown() {
-    #[cfg(all(target_os = "linux", feature = "dbus"))]
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.shutdown)();
-    }
-}
-
-/// Installs the deferred macOS menu bar once the first frame is ready (or at the end of a
-/// windowless launch). No-op when `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn bar_ready() -> bool {
-    NATIVE_MENU_HOOK.get().is_some_and(|h| (h.bar_ready)())
-}
-
-/// Lists `window` in the macOS Window menu after deferred menu-bar creation. No-op when
-/// `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn list_window(window: &winit::window::Window) {
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.list_window)(window);
-    }
-}
-
 /// Promotes an accessory app's menu bar to winit's default app menu when its Dock icon becomes
 /// visible. No-op when `NATIVE_MENU_HOOK` is unregistered.
 #[cfg(target_os = "macos")]
@@ -305,42 +256,5 @@ pub(crate) fn list_window(window: &winit::window::Window) {
 pub(crate) fn promote_default_menu(app: &rune_objc::app_kit::NSApplication) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
         (h.promote_default_menu)(app);
-    }
-}
-
-/// Installs macOS standard Edit/Window menu items on window startup. No-op when
-/// `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn install_standard_menus(opt_in: bool) {
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.install_standard_menus)(opt_in);
-    }
-}
-
-/// Hooks `WinitView` standard menu action selectors after window/panel creation. No-op when
-/// `NATIVE_MENU_HOOK` is unregistered.
-#[cfg(target_os = "macos")]
-#[inline]
-pub(crate) fn adopt_standard_view() {
-    if let Some(h) = NATIVE_MENU_HOOK.get() {
-        (h.adopt_standard_view)();
-    }
-}
-
-/// Returns the pending fallback action for a key press handed from a macOS menu item (`⌘W`, `⌘M`,
-/// or `MenuItem::keys_first`). Always `None` when `NATIVE_MENU_HOOK` is unregistered or off macOS.
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-pub(crate) fn take_unhandled(key: Option<&crate::KeyEvent>) -> Option<crate::runtime::Unhandled> {
-    #[cfg(target_os = "macos")]
-    {
-        let h = NATIVE_MENU_HOOK.get()?;
-        key.and_then(h.take_unhandled)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = key;
-        None
     }
 }

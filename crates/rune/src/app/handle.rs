@@ -143,7 +143,7 @@ impl<S: 'static> AppHandle<S> {
     pub fn set_dock_icon(&self, visible: bool) {
         #[cfg(target_os = "macos")]
         if visible {
-            crate::native_menu::register_native_menu();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_register();
         }
         self.shared.core.set_dock_icon(visible);
     }

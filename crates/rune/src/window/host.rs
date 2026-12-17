@@ -215,9 +215,9 @@ pub(crate) struct Host {
     pub(in crate::window) shared: Arc<crate::app::SharedCore>,
     pub(in crate::window) overlay_defaults: crate::overlay::OverlayDefaults,
     pub(in crate::window) shortcuts: super::shell_hooks::ShortcutsGuard,
-    pub(in crate::window) menus: crate::native_menu::MenuGuard,
-    pub(in crate::window) popup: crate::popup_menu::Presenter,
-    pub(in crate::window) file_dialog: crate::file_dialog::Presenter,
+    pub(in crate::window) menus: crate::overlay::runtime_hooks::shell_presenters::MenuGuard,
+    pub(in crate::window) popup: crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot,
+    pub(in crate::window) file_dialog: crate::overlay::runtime_hooks::shell_presenters::FileDialogSlot,
     pub(in crate::window) app: Box<dyn WindowApp>,
     /// Before `win` and `gpu`: fields drop in order, and the trace waits for the window's last
     /// present times.
@@ -275,7 +275,7 @@ pub(crate) struct Host {
     pub(in crate::window) mods: ModifiersState,
     pub(in crate::window) control_click: bool,
     pub(in crate::window) files: FileDrop,
-    pub(in crate::window) clipboard: crate::clipboard::Client,
+    pub(in crate::window) clipboard: crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot,
     pub(in crate::window) frame_capture: crate::frame::capture::CaptureClient,
     pub(in crate::window) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
     pub(in crate::window) secure_input: crate::input::secure_input::SecureInput,
