@@ -70,8 +70,8 @@ impl Layers {
 
     /// Folds the exact parameters of `start` and every enclosing inline clip or isolated layer into
     /// a collision-resistant signature, returning `None` if any enclosing field is non-finite.
-    pub fn enclosing_layer_sig(&self, start: usize) -> Option<crate::damaged::EnclosingLayerSig> {
-        use crate::damaged::{EnclosingLayerSig, f32_bits, mix_words};
+    pub fn enclosing_layer_sig(&self, start: usize) -> Option<crate::hash_bits::EnclosingLayerSig> {
+        use crate::hash_bits::{EnclosingLayerSig, f32_bits, mix_words};
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut depth = 0u32;
@@ -167,7 +167,7 @@ impl Layers {
     pub fn enclosing_layer_sig_for_instance(
         &self,
         at: u32,
-    ) -> Option<Option<crate::damaged::EnclosingLayerSig>> {
+    ) -> Option<Option<crate::hash_bits::EnclosingLayerSig>> {
         match self.plan.iter().rposition(|l| at > l.begin && at < l.end) {
             Some(idx) => self.enclosing_layer_sig(idx).map(Some),
             None => Some(None),
@@ -204,7 +204,7 @@ impl Layers {
     }
 
     pub(crate) fn layer_effect_sig(&self, index: usize, l: &Layer, is_sfb: bool) -> Option<(u64, u64)> {
-        use crate::damaged::{f32_bits, f32x4_bits, mix_words};
+        use crate::hash_bits::{f32_bits, f32x4_bits, mix_words};
         let has_any = l.shader.is_some()
             || l.mask.is_some()
             || l.fade_stops.is_some()
@@ -375,9 +375,9 @@ impl Layers {
     /// and covered self-contained/pointwise updates while failing closed on any unsafe overlap,
     /// pending compile, or non-finite geometry.
     pub fn record_hazards(&mut self, instances: &[Instance], shader_waiting_isolation: bool) {
-        use crate::damaged::{
+        use crate::damaged::padded_edges_to_i32;
+        use crate::hash_bits::{
             LayerContentSig, LayerHazard, LayerPartialMode, f32_bits, f32x4_bits, hash_instances,
-            padded_edges_to_i32,
         };
         self.hazards.clear();
         if shader_waiting_isolation
