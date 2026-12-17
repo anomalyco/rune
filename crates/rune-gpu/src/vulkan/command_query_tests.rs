@@ -896,6 +896,34 @@ fn command_pool_recreate_failure_falls_back_to_trim_and_keeps_retry_state() {
     reset_pool_recorded(&mut discarded_pool, &dlog, Ok(vk::CommandPool::from_raw(4)));
     assert_eq!(dlog.borrow().resets, 2);
     assert_eq!(dlog.borrow().trimmed_pools.len(), 1);
+
+    // Armed-pool discard recreate failure: frees unused buffers, resets, trims once, and keeps
+    // `Armed { peak }` both after cooling down (`pipeline.rs:791`) and while staying armed (`792`).
+    let mut armed_pool = dummy_command_pool(7, 1);
+    let alog = RefCell::new(PoolResetLog::default());
+    armed_pool.pool_trim = PoolTrimState::Armed { peak };
+    armed_pool.discarded.push(cb);
+    armed_pool.current_submission_commands = 1;
+    reset_pool_recorded(&mut armed_pool, &alog, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    {
+        let alog = alog.borrow();
+        assert_eq!(alog.created_infos, vec![(1, vk::CommandPoolCreateFlags::TRANSIENT)]);
+        assert!(alog.destroyed_pools.is_empty());
+        assert_eq!(alog.freed_bufs, vec![cb]);
+        assert_eq!(alog.resets, 1);
+        assert_eq!(alog.trimmed_pools, vec![vk::CommandPool::from_raw(7)]);
+    }
+    assert_eq!(armed_pool.raw, vk::CommandPool::from_raw(7));
+    assert!(armed_pool.free.is_empty() && armed_pool.discarded.is_empty() && armed_pool.submitted.is_empty());
+    assert_eq!(armed_pool.pool_trim, PoolTrimState::Armed { peak });
+
+    armed_pool.discarded.push(cb);
+    armed_pool.current_submission_commands = peak;
+    reset_pool_recorded(&mut armed_pool, &alog, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert_eq!(alog.borrow().freed_bufs, vec![cb, cb]);
+    assert_eq!(alog.borrow().resets, 2);
+    assert_eq!(alog.borrow().trimmed_pools, vec![vk::CommandPool::from_raw(7), vk::CommandPool::from_raw(7)]);
+    assert_eq!(armed_pool.pool_trim, PoolTrimState::Armed { peak });
 }
 
 #[test]
