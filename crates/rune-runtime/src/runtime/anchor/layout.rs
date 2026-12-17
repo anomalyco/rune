@@ -266,23 +266,23 @@ pub(super) fn anchor_position_finite(
     if !rect_all_finite(target) || !size.0.is_finite() || !size.1.is_finite() {
         return None;
     }
+    let base_bounds = if a.rect.is_some() {
+        anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win)
+    } else {
+        anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win)
+    };
+    if !rect_all_finite(base_bounds) {
+        return None;
+    }
+    let clean_a;
+    let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
+    let (_, _, side, align) = anchor_position_finite(a_base, target, size, base_bounds)?;
     let k = if j.is_some() {
         sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
     } else {
         1.0
     };
     let Some(j) = j.filter(|_| (k - 1.0).abs() > 1e-5) else {
-        let bounds = if a.rect.is_some() {
-            anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win)
-        } else {
-            anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win)
-        };
-        if !rect_all_finite(bounds) {
-            return None;
-        }
-        let clean_a;
-        let a = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
-        let (_, _, side, align) = anchor_position_finite(a, target, size, bounds)?;
         return Some((side, align));
     };
     let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp, inset_win);

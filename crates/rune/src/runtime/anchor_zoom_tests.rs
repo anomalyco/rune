@@ -592,6 +592,15 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
             .key("pop-exact-max")
             .size(10.0, 10.0)
             .anchored_rect([0.0, 0.0, f32::MAX, 20.0], Side::Right, Align::Start, 0.0);
+        let zoom_host = col()
+            .size(100.0, 100.0)
+            .scale(0.5)
+            .origin(0.0, 0.0)
+            .child(el().key("zoom-target").absolute(0.0, 0.0).size(40.0, 20.0));
+        let pop_zoomed_over = el()
+            .key("pop-zoomed-over")
+            .size(10.0, 10.0)
+            .anchored("zoom-target", Side::Right, Align::Start, 4.0);
         col().size(800.0, 600.0).children([
             pop_bottom,
             pop_bottom_round,
@@ -601,6 +610,8 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
             pop_slight_over,
             pop_left_clamp,
             pop_exact_max,
+            zoom_host,
+            pop_zoomed_over,
         ])
     }
 
@@ -657,4 +668,10 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
         max_n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor),
         Some((Side::Right, Align::Start)),
     );
+
+    let (zt_i, zp_i) = (node_idx(&rt, "zoom-target"), node_idx(&rt, "pop-zoomed-over"));
+    let mut nodes = c.tree.nodes.clone();
+    nodes[zt_i].target = [0.0, 0.0, 2e38, 20.0];
+    let za = Anchor { gap: 2e38, ..nodes[zp_i].above.as_ref().unwrap().clone() };
+    assert_eq!(resolved_placement(&nodes, &c.tree.tables, &c.scroll.scrolls, &c.commit.virtuals, zp_i, Some(zt_i), None, &za, (10.0, 10.0), (800.0, 600.0), win), None);
 }
