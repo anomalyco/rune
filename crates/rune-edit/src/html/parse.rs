@@ -287,9 +287,32 @@ pub(crate) fn parse_html_with(
                 continue;
             }
 
+            // Self-closing and void tags never push a closing frame, so skip block-counter changes
+            // and `marks.open` (preserving `<hr>`/`<hr/>` outside `<pre>`; `<br>`, `<img>`,
+            // `<script>`, `<style>`, and `<head>` already returned above).
+            if !is_closing && self_closing {
+                if tag == "hr" && in_pre == 0 {
+                    deferred_br = None;
+                    start_new_paragraph(
+                        &mut text,
+                        &mut blocks,
+                        &mut marks,
+                        &mut line_has_block,
+                        &mut line_open,
+                        &mut line_has_content,
+                        Block::Rule,
+                        in_pre,
+                    );
+                    line_has_block = true;
+                    line_open = false;
+                    line_has_content = true;
+                }
+                continue;
+            }
+
             // Deeper nesting than any real document keeps its text but not its tags, so a flood of
             // opening tags can't grow the stack without bound.
-            if !is_closing && !self_closing && stack.len() >= MAX_DEPTH {
+            if !is_closing && stack.len() >= MAX_DEPTH {
                 continue;
             }
 
@@ -325,10 +348,6 @@ pub(crate) fn parse_html_with(
                         let level = tag.as_bytes()[1] - b'0';
                         Some(if in_pre > 0 { Block::Code } else { Block::Heading(level) })
                     }
-                    "hr" if in_pre == 0 => {
-                        deferred_br = None;
-                        Some(Block::Rule)
-                    }
                     _ => None,
                 };
                 if let Some(block) = block {
@@ -342,25 +361,18 @@ pub(crate) fn parse_html_with(
                         block,
                         in_pre,
                     );
-                    if block == Block::Rule {
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = true;
-                    }
                 }
 
                 let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
-                if !self_closing {
-                    if let Some(count) = open_tags.get_mut(tag) {
-                        *count += 1;
-                    } else {
-                        open_tags.insert(tag.to_owned(), 1);
-                    }
-                    stack.push(TagFrame {
-                        tag: tag.to_owned(),
-                        marks: tag_marks,
-                    });
+                if let Some(count) = open_tags.get_mut(tag) {
+                    *count += 1;
+                } else {
+                    open_tags.insert(tag.to_owned(), 1);
                 }
+                stack.push(TagFrame {
+                    tag: tag.to_owned(),
+                    marks: tag_marks,
+                });
             } else {
                 // Closing tag
                 let pos = text.len();
