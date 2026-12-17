@@ -3,6 +3,7 @@
 use rune::{Align, Color, TextStyle};
 
 use super::{Event, Kind, NotePos, Participant, Sequence, Tip};
+use crate::canvas::model::sanitize_font;
 use crate::canvas::parts::{Kind as PartKind, Part};
 use crate::canvas::shape::{self, NodeShape};
 use crate::canvas::{Canvas, Measured, Scene, arrowhead, ellipse, measure, rounded_rect};
@@ -20,8 +21,8 @@ struct Frame {
 }
 
 pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
-    let font = paint.font;
-    let small = TextStyle { size: font.size - 1.0, line_height: font.line_height - 2.0, ..font };
+    let font = sanitize_font(paint.font);
+    let small = crate::chart::small(paint);
     let bold = TextStyle { weight: 600.0, ..small };
     let num_font = TextStyle { size: 10.0, line_height: 12.0, weight: 600.0, ..font };
     let n = s.participants.len();

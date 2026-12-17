@@ -39,3 +39,45 @@ fn points_land_by_their_values() {
     assert!(at("High")[0] > at("Low")[0] && at("High")[1] < at("Low")[1]);
     assert!(at("Q1")[0] > at("Q3")[0] && at("Q1")[1] < at("Q3")[1]);
 }
+
+#[test]
+fn draws_finite_scene_and_svg_for_degenerate_widths() {
+    let src = "quadrantChart\n    title Reach and Impact\n    x-axis Low Reach --> High Reach\n    y-axis Low Impact --> High Impact\n    quadrant-1 Expand\n    quadrant-3 Defer\n    High: [0.9, 0.9]\n    Low: [0.1, 0.1]";
+    let frame = 2.0 * crate::canvas::CARD_PAD;
+    for max_width in [f32::NAN, f32::NEG_INFINITY, 0.0, 34.0, f32::MAX] {
+        let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(false) }.min_scale(0.0);
+        let ctx = format!("quadrant max_width={max_width}");
+        let s = crate::scene(src, &paint, None).expect(&ctx);
+        super::super::tests::assert_finite_scene(&s, &ctx);
+        assert!(s.full[0] >= 220.0 && s.full[1] >= 220.0, "{ctx}: full={:?}", s.full);
+        let at = |t: &str| {
+            s.labels
+                .iter()
+                .find(|l| l.text == t)
+                .unwrap_or_else(|| panic!("{ctx}: missing label {t}"))
+                .at
+        };
+        assert!(at("High")[0] > at("Low")[0] && at("High")[1] < at("Low")[1], "{ctx}: collapsed points");
+        let svg = crate::render_svg(src, &paint).expect(&ctx);
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#), "{ctx}: bad svg root");
+        assert!(svg.trim_end().ends_with("</svg>"), "{ctx}: unclosed svg");
+        let lower = svg.to_ascii_lowercase();
+        assert!(!lower.contains("nan") && !lower.contains("inf"), "{ctx}: non-finite svg token");
+        assert!(svg.contains(r#"<path d="M"#), "{ctx}: missing paths");
+        assert!(svg.contains(">High</text>") && svg.contains(">Low</text>"), "{ctx}: missing labels");
+        let vb = svg
+            .split_once("viewBox=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .expect(&ctx)
+            .0;
+        let nums: Vec<f32> = vb
+            .split_whitespace()
+            .map(|n| n.parse::<f32>().unwrap_or_else(|e| panic!("{ctx}: viewBox={vb:?}: {e}")))
+            .collect();
+        assert_eq!(nums.len(), 4, "{ctx}: viewBox={vb:?}");
+        assert!(nums[2] > frame && nums[3] > frame, "{ctx}: collapsed viewBox={nums:?}");
+        if max_width.is_nan() || max_width == f32::NEG_INFINITY || max_width == f32::MAX {
+            assert!(nums[2] > 220.0 && nums[3] > 220.0, "{ctx}: shrunk viewBox={nums:?}");
+        }
+    }
+}

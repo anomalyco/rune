@@ -15,6 +15,7 @@ pub(crate) mod xychart;
 use rune::{Align, Color, TextStyle, oklch};
 
 use crate::DiagramStyle;
+use crate::canvas::model::sanitize_font;
 use crate::canvas::{Canvas, Measured, bezier, room, rounded_rect};
 
 /// Default drawing room when `paint.max_width` is non-finite (680 px card minus 34 px frame).
@@ -88,7 +89,16 @@ pub(crate) fn ink(fill: Color) -> Color {
 
 /// The diagram's type a point smaller: axis ticks, legends, notes.
 pub(crate) fn small(paint: &DiagramStyle) -> TextStyle {
-    TextStyle { size: paint.font.size - 1.0, line_height: paint.font.line_height - 2.0, ..paint.font }
+    let base = sanitize_font(paint.font);
+    TextStyle {
+        size: (base.size - 1.0).max(0.5),
+        line_height: if base.line_height > 0.0 {
+            (base.line_height - 2.0).max(0.5)
+        } else {
+            0.0
+        },
+        ..base
+    }
 }
 
 pub(crate) fn bold(font: TextStyle) -> TextStyle {

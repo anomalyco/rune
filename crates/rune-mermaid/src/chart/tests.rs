@@ -54,3 +54,92 @@ pub(super) fn assert_finite_scene(s: &crate::canvas::Scene, ctx: &str) {
     crate::wire::encode_scene_result(&Ok(s.clone()), None, true, &mut buf)
         .unwrap_or_else(|e| panic!("{ctx}: wire encode failed: {e:?}"));
 }
+
+#[test]
+fn degenerate_font_metrics_stay_finite_positive_and_round_trip() {
+    use crate::canvas::model::{mono_size, title_font};
+
+    let base = DiagramStyle::neutral(false);
+    let clean = sanitize_font(TextStyle {
+        size: f32::NAN,
+        weight: f32::NAN,
+        line_height: -3.0,
+        ..base.font
+    });
+    assert_eq!((clean.size, clean.weight, clean.line_height), (13.0, 400.0, 0.0));
+    let clamped = sanitize_font(TextStyle {
+        size: 0.1,
+        weight: 2000.0,
+        line_height: f32::MAX,
+        ..base.font
+    });
+    assert_eq!((clamped.size, clamped.weight, clamped.line_height), (0.5, 1000.0, 4096.0));
+    let neg_weight = sanitize_font(TextStyle {
+        size: f32::MAX,
+        weight: -10.0,
+        line_height: f32::INFINITY,
+        ..base.font
+    });
+    assert_eq!((neg_weight.size, neg_weight.weight, neg_weight.line_height), (1024.0, 0.0, 0.0));
+    assert_eq!(mono_size(TextStyle::new(0.5, 400.0)), 0.5);
+    assert_eq!(mono_size(TextStyle::new(f32::NAN, 400.0)), 12.0);
+    let max_paint = DiagramStyle { font: TextStyle::new(f32::MAX, 400.0).lh(f32::MAX), ..base };
+    let tf = title_font(&max_paint);
+    assert_eq!((tf.size, tf.weight, tf.line_height), (1024.0, 600.0, 4096.0));
+    let auto_tf = title_font(&DiagramStyle { font: TextStyle::new(13.0, 400.0), ..base });
+    assert_eq!((auto_tf.size, auto_tf.line_height), (14.0, 0.0));
+
+    let diagrams = [
+        ("class", "classDiagram\n  class Service {\n    <<interface>>\n    +field\n    +run()\n  }\n  Service --> Repo"),
+        ("requirement", "requirementDiagram\n  requirement r {\n    id: 1\n  }\n  element e {\n    type: code\n  }\n  e - verifies -> r"),
+        ("sequence", "sequenceDiagram\n  autonumber\n  Alice->>Bob: ping\n  Note over Alice,Bob: sync\n  Bob-->>Alice: pong"),
+        ("pie", "pie showData\n  title Share\n  \"A\" : 60\n  \"B\" : 40"),
+        ("git", "gitGraph\n  commit id: \"A\" tag: \"v1\"\n  branch dev\n  checkout dev\n  commit id: \"B\""),
+        ("quadrant", "quadrantChart\n  title Matrix\n  x-axis Low --> High\n  y-axis Cold --> Hot\n  quadrant-1 Q1\n  quadrant-3 Q3\n  P: [0.5, 0.5]"),
+    ];
+    let mut buf = Vec::new();
+    for (kind, src) in diagrams {
+        for size in [0.5_f32, 1.0, 2.0, f32::NAN, -4.0, f32::MAX] {
+            for line_height in [0.0_f32, 1.0, f32::NAN, f32::MAX] {
+                let mut paint = base;
+                paint.font = TextStyle { size, line_height, ..base.font };
+                let ctx = format!("{kind} size={size} lh={line_height}");
+                let s = crate::scene(src, &paint, None).unwrap_or_else(|| panic!("{ctx}: no scene"));
+                assert_finite_scene(&s, &ctx);
+                assert!(!s.labels.is_empty(), "{ctx}: expected labels");
+                buf.clear();
+                crate::wire::encode_scene_result(&Ok(s.clone()), None, true, &mut buf)
+                    .unwrap_or_else(|e| panic!("{ctx}: encode failed: {e:?}"));
+                let dec = crate::wire::decode_scene_result(&buf, base.font)
+                    .unwrap_or_else(|e| panic!("{ctx}: decode failed: {e:?}"))
+                    .result
+                    .unwrap_or_else(|e| panic!("{ctx}: decoded err: {e:?}"));
+                assert_eq!(dec.labels.len(), s.labels.len(), "{ctx}: label count mismatch");
+                for (l, d) in s.labels.iter().zip(&dec.labels) {
+                    assert!(
+                        l.font.size.is_finite() && (0.5..=1024.0).contains(&l.font.size),
+                        "{ctx}: size={}",
+                        l.font.size,
+                    );
+                    assert!(
+                        l.font.weight.is_finite() && (0.0..=1000.0).contains(&l.font.weight),
+                        "{ctx}: weight={}",
+                        l.font.weight,
+                    );
+                    assert!(
+                        l.font.line_height.is_finite() && (0.0..=4096.0).contains(&l.font.line_height),
+                        "{ctx}: lh={}",
+                        l.font.line_height,
+                    );
+                    let ms = mono_size(l.font);
+                    assert!(ms.is_finite() && ms > 0.0, "{ctx}: mono_size={ms}");
+                    assert_eq!(
+                        (d.font.size, d.font.weight, d.font.line_height),
+                        (l.font.size, l.font.weight, l.font.line_height),
+                        "{ctx}: wire font mismatch",
+                    );
+                }
+            }
+        }
+    }
+}
