@@ -372,9 +372,14 @@ fn read_weight_and_style(os2: Option<&[u8]>, head: Option<&[u8]>) -> (f32, PageF
         };
         return (f32::from(weight_class), style);
     }
+    // Match `rune_font::Head::parse` (used by `FontCollection`): require non-zero `unitsPerEm`
+    // and `indexToLocFormat` in `0..=1` before reading `head.macStyle`.
     if let Some(head) = head
         && head.len() >= HEAD_MIN_SIZE
-        && let Some(mac_style) = read_u16(head, 44)
+        && let (Some(upem), Some(mac_style), Some(loc_fmt)) =
+            (read_u16(head, 18), read_u16(head, 44), read_u16(head, 50))
+        && upem != 0
+        && loc_fmt <= 1
     {
         let weight = if (mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
             700.0

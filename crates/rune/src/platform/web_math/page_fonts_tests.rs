@@ -70,6 +70,7 @@ fn build_os2(weight_class: u16, fs_selection: u16) -> Vec<u8> {
 
 fn build_head(mac_style: u16) -> Vec<u8> {
     let mut out = vec![0u8; HEAD_MIN_SIZE];
+    out[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm (> 0)
     out[44..46].copy_from_slice(&mac_style.to_be_bytes());
     out
 }
@@ -393,6 +394,28 @@ fn matches_collection_on_name_ranking_empty_typographic_name_min_table_sizes_and
     let got_short_head = extract_face0_meta(&short_head);
     assert_eq!(got_short_head.as_ref().map(|m| m.weight), Some(400.0));
     assert_eq!(got_short_head, collection_face0_meta(short_head));
+
+    for (label, offset, bad_val) in [("ZeroUpem", 18, 0u16), ("BadLocFmt", 50, 2u16)] {
+        let mut head = build_head(HEAD_MAC_STYLE_BOLD | HEAD_MAC_STYLE_ITALIC);
+        head[offset..offset + 2].copy_from_slice(&bad_val.to_be_bytes());
+        let invalid_head = build_sfnt(
+            SFNT_TRUETYPE,
+            &[
+                (*b"cmap", minimal_cmap()),
+                (
+                    *b"name",
+                    build_name_table(&[(3, 1, 0x0409, NAME_ID_FAMILY, utf16be(label))]),
+                ),
+                (*b"head", head),
+            ],
+        );
+        let got = extract_face0_meta(&invalid_head);
+        assert_eq!(
+            got.as_ref().map(|m| (m.weight, m.style)),
+            Some((400.0, PageFontStyle::Normal))
+        );
+        assert_eq!(got, collection_face0_meta(invalid_head));
+    }
 
     // 4. Four zero bytes in cmap (numTables == 0) or unsupported cmap encoding must be rejected.
     let zero_cmap = build_sfnt(
