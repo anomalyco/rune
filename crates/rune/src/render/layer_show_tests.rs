@@ -39,11 +39,11 @@ fn a_cache_hit_composites_with_its_layer_turn() {
     // The miss draws the turned scope into its target and composites it turned.
     let instances = turned(Some(0.6));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (64, 64));
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Render { .. }), "the first frame draws it");
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Render { .. }), "the first frame draws it");
     let miss = pixels(&gpu, &renderer, &target);
     // The hit composites the texture it kept, and must land the same pixels.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (64, 64));
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Cached { .. }), "the second frame hits");
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Cached { .. }), "the second frame hits");
     let hit = pixels(&gpu, &renderer, &target);
     let differing = hit.iter().zip(&miss).filter(|(hit, miss)| hit != miss).count();
     assert_eq!(differing, 0, "a hit composites the turned quad the miss drew");
@@ -65,15 +65,15 @@ fn a_layer_inside_a_cache_that_misses_its_budget_still_draws() {
     let at = (8 * 32 + 16) * 4;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     near(&pixels(&gpu, &renderer, &target)[at..at + 4], rgba([0.5; 4]));
-    assert!(matches!(renderer.layers.planner.dispositions[1], Disposition::Render { .. }));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[1], Disposition::Render { .. }));
 
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Cached { .. }));
-    assert_eq!(renderer.layers.planner.dispositions[1], Disposition::Skip);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Cached { .. }));
+    assert_eq!(renderer.layers_fx().planner.dispositions[1], Disposition::Skip);
 
     // The kept texture no longer fits, but stays in the pool for this frame's walk to find.
-    renderer.layers.cache_budget = 1;
+    renderer.layers_fx_mut().cache_budget = 1;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     near(&pixels(&gpu, &renderer, &target)[at..at + 4], rgba([0.5; 4]));
-    assert!(matches!(renderer.layers.planner.dispositions[1], Disposition::Render { .. }));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[1], Disposition::Render { .. }));
 }

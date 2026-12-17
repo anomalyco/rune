@@ -165,7 +165,7 @@ fn renderer_layers_share_slab_allocations_across_growth_and_release_on_give_back
     renderer.prepare(device, queue, &mut atlas, &insts, (400, 64));
 
     assert_eq!(renderer.layer_stats().targets, COUNT);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     // Residency accounts 1 texture per target + 2 shared slab buffers (NOT 3 allocations/target).
     let snap = renderer.residency();
@@ -178,13 +178,13 @@ fn renderer_layers_share_slab_allocations_across_growth_and_release_on_give_back
     );
     let gpu_usage = renderer.gpu_resource_usage();
     assert_eq!(gpu_usage.count(GpuResourceKind::LayerTargetsLive), COUNT as u32);
-    assert!(renderer.layers.slabs.buffer_bytes().0 > 0);
-    assert!(renderer.layers.slabs.buffer_bytes().1 > 0);
+    assert!(renderer.layers_fx().slabs.buffer_bytes().0 > 0);
+    assert!(renderer.layers_fx().slabs.buffer_bytes().1 > 0);
 
     // Clear scene and rest (`give_back(true)`): slabs drop back to 0 bytes / 0 allocations.
     renderer.prepare(device, queue, &mut atlas, &[], (400, 64));
     renderer.give_back(true, &mut atlas.resident_caches, &images);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
     let rested = renderer.residency();
     assert!(rested.check_invariants());
     assert_eq!(rested.owner(ResourceOwner::LayerSurfaces).allocated_bytes, 0);
@@ -229,7 +229,7 @@ fn shared_slab_renders_pre_growth_post_growth_and_nested_layers_accurately() {
 
     renderer.prepare(device, queue, &mut atlas, &insts, (w, h));
     assert_eq!(renderer.layer_stats().targets, 18);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     let out_target = Offscreen::new(device, w, h);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -337,8 +337,8 @@ fn parked_cached_target_survives_slab_growth_and_reuses_cleanly() {
     // Frame 1: render cached layer at slab capacity 16 (gen 1).
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(device, queue, &out, &mut rt);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY);
-    let gen_before = renderer.layers.slabs.generation();
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY);
+    let gen_before = renderer.layers_fx().slabs.generation();
 
     // Frame 2: hide cached layer (parks into `layers.retained`) and allocate 18 burst targets so
     // the slab grows to 32 while the cached target is parked; parked targets must rebind to the
@@ -349,12 +349,12 @@ fn parked_cached_target_survives_slab_growth_and_reuses_cleanly() {
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(device, queue, &out, &mut rt);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
-    let gen_after = renderer.layers.slabs.generation();
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
+    let gen_after = renderer.layers_fx().slabs.generation();
     assert!(gen_after > gen_before);
-    assert_eq!(renderer.layers.retained.len(), 1);
+    assert_eq!(renderer.layers_fx().retained.len(), 1);
     assert_eq!(
-        renderer.layers.retained[0].slab_gen, gen_after,
+        renderer.layers_fx().retained[0].slab_gen, gen_after,
         "parked retained target must rebind to the post-growth slab generation",
     );
 
@@ -427,11 +427,11 @@ fn slab_growth_inside_commit_tiled_layers_renders_monolithic_and_tiled_accuratel
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(device, queue, &out, &mut rt);
     assert!(
-        renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+        renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
         "oversized cache must use Disposition::Tiled",
     );
     assert_eq!(
-        renderer.layers.slabs.capacity(),
+        renderer.layers_fx().slabs.capacity(),
         INITIAL_CAPACITY * 2,
         "15 monolithic layers + 4 tiles must grow slab from 16 to 32 inside commit_tiled_layers",
     );
@@ -529,7 +529,7 @@ fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_target
         burst.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]));
     }
     renderer.prepare(device, queue, &mut atlas, &burst, (400, 64));
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     // Drop down to 2 live layers (slots 0..2); the remaining 18 become parked spares.
     let mut small = Vec::with_capacity(2 * 3);
@@ -537,15 +537,15 @@ fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_target
         small.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]));
     }
     renderer.prepare(device, queue, &mut atlas, &small, (400, 64));
-    let gen_before = renderer.layers.slabs.generation();
+    let gen_before = renderer.layers_fx().slabs.generation();
 
     // Visible idle rest drops the 18 spares, leaving 2 live targets (<= 32 / 4 = 8), shrinking
     // LayerSlabs back to INITIAL_CAPACITY and rebinding every surviving target to the new slab.
     renderer.give_back(false, &mut atlas.resident_caches, &images);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY);
-    let gen_after = renderer.layers.slabs.generation();
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY);
+    let gen_after = renderer.layers_fx().slabs.generation();
     assert!(gen_after > gen_before, "shrinking slabs must bump slab generation");
-    let surviving: Vec<_> = renderer.layers.targets.iter().flatten().collect();
+    let surviving: Vec<_> = renderer.layers_fx().targets.iter().flatten().collect();
     assert_eq!(surviving.len(), 2);
     for t in surviving {
         assert_eq!(t.slab_gen, gen_after, "surviving target must rebind to shrunk slab");
@@ -588,21 +588,21 @@ fn renderer_trim_unused_shrinks_layer_slabs_and_draws_surviving_pixels_without_p
         burst.push(Instance::end_layer());
     }
     renderer.prepare(device, queue, &mut atlas, &burst, (w, h));
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     // Prepare 4 frames of `small` so the 18 cached siblings move to `retained` and expire (>= 4 frames).
     for _ in 0..4 {
         renderer.prepare(device, queue, &mut atlas, &small, (w, h));
     }
-    let gen_before = renderer.layers.slabs.generation();
+    let gen_before = renderer.layers_fx().slabs.generation();
 
     // Active soft trim evicts expired retained caches, shrinks LayerSlabs 32 -> 16, stages
     // surviving projection/quad mirror bytes, and rebinds surviving targets.
     renderer.trim_unused(&mut atlas.resident_caches, &images);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY);
-    let gen_after = renderer.layers.slabs.generation();
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY);
+    let gen_after = renderer.layers_fx().slabs.generation();
     assert!(gen_after > gen_before);
-    for t in renderer.layers.targets.iter().flatten() {
+    for t in renderer.layers_fx().targets.iter().flatten() {
         assert_eq!(t.slab_gen, gen_after);
     }
 
@@ -635,7 +635,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
     assert_eq!(rest::SPARE_TRIM_GRACE_FRAMES, 120);
 
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
-    renderer.layers.spare_policy = SparePolicy::STANDARD;
+    renderer.layers_fx_mut().spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
 
@@ -644,20 +644,20 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
         .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
         .collect();
     renderer.prepare(device, queue, &mut atlas, &burst, (400, 64));
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     let small: Vec<Instance> = (0..2)
         .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]))
         .collect();
     renderer.prepare(device, queue, &mut atlas, &small, (400, 64));
     assert_eq!(renderer.spare_layers(), 18);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
 
     // Active trim_unused caps warm spares to 4 targets (<= 1 MiB) and shrinks LayerSlabs 32 -> 16.
     renderer.trim_unused(&mut atlas.resident_caches, &images);
     assert_eq!(renderer.spare_layers(), rest::WARM_SPARE_TARGETS);
     assert_eq!(
-        renderer.layers.slabs.capacity(),
+        renderer.layers_fx().slabs.capacity(),
         INITIAL_CAPACITY,
         "4-target warm spare cap must allow trim_layer_slabs to shrink 32 -> 16 immediately",
     );
@@ -665,18 +665,18 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
 
     // 4 medium spares (512x256 @ 4 B/px = 512 KiB each = 2 MiB total) get capped to <= 1 MiB.
     let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
-    renderer2.layers.spare_policy = SparePolicy::STANDARD;
+    renderer2.layers_fx_mut().spare_policy = SparePolicy::STANDARD;
     let medium: Vec<Instance> = (0..4)
         .flat_map(|i| isolated_group([(i as f32) * 512.0, 0.0, 510.0, 254.0], [0.2, 0.6, 0.4, 1.0]))
         .collect();
     renderer2.prepare(device, queue, &mut atlas, &medium, (2048, 512));
     renderer2.prepare(device, queue, &mut atlas, &[], (2048, 512));
     assert_eq!(renderer2.spare_layers(), 4);
-    let before_bytes: u64 = renderer2.layers.spare.iter().map(Renderer::target_bytes).sum();
+    let before_bytes: u64 = renderer2.layers_fx().spare.iter().map(Renderer::target_bytes).sum();
     assert!(before_bytes > rest::WARM_SPARE_BYTES);
 
     renderer2.trim_unused(&mut atlas.resident_caches, &images);
-    let after_bytes: u64 = renderer2.layers.spare.iter().map(Renderer::target_bytes).sum();
+    let after_bytes: u64 = renderer2.layers_fx().spare.iter().map(Renderer::target_bytes).sum();
     assert!(
         after_bytes <= rest::WARM_SPARE_BYTES,
         "trim_unused must enforce 1 MiB warm spare byte cap, got {after_bytes}",
@@ -689,7 +689,7 @@ fn renderer_trim_unused_enforces_warm_spare_caps_and_shrinks_layer_slabs() {
     renderer2.prepare(device, queue, &mut atlas, &[], (1024, 512));
     renderer2.trim_unused(&mut atlas.resident_caches, &images);
     assert!(
-        renderer2.layers.spare.iter().all(|t| Renderer::target_bytes(t) <= rest::WARM_SPARE_BYTES),
+        renderer2.layers_fx().spare.iter().all(|t| Renderer::target_bytes(t) <= rest::WARM_SPARE_BYTES),
         "oversized spare above 1 MiB must be dropped by trim_unused",
     );
     assert!(renderer2.residency().check_invariants());
@@ -701,7 +701,7 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
-    renderer.layers.spare_policy = SparePolicy::STANDARD;
+    renderer.layers_fx_mut().spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
 
@@ -728,13 +728,13 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
     renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
     renderer.trim_unused(&mut atlas.resident_caches, &images);
     assert_eq!(renderer.spare_layers(), 0, "spares >= 120 frames old must be evicted");
-    assert_eq!(renderer.layers.slabs.capacity(), 0);
-    assert_eq!(renderer.layers.slabs.buffer_bytes(), (0, 0));
+    assert_eq!(renderer.layers_fx().slabs.capacity(), 0);
+    assert_eq!(renderer.layers_fx().slabs.buffer_bytes(), (0, 0));
 
     // Even when the freshest surviving spare sits at a high slab slot (slot 19), trim_unused
     // compacts spare slots down near 0 so LayerSlabs shrinks 32 -> 16 and rebinds cleanly.
     let mut renderer2 = Renderer::new(device, OFFSCREEN_FORMAT);
-    renderer2.layers.spare_policy = SparePolicy::STANDARD;
+    renderer2.layers_fx_mut().spare_policy = SparePolicy::STANDARD;
     let burst: Vec<Instance> = (0..20)
         .flat_map(|i| isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]))
         .collect();
@@ -744,9 +744,9 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
         .collect();
     renderer2.prepare(device, queue, &mut atlas, &small, (400, 64));
     assert_eq!(renderer2.spare_layers(), 18);
-    let stamp = renderer2.layers.frame_stamp;
+    let stamp = renderer2.layers_fx().frame_stamp;
     let max_spare = renderer2
-        .layers
+        .layers_fx_mut()
         .spare
         .iter_mut()
         .max_by_key(|t| t.slab_slot.index())
@@ -754,18 +754,18 @@ fn renderer_trim_unused_evicts_spares_after_120_drawn_frames_and_compacts_high_s
     assert!(max_spare.slab_slot.index() >= INITIAL_CAPACITY);
     max_spare.last_used = stamp;
     let hi_slot = max_spare.slab_slot.index();
-    for t in &mut renderer2.layers.spare {
+    for t in &mut renderer2.layers_fx_mut().spare {
         if t.slab_slot.index() != hi_slot {
             t.last_used = 0;
         }
     }
-    renderer2.layers.frame_stamp = stamp + rest::SPARE_TRIM_GRACE_FRAMES - 1;
+    renderer2.layers_fx_mut().frame_stamp = stamp + rest::SPARE_TRIM_GRACE_FRAMES - 1;
 
     renderer2.trim_unused(&mut atlas.resident_caches, &images);
     assert_eq!(renderer2.spare_layers(), 1, "only the fresh high-slot spare survives");
-    assert_eq!(renderer2.layers.slabs.capacity(), INITIAL_CAPACITY);
-    let slab_gen = renderer2.layers.slabs.generation();
-    for t in renderer2.layers.targets.iter().flatten().chain(&renderer2.layers.spare) {
+    assert_eq!(renderer2.layers_fx().slabs.capacity(), INITIAL_CAPACITY);
+    let slab_gen = renderer2.layers_fx().slabs.generation();
+    for t in renderer2.layers_fx().targets.iter().flatten().chain(&renderer2.layers_fx().spare) {
         assert!(t.slab_slot.index() < INITIAL_CAPACITY);
         assert_eq!(t.slab_gen, slab_gen);
     }
@@ -787,16 +787,16 @@ fn tick_retained_age_advances_frame_stamp_when_only_spare_is_non_empty() {
         .collect();
     renderer.prepare(device, queue, &mut atlas, &pair, (128, 64));
     renderer.prepare(device, queue, &mut atlas, &[], (128, 64));
-    assert!(renderer.layers.retained.is_empty());
-    assert!(renderer.layers.tiled.retained.is_empty());
+    assert!(renderer.layers_fx().retained.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
     assert_eq!(renderer.spare_layers(), 2);
 
-    let stamp_before = renderer.layers.frame_stamp;
+    let stamp_before = renderer.layers_fx().frame_stamp;
     for _ in 0..rest::SPARE_TRIM_GRACE_FRAMES {
-        renderer.layers.tick_retained_age();
+        renderer.layers_fx_mut().tick_retained_age();
     }
     assert_eq!(
-        renderer.layers.frame_stamp,
+        renderer.layers_fx().frame_stamp,
         stamp_before + rest::SPARE_TRIM_GRACE_FRAMES,
         "tick_retained_age must advance frame_stamp when only spare is non-empty",
     );
@@ -805,9 +805,9 @@ fn tick_retained_age_advances_frame_stamp_when_only_spare_is_non_empty() {
     assert_eq!(renderer.spare_layers(), 0);
 
     // Once spare is also empty, tick_retained_age is a no-op.
-    let stamp_empty = renderer.layers.frame_stamp;
-    renderer.layers.tick_retained_age();
-    assert_eq!(renderer.layers.frame_stamp, stamp_empty);
+    let stamp_empty = renderer.layers_fx().frame_stamp;
+    renderer.layers_fx_mut().tick_retained_age();
+    assert_eq!(renderer.layers_fx().frame_stamp, stamp_empty);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -816,7 +816,7 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
     let Some(gpu) = Gpu::test_headless() else { return };
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
-    renderer.layers.spare_policy = SparePolicy::STANDARD;
+    renderer.layers_fx_mut().spare_policy = SparePolicy::STANDARD;
     let mut atlas = crate::text::TextSystem::default().atlas;
     let images = crate::pixels::ImageAtlas::default();
     let (w, h) = (400u32, 64u32);
@@ -853,14 +853,14 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
         frame1.extend(isolated_group([260.0 + (i as f32) * 14.0, 0.0, 12.0, 12.0], [0.4, 0.4, 0.4, 1.0]));
     }
     renderer.prepare(device, queue, &mut atlas, &frame1, (w, h));
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2);
     let out1 = Offscreen::new(device, w, h);
     let mut enc1 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc1, &out1.view, [0.0, 0.0, 0.0, 1.0]);
     renderer.submit(queue, enc1);
 
     let (p_identity, p_slot_before) = renderer
-        .layers
+        .layers_fx()
         .targets
         .iter()
         .flatten()
@@ -869,7 +869,7 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
         .expect("parent P live target");
     assert_eq!(p_slot_before, 16);
     let c_before = renderer
-        .layers
+        .layers_fx()
         .targets
         .iter()
         .flatten()
@@ -881,21 +881,21 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
     // C moves to `retained`; P and 8 temps move to `spare`.
     let blockers = make_blockers();
     renderer.prepare(device, queue, &mut atlas, &blockers, (w, h));
-    assert_eq!(renderer.layers.retained.len(), 1);
-    assert_eq!(renderer.layers.retained[0].composite_parent, Some((p_identity, p_slot_before)));
-    let stamp = renderer.layers.frame_stamp;
-    for t in &mut renderer.layers.spare {
+    assert_eq!(renderer.layers_fx().retained.len(), 1);
+    assert_eq!(renderer.layers_fx().retained[0].composite_parent, Some((p_identity, p_slot_before)));
+    let stamp = renderer.layers_fx().frame_stamp;
+    for t in &mut renderer.layers_fx_mut().spare {
         t.last_used = if t.identity == p_identity { stamp } else { 0 };
     }
 
     // Active trim_unused drops 5 temp spares (freeing slots 13..16), compacts P from slot 16 -> 13,
     // and hits the non-shrinking `else if compacted` path (generation unchanged, capacity still 32).
-    let gen_before = renderer.layers.slabs.generation();
+    let gen_before = renderer.layers_fx().slabs.generation();
     renderer.trim_unused(&mut atlas.resident_caches, &images);
-    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2, "10 live blockers must prevent shrink");
-    assert_eq!(renderer.layers.slabs.generation(), gen_before, "non-shrinking compaction keeps slab generation");
+    assert_eq!(renderer.layers_fx().slabs.capacity(), INITIAL_CAPACITY * 2, "10 live blockers must prevent shrink");
+    assert_eq!(renderer.layers_fx().slabs.generation(), gen_before, "non-shrinking compaction keeps slab generation");
     let p_slot_after = renderer
-        .layers
+        .layers_fx()
         .spare
         .iter()
         .find(|t| t.identity == p_identity)
@@ -912,10 +912,10 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
     }
     frame3.extend(make_parent_and_cached_child());
     renderer.prepare(device, queue, &mut atlas, &frame3, (w, h));
-    assert_eq!(renderer.layers.slabs.generation(), gen_before);
+    assert_eq!(renderer.layers_fx().slabs.generation(), gen_before);
     assert!(
         renderer
-            .layers
+            .layers_fx()
             .targets
             .iter()
             .flatten()
@@ -923,7 +923,7 @@ fn non_shrinking_compaction_rebinds_nested_child_composite_after_parent_slot_reu
         "old parent slot {p_slot_before} must be reused by an unrelated layer",
     );
     let c_after = renderer
-        .layers
+        .layers_fx()
         .targets
         .iter()
         .flatten()

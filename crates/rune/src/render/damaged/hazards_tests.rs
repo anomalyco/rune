@@ -495,7 +495,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let far_dirty = [[238u32, 58, 36, 36]];
     let b1 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 0.2, 1.0, 1.0]);
     for _ in 0..2 { assert_eq!(render_armed_scene(&gpu, &mut renderer, atlas, &b1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole)); }
-    assert!(!renderer.layers.in_place(), "global Layers::in_place stays false for blurred layer");
+    assert!(!renderer.layers_fx().in_place(), "global Layers::in_place stays false for blurred layer");
     let b2 = blurred(6.0, [1.0, 0.2, 0.2, 1.0], [0.2, 1.0, 0.2, 1.0]);
     let (px_b2, d_b2) = render_armed_scene(&gpu, &mut renderer, atlas, &b2, Some(&far_dirty), clear, size);
     assert_eq!(d_b2, Ok(KeptDraw::Partial));
@@ -562,7 +562,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     renderer.set_element_shaders(&[draw_desc]);
     let sh1 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]);
     let (_, d_seed) = render_armed_scene(&gpu, &mut renderer, atlas, &sh1, Some(&[[238, 78, 28, 28]]), clear, size);
-    assert!(!renderer.layers.in_place());
+    assert!(!renderer.layers_fx().in_place());
     assert_eq!(renderer.redraws_in_place(false), Err("layer"));
     assert_eq!(d_seed, Ok(KeptDraw::Whole));
     let sh2 = shader_scene([1.0, 0.0, 0.0, 1.0], [0.2, 0.4, 1.0, 1.0]);

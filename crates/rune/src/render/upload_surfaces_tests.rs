@@ -134,7 +134,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
         "stationary layer with custom fade_stops must keep unchanged layer plan"
     );
     assert!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .unwrap()
             .rendered_sig
@@ -148,7 +148,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
         .unwrap();
     renderer.prepare_surfaces(&device, &queue, &draws, size);
     assert!(
-        renderer.layers.targets[0]
+        renderer.layers_fx().targets[0]
             .as_ref()
             .unwrap()
             .rendered_sig
@@ -157,7 +157,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     );
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, size);
     assert!(
-        renderer.layers.targets[0].as_ref().unwrap().skip_render,
+        renderer.layers_fx().targets[0].as_ref().unwrap().skip_render,
         "unrelated Layer 0 must skip re-encoding its offscreen pass"
     );
     let passes_before = renderer

@@ -375,7 +375,7 @@ fn gpu_async_compile_draws_unshaded_deduplicates_wakes_and_shades_next_frame() {
     assert!(renderer.element_shaders_pending(), "pending compile must report element_shaders_pending");
     assert!(renderer.async_pipelines_pending(), "async_pipelines_pending must prevent Presented from resting");
     assert!(renderer.checking_gpu(), "checking_gpu must reflect pending element shader");
-    assert!(renderer.layers.element_shaders.as_ref().is_some_and(|c| c.is_checking_hash(hash)));
+    assert!(renderer.layers_fx().element_shaders.as_ref().is_some_and(|c| c.is_checking_hash(hash)));
     assert_eq!(renderer.layer_stats().extra_passes, 0, "pending shader must fall back inline unshaded");
     assert_rgba_near(
         pixel_at(&rgba1, 64, 24, 24),
@@ -470,7 +470,7 @@ fn gpu_async_invalid_wgsl_wakes_caches_broken_and_never_recompiles() {
     let rgba = target.read(&gpu.device);
     assert_rgba_near(pixel_at(&rgba, 64, 24, 24), [0, 0, 255, 255], 2, "broken shader falls back to unshaded blue");
     assert!(!renderer.element_shaders_pending());
-    assert!(renderer.layers.element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)));
+    assert!(renderer.layers_fx().element_shaders.as_ref().is_some_and(|c| c.is_broken(hash)));
 
     // Frame 3 hits Broken locally and never recompiles.
     {
@@ -513,7 +513,7 @@ fn gpu_offscreen_snapshot_stays_synchronous_even_with_frame_wake_registered() {
         3,
         "offscreen snapshot must render shaded deterministically on frame 1",
     );
-    assert!(!renderer.layers.sync_element_shaders, "sync_element_shaders must be restored after offscreen render");
+    assert!(!renderer.layers_fx().sync_element_shaders, "sync_element_shaders must be restored after offscreen render");
     assert!(!renderer.element_shaders_pending());
 }
 
@@ -791,7 +791,7 @@ fn gpu_renderer_worker_idle_exits_respawns_and_drops_cleanly() {
     renderer.wait_element_shaders();
     assert!(wait_until(Duration::from_secs(2), || !renderer.element_shader_worker.has_live_thread()));
 
-    let cache = renderer.layers.element_shaders.as_ref().expect("shader cache initialized");
+    let cache = renderer.layers_fx().element_shaders.as_ref().expect("shader cache initialized");
     assert!(cache.pipeline(s1.content_hash()).is_some(), "first shader must be cached");
     assert!(cache.pipeline(s2.content_hash()).is_some(), "respawned shader must be cached");
     drop(renderer);

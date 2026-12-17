@@ -383,7 +383,7 @@ fn production_windfoil_warmup_chains_effect_warm_harvests_on_adopt_and_blocks_du
 
     // Narrow `wanted` to a subset (`LAYER_BLUR` only) before adoption to prove harvest succeeds
     // without brittle exact-mask equality when masks diverge during warming.
-    renderer.effect_warm.wanted = PrewarmEffects::LAYER_BLUR;
+    renderer.effect_warm_fx_mut().wanted = PrewarmEffects::LAYER_BLUR;
 
     let mut atlas = rune_text::Atlas::new();
     let (adopted, _, _) = renderer.try_adopt_warmed_windfoil(&device, &mut atlas);
@@ -394,7 +394,7 @@ fn production_windfoil_warmup_chains_effect_warm_harvests_on_adopt_and_blocks_du
         "adoption must harvest retained WarmedEffects from coordinator",
     );
     assert!(
-        renderer.effect_warm.is_ready(),
+        renderer.effect_warm_fx().is_ready(),
         "harvested WarmedEffects must install directly into EffectWarm::Ready",
     );
 
@@ -404,7 +404,7 @@ fn production_windfoil_warmup_chains_effect_warm_harvests_on_adopt_and_blocks_du
         !renderer.has_active_effect_warm_worker(),
         "normal EffectWarm must not spawn a duplicate worker after harvesting chained WarmedEffects",
     );
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 }
 #[test]
 fn atlas_replacement_predicate_requires_render_attachment() {

@@ -953,13 +953,13 @@ fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_cach
         assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
         renderer.submit(&gpu.queue, enc);
     }
-    assert!(!renderer.layers.has_pending_cache_renders(), "whole catch-up populates cache renders");
+    assert!(!renderer.layers_fx().has_pending_cache_renders(), "whole catch-up populates cache renders");
 
     // Frame 2: only right_rect changes; left instances and layers are culled out.
     rt.update(|s, tx| { s.right_lit = true; tx.instant(); });
     rt.frame(0.0);
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-    assert!(!renderer.layers.has_pending_cache_renders(), "cached layer is a hit on frame 2");
+    assert!(!renderer.layers_fx().has_pending_cache_renders(), "cached layer is a hit on frame 2");
     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
     {
         let d = renderer.lock_damage();
@@ -978,13 +978,13 @@ fn arm_damage_culled_culls_unrelated_instances_layers_and_populates_pending_cach
     rt.update(|s, tx| { s.cache_ver = 1; s.right_lit = false; tx.instant(); });
     rt.frame(0.0);
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
-    assert!(renderer.layers.has_pending_cache_renders(), "new cache key must mark pending cache render");
+    assert!(renderer.layers_fx().has_pending_cache_renders(), "new cache key must mark pending cache render");
     renderer.arm_damage_culled(&gpu.device, &gpu.queue, &rt.instances, &right_rect, [0.0; 4], size, OFFSCREEN_FORMAT, true);
     assert!(!renderer.lock_damage().layers_reached);
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &tex_view, [0.0; 4]);
     assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
-    assert!(!renderer.layers.has_pending_cache_renders(), "draw_armed must encode pending cache renders even when layers_reached is false");
+    assert!(!renderer.layers_fx().has_pending_cache_renders(), "draw_armed must encode pending cache renders even when layers_reached is false");
     renderer.submit(&gpu.queue, enc);
 
     // arm_damage_culled reaching a layer sets layers_reached, and plain arm_damage resets it.

@@ -174,24 +174,24 @@ fn ensure_backdrop_and_prepare_rebind_missing_backdrop_blur_first_binding() {
     };
 
     renderer.prepare(device, queue, &mut text.atlas, &[blur], size);
-    assert!(renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT));
+    assert!(renderer.backdrop_blur_fx().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT));
     let bd = &renderer.backdrops[0];
     let (origin, bd_size) = (bd.origin, [bd.texture.width(), bd.texture.height()]);
 
     // Same-size reuse in `ensure_backdrop` must restore a missing `first` bind group.
-    renderer.backdrop_blur.as_mut().unwrap().first.clear();
-    assert!(!renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT));
+    renderer.backdrop_blur_fx_mut().unwrap().first.clear();
+    assert!(!renderer.backdrop_blur_fx().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT));
     renderer.ensure_backdrop(device, OFFSCREEN_FORMAT, origin, bd_size);
     assert!(
-        renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT),
+        renderer.backdrop_blur_fx().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT),
         "ensure_backdrop reuse fast path must rebind missing BackdropBlur::first entry",
     );
 
     // `prepare` must also heal a missing `first` bind group on an existing `BackdropBlur`.
-    renderer.backdrop_blur.as_mut().unwrap().first.clear();
+    renderer.backdrop_blur_fx_mut().unwrap().first.clear();
     renderer.prepare(device, queue, &mut text.atlas, &[blur], size);
     assert!(
-        renderer.backdrop_blur.as_ref().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT),
+        renderer.backdrop_blur_fx().unwrap().has_backdrop_binding(OFFSCREEN_FORMAT),
         "prepare_backdrop_blur must rebind missing BackdropBlur::first entry",
     );
 }
@@ -231,7 +231,7 @@ fn gpu_transparent_backdrop_blur_recovers_white_mask_after_resend_uploads() {
     // Frame 1 prepares and stages the initial 1x1 white mask upload, then loses that encoder
     // without submitting it (simulating an aborted submit / dropped encoder).
     renderer.prepare_ui(device, queue, &mut core.text.atlas, &core.instances, size);
-    assert!(renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+    assert!(renderer.backdrop_blur_fx().unwrap().white_uploaded);
     {
         let mut abandoned = device.create_command_encoder(&Default::default());
         renderer.flush_uploads(&mut abandoned);
@@ -239,13 +239,13 @@ fn gpu_transparent_backdrop_blur_recovers_white_mask_after_resend_uploads() {
     }
     renderer.resend_uploads(&mut core.text.atlas);
     assert!(
-        !renderer.backdrop_blur.as_ref().unwrap().white_uploaded,
+        !renderer.backdrop_blur_fx().unwrap().white_uploaded,
         "resend_uploads must reset BackdropBlur::white_uploaded so translucent erase mask re-uploads",
     );
 
     // Frame 2 re-prepares and draws into a transparent target (`clear = [0; 4]`).
     renderer.prepare_ui(device, queue, &mut core.text.atlas, &core.instances, size);
-    assert!(renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+    assert!(renderer.backdrop_blur_fx().unwrap().white_uploaded);
     let target = device.create_texture(&rune_gpu::TextureDescriptor {
         label: Some("transparent resend target"),
         size: rune_gpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
@@ -499,7 +499,7 @@ fn gpu_draw_backdrop_blur_skips_composite_when_encode_batch_misses_first_bind() 
     // Remove the first-pass backdrop bind group without re-preparing, then draw into a solid-black
     // target: encode_batch must return false, and neither batch member may composite stale white
     // pyramid pixels or mark the batch ready.
-    renderer.backdrop_blur.as_mut().unwrap().first.clear();
+    renderer.backdrop_blur_fx_mut().unwrap().first.clear();
     let mut enc2 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc2, &target_view, [0.0, 0.0, 0.0, 1.0]);
     readback.copy_from(&mut enc2, &target);

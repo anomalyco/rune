@@ -430,7 +430,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
         assert_eq!(renderer.damage_drawn(), Ok(damaged::KeptDraw::Whole));
     }
     let runs_before = renderer.uploads.batch_runs;
-    let edges_upright = renderer.layers.plan_edges(0);
+    let edges_upright = renderer.layers_fx().plan_edges(0);
 
     // Frame 1: rotate glyph to 45 deg inside the open opacity layer via arm_loop.
     instances[2].params[0] = std::f32::consts::FRAC_PI_4;
@@ -442,7 +442,7 @@ fn arm_loop_replans_rotating_glyph_inside_open_opacity_layer() {
     assert!(!renderer.cycle_leaves_layers(), "patched glyph inside layer must re-plan layers");
     renderer.prepare(device, queue, &mut text.atlas, &instances, size);
     assert_eq!(renderer.uploads.batch_runs, runs_before, "rotation angle patch must not rebatch");
-    let edges_turned = renderer.layers.plan_edges(0);
+    let edges_turned = renderer.layers_fx().plan_edges(0);
     assert!(
         edges_turned[0] < edges_upright[0] && edges_turned[2] > edges_upright[2],
         "layer bounds must expand for rotated glyph: upright={edges_upright:?} turned={edges_turned:?}",

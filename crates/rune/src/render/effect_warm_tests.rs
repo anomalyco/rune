@@ -186,10 +186,10 @@ fn worker_compiles_at_the_limit_while_the_window_still_draws() {
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     // A quiet time out of reach: only the limit can end the worker's rest.
-    renderer.effect_warm.rest = (Duration::from_secs(60), pace::LIMIT);
+    renderer.effect_warm_fx_mut().rest = (Duration::from_secs(60), pace::LIMIT);
     let steps = Arc::new(AtomicUsize::new(0));
     let steps_worker = steps.clone();
-    renderer.effect_warm.on_step = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_step = Some(Arc::new(move || {
         steps_worker.fetch_add(1, Ordering::SeqCst);
     }));
     let target = Offscreen::new(&gpu.device, 32, 16);
@@ -199,7 +199,7 @@ fn worker_compiles_at_the_limit_while_the_window_still_draws() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     let started = crate::time::now();
     renderer.warm_effects(&gpu.device);
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
     // Frames keep coming a few ms apart, as while a reply streams, until the worker begins.
     while steps.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
         let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
@@ -210,7 +210,7 @@ fn worker_compiles_at_the_limit_while_the_window_still_draws() {
     assert!(began >= pace::LIMIT, "the worker began before its limit: {began:?}");
     assert!(began < pace::LIMIT + Duration::from_secs(3), "the worker began long after its limit: {began:?}");
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 }
 #[test]
 fn an_effect_is_built_by_the_worker_or_by_the_frame_never_both() {
@@ -253,7 +253,7 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     assert!(renderer.prewarm_effects().is_empty(), "Renderer::prewarm_effects must default to none");
-    assert!(renderer.effect_warm.is_idle());
+    assert!(renderer.effect_warm_fx().is_idle());
 
     let target = Offscreen::new(&gpu.device, 32, 16);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -263,7 +263,7 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.wait_pinned();
     renderer.warm_effects(&gpu.device);
-    assert!(renderer.effect_warm.is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
+    assert!(renderer.effect_warm_fx().is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
     assert!(!renderer.has_active_effect_warm_worker());
     assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules immediately when warm_effects settles");
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
@@ -282,7 +282,7 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let mut oneshot = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     oneshot.set_prewarm_effects(true);
     oneshot.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    assert!(oneshot.effect_warm.is_idle(), "one-shot render_runtime_to_offscreen must not spawn background warming");
+    assert!(oneshot.effect_warm_fx().is_idle(), "one-shot render_runtime_to_offscreen must not spawn background warming");
 }
 
 #[test]
@@ -290,29 +290,29 @@ fn first_frame_starts_no_effect_compilation_before_completion() {
     let Some(gpu) = Gpu::test_headless() else { return };
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.set_prewarm_effects(true);
-    assert!(renderer.effect_warm.is_idle(), "new renderer must not start effect warming");
+    assert!(renderer.effect_warm_fx().is_idle(), "new renderer must not start effect warming");
 
     let mut atlas = crate::text::TextSystem::default().atlas;
     let plain = [rect([0.0, 0.0, 32.0, 16.0], [0.2, 0.4, 0.8, 1.0])];
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &plain, (32, 16));
-    assert!(renderer.effect_warm.is_idle(), "first frame prepare must not start effect warming");
+    assert!(renderer.effect_warm_fx().is_idle(), "first frame prepare must not start effect warming");
     assert!(!renderer.extra.iter().any(|(f, _)| *f == renderer.layer_format()));
-    assert!(renderer.backdrop_blur.is_none());
-    assert!(renderer.layers.additive.is_none());
-    assert!(renderer.layers.blur.is_none());
+    assert!(renderer.backdrop_blur_fx().is_none());
+    assert!(renderer.layers_fx().additive.is_none());
+    assert!(renderer.layers_fx().blur.is_none());
 
     // After frame 1 finishes, post-first-frame warm_effects starts warming when opted in.
     let target = Offscreen::new(&gpu.device, 32, 16);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.warm_effects(&gpu.device);
-    assert!(!renderer.effect_warm.is_idle(), "effect warming starts after first frame completes when opted in");
+    assert!(!renderer.effect_warm_fx().is_idle(), "effect warming starts after first frame completes when opted in");
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready(), "warmed effect pipelines are held aside until first use");
+    assert!(renderer.effect_warm_fx().is_ready(), "warmed effect pipelines are held aside until first use");
 
     // Opting back out discards unharvested warmed pipelines and returns to Idle.
     renderer.set_prewarm_effects(false);
     assert!(renderer.prewarm_effects().is_empty());
-    assert!(renderer.effect_warm.is_idle());
+    assert!(renderer.effect_warm_fx().is_idle());
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn worker_builds_only_the_named_effects() {
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
     renderer.wait_pinned();
-    let State::Ready(warmed) = &renderer.effect_warm.state else { panic!("the named effect is held aside until first use") };
+    let State::Ready(warmed) = &renderer.effect_warm_fx().state else { panic!("the named effect is held aside until first use") };
     assert_eq!(warmed.reported, PrewarmEffects::BACKDROP_BLUR, "the worker answers for the named effect alone");
     assert!(warmed.backdrop_blur.is_some());
     assert!(warmed.isolation.is_none() && warmed.plus_lighter.is_none() && warmed.layer_blur.is_none(), "unnamed effects are never compiled ahead");
@@ -352,7 +352,7 @@ fn worker_builds_only_the_named_effects() {
     assert_eq!(live_render_pipelines(&gpu.device) - before, 0, "first backdrop blur frame reuses the warmed pipelines");
     let seam = ((36 * 64 + 32) * 4) as usize;
     assert!(pixels[seam] > 20 && pixels[seam + 2] > 20, "backdrop blur blended across seam: {:?}", &pixels[seam..seam + 4]);
-    assert!(renderer.effect_warm.is_consumed(), "the one named effect was harvested");
+    assert!(renderer.effect_warm_fx().is_consumed(), "the one named effect was harvested");
 
     // An unnamed effect still compiles on the frame that first draws it.
     let iso = group([8.0, 8.0, 32.0, 16.0], LayerSpec { opacity: 0.5, ..Default::default() }, [1.0; 4]);
@@ -369,10 +369,10 @@ fn worker_compiles_nothing_while_the_window_draws_and_a_drop_ends_its_rest_at_on
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     // Rest for 400 ms without a frame before compiling.
-    renderer.effect_warm.rest = (Duration::from_millis(400), Duration::from_secs(30));
+    renderer.effect_warm_fx_mut().rest = (Duration::from_millis(400), Duration::from_secs(30));
     let steps = Arc::new(AtomicUsize::new(0));
     let steps_worker = steps.clone();
-    renderer.effect_warm.on_step = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_step = Some(Arc::new(move || {
         steps_worker.fetch_add(1, Ordering::SeqCst);
     }));
     let target = Offscreen::new(&gpu.device, 32, 16);
@@ -381,7 +381,7 @@ fn worker_compiles_nothing_while_the_window_draws_and_a_drop_ends_its_rest_at_on
 
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.warm_effects(&gpu.device);
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
     // Frames keep coming for 600 ms, a few ms apart: the worker never sees the window rest.
     let drawing = crate::time::now();
     while drawing.elapsed() < Duration::from_millis(600) {
@@ -389,20 +389,20 @@ fn worker_compiles_nothing_while_the_window_draws_and_a_drop_ends_its_rest_at_on
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(steps.load(Ordering::SeqCst), 0, "no effect is compiled while the window draws");
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
 
     // The window rests: the worker compiles and hands the pipelines over.
     renderer.wait_effect_warm();
     assert_eq!(steps.load(Ordering::SeqCst), 1);
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 
     // A renderer dropped while its worker rests does not wait for the rest to end.
     let mut resting = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     resting.set_prewarm_effects(true);
-    resting.effect_warm.rest = (Duration::from_secs(60), Duration::from_secs(120));
+    resting.effect_warm_fx_mut().rest = (Duration::from_secs(60), Duration::from_secs(120));
     let _ = render_offscreen(&gpu, &mut resting, &target, &mut atlas, &plain);
     resting.warm_effects(&gpu.device);
-    assert!(resting.effect_warm.is_warming());
+    assert!(resting.effect_warm_fx().is_warming());
     let dropping = crate::time::now();
     drop(resting);
     assert!(dropping.elapsed() < Duration::from_secs(20), "drop woke the resting worker instead of waiting out its rest: {:?}", dropping.elapsed());
@@ -422,14 +422,14 @@ fn no_worker_starts_until_the_effects_are_named() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.warm_effects(&gpu.device);
-    assert!(!renderer.effect_warm.is_warming(), "nothing is named: no worker");
+    assert!(!renderer.effect_warm_fx().is_warming(), "nothing is named: no worker");
 
     // The hand-over is committed: the effects are named and the worker starts its rest.
     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     renderer.warm_effects(&gpu.device);
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 }
 
 #[test]
@@ -445,7 +445,7 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let builds_worker = builds.clone();
     let gate_worker = gate.clone();
-    renderer.effect_warm.on_build = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_build = Some(Arc::new(move || {
         if builds_worker.fetch_add(1, Ordering::SeqCst) > 0 { return; }
         let (lock, cv) = &*gate_worker;
         let mut guard = lock.lock().unwrap();
@@ -466,14 +466,14 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
             guard = cv.wait(guard).unwrap();
         }
     }
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
     #[cfg(feature = "test-gpu-counters")]
     let before = live_render_pipelines(&gpu.device);
 
     // The worker goes on once the frame has begun to wait for it.
     let waiting = Arc::new((Mutex::new(false), Condvar::new()));
     let waiting_frame = waiting.clone();
-    renderer.effect_warm.on_wait = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_wait = Some(Arc::new(move || {
         let (lock, cv) = &*waiting_frame;
         *lock.lock().unwrap() = true;
         cv.notify_all();
@@ -532,7 +532,7 @@ fn frame_that_meets_the_worker_mid_build_waits_for_it_and_compiles_nothing_twice
             assert_eq!(with_wait, live_render_pipelines(&plain_gpu.device) - before_plain, "a frame that waits for the worker compiles nothing a second time");
         }
     }
-    assert!(renderer.effect_warm.is_ready(), "backdrop blur stays held aside until first use");
+    assert!(renderer.effect_warm_fx().is_ready(), "backdrop blur stays held aside until first use");
 }
 
 #[test]
@@ -546,11 +546,11 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
     // Frame 1: plain frame without any effects, then post-first-frame warm.
     let bg = rect([0.0, 0.0, 64.0, 48.0], [1.0, 0.0, 0.0, 1.0]);
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &[bg]);
-    assert!(renderer.effect_warm.is_idle(), "no warming before first frame finishes");
+    assert!(renderer.effect_warm_fx().is_idle(), "no warming before first frame finishes");
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
     renderer.wait_pinned();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 
     // Frame 2: first backdrop blur (frosted-bar style). Zero synchronous pipeline compiles,
     // and Rgba16Float is NOT inserted into `extra` or `backdrops`.
@@ -568,7 +568,7 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
         0,
         "first backdrop blur frame must reuse warmed pipelines without compiling"
     );
-    assert!(renderer.backdrop_blur.is_some());
+    assert!(renderer.backdrop_blur_fx().is_some());
     assert!(renderer.extra.is_empty(), "glass-only frame must not add layer format to extra");
     assert_eq!(renderer.backdrops.len(), 1);
     assert_eq!(renderer.backdrops[0].format, OFFSCREEN_FORMAT);
@@ -588,8 +588,8 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
         "first isolated layer frame must reuse warmed Rgba16Float pipeline and clone composites"
     );
     assert!(renderer.breakers.health(breaker::Feature::Isolation).working());
-    assert!(renderer.layers.affine.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in AFFINE");
-    assert!(renderer.layers.mask.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in MASK");
+    assert!(renderer.layers_fx().affine.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in AFFINE");
+    assert!(renderer.layers_fx().mask.is_none(), "primary ISOLATION prewarm must stay FXC-free without opt-in MASK");
     let mid = ((16 * 64 + 24) * 4) as usize;
     assert!((pixels[mid + 3] as i16 - 128).abs() <= 2, "half-opacity layer pixel: {:?}", &pixels[mid..mid + 4]);
 
@@ -610,8 +610,8 @@ fn first_effect_frames_reuse_warmed_pipelines_without_synchronous_compilation() 
     );
     assert!(renderer.breakers.health(breaker::Feature::PlusLighter).working());
     assert!(renderer.breakers.health(breaker::Feature::LayerBlur).working());
-    assert!(renderer.layers.scroll_fade_blur.pipelines.is_none(), "primary LAYER_BLUR prewarm must stay FXC-free without opt-in SCROLL_FADE_BLUR");
-    assert!(renderer.effect_warm.is_consumed(), "all warmed pipelines harvested");
+    assert!(renderer.layers_fx().scroll_fade_blur.pipelines.is_none(), "primary LAYER_BLUR prewarm must stay FXC-free without opt-in SCROLL_FADE_BLUR");
+    assert!(renderer.effect_warm_fx().is_consumed(), "all warmed pipelines harvested");
     let glow_outside = ((6 * 64 + 24) * 4) as usize;
     assert!(pixels[glow_outside + 3] > 0, "layer blur spreads past rect edge: {:?}", &pixels[glow_outside..glow_outside + 4]);
 }
@@ -627,7 +627,7 @@ fn glass_only_effect_backdrop_frame_allocates_zero_rgba16float_backdrops() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &[rect([0.0, 0.0, 32.0, 32.0], [1.0; 4])]);
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 
     let mut glass_slot = rect([0.0, 0.0, 16.0, 16.0], [0.0, 0.0, 0.0, 1.0]);
     glass_slot.params = [1.0, KIND_EFFECT, 0.0, 1.0];
@@ -646,7 +646,7 @@ fn add_layer_format_and_plus_lighter_clone_when_vertex_entry_is_vs() {
     // Settle Windows pinned-pipeline background worker first; no submit happened so effect_warm stays Idle.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (32, 16));
     renderer.wait_pinned();
-    assert!(renderer.effect_warm.is_idle());
+    assert!(renderer.effect_warm_fx().is_idle());
     // Frame 1 (no warming yet): synchronous isolation on OFFSCREEN_FORMAT shares the main
     // Rgba8Unorm uber pipeline and clones composites (0 new pipelines).
     let before_iso = live_render_pipelines(&gpu.device);
@@ -679,7 +679,7 @@ fn synchronous_fallback_works_while_worker_is_in_flight() {
     // Hold the background worker at a gate so it is guaranteed still Warming during Frame 2.
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let gate_worker = gate.clone();
-    renderer.effect_warm.on_step = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_step = Some(Arc::new(move || {
         let (lock, cv) = &*gate_worker;
         let mut guard = lock.lock().unwrap();
         guard.0 = true;
@@ -699,7 +699,7 @@ fn synchronous_fallback_works_while_worker_is_in_flight() {
             guard = cv.wait(guard).unwrap();
         }
     }
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
 
     // Render an isolated layer while the worker is still blocked before it began isolation: the
     // frame claims the effect, builds it synchronously without blocking and draws the exact
@@ -719,7 +719,7 @@ fn synchronous_fallback_works_while_worker_is_in_flight() {
     }
     renderer.wait_effect_warm();
     renderer.poll_effect_warm();
-    let State::Ready(warmed) = &renderer.effect_warm.state else { panic!("remaining unbuilt features stay ready") };
+    let State::Ready(warmed) = &renderer.effect_warm_fx().state else { panic!("remaining unbuilt features stay ready") };
     assert_eq!(warmed.reported, PrewarmEffects::ALL.without(PrewarmEffects::ISOLATION), "the worker never builds what a frame claimed");
     assert!(warmed.isolation.is_none());
 }
@@ -756,8 +756,8 @@ fn breaker_refusal_on_background_worker_drops_invalid_pipelines() {
         assert!(matches!(renderer.breakers.health(feature), breaker::Health::Broken));
         match feature {
             breaker::Feature::Isolation => assert!(!renderer.extra.iter().any(|(f, _)| *f == renderer.layer_format())),
-            breaker::Feature::PlusLighter => assert!(renderer.layers.additive.is_none()),
-            breaker::Feature::LayerBlur => assert!(renderer.layers.blur.is_none()),
+            breaker::Feature::PlusLighter => assert!(renderer.layers_fx().additive.is_none()),
+            breaker::Feature::LayerBlur => assert!(renderer.layers_fx().blur.is_none()),
         }
     }
 }
@@ -774,20 +774,20 @@ fn classic_to_windfoil_swap_invalidates_stale_warmed_pipelines_and_rewarms() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &[rect([0.0, 0.0, 64.0, 48.0], [0.0; 4])]);
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 
     // Switch Classic -> Windfoil.
     if !renderer.select(&gpu.device, variant::Event::OutlinesWanted) {
         return;
     }
-    assert!(renderer.effect_warm.is_idle(), "shader swap must discard Classic warmed pipelines and reset to Idle");
+    assert!(renderer.effect_warm_fx().is_idle(), "shader swap must discard Classic warmed pipelines and reset to Idle");
 
     // Re-warm Windfoil pipelines and verify isolated layer + backdrop blur render cleanly
     // with zero validation errors and zero synchronous pipeline compiles.
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
     renderer.wait_pinned();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
 
     #[cfg(feature = "test-gpu-counters")]
     let before = live_render_pipelines(&gpu.device);
@@ -817,7 +817,7 @@ fn renderer_drop_cancels_and_drains_worker_cleanly() {
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let steps_worker = steps.clone();
     let gate_worker = gate.clone();
-    renderer.effect_warm.on_step = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_step = Some(Arc::new(move || {
         let n = steps_worker.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
             let (lock, cv) = &*gate_worker;
@@ -877,7 +877,7 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
     // Hold worker on a gate so we verify Warming keeps renderer.shader resident.
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     let gate_worker = gate.clone();
-    renderer.effect_warm.on_step = Some(Arc::new(move || {
+    renderer.effect_warm_fx_mut().on_step = Some(Arc::new(move || {
         let (lock, cv) = &*gate_worker;
         let mut guard = lock.lock().unwrap();
         guard.0 = true;
@@ -890,9 +890,9 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
     // Frame 1 (Idle): shader stays resident.
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.wait_pinned();
-    assert!(renderer.effect_warm.is_idle());
+    assert!(renderer.effect_warm_fx().is_idle());
     assert!(renderer.shader.is_some(), "Idle effect_warm must keep shader resident");
-    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+    assert_eq!(renderer.effect_warm_fx().startup_shader_drop, StartupShaderDrop::Pending);
 
     // Start warming and pause worker inside Warming: preparing another frame keeps shader resident.
     renderer.warm_effects(&gpu.device);
@@ -903,10 +903,10 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
             guard = cv.wait(guard).unwrap();
         }
     }
-    assert!(renderer.effect_warm.is_warming());
+    assert!(renderer.effect_warm_fx().is_warming());
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     assert!(renderer.shader.is_some(), "Warming effect_warm must keep shader resident");
-    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+    assert_eq!(renderer.effect_warm_fx().startup_shader_drop, StartupShaderDrop::Pending);
 
     // Let worker finish -> next prepare immediately drops shader modules and DX12 shader_cache.
     {
@@ -916,9 +916,9 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
         cv.notify_all();
     }
     renderer.wait_effect_warm();
-    assert!(renderer.effect_warm.is_ready());
+    assert!(renderer.effect_warm_fx().is_ready());
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
-    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Dropped);
+    assert_eq!(renderer.effect_warm_fx().startup_shader_drop, StartupShaderDrop::Dropped);
     assert!(renderer.shader.is_none(), "settled startup must drop Renderer::shader immediately");
     if let Some(cache) = crate::render::pipelines::cache::for_device(&gpu.device) {
         assert!(
@@ -947,8 +947,8 @@ fn startup_shader_drop_runs_once_after_effect_warm_and_pinned_settle() {
     assert_eq!(live_render_pipelines(&gpu.device) - before_blur, 0);
 
     // Shader change re-arms startup_shader_drop to Pending.
-    renderer.effect_warm.shader_changed();
-    assert_eq!(renderer.effect_warm.startup_shader_drop, StartupShaderDrop::Pending);
+    renderer.effect_warm_fx_mut().shader_changed();
+    assert_eq!(renderer.effect_warm_fx().startup_shader_drop, StartupShaderDrop::Pending);
 }
 
 #[test]
@@ -976,7 +976,7 @@ fn secondary_prewarm_warms_affine_mask_and_scroll_fade_blur_fxc_free() {
     };
     renderer.warm_effects(&gpu.device);
     renderer.wait_effect_warm();
-    match &renderer.effect_warm.state {
+    match &renderer.effect_warm_fx().state {
         State::Ready(w) => {
             let affine = w.affine.as_ref().expect("SECONDARY must warm AFFINE");
             let mask = w.mask.as_ref().expect("SECONDARY must warm MASK");

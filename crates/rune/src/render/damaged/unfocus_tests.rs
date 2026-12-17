@@ -67,7 +67,7 @@ fn sustained_unfocus_releases_retained_damage_and_spare_layers_and_recovers_on_r
     // Frame 1: allocate a real isolated layer target, then hide it so a spare layer parks.
     renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
     assert!(
-        renderer.layers.targets.iter().any(Option::is_some),
+        renderer.layers_fx().targets.iter().any(Option::is_some),
         "overlapping children under opacity(0.6) must allocate an isolated layer target",
     );
     rt.update(|on, tx| {

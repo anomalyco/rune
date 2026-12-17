@@ -45,9 +45,9 @@ fn gpu_tiled_el_cache_matches_uncached_across_seam_and_reuses_on_scroll() {
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
     assert!(
-        renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+        renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
         "oversized cache must use Disposition::Tiled: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
     let s1 = renderer.layer_stats();
     let row_bytes = (512u64 + 192) * 512 * 4;
@@ -148,7 +148,7 @@ fn gpu_tiled_el_cache_evicts_lru_and_recycles_within_tight_budget() {
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
         assert!(
-            renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+            renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
             "row {row}: oversized cache must use Disposition::Tiled",
         );
         let stats = renderer.layer_stats();
@@ -189,7 +189,7 @@ fn gpu_tiled_el_cache_falls_back_when_visible_tiles_exceed_budget() {
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out, &mut rt);
     assert!(
-        !renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+        !renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
         "over-budget visible tile set must fall back cleanly",
     );
     assert!(rt.text.atlas.resident_caches.is_empty());
@@ -286,9 +286,9 @@ fn gpu_over_budget_2048_to_4096_panes_route_to_tiled_within_default_sdr_budget()
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_cached, &mut rt);
     assert!(
-        renderer.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+        renderer.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
         "1600x3000 pane must route to Disposition::Tiled: {:?}",
-        renderer.layers.planner.dispositions,
+        renderer.layers_fx().planner.dispositions,
     );
     let s1 = renderer.layer_stats();
     assert!(s1.bytes <= DEFAULT_SDR_BUDGET, "1600x3000 tiles {} exceeded 16 MiB", s1.bytes);
@@ -349,7 +349,7 @@ fn gpu_over_budget_2048_to_4096_panes_route_to_tiled_within_default_sdr_budget()
     rt_r.frame(0.0);
     ren_r.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out_r, &mut rt_r);
     assert!(
-        ren_r.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
+        ren_r.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })),
         "clipped 2880x1800 pane must route to Disposition::Tiled",
     );
     let sr = ren_r.layer_stats();
@@ -388,16 +388,16 @@ fn gpu_monolithic_tiled_transitions_and_budget_contention_stay_within_cap() {
     // Frame 1: 1600x1024 fits monolithically (~6.9 MiB <= 16 MiB).
     rt1.frame(0.0);
     ren1.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out1, &mut rt1);
-    assert!(ren1.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
-    assert!(ren1.layers.tiled.active.is_empty());
+    assert!(ren1.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
+    assert!(ren1.layers_fx().tiled.active.is_empty());
     assert!(rt1.text.atlas.resident_cache_tiles.is_empty());
 
     // Frame 2: Grow to 1600x3000 -> routes to Tiled and drops stale monolithic entry from `retained`.
     rt1.update(|h, tx| { *h = 3000.0; tx.motion(crate::Spring::NONE); });
     rt1.frame(1.0 / 60.0);
     ren1.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out1, &mut rt1);
-    assert!(ren1.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
-    assert!(ren1.layers.retained.is_empty(), "stale monolithic target must be dropped on mono->tiled transition");
+    assert!(ren1.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
+    assert!(ren1.layers_fx().retained.is_empty(), "stale monolithic target must be dropped on mono->tiled transition");
     assert!(!rt1.text.atlas.resident_cache_tiles.is_empty());
     assert!(ren1.layer_stats().bytes <= DEFAULT_SDR_BUDGET);
 
@@ -405,8 +405,8 @@ fn gpu_monolithic_tiled_transitions_and_budget_contention_stay_within_cap() {
     rt1.update(|h, tx| { *h = 1024.0; tx.motion(crate::Spring::NONE); });
     rt1.frame(1.0 / 60.0);
     ren1.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out1, &mut rt1);
-    assert!(ren1.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
-    assert!(ren1.layers.tiled.active.is_empty() && ren1.layers.tiled.retained.is_empty());
+    assert!(ren1.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
+    assert!(ren1.layers_fx().tiled.active.is_empty() && ren1.layers_fx().tiled.retained.is_empty());
     assert!(rt1.text.atlas.resident_cache_tiles.is_empty());
     assert!(ren1.layer_stats().bytes <= DEFAULT_SDR_BUDGET);
 
@@ -444,23 +444,23 @@ fn gpu_monolithic_tiled_transitions_and_budget_contention_stay_within_cap() {
     // Frame 1: A claims 4 MiB monolithic; B (4.75 MiB mono > 4 MiB remaining) routes to 2 MiB tiles.
     rt2.frame(0.0);
     ren2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out2, &mut rt2);
-    assert!(ren2.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
-    assert!(ren2.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
+    assert!(ren2.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Render { cache: Some(_), .. })));
+    assert!(ren2.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
     assert!(ren2.layer_stats().bytes <= CONTENTION_BUDGET);
 
     // Frame 2: Warm hit keeps A monolithic Cached (never routed to tiling) and B Tiled with 0 passes.
     rt2.invalidate();
     rt2.frame(1.0 / 60.0);
     ren2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out2, &mut rt2);
-    assert!(ren2.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Cached { cache: Some(_), .. })));
-    assert!(ren2.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
+    assert!(ren2.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Cached { cache: Some(_), .. })));
+    assert!(ren2.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
     assert_eq!(ren2.layer_stats().extra_passes, 0);
 
     // Frame 3: Hide A while B stays elided -> B must keep compositing from its warm tiles (no blank flash).
     rt2.update(|show_a, tx| { *show_a = false; tx.motion(crate::Spring::NONE); });
     rt2.frame(1.0 / 60.0);
     ren2.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &out2, &mut rt2);
-    assert!(ren2.layers.planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
+    assert!(ren2.layers_fx().planner.dispositions.iter().any(|d| matches!(d, Disposition::Tiled { .. })));
     assert_eq!(ren2.layer_stats().extra_passes, 0);
     assert!(ren2.layer_stats().bytes <= CONTENTION_BUDGET);
     let px = out2.read(&gpu.device);

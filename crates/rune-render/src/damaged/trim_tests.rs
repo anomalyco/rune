@@ -396,14 +396,14 @@ fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_id
     let plain = [rect_inst(0.0, 0.0, 64.0, 64.0, 1.0)];
     renderer.prepare_layers(&device, &queue, &cached, (128, 128));
     renderer.prepare_layers(&device, &queue, &plain, (128, 128));
-    assert!(!renderer.layers.retained.is_empty());
+    assert!(!renderer.layers_fx().retained.is_empty());
 
     // `give_back(false)` drains retained & spare pools completely (no unpromoted volatile leftovers).
     let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
     let images = rune_image::pixels::ImageAtlas::default();
     renderer.give_back(false, &mut resident, &images);
-    assert!(renderer.layers.retained.is_empty());
-    assert!(renderer.layers.spare.is_empty());
+    assert!(renderer.layers_fx().retained.is_empty());
+    assert!(renderer.layers_fx().spare.is_empty());
     assert!(!resident.contains_key(&42));
 
     // Detached renderer has no confirmed-idle device lease, so `mark_damage_retained_volatile`

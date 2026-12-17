@@ -95,8 +95,8 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     ];
     let target1 = Offscreen::new(&device, 128, 128);
     renderer.prepare(&device, &queue, &mut atlas, &frame1, (128, 128));
-    assert!(renderer.layers.targets.iter().any(Option::is_some));
-    let blur = renderer.backdrop_blur.as_ref().expect("backdrop blur allocated");
+    assert!(renderer.layers_fx().targets.iter().any(Option::is_some));
+    let blur = renderer.backdrop_blur_fx().expect("backdrop blur allocated");
     let pyr1 = blur.pyramid.as_ref().expect("backdrop blur pyramid allocated");
     assert!(pyr1._down_texture.width() > 0 && pyr1._up_texture.width() > 0);
     assert_eq!(blur._dummy_texture.width(), 1);
@@ -121,8 +121,7 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     let target2 = Offscreen::new(&device, 256, 256);
     renderer.prepare(&device, &queue, &mut atlas, &frame2, (256, 256));
     let pyr2_gen = renderer
-        .backdrop_blur
-        .as_ref()
+        .backdrop_blur_fx()
         .and_then(|b| b.pyramid.as_ref())
         .expect("resized pyramid allocated")
         .generation;
@@ -143,12 +142,11 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
 
     // Trim & full give_back drop layer targets, backdrop copies, and blur pyramid cleanly.
     renderer.give_back_evicting_active(&mut resident, &images);
-    assert!(renderer.layers.targets.iter().all(Option::is_none));
+    assert!(renderer.layers_fx().targets.iter().all(Option::is_none));
     assert!(renderer.backdrops.is_empty());
     assert!(
         renderer
-            .backdrop_blur
-            .as_ref()
+            .backdrop_blur_fx()
             .is_none_or(|b| b.pyramid.is_none()),
         "give_back should drop backdrop blur pyramid",
     );

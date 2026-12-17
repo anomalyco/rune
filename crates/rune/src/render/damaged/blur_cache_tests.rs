@@ -196,7 +196,7 @@ fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zer
         let (p2, d2) = render_armed(&gpu, &mut renderer, atlas, &f1, Some(&caret_dirty), clear, size);
         assert_eq!(d2, Ok(KeptDraw::Whole));
         assert_eq!(p2, render_fresh(&gpu, atlas, &f1, clear, size));
-        assert_eq!(renderer.backdrop_blur.as_ref().unwrap().batch_count(), 1);
+        assert_eq!(renderer.backdrop_blur_fx().unwrap().batch_count(), 1);
         let passes_after_seed = renderer.backdrop_blur_encoded_passes();
         assert!(passes_after_seed > 0, "seed frame must encode blur pyramid");
 
@@ -257,7 +257,7 @@ fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_a
     for _ in 0..2 {
         assert_eq!(render_armed(&gpu, &mut r_evict, atlas, &s1, Some(&caret_dirty), clear, size).1, Ok(KeptDraw::Whole));
     }
-    r_evict.backdrop_blur.as_mut().unwrap().drop_pyramid();
+    r_evict.backdrop_blur_fx_mut().unwrap().drop_pyramid();
     let passes_evict = r_evict.backdrop_blur_encoded_passes();
     let s_caret = build([0.9, 0.2, 0.2, 1.0], [0.2, 0.2, 0.9, 1.0], [0.1, 0.1, 0.1, 1.0]);
     let (px_ev, d_ev) = render_armed(&gpu, &mut r_evict, atlas, &s_caret, Some(&caret_dirty), clear, size);
@@ -293,7 +293,7 @@ fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_a
     for _ in 0..2 {
         assert_eq!(render_armed(&gpu, &mut r_multi, atlas, &m1, Some(&far_dirty), clear, size).1, Ok(KeptDraw::Whole));
     }
-    assert_eq!(r_multi.backdrop_blur.as_ref().unwrap().batch_count(), 2);
+    assert_eq!(r_multi.backdrop_blur_fx().unwrap().batch_count(), 2);
     let m2 = build_multi([0.1, 0.9, 0.9, 1.0]);
     let (px_m, d_m) = render_armed(&gpu, &mut r_multi, atlas, &m2, Some(&[[46, 28, 6, 20]]), clear, size);
     assert_eq!(d_m, Err("backdrop blur"));
@@ -558,7 +558,7 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
     let mut r_hi = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r_hi.attach_gpu(&gpu);
     r_hi.images.resize_with(66, || None);
-    r_hi.layers.resize_image_versions(66);
+    r_hi.layers_fx_mut().resize_image_versions(66);
     let hi_scene = vec![
         rect_inst([0.0, 0.0, size.0 as f32, size.1 as f32], [0.05, 0.05, 0.08, 1.0]),
         image_inst([40.0, 24.0, 40.0, 40.0], 64, [0, 0, 16, 16]),
@@ -567,10 +567,10 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
     ];
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     let passes_hi = r_hi.backdrop_blur_encoded_passes();
-    r_hi.layers.bump_image_page_content(65);
+    r_hi.layers_fx_mut().bump_image_page_content(65);
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     assert_eq!(r_hi.backdrop_blur_encoded_passes(), passes_hi, "page 65 (> blur.at) must not alias page 64");
-    r_hi.layers.bump_image_page_content(64);
+    r_hi.layers_fx_mut().bump_image_page_content(64);
     let _ = render_whole_owned(&gpu, &mut r_hi, atlas, &hi_scene, clear, size);
     assert!(r_hi.backdrop_blur_encoded_passes() > passes_hi, "page 64 (<= blur.at) must invalidate immediately");
 
@@ -729,7 +729,7 @@ fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_
 
     // 4. drop_pyramid() invalidates cached reuse on the next whole-frame draw.
     let passes_before_evict = r_drop.backdrop_blur_encoded_passes();
-    r_drop.backdrop_blur.as_mut().unwrap().drop_pyramid();
+    r_drop.backdrop_blur_fx_mut().unwrap().drop_pyramid();
     let (px_ev, _) = render_whole_owned(&gpu, &mut r_drop, atlas, &scene, clear_a, size);
     assert!(r_drop.backdrop_blur_encoded_passes() > passes_before_evict, "drop_pyramid() must recompute");
     assert_eq!(px_ev, render_fresh(&gpu, atlas, &scene, clear_a, size));
