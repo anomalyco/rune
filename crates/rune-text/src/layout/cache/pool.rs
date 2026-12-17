@@ -12,7 +12,7 @@ use super::tracker::{shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
 use super::{Cache, CacheValue, Entry, LAYOUTS_GAUGE, LayoutTracker, ShapeIndex};
-use crate::{BrokenParagraph, ParagraphLayout};
+use crate::{BrokenParagraph, ParagraphLayout, ShapedParagraph};
 
 /// Maximum single-owner `Rc<BrokenParagraph>` boxes held in the recycle pool.
 pub(super) const RECYCLE_POOL_MAX_SLOTS: usize = 256;
@@ -26,11 +26,32 @@ const RECYCLE_MIN_EST_BYTES: usize = 5120;
 /// Bound on tracked oversized `Keep::Owned` retained capacities so standalone owned drops never grow unbounded.
 const OWNED_CAPS_MAX: usize = 512;
 
-/// Byte-bounded scratch pool of single-owner `BrokenParagraph` backing buffers recycled from
-/// superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE` and cleared on
-/// `ColdTrim` / `IdleRest`.
+fn select_slot_index<T>(slots: &VecDeque<(T, usize)>, want: usize) -> Option<usize> {
+    if slots.is_empty() {
+        return None;
+    }
+    let max_cap = want.max(RECYCLE_MIN_EST_BYTES).saturating_mul(4);
+    slots
+        .iter()
+        .enumerate()
+        .filter(|&(_, (_, c))| *c <= max_cap && *c >= want)
+        .min_by_key(|&(_, (_, c))| *c)
+        .or_else(|| {
+            slots
+                .iter()
+                .enumerate()
+                .filter(|&(_, (_, c))| *c <= max_cap)
+                .max_by_key(|&(_, (_, c))| *c)
+        })
+        .map(|(i, _)| i)
+}
+
+/// Byte-bounded scratch pool of single-owner `BrokenParagraph` and `ShapedParagraph` backing
+/// buffers recycled from superseded/evicted layouts and paragraphs, accounted to `LAYOUTS_GAUGE`
+/// and cleared on `ColdTrim` / `IdleRest`.
 pub(super) struct BrokenParagraphPool {
     slots: VecDeque<(Rc<BrokenParagraph>, usize)>,
+    shaped_slots: VecDeque<(Arc<ShapedParagraph>, usize)>,
     bytes: usize,
     gauge: procwatch::Lease,
     /// Retained capacity overrides for `Keep::Owned` layouts (e.g. `ParagraphLayout` lines) that
@@ -42,6 +63,7 @@ impl BrokenParagraphPool {
     fn new() -> Self {
         Self {
             slots: VecDeque::new(),
+            shaped_slots: VecDeque::new(),
             bytes: 0,
             gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
             owned_caps: HashMap::default(),
@@ -92,21 +114,22 @@ impl BrokenParagraphPool {
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return 0;
         };
-        layout.clear();
+        let shaped = layout.clear_taking_shaped();
         let retained = stage2_heap_bytes(layout);
         if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
             return 0;
         }
-        pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(rc, retained);
-        retained
+        let p = pool.get_or_insert_with(|| Box::new(Self::new()));
+        p.push_deferred(rc, retained);
+        let shaped_added = p.push_shaped_deferred(shaped, max_bytes - retained);
+        retained.saturating_add(shaped_added)
     }
 
     /// Clears a uniquely-owned `Rc<BrokenParagraph>` (`strong_count == 1 && weak_count == 0`) via
-    /// `Rc::get_mut` + `Layout::clear()` while preserving both the `RcBox` allocation and backing
-    /// `Vec` capacities, admitting it into the byte-bounded pool without bumping `gauge` yet so
-    /// the caller can release active-cache gauge bytes first (zero double-counting).
-    ///
+    /// `Rc::get_mut` + `clear_taking_shaped()` while preserving both the `RcBox` allocation and
+    /// backing `Vec` capacities (plus its uniquely-owned `Arc<ShapedParagraph>` when available),
+    /// admitting them into the byte-bounded pool without bumping `gauge` yet so the caller can
+    /// release active-cache gauge bytes first (zero double-counting).
     pub(super) fn push_rc_deferred(
         pool: &mut Option<Box<Self>>,
         mut rc: Rc<BrokenParagraph>,
@@ -115,13 +138,14 @@ impl BrokenParagraphPool {
         let Some(layout) = Rc::get_mut(&mut rc) else {
             return false;
         };
-        layout.clear();
+        let shaped = layout.clear_taking_shaped();
         let retained = stage2_heap_bytes(layout);
         if retained == 0 || retained > RECYCLE_POOL_MAX_BYTES {
             return false;
         }
-        pool.get_or_insert_with(|| Box::new(Self::new()))
-            .push_deferred(rc, retained);
+        let p = pool.get_or_insert_with(|| Box::new(Self::new()));
+        p.push_deferred(rc, retained);
+        let _ = p.push_shaped_deferred(shaped, RECYCLE_POOL_MAX_BYTES);
         true
     }
 
@@ -160,13 +184,41 @@ impl BrokenParagraphPool {
         while self.slots.len() >= RECYCLE_POOL_MAX_SLOTS
             || self.bytes.saturating_add(cost) > RECYCLE_POOL_MAX_BYTES
         {
-            let Some((_, dropped_cost)) = self.slots.pop_front() else {
+            if let Some((_, dropped_cost)) = self.slots.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else if let Some((_, dropped_cost)) = self.shaped_slots.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped_cost);
+            } else {
+                break;
+            }
+        }
+        self.slots.push_back((rc, cost));
+        self.bytes = self.bytes.saturating_add(cost);
+    }
+
+    fn push_shaped_deferred(&mut self, mut shaped: Arc<ShapedParagraph>, max_bytes: usize) -> usize {
+        let Some(inner) = Arc::get_mut(&mut shaped) else {
+            return 0;
+        };
+        inner.clear();
+        let retained = shaped_heap_bytes(inner);
+        if retained == 0 || retained > max_bytes || retained > RECYCLE_POOL_MAX_BYTES {
+            return 0;
+        }
+        while self.shaped_slots.len() >= RECYCLE_POOL_MAX_SLOTS
+            || self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES
+        {
+            let Some((_, dropped_cost)) = self.shaped_slots.pop_front() else {
                 break;
             };
             self.bytes = self.bytes.saturating_sub(dropped_cost);
         }
-        self.slots.push_back((rc, cost));
-        self.bytes = self.bytes.saturating_add(cost);
+        if self.bytes.saturating_add(retained) > RECYCLE_POOL_MAX_BYTES {
+            return 0;
+        }
+        self.shaped_slots.push_back((shaped, retained));
+        self.bytes = self.bytes.saturating_add(retained);
+        retained
     }
 
     #[inline]
@@ -178,28 +230,21 @@ impl BrokenParagraphPool {
     /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers,
     /// returning `(rc, retained_capacity_bytes)`.
     pub(super) fn take(&mut self, want: usize) -> Option<(Rc<BrokenParagraph>, usize)> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let max_cap = want.max(RECYCLE_MIN_EST_BYTES).saturating_mul(4);
-        let idx = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(_, (_, c))| *c <= max_cap && *c >= want)
-            .min_by_key(|&(_, (_, c))| *c)
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, (_, c))| *c <= max_cap)
-                    .max_by_key(|&(_, (_, c))| *c)
-            })
-            .map(|(i, _)| i)?;
+        let idx = select_slot_index(&self.slots, want)?;
         let (rc, cap) = self.slots.swap_remove_front(idx)?;
         self.bytes = self.bytes.saturating_sub(cap);
         self.gauge.set(self.bytes);
         Some((rc, cap))
+    }
+
+    /// Takes a pooled `Arc<ShapedParagraph>` whose retained capacity estimate fits within
+    /// `4 * want.max(RECYCLE_MIN_EST_BYTES)` so tiny labels never hijack oversized buffers.
+    pub(super) fn take_shaped(&mut self, want: usize) -> Option<Arc<ShapedParagraph>> {
+        let idx = select_slot_index(&self.shaped_slots, want)?;
+        let (shaped, cap) = self.shaped_slots.swap_remove_front(idx)?;
+        self.bytes = self.bytes.saturating_sub(cap);
+        self.gauge.set(self.bytes);
+        Some(shaped)
     }
 
     #[inline]
@@ -267,6 +312,43 @@ impl Cache<Rc<BrokenParagraph>> {
         if let Some(pool) = self.recycle.as_mut() {
             pool.sync_gauge();
         }
+    }
+
+    /// Accounts for lazy Stage-2 inline glyph buffer growth on a cached `BrokenParagraph`
+    /// so `Entry::cost`, `Cache::bytes`, SLRU counters, and `LayoutTracker` remain in sync.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_stage2_growth(&mut self, layout: &Rc<BrokenParagraph>, added: usize) {
+        if added == 0 {
+            return;
+        }
+        let key = layout.cache_key.get();
+        let Some(entry) = self.map.get_mut(&key) else {
+            return;
+        };
+        if !Rc::ptr_eq(&entry.value, layout) {
+            return;
+        }
+        let add_u32 = added.min(u32::MAX as usize) as u32;
+        let next = entry.cost.saturating_add(add_u32);
+        let delta = next - entry.cost;
+        if delta == 0 {
+            return;
+        }
+        entry.cost = next;
+        let delta_u64 = u64::from(delta);
+        self.bytes = self.bytes.saturating_add(delta_u64);
+        if entry.used == self.used_gen {
+            self.used_gen_bytes = self.used_gen_bytes.saturating_add(delta_u64);
+        }
+        if !entry.is_promoted() {
+            self.prob_bytes = self.prob_bytes.saturating_add(delta_u64);
+        }
+        if procwatch::gauges_enabled() {
+            let addr = Rc::as_ptr(layout).addr();
+            self.tracker.with_mut(|tr| tr.grow_active(addr, delta));
+        }
+        self.sync_gauge();
     }
 
     /// Splits a removed entry's `cost` into `(stage2_floor, owned_s1)` for `target_shaped`.

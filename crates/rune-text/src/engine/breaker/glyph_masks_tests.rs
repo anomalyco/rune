@@ -69,15 +69,20 @@ fn oversized_paragraph_exceeding_32768_glyphs_leaves_inline_buffers_empty_and_st
     let style = TextStyle::new(14.0, 400.0);
     let big = "a".repeat(MAX_INLINE_GLYPHS + 16);
     let layout = ts.layout_rich(&big, &[], style, 1.0, None);
-    assert!(!layout.has_inline_glyphs(), "paragraphs above 32,768 glyphs must skip inline storage");
-    assert_eq!(layout.broken_glyphs.capacity(), 0);
-    assert_eq!(layout.glyph_masks.capacity(), 0);
-    assert_eq!(layout.broken_runs.capacity(), 0);
+    assert!(!layout.has_inline_glyphs(), "inline storage starts unpopulated before first paint");
+    assert_eq!(layout.inline_glyphs.borrow().broken_glyphs.capacity(), 0);
 
     // Cached emission falls back transparently to streaming with 0 B inline storage.
     let mut cached = Vec::new();
     let mut direct = Vec::new();
     ts.glyphs_in_lines_cached(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut cached);
+    assert!(!layout.has_inline_glyphs(), "paragraphs above 32,768 glyphs must skip inline storage");
+    {
+        let ig = layout.inline_glyphs.borrow();
+        assert_eq!(ig.broken_glyphs.capacity(), 0);
+        assert_eq!(ig.glyph_masks.capacity(), 0);
+        assert_eq!(ig.broken_runs.capacity(), 0);
+    }
     ts.glyphs_in_lines(&layout, 0..layout.len(), [0.0, 0.0], 1.0, false, &mut direct);
     assert_eq!(cached.len(), direct.len());
     assert!(cached.len() > MAX_INLINE_GLYPHS);
@@ -99,10 +104,11 @@ fn shared_broken_paragraph_invalidates_masks_across_fresh_text_systems() {
 
     let style = TextStyle::new(14.0, 400.0);
     let shared = ts1.layout_rich("Hello owner_id!", &[], style, 1.0, None);
-    assert!(shared.has_inline_glyphs());
+    assert!(!shared.has_inline_glyphs(), "inline glyph storage must populate lazily on first paint");
 
     let mut q1 = Vec::new();
     ts1.glyphs_in_lines_cached(&shared, 0..shared.len(), [0.0, 0.0], 1.0, true, &mut q1);
+    assert!(shared.has_inline_glyphs());
     assert!(!q1.is_empty());
     assert_eq!(shared.mask_stamp.get().owner_id, ts1.atlas.owner_id);
     assert!(shared.placed_inline_mask_count() > 0);

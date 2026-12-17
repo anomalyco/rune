@@ -324,9 +324,15 @@ pub fn finalize_span_metrics(
     builder: &mut ShapedParagraphBuilder,
     quantize: bool,
 ) {
-    let mut out_metrics = Vec::with_capacity(flattened.styles.len());
-    let mut out_flags = Vec::with_capacity(flattened.styles.len());
-    let mut out_span_ids = Vec::with_capacity(flattened.styles.len());
+    let mut out_metrics = std::mem::take(&mut builder.span_metrics);
+    let mut out_flags = std::mem::take(&mut builder.span_flags);
+    let mut out_span_ids = std::mem::take(&mut builder.style_span_ids);
+    out_metrics.clear();
+    out_flags.clear();
+    out_span_ids.clear();
+    out_metrics.reserve(flattened.styles.len());
+    out_flags.reserve(flattened.styles.len());
+    out_span_ids.reserve(flattened.styles.len());
 
     let mut root_x_height = 0.0_f32;
     let mut root_ascent = 0.0_f32;

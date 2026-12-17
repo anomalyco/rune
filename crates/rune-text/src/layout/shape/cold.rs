@@ -287,8 +287,9 @@ impl TextSystem {
         let can_record_incr = keep != Keep::Secret
             && !spec.redacted
             && stamp_id
-            && !text.is_empty()
+            && text.len() >= incremental::MIN_INCR_TEXT_BYTES
             && text.len() <= incremental::MAX_INCR_TEXT_BYTES
+            && (keep == Keep::Owned || crate::paragraphs::keying::hints::lookup_edit_hint(text).is_some())
             && !scan.has_para_break
             && first_tab.is_none()
             && !scan.has_ctrl
@@ -315,6 +316,7 @@ impl TextSystem {
                               aliases: &crate::fonts::aliases::FamilyAliases,
                               arena: &mut SpanArena,
                               engine_boxes: &mut Vec<crate::engine::InlineBox>,
+                              recycled_shaped: Option<std::sync::Arc<crate::ShapedParagraph>>,
                               p: BuildPass<'_>| {
             let BuildPass { exact, weights, fits, font_scales, bold, family_overrides, mono_quant } = p;
             arena.clear();
@@ -472,16 +474,18 @@ impl TextSystem {
                 };
             }
             engine_scratch.shaper.ascii_font_hint = None;
+            let recycled = recycled_shaped.or_else(|| target.take_shaped_if_unique());
             let shaped = crate::fonts::web_fallback::with_platform_family_scope(
                 text, sans, mono, mono_style, spans, &scratch.resolved_styles.families,
                 || {
-                    engine_scratch.shape_analyzed_paragraph(
+                    engine_scratch.shape_analyzed_paragraph_with_recycled(
                         text,
                         &default_span,
                         &override_spans,
                         engine_boxes,
                         true,
                         fonts,
+                        recycled,
                     )
                 },
             );
@@ -538,6 +542,9 @@ impl TextSystem {
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
+        let recycled_shaped = (keep != Keep::Secret && !spec.redacted)
+            .then(|| self.layouts.take_recycled_shaped(text.len()))
+            .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         self.engine_scratch.analyze_paragraph(
@@ -549,7 +556,7 @@ impl TextSystem {
         );
         build_into(
             layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-            &mut arena, &mut engine_boxes,
+            &mut arena, &mut engine_boxes, recycled_shaped,
             BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
         );
         let plain_ascii_clean = scan.is_ascii
@@ -567,7 +574,7 @@ impl TextSystem {
                 weights.extend(weight_corr);
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &font_scales, bold: &pre_bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -592,7 +599,7 @@ impl TextSystem {
             if fits != pre_fits || bold != pre_bold {
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -623,7 +630,7 @@ impl TextSystem {
             if !exact.is_empty() {
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes,
+                    &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -636,7 +643,7 @@ impl TextSystem {
                 if !mono_quant.is_empty() {
                     build_into(
                         layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                        &mut arena, &mut engine_boxes,
+                        &mut arena, &mut engine_boxes, None,
                         BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &mono_quant },
                     );
                 }

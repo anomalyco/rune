@@ -360,6 +360,30 @@ impl EngineScratch {
         quantize: bool,
         collection: &FontCollection,
     ) -> Arc<ShapedParagraph> {
+        self.shape_analyzed_paragraph_with_recycled(
+            text,
+            default_span,
+            override_spans,
+            inline_boxes,
+            quantize,
+            collection,
+            None,
+        )
+    }
+
+    /// Like [`Self::shape_analyzed_paragraph`], reusing a uniquely-owned pooled
+    /// [`Arc<ShapedParagraph>`] and its backing `Vec` capacities when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_analyzed_paragraph_with_recycled(
+        &mut self,
+        text: &str,
+        default_span: &SpanInput<'_>,
+        override_spans: &[SpanInput<'_>],
+        inline_boxes: &[InlineBox],
+        quantize: bool,
+        collection: &FontCollection,
+        recycled: Option<Arc<ShapedParagraph>>,
+    ) -> Arc<ShapedParagraph> {
         self.shape_passes = self.shape_passes.saturating_add(1);
         debug_assert_eq!(
             self.analysis.analyzed_text_len(),
@@ -377,13 +401,15 @@ impl EngineScratch {
                 || self.analysis.char_info().len() == flattened.char_style_indices.len(),
             "analysis char count must match flattened text char count",
         );
-        let mut builder = shaped::ShapedParagraphBuilder::new(
-            text.len() as u32,
-            self.analysis.paragraph_level(),
-            quantize,
-        );
+        let (mut builder, recycled_arc, recycled_boxes, recycled_items) =
+            shaped::ShapedParagraphBuilder::from_recycled(
+                text.len() as u32,
+                self.analysis.paragraph_level(),
+                quantize,
+                recycled,
+            );
         if !self.analysis.para_byte_levels.is_empty() {
-            builder.para_base_levels = self.analysis.para_byte_levels.clone();
+            builder.para_base_levels.clone_from(&self.analysis.para_byte_levels);
         }
         if !text.is_empty() {
             self.shaper.shape_into(
@@ -396,7 +422,14 @@ impl EngineScratch {
             );
         }
         spans::finalize_span_metrics(&flattened, collection, &mut builder, quantize);
-        builder.finish_with_graphemes(text, self.analysis.char_info(), inline_boxes)
+        builder.finish_with_graphemes_into(
+            text,
+            self.analysis.char_info(),
+            inline_boxes,
+            recycled_arc,
+            recycled_boxes,
+            recycled_items,
+        )
     }
 
     /// Runs Stage 1: analyze + flatten spans + shape into an immutable [`Arc<ShapedParagraph>`].
@@ -414,14 +447,47 @@ impl EngineScratch {
         quantize: bool,
         collection: &FontCollection,
     ) -> Arc<ShapedParagraph> {
+        self.shape_paragraph_with_recycled(
+            text,
+            default_span,
+            override_spans,
+            inline_boxes,
+            no_wrap_ranges,
+            base_direction,
+            mode,
+            line_break,
+            quantize,
+            collection,
+            None,
+        )
+    }
+
+    /// Like [`Self::shape_paragraph`], reusing a uniquely-owned pooled
+    /// [`Arc<ShapedParagraph>`] and its backing `Vec` capacities when provided.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_paragraph_with_recycled(
+        &mut self,
+        text: &str,
+        default_span: &SpanInput<'_>,
+        override_spans: &[SpanInput<'_>],
+        inline_boxes: &[InlineBox],
+        no_wrap_ranges: &[(usize, usize)],
+        base_direction: BaseDirection,
+        mode: AnalysisMode,
+        line_break: LineBreakConfig,
+        quantize: bool,
+        collection: &FontCollection,
+        recycled: Option<Arc<ShapedParagraph>>,
+    ) -> Arc<ShapedParagraph> {
         self.analyze_paragraph(text, no_wrap_ranges, base_direction, mode, line_break);
-        self.shape_analyzed_paragraph(
+        self.shape_analyzed_paragraph_with_recycled(
             text,
             default_span,
             override_spans,
             inline_boxes,
             quantize,
             collection,
+            recycled,
         )
     }
 

@@ -15,8 +15,9 @@ use retire::ParagraphRetireQueue;
 pub(crate) use tracker::{CacheValue, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::BrokenParagraph;
+use crate::{BrokenParagraph, ShapedParagraph};
 
 #[cfg(test)]
 pub(crate) use crate::atlas::cache_gauge::CACHES_GAUGE;
@@ -409,6 +410,11 @@ impl Cache<Rc<BrokenParagraph>> {
             .and_then(|p| p.take(want))
             .unwrap_or_else(|| (Rc::new(BrokenParagraph::default()), 0));
         (rc, cap, false)
+    }
+
+    pub(super) fn take_recycled_shaped(&mut self, text_len: usize) -> Option<Arc<ShapedParagraph>> {
+        let want = estimate_layout_bytes(text_len);
+        self.recycle.as_mut()?.take_shaped(want)
     }
 
     #[cfg(test)]

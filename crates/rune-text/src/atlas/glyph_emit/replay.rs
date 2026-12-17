@@ -65,11 +65,14 @@ impl TextSystem {
         if start >= end {
             return;
         }
-        if !layout.has_inline_glyphs()
-            || self.raster.glyph_effect.is_some()
-            || self.raster.emit == outline::Emit::Outline
-        {
+        if self.raster.glyph_effect.is_some() || self.raster.emit == outline::Emit::Outline {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        }
+        let Some((inline, inline_added)) = layout.borrow_inline_glyphs(&mut self.cluster_scratch) else {
+            return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
+        };
+        if inline_added > 0 {
+            self.layouts.note_stage2_growth(layout, inline_added);
         }
 
         let skia = self.direct_write();
@@ -90,7 +93,7 @@ impl TextSystem {
             return self.glyphs_in_lines(layout, start..end, origin, k, bytes, out);
         }
 
-        let masks = layout.glyph_masks.as_slice();
+        let masks = inline.glyph_masks.as_slice();
         if stamp.owner_id != owner_id || stamp.k_bits != k_bits || stamp.apple != apple {
             if stamp.owner_id != 0 {
                 for slot in masks {
@@ -124,13 +127,13 @@ impl TextSystem {
         }
 
         let quarters = self.quarter_pens();
-        let glyphs = layout.broken_glyphs.as_slice();
-        let runs = layout.broken_runs.as_slice();
+        let glyphs = inline.broken_glyphs.as_slice();
+        let runs = inline.broken_runs.as_slice();
         let shaped = &layout.shaped;
         let mut cursor = 0usize;
 
         for li in start..end {
-            let (g_start, g_end) = layout.line_glyph_ranges[li];
+            let (g_start, g_end) = inline.line_glyph_ranges[li];
             let g_start_u = g_start as usize;
             let g_end_u = g_end as usize;
             if g_start_u >= g_end_u {
@@ -157,7 +160,7 @@ impl TextSystem {
                         while gi < g_end_u && glyphs[gi].run_meta == rm_idx {
                             let g = glyphs[gi];
                             let x = if k == 1.0 { origin[0] + g.pen_x } else { origin[0] + g.pen_x * k };
-                            reqs.push((layout.inline_glyph_id(gi), x));
+                            reqs.push((inline.glyph_id(gi), x));
                             gi += 1;
                         }
                         self.prewarm_platform_glyphs(&face, k, &reqs);
@@ -238,7 +241,7 @@ impl TextSystem {
                     }
                 });
                 let coords = shaped.run_coords(meta.run_index as usize);
-                let gid = layout.inline_glyph_id(gi);
+                let gid = inline.glyph_id(gi);
                 let placed = self.push_glyph(face, coords, gid, at, k, ink, out_byte, out);
                 if stamp.atlas_clock != self.atlas.clock {
                     invalidate_stale_pages(&mut stamp, masks, &self.atlas);

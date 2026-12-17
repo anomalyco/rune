@@ -262,6 +262,23 @@ impl LayoutTracker {
         }
         self.track_detached(addr, weak, cost);
     }
+    /// Bumps an active entry's recorded cost in `O(1)` after lazy inline glyph allocation.
+    #[inline]
+    pub(super) fn grow_active(&mut self, addr: usize, delta: u32) {
+        if !procwatch::gauges_enabled() || delta == 0 {
+            return;
+        }
+        if let Some(e) = self.active.get_mut(&addr) {
+            let next = e.cost.saturating_add(delta);
+            let inc = next - e.cost;
+            if inc > 0 {
+                e.cost = next;
+                self.active_bytes = self.active_bytes.saturating_add(u64::from(inc));
+                self.sync_active_gauge();
+            }
+        }
+    }
+
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
     pub(super) fn acquire_ptr(&mut self, addr: usize, cost: u32) {
@@ -407,6 +424,7 @@ pub(crate) trait CacheValue {
     #[inline] fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool { self.tracker_acquire(tracker, entry_cost); false }
     #[inline] fn tracker_release_whole(&self, tracker: &mut LayoutTracker) { self.tracker_release(tracker); }
     #[inline] fn stamp_shape_key(&self, _shape: u64) {}
+    #[inline] fn stamp_cache_key(&self, _key: u64) {}
 }
 
 impl<T: CacheValue> Entry<T> {
@@ -456,6 +474,11 @@ impl CacheValue for Rc<BrokenParagraph> {
         if shape != 0 {
             self.cache_shape_key.set(shape);
         }
+    }
+
+    #[inline]
+    fn stamp_cache_key(&self, key: u64) {
+        self.cache_key.set(key);
     }
 
     #[inline]
@@ -551,6 +574,7 @@ impl<T: CacheValue> Cache<T> {
             v.prepared |= PROMOTED_BIT;
         }
         v.value.stamp_shape_key(v.shape);
+        v.value.stamp_cache_key(k);
         let (v_used, v_cost, v_promoted) = (v.used, v.cost, v.is_promoted());
         let added = v_cost as u64;
         let added_direct = v.value.direct_gauge_bytes(v_cost) as u64;

@@ -515,7 +515,9 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
     let mut ts = TextSystem::default();
     let big = "Long streaming paragraph content ".repeat(140); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
-    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(400.0));
+    ts.glyphs_in_lines_cached(&big_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(big_layout);
     ts.end_commit();
     ts.supersede(big_shape);
     ts.end_commit();
@@ -821,7 +823,9 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
     let mut ts = TextSystem::default();
     let big = "Long streaming paragraph content ".repeat(160); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
-    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(400.0));
+    ts.glyphs_in_lines_cached(&big_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(big_layout);
     ts.end_commit();
     ts.supersede(big_shape);
     ts.end_commit();
@@ -844,7 +848,9 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
     let mut owned_ts = TextSystem::default();
     let seed = "Seeded medium line content ".repeat(25); // > 8 KiB real heap bytes
     let seed_shape = crate::shape_key(&seed, &[], style, 1.0, false, &[]);
-    drop(owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0)));
+    let seed_layout = owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0));
+    owned_ts.glyphs_in_lines_cached(&seed_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(seed_layout);
     owned_ts.end_commit();
     owned_ts.supersede(seed_shape);
     owned_ts.end_commit();
