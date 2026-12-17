@@ -380,10 +380,64 @@ pub(super) struct PlainAsciiPlanCache {
     #[cfg(test)] pub(crate) hits: usize,
 }
 
-/// Cached resolved `with_symbols` family stacks and active `FamilyId` slices for `Family::Sans`,
-/// `Family::Mono`, `Family::SystemMono`, and bounded `Family::Named` lists, keyed by exact
-/// input equality plus monotonic alias/epoch/font counters, alongside the reusable shape scratch.
-/// Cleared in `TextSystem::trim_caches` and `release_hidden` so idle rest holds zero extra bytes.
+/// Cached active non-emoji `FamilyId` slices for `Family::Sans`, `Family::Mono`,
+/// `Family::SystemMono`, and bounded `Family::Named` lists (`MAX_NAMED_STACKS`).
+///
+/// Kept separate from [`FamilyStackCache`]'s shaping-only `PlainAsciiPlanCache` and `ShapeScratch`
+/// so `fonts::system_fonts::coverage` only handles `FamilyId` slices and font state can own the
+/// slots independently without pulling in shaping structures.
+#[derive(Default)]
+pub(crate) struct ActiveFamilyIdCache {
+    sans_ids: Option<Rc<[FamilyId]>>,
+    mono_ids: Option<Rc<[FamilyId]>>,
+    system_mono_ids: Option<Rc<[FamilyId]>>,
+    named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+}
+
+impl ActiveFamilyIdCache {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        id_slice_bytes(self.sans_ids.as_deref())
+            .saturating_add(id_slice_bytes(self.mono_ids.as_deref()))
+            .saturating_add(id_slice_bytes(self.system_mono_ids.as_deref()))
+            .saturating_add(named_map_bytes(&self.named_ids, |v| id_slice_bytes(Some(v))))
+    }
+
+    /// Drops cached slices and releases the named map's backing allocation (for idle teardown).
+    pub(crate) fn clear(&mut self) {
+        self.sans_ids = None;
+        self.mono_ids = None;
+        self.system_mono_ids = None;
+        self.named_ids = FxHashMap::default();
+    }
+
+    /// Drops cached slices while keeping the named map's backing capacity for active reuse.
+    pub(crate) fn clear_for_reuse(&mut self) {
+        self.sans_ids = None;
+        self.mono_ids = None;
+        self.system_mono_ids = None;
+        self.named_ids.clear();
+    }
+
+    #[inline] pub(crate) fn sans_ids(&self) -> Option<Rc<[FamilyId]>> { self.sans_ids.as_ref().map(Rc::clone) }
+    #[inline] pub(crate) fn set_sans_ids(&mut self, ids: Rc<[FamilyId]>) { self.sans_ids = Some(ids); }
+    #[inline] pub(crate) fn mono_ids(&self) -> Option<Rc<[FamilyId]>> { self.mono_ids.as_ref().map(Rc::clone) }
+    #[inline] pub(crate) fn set_mono_ids(&mut self, ids: Rc<[FamilyId]>) { self.mono_ids = Some(ids); }
+    #[inline] pub(crate) fn system_mono_ids(&self) -> Option<Rc<[FamilyId]>> { self.system_mono_ids.as_ref().map(Rc::clone) }
+    #[inline] pub(crate) fn set_system_mono_ids(&mut self, ids: Rc<[FamilyId]>) { self.system_mono_ids = Some(ids); }
+    #[inline] pub(crate) fn named_ids(&self, list: &str) -> Option<Rc<[FamilyId]>> { self.named_ids.get(list).map(Rc::clone) }
+    #[inline]
+    pub(crate) fn set_named_ids(&mut self, list: &str, ids: Rc<[FamilyId]>) {
+        if self.named_ids.len() >= MAX_NAMED_STACKS { self.named_ids.clear(); }
+        self.named_ids.insert(Box::from(list), ids);
+    }
+    #[cfg(test)] #[inline] pub(crate) fn named_ids_len(&self) -> usize { self.named_ids.len() }
+}
+
+/// Cached resolved `with_symbols` family stacks and [`ActiveFamilyIdCache`] slots for
+/// `Family::Sans`, `Family::Mono`, `Family::SystemMono`, and bounded `Family::Named` lists, keyed
+/// by exact input equality plus monotonic alias/epoch/font counters, alongside the reusable shape
+/// scratch. Cleared in `TextSystem::trim_caches` and `release_hidden` so idle rest holds zero
+/// extra bytes.
 #[derive(Default)]
 pub(crate) struct FamilyStackCache {
     valid: bool,
@@ -405,10 +459,7 @@ pub(crate) struct FamilyStackCache {
     mono: Option<Rc<[FontFamilyName<'static>]>>,
     system_mono: Option<Rc<[FontFamilyName<'static>]>>,
     named: FxHashMap<Box<str>, Rc<[FontFamilyName<'static>]>>,
-    sans_ids: Option<Rc<[FamilyId]>>,
-    mono_ids: Option<Rc<[FamilyId]>>,
-    system_mono_ids: Option<Rc<[FamilyId]>>,
-    named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    ids: ActiveFamilyIdCache,
     pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
@@ -445,10 +496,7 @@ impl FamilyStackCache {
             .saturating_add(family_slice_bytes(self.mono.as_deref()))
             .saturating_add(family_slice_bytes(self.system_mono.as_deref()))
             .saturating_add(named_map_bytes(&self.named, |v| family_slice_bytes(Some(v))))
-            .saturating_add(id_slice_bytes(self.sans_ids.as_deref()))
-            .saturating_add(id_slice_bytes(self.mono_ids.as_deref()))
-            .saturating_add(id_slice_bytes(self.system_mono_ids.as_deref()))
-            .saturating_add(named_map_bytes(&self.named_ids, |v| id_slice_bytes(Some(v))))
+            .saturating_add(self.ids.heap_bytes())
             .saturating_add(self.plain_ascii_plan_bytes())
             .saturating_add(self.shape_scratch.as_deref().map_or(0, ShapeScratch::heap_bytes))
     }
@@ -495,30 +543,14 @@ impl FamilyStackCache {
         self.mono = None;
         self.system_mono = None;
         self.named = FxHashMap::default();
-        self.sans_ids = None;
-        self.mono_ids = None;
-        self.system_mono_ids = None;
-        self.named_ids = FxHashMap::default();
+        self.ids.clear();
         self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();
     }
 
-    #[inline] pub(crate) fn sans_ids(&self) -> Option<Rc<[FamilyId]>> { self.sans_ids.as_ref().map(Rc::clone) }
-    #[inline] pub(crate) fn set_sans_ids(&mut self, ids: Rc<[FamilyId]>) { self.sans_ids = Some(ids); self.sync_gauge(); }
-    #[inline] pub(crate) fn mono_ids(&self) -> Option<Rc<[FamilyId]>> { self.mono_ids.as_ref().map(Rc::clone) }
-    #[inline] pub(crate) fn set_mono_ids(&mut self, ids: Rc<[FamilyId]>) { self.mono_ids = Some(ids); self.sync_gauge(); }
-    #[inline] pub(crate) fn system_mono_ids(&self) -> Option<Rc<[FamilyId]>> { self.system_mono_ids.as_ref().map(Rc::clone) }
-    #[inline] pub(crate) fn set_system_mono_ids(&mut self, ids: Rc<[FamilyId]>) { self.system_mono_ids = Some(ids); self.sync_gauge(); }
-    #[inline] pub(crate) fn named_ids(&self, list: &str) -> Option<Rc<[FamilyId]>> { self.named_ids.get(list).map(Rc::clone) }
-    #[inline]
-    pub(crate) fn set_named_ids(&mut self, list: &str, ids: Rc<[FamilyId]>) {
-        if self.named_ids.len() >= MAX_NAMED_STACKS { self.named_ids.clear(); }
-        self.named_ids.insert(Box::from(list), ids);
-        self.sync_gauge();
-    }
     #[cfg(test)] #[inline] pub(crate) fn named_len(&self) -> usize { self.named.len() }
-    #[cfg(test)] #[inline] pub(crate) fn named_ids_len(&self) -> usize { self.named_ids.len() }
+    #[cfg(test)] #[inline] pub(crate) fn named_ids_len(&self) -> usize { self.ids.named_ids_len() }
 
     pub(super) fn take_scratch(&mut self) -> Box<ShapeScratch> {
         #[cfg(test)]
@@ -612,10 +644,7 @@ impl FamilyStackCache {
         self.mono = None;
         self.system_mono = None;
         self.named.clear();
-        self.sans_ids = None;
-        self.mono_ids = None;
-        self.system_mono_ids = None;
-        self.named_ids.clear();
+        self.ids.clear_for_reuse();
         self.plain_ascii_plan.clear();
         self.sync_gauge();
     }
@@ -721,6 +750,23 @@ impl TextSystem {
             self.emoji,
             lazy_pua_key,
         );
+    }
+
+    /// Synchronises font inputs and returns the cached [`ActiveFamilyIdCache`] without exposing
+    /// [`FamilyStackCache`]'s shaping-only `PlainAsciiPlanCache` or `ShapeScratch`.
+    #[inline]
+    pub(crate) fn synced_active_family_ids(&mut self) -> &ActiveFamilyIdCache {
+        self.sync_family_stacks();
+        &self.family_stacks.ids
+    }
+
+    /// Mutates the [`ActiveFamilyIdCache`] inside `f` and refreshes `CACHES_GAUGE` afterwards so
+    /// the lease stays aligned with [`FamilyStackCache::heap_bytes`].
+    #[inline]
+    pub(crate) fn with_active_family_ids_mut<R>(&mut self, f: impl FnOnce(&mut ActiveFamilyIdCache) -> R) -> R {
+        let out = f(&mut self.family_stacks.ids);
+        self.family_stacks.sync_gauge();
+        out
     }
 
     /// Returns the resolved base family stack for `family` and, when `has_mono_span` is true,

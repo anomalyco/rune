@@ -15,6 +15,7 @@ use crate::fonts::locale::Attributes;
 ))]
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
+use crate::layout::shape_styles::ActiveFamilyIdCache;
 use crate::{TextSystem, family_list, named_list};
 
 use super::{emoji_family_list, reader_has_color_table};
@@ -112,6 +113,40 @@ fn faces_cover(faces: &[(Blob, CharmapIndex)], ch: char) -> bool {
         .any(|(blob, cmap)| cmap.charmap(blob.as_ref()).is_some_and(|map| map.map(ch).is_some_and(|gid| gid != 0)))
 }
 
+fn get_active_family_ids(
+    cache: &ActiveFamilyIdCache,
+    family: rune_core::tok::Family,
+    mono_span: bool,
+) -> Option<Rc<[FamilyId]>> {
+    if mono_span {
+        return cache.mono_ids();
+    }
+    match family {
+        rune_core::tok::Family::Sans => cache.sans_ids(),
+        rune_core::tok::Family::Mono => cache.mono_ids(),
+        rune_core::tok::Family::SystemMono => cache.system_mono_ids(),
+        rune_core::tok::Family::Named(list) => cache.named_ids(list),
+    }
+}
+
+fn set_active_family_ids(
+    cache: &mut ActiveFamilyIdCache,
+    family: rune_core::tok::Family,
+    mono_span: bool,
+    ids: Rc<[FamilyId]>,
+) {
+    if mono_span {
+        cache.set_mono_ids(ids);
+        return;
+    }
+    match family {
+        rune_core::tok::Family::Sans => cache.set_sans_ids(ids),
+        rune_core::tok::Family::Mono => cache.set_mono_ids(ids),
+        rune_core::tok::Family::SystemMono => cache.set_system_mono_ids(ids),
+        rune_core::tok::Family::Named(list) => cache.set_named_ids(list, ids),
+    }
+}
+
 impl TextSystem {
     /// Whether family `id`'s default (or first) face carries a colour glyph table (`COLR`, `CBDT`
     /// or `sbix`), cached per `FamilyId` and read through `source_cache`.
@@ -192,51 +227,17 @@ impl TextSystem {
 
     /// Active non-emoji `FamilyId`s in shaping order for `family` (or the mono-span stack when
     /// `mono_span` is true): primary families, optional `mono_scripts`, non-emoji
-    /// `symbol_families`, and already-loaded `math`. Cached in `family_stacks` for O(1) hits.
+    /// `symbol_families`, and already-loaded `math`. Cached in [`ActiveFamilyIdCache`] for O(1)
+    /// hits.
     pub(crate) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
-        self.sync_family_stacks();
-        if mono_span {
-            if let Some(cached) = self.family_stacks.mono_ids() {
-                return cached;
-            }
-            let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, true, true));
-            self.family_stacks.set_mono_ids(Rc::clone(&ids));
-            return ids;
+        if let Some(cached) = get_active_family_ids(self.synced_active_family_ids(), family, mono_span) {
+            return cached;
         }
-        match family {
-            rune_core::tok::Family::Sans => {
-                if let Some(cached) = self.family_stacks.sans_ids() {
-                    return cached;
-                }
-                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
-                self.family_stacks.set_sans_ids(Rc::clone(&ids));
-                ids
-            }
-            rune_core::tok::Family::Mono => {
-                if let Some(cached) = self.family_stacks.mono_ids() {
-                    return cached;
-                }
-                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
-                self.family_stacks.set_mono_ids(Rc::clone(&ids));
-                ids
-            }
-            rune_core::tok::Family::SystemMono => {
-                if let Some(cached) = self.family_stacks.system_mono_ids() {
-                    return cached;
-                }
-                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
-                self.family_stacks.set_system_mono_ids(Rc::clone(&ids));
-                ids
-            }
-            rune_core::tok::Family::Named(list) => {
-                if let Some(cached) = self.family_stacks.named_ids(list) {
-                    return cached;
-                }
-                let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, false, true));
-                self.family_stacks.set_named_ids(list, Rc::clone(&ids));
-                ids
-            }
-        }
+        let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, mono_span, true));
+        self.with_active_family_ids_mut(|cache| {
+            set_active_family_ids(cache, family, mono_span, Rc::clone(&ids));
+        });
+        ids
     }
 
     fn active_family_ids_inner(
