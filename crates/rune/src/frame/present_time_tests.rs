@@ -397,22 +397,16 @@ fn metal_log_set_after_presented_inactive_preserves_unread_entries_until_drained
     assert_eq!(out, vec![(1, Some(now + Duration::from_millis(10)))]);
     out.clear();
 
-    // Deactivating while seq 2 is unread preserves it and keeps buffering and watch armed.
+    // Deactivating turns watch and future buffering off immediately (so unrelated completions
+    // cannot keep waking the main loop) while preserving the already-buffered unread seq 2.
     log.set_after_presented_active(false);
-    assert!(log.callback_watching());
-    assert!(log.record_presented_with(3, 200.030, || (now, 200.0)));
+    assert!(!log.callback_watching());
+    assert!(!log.record_presented_with(3, 200.030, || (now, 200.0)));
 
-    // Once all buffered entries drain, deactivation turns buffering and watch off.
-    log.poll_and_watch_up_to_with(&mut out, true, 3, || (now, 200.0));
-    assert_eq!(
-        out,
-        vec![
-            (2, Some(now + Duration::from_millis(20))),
-            (3, Some(now + Duration::from_millis(30))),
-        ]
-    );
+    // The preserved unread seq 2 is still readable on the next poll, while seq 3 was ignored.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 200.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(20)))]);
     out.clear();
-    log.set_after_presented_active(false);
     assert!(!log.callback_watching());
     assert!(!log.record_presented_with(4, 200.040, || (now, 200.0)));
 
