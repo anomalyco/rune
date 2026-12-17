@@ -83,6 +83,8 @@ pub(crate) struct ViewState {
     pub(crate) ime_allowed: Cell<bool>,
     pub(crate) input_context: Cell<LazyInputContext>,
     pub(crate) marked_text: RefCell<Retained<NSMutableAttributedString>>,
+    pub(crate) marked_origin: Cell<Option<usize>>,
+    pub(crate) marked_selection: Cell<NSRange>,
     pub(crate) key_commands: RefCell<Vec<String>>,
     pub(crate) key_meta: RefCell<KeyMetadataQueue>,
     pub(crate) ime_document: RefCell<Option<MacosImeDocument>>,
@@ -507,9 +509,13 @@ unsafe extern "C-unwind" fn imp_attr_substr(
 unsafe extern "C-unwind" fn imp_first_rect(
     this: *mut AnyObject,
     _cmd: Sel,
-    _range: NSRange,
-    _actual: *mut NSRange,
+    range: NSRange,
+    actual: *mut NSRange,
 ) -> NSRect {
+    if !actual.is_null() {
+        // SAFETY: `actual` is AppKit's non-null `NSRangePointer` out-parameter.
+        unsafe { *actual = range };
+    }
     // SAFETY: Valid `RuneView` receiver on the main thread.
     let v = unsafe { view_ref(this) };
     v.map_or_else(NSRect::default, RuneView::ime_first_rect)
@@ -673,6 +679,8 @@ impl RuneView {
             ime_allowed: Cell::new(false),
             input_context: Cell::default(),
             marked_text: RefCell::new(NSMutableAttributedString::new()),
+            marked_origin: Cell::new(None),
+            marked_selection: Cell::new(NSRange::new(0, 0)),
             key_commands: RefCell::default(),
             key_meta: RefCell::default(),
             ime_document: RefCell::new(None),

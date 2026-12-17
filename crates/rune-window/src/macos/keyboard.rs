@@ -8,7 +8,7 @@ use rune_objc::app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventT
 use rune_objc::cf::{CFData, CFDataGetBytePtr, CFType};
 use rune_objc::{AnyObject, CfRef, NSPoint, Retained, class, msg_send, objc_bool};
 
-use super::{ffi, run_on_main};
+use super::{ffi, objc::retain_obj, run_on_main};
 use crate::event::{ElementState, KeyEvent, Modifiers};
 use crate::keyboard::{
     Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode,
@@ -231,8 +231,7 @@ pub(crate) fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Reta
             return rewritten;
         }
     }
-    // SAFETY: `NSEvent` conforms to `NSCopying` and `-copy` returns a `+1` `NSEvent`.
-    unsafe { event.copy().cast::<NSEvent>() }
+    retain_obj(event)
 }
 
 /// Synthesizes a benign `ApplicationDefined` event used to unblock `-[NSApplication run]` on stop.
