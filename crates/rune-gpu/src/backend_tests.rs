@@ -140,8 +140,10 @@ fn backend_fallback_sites_emit_structured_degraded_diagnostics() {
     assert!(list[0].4.contains("metal-backend"));
     assert_eq!(list[1].2, DiagnosticCode::GpuBackendUnavailable);
     assert!(list[1].4.contains("no MTLSharedEvent"));
+    assert!(!list[1].4.contains("wgpu"), "got {}", list[1].4);
     assert_eq!(list[2].2, DiagnosticCode::GpuBackendOsUnsupported);
     assert!(list[2].4.contains("macOS 13"));
+    assert!(!list[2].4.contains("wgpu"), "got {}", list[2].4);
     assert_eq!(list[3].2, DiagnosticCode::GpuBackendFeatureFallback);
     assert!(list[3].4.contains("POLYGON_MODE_LINE"));
     for item in list.iter() {

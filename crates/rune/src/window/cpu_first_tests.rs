@@ -508,6 +508,14 @@ fn macos_opens_on_cpu_decision_matrix() {
             assert!(!CpuFirst::Off.macos_opens_on_cpu(policy, false, has_metal), "Off {policy:?} metal={has_metal}");
         }
     }
+    // Lazy probe runs only for Auto/Gpu + Automatic without a GPU, and falls back when Metal lacks MTLSharedEvent.
+    for mode in [CpuFirst::Auto, CpuFirst::Gpu] {
+        assert!(mode.macos_opens_on_cpu_lazy(Policy::Automatic, false, || false));
+        assert!(!mode.macos_opens_on_cpu_lazy(Policy::Pinned, false, || panic!("pinned must skip probe")));
+        assert!(!mode.macos_opens_on_cpu_lazy(Policy::Automatic, true, || panic!("has_gpu must skip probe")));
+    }
+    assert!(CpuFirst::Only.macos_opens_on_cpu_lazy(Policy::Automatic, false, || panic!("Only must skip probe")));
+    assert!(!CpuFirst::Off.macos_opens_on_cpu_lazy(Policy::Automatic, false, || panic!("Off must skip probe")));
 
     // Degradable NeedsGpu reasons paint degraded on macOS CPU windows; non-degradable do not.
     for reason in [

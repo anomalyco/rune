@@ -172,6 +172,19 @@ fn devices() -> Vec<Obj<MTLDevice>> {
     out
 }
 
+/// Whether at least one Metal device on this host supports `MTLSharedEvent`
+/// (required by Rune's native Metal submission pacing).
+#[doc(hidden)]
+pub fn has_shared_event_device() -> bool {
+    let all = devices();
+    if all.is_empty() {
+        rune_objc::metal::create_system_default_device()
+            .is_some_and(|d| d.new_shared_event().is_some())
+    } else {
+        all.iter().any(|d| d.new_shared_event().is_some())
+    }
+}
+
 /// Candidate Metal devices in Rune's evaluation order (`MTLCopyAllDevices`).
 pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
     devices().iter().map(|device| info(device)).collect()

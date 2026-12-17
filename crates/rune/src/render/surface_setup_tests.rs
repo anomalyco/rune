@@ -116,6 +116,25 @@ fn switch_backend_recovers_when_pinned_and_never_switches_on_transient_errors() 
     }
 }
 
+#[test]
+fn apple_never_requests_retired_wgpu_backend_switch() {
+    for kind in [
+        Failure::DeviceCreate,
+        Failure::SurfaceUnsupported,
+        Failure::SurfaceRefused,
+        Failure::ShaderRejected,
+        Failure::OutOfMemory,
+        Failure::DeviceLost,
+    ] {
+        assert!(!Gpu::allows_native_metal_backend_switch(true, true, kind), "{kind:?}");
+        assert!(!Gpu::allows_native_metal_backend_switch(false, false, kind), "{kind:?}");
+    }
+    assert!(Gpu::allows_native_metal_backend_switch(false, true, Failure::DeviceCreate));
+    assert!(!Gpu::allows_native_metal_backend_switch(false, true, Failure::OutOfMemory));
+    #[cfg(target_vendor = "apple")]
+    assert!(Gpu::next_instance_fallback(true, false, Failure::SurfaceUnsupported, "unsupported").is_none());
+}
+
 /// When the initial instance exposes no adapters (e.g. empty Metal device list), `SwitchBackend`
 /// recovers even under `Policy::Pinned`.
 #[test]
