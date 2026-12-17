@@ -371,7 +371,13 @@ impl GlassRenderer {
                 crate::bgl::sampler(6, f),
             ],
         );
-        let pipeline = |label: &str, src: &'static str, vs: &str, fs: &str, layout: &rune_gpu::BindGroupLayout, fmt: rune_gpu::TextureFormat| {
+        let pipeline = |label: &str,
+                        src: &'static str,
+                        vs: &str,
+                        fs: &str,
+                        fs_module: Option<&rune_gpu::ShaderModule>,
+                        layout: &rune_gpu::BindGroupLayout,
+                        fmt: rune_gpu::TextureFormat| {
             let m = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some(label), source: rune_gpu::ShaderSource::Wgsl(src.into()) });
             let pl = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(layout)], immediate_size: 0 });
             device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
@@ -382,7 +388,7 @@ impl GlassRenderer {
                 depth_stencil: None,
                 multisample: Default::default(),
                 fragment: Some(rune_gpu::FragmentState {
-                    module: &m,
+                    module: fs_module.unwrap_or(&m),
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(rune_gpu::ColorTargetState { format: fmt, blend: None, write_mask: rune_gpu::ColorWrites::ALL })],
@@ -391,9 +397,13 @@ impl GlassRenderer {
                 cache: None,
             })
         };
-        let pipe = pipeline("glass", section("glass"), "vs", "fs", &bgl, format);
+        #[cfg(target_os = "windows")]
+        let warp_fs = crate::dxbc::warp_glass_fs_module(device);
+        #[cfg(not(target_os = "windows"))]
+        let warp_fs: Option<rune_gpu::ShaderModule> = None;
+        let pipe = pipeline("glass", section("glass"), "vs", "fs", warp_fs.as_ref(), &bgl, format);
         let down_bgl = crate::layout(device, "glass down", &[crate::bgl::f2(0, f), crate::bgl::sampler(1, f)]);
-        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", &down_bgl, rune_gpu::TextureFormat::Rgba16Float);
+        let down = pipeline("glass down", section("pyramid"), "vs_down", "fs_down", None, &down_bgl, rune_gpu::TextureFormat::Rgba16Float);
         let dims = pyramid_mip_dims(width, height);
         let half = dims[0];
         let mips = dims.len() as u32;
