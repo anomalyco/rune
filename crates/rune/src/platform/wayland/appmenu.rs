@@ -12,11 +12,11 @@ mod wire {
     use std::sync::Arc;
 
     #[cfg(test)]
-    use rune_core::linux_wayland::backend::ObjectId;
+    use rune_wayland::backend::ObjectId;
     #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
-    use rune_core::linux_wayland::Proxy;
-    use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-    use rune_core::linux_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+    use rune_wayland::Proxy;
+    use rune_wayland::protocol::wl_surface::WlSurface;
+    use rune_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
     #[cfg(test)]
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 

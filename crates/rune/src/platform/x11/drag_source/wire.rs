@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use rune_core::fx::{FxHashMap, FxHashSet};
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, Event as XEvent, ReplyError,
     xproto::{ChangeWindowAttributesAux, EventMask, MotionNotifyEvent, PropMode, Property},
 };

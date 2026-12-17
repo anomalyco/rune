@@ -6,7 +6,7 @@
 
 use crate::input::pointer_observer::FollowMode;
 use winit::platform::x11::{self as rw_x11, WindowExtX11, X11ConnectionHandle};
-use rune_core::linux_x11::xproto::Rectangle;
+use rune_x11::xproto::Rectangle;
 
 thread_local! {
     static SHOWN: std::cell::RefCell<Vec<(u32, crate::OverlayLevel)>> = const { std::cell::RefCell::new(Vec::new()) };

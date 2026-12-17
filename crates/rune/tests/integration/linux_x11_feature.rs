@@ -14,8 +14,8 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_and_rune_core_x11
     .expect("read crates/rune-window/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]"#),
-        "rune must define x11 feature enabling rune-window/x11, rune-core/x11, and rune-transfer/x11"
+        rune_manifest.contains(r#"x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]"#),
+        "rune must define x11 feature enabling dep:rune-x11, rune-window/x11, and rune-transfer/x11"
     );
 
     let default_line = rune_manifest
@@ -47,11 +47,11 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_and_rune_core_x11
         !rune_manifest.contains("x11rb")
             && !transfer_manifest.contains("x11rb")
             && !window_manifest.contains("x11rb"),
-        "workspace must use first-party rune-core::linux_x11 without x11rb"
+        "workspace must use first-party rune-x11 without x11rb"
     );
     assert!(
-        transfer_manifest.contains(r#"x11 = ["rune-core/x11"]"#),
-        "rune-transfer must define x11 feature enabling only rune-core/x11 without arboard"
+        transfer_manifest.contains(r#"x11 = ["dep:rune-x11"]"#),
+        "rune-transfer must define x11 feature enabling only dep:rune-x11 without arboard"
     );
     assert!(
         !transfer_manifest.contains("arboard")

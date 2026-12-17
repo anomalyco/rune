@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use crate::event::{ElementState, Modifiers, WindowEvent};
 use crate::unix::poll_loop::{TimerId, TimerQueue};

@@ -3,7 +3,7 @@
 
 use std::os::fd::AsRawFd;
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, Event as XEvent,
     xproto::{AtomEnum, Property},
 };

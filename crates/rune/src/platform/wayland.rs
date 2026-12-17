@@ -53,10 +53,10 @@ pub(crate) use rune_transfer::pipe::drain_queue;
 /// (anything other than `WouldBlock`). Reads only the Rust backend mutex and never calls into
 /// `libwayland-client`, so it is safe to call even after winit has closed the foreign `wl_display`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn foreign_connection_is_dead(conn: &rune_core::linux_wayland::Connection) -> bool {
+pub(crate) fn foreign_connection_is_dead(conn: &rune_wayland::Connection) -> bool {
     match conn.backend().last_error() {
-        Some(rune_core::linux_wayland::backend::WaylandError::Protocol(_)) => true,
-        Some(rune_core::linux_wayland::backend::WaylandError::Io(err)) => {
+        Some(rune_wayland::backend::WaylandError::Protocol(_)) => true,
+        Some(rune_wayland::backend::WaylandError::Io(err)) => {
             err.kind() != std::io::ErrorKind::WouldBlock
         }
         None => false,
@@ -67,6 +67,6 @@ pub(crate) fn foreign_connection_is_dead(conn: &rune_core::linux_wayland::Connec
 /// `ConnectionState::drop` never invokes `wl_proxy_destroy` or `wl_event_queue_destroy` against a
 /// `wl_display` that winit may have already freed.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) fn forget_foreign_connection(conn: &rune_core::linux_wayland::Connection) {
+pub(crate) fn forget_foreign_connection(conn: &rune_wayland::Connection) {
     std::mem::forget(conn.clone());
 }

@@ -1,6 +1,6 @@
 //! Create, position and destroy popup windows, and manage their input grabs.
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11,
     shape::{SK, SO},
     xproto::{

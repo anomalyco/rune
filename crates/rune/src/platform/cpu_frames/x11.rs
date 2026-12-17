@@ -18,7 +18,7 @@
 mod shm;
 mod upload;
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ErrorKind, Event, XcbConn, shm as x11_shm,
     xproto::{
         ChangeWindowAttributesAux, CreateGCAux, EventMask, ImageFormat, ImageOrder, VisualClass,

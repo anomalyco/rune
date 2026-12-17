@@ -9,14 +9,14 @@ use winit::window::Window;
 pub(crate) struct DropPointer {
     /// A connection kept for the drag, so sampling 60 times a second doesn't reconnect.
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-    x11: Option<(rune_core::linux_x11::XcbConn, u32)>,
+    x11: Option<(rune_x11::XcbConn, u32)>,
 }
 
 impl DropPointer {
     pub(crate) fn new() -> Self {
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
         return Self {
-            x11: rune_core::linux_x11::connect(None).ok().and_then(|(c, screen)| {
+            x11: rune_x11::connect(None).ok().and_then(|(c, screen)| {
                 let root = c.setup().roots.get(screen)?.root;
                 Some((c, root))
             }),

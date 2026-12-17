@@ -4,33 +4,33 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_output::WlOutput;
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_shm::WlShm;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_output::WlOutput;
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_shm::WlShm;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use rune_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use rune_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use rune_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
-use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
-use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_wayland::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use rune_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
-use rune_core::linux_wayland::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+use rune_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use rune_wayland::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 
 #[cfg(feature = "wayland-full")]
 use crate::event::{DeviceEvents, WindowEvent};

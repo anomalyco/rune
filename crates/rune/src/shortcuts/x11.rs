@@ -18,7 +18,7 @@ use std::{
     thread::JoinHandle,
 };
 use winit::platform::scancode::PhysicalKeyExtScancode;
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ErrorKind, Event, ReplyError, XcbConn,
     xinput::{Device, EventMask, KeyEventFlags, XIEventMask},
     xproto::*,

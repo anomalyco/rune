@@ -1,11 +1,11 @@
 //! Wayland `zwp_text_input_v3` IME protocol handling.
 
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
-use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::{
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::{
     self, ZwpTextInputManagerV3,
 };
-use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_v3::{
+use rune_wayland::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, ContentHint, ContentPurpose, ZwpTextInputV3,
 };
 

@@ -1307,9 +1307,11 @@ dependencies = [
  "rune-transfer",
  "rune-unix",
  "rune-vector",
+ "rune-wayland",
  "rune-wgsl",
  "rune-win32",
  "rune-window",
+ "rune-x11",
  "serde",
  "serde_json",
  "subsecond",
@@ -1492,6 +1494,7 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-staging",
+ "rune-wayland",
  "rune-wgsl",
  "rune-win32",
  "wasm-bindgen",
@@ -1975,7 +1978,9 @@ dependencies = [
  "rune-image",
  "rune-json",
  "rune-objc",
+ "rune-wayland",
  "rune-win32",
+ "rune-x11",
  "serde_json",
  "wasm-bindgen",
 ]
@@ -2025,6 +2030,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-wayland"
+version = "0.0.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "rune-webp"
 version = "0.1.0"
 
@@ -2050,7 +2062,9 @@ dependencies = [
  "rune-core",
  "rune-objc",
  "rune-unix",
+ "rune-wayland",
  "rune-win32",
+ "rune-x11",
  "rune-xkb",
  "wasm-bindgen",
  "web-sys",
@@ -2064,6 +2078,13 @@ dependencies = [
  "rune-kit",
  "rune-motion",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "rune-x11"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

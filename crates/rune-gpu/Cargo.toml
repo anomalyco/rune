@@ -88,7 +88,7 @@ rune-objc = { workspace = true }
 rune-win32 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune-core = { workspace = true, features = ["wayland"] }
+rune-wayland = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }

@@ -245,7 +245,7 @@ mod native {
 
     use winit::event_loop::ActiveEventLoop;
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-    use rune_core::linux_x11::{
+    use rune_x11::{
         self as x11, Event, XcbConn,
         shape::{SK, SO},
         xproto::{

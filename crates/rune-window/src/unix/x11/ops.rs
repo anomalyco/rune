@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ReplyError, ReplyOrIdError,
     shape::{SK, SO},
     xproto::{

@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use rune_core::linux_x11::{
+use rune_x11::{
     Event as XrbEvent, ExtensionSet,
     xproto::{
         AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,

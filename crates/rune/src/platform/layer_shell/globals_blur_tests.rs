@@ -265,11 +265,11 @@ fn a_hidden_translucent_overlay_dispatches_blur_capability_changes_and_rests() -
 
 #[test]
 fn blur_works_without_layer_shell_and_tears_down_cleanly_without_shutdown() -> std::io::Result<()> {
-    use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
-    use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-    use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
-    use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-    use rune_core::linux_wayland::{Dispatch, QueueHandle};
+    use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+    use rune_wayland::protocol::wl_compositor::WlCompositor;
+    use rune_wayland::protocol::wl_registry::WlRegistry;
+    use rune_wayland::protocol::wl_surface::WlSurface;
+    use rune_wayland::{Dispatch, QueueHandle};
     use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
 
     use crate::WindowBackdrop;
@@ -278,7 +278,7 @@ fn blur_works_without_layer_shell_and_tears_down_cleanly_without_shutdown() -> s
 
     struct HostState;
     impl Dispatch<WlRegistry, GlobalListContents> for HostState {
-        fn event(_: &mut Self, _: &WlRegistry, _: rune_core::linux_wayland::protocol::wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(_: &mut Self, _: &WlRegistry, _: rune_wayland::protocol::wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
     }
     impl Dispatch<WlCompositor, ()> for HostState {
         fn event(_: &mut Self, _: &WlCompositor, _: <WlCompositor as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}

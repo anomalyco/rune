@@ -7,11 +7,11 @@ use std::time::Duration;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_registry::WlRegistry;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_registry::WlRegistry;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Proxy};
 
 use super::{
     CONTROLLERS, EXPORTS, has_controller, is_display_dead, mark_display_dead, parent, shutdown,

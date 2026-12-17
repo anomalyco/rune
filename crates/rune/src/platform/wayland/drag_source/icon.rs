@@ -192,15 +192,15 @@ pub(crate) fn prepare_icon_with_viewport(
 pub(crate) mod shm {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-    use rune_core::linux_wayland::QueueHandle;
-    use rune_core::linux_wayland::protocol::wl_buffer::WlBuffer;
-    use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-    use rune_core::linux_wayland::protocol::wl_shm::{Format, WlShm};
-    use rune_core::linux_wayland::protocol::wl_shm_pool::WlShmPool;
-    use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-    use rune_core::linux_wayland::{Dispatch, Proxy};
-    use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
-    use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use rune_wayland::QueueHandle;
+    use rune_wayland::protocol::wl_buffer::WlBuffer;
+    use rune_wayland::protocol::wl_compositor::WlCompositor;
+    use rune_wayland::protocol::wl_shm::{Format, WlShm};
+    use rune_wayland::protocol::wl_shm_pool::WlShmPool;
+    use rune_wayland::protocol::wl_surface::WlSurface;
+    use rune_wayland::{Dispatch, Proxy};
+    use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+    use rune_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use super::PreparedIcon;
 

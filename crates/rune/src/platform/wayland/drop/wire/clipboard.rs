@@ -18,12 +18,12 @@ use std::time::Duration;
 #[cfg(test)]
 use raw_window_handle::RawDisplayHandle;
 use rune_core::fx::{FxHashMap, FxHashSet};
-use rune_core::linux_wayland::backend::{Backend, WaylandError};
-use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_data_offer::WlDataOffer;
-use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
-use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
-use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_wayland::backend::{Backend, WaylandError};
+use rune_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_wayland::protocol::wl_data_offer::WlDataOffer;
+use rune_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::super::machine::{ReadOutcome, WindowToken};
 use super::super::watch::{WakePool, destroy_globals, wayland_ids};

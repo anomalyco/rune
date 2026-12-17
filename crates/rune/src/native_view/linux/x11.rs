@@ -1,7 +1,7 @@
-//! X11 two-window (`clip_win` + `container_win`) container host via `rune_core::linux_x11` + `shape`.
+//! X11 two-window (`clip_win` + `container_win`) container host via `rune_x11` + `shape`.
 //!
 //! Pure safe Rust (`#![deny(unsafe_code)]` inherited from workspace): all X11 protocol operations
-//! go through `rune_core::linux_x11::XcbConn` and `RawWindowHandle` / `RawDisplayHandle`
+//! go through `rune_x11::XcbConn` and `RawWindowHandle` / `RawDisplayHandle`
 //! values are constructed safely from live XIDs and the host window's display handle.
 
 use std::cell::RefCell;
@@ -13,7 +13,7 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::raw_window_handle::{
     HandleError, RawDisplayHandle, RawWindowHandle, XcbWindowHandle, XlibWindowHandle,
 };
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, ConnectionError, Event as XEvent, VoidCookie, XcbConn,
     shape::{SK, SO},
     xproto::{

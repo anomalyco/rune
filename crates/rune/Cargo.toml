@@ -340,7 +340,7 @@ dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["rune-window/x11", "rune-core/x11", "rune-transfer/x11"]
+x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]
 # macOS and iOS: Rune's direct native Metal backend (no wgpu dependency; implies `uber-shaders`
 # until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`). Enabled by `default`;
 # `default-features = false` leaves it off so library crates stay backend-neutral, so Apple GPU
@@ -464,7 +464,8 @@ rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video"
 [target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
 rune-unix = { workspace = true }
-rune-core = { workspace = true, features = ["wayland"] }
+rune-wayland = { workspace = true, features = ["wayland"] }
+rune-x11 = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # First-party Win32 windowing backend replacing vendored `winit` on Windows (all 6 platforms

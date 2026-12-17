@@ -1,7 +1,7 @@
 //! Owner side of the selection: answers `SelectionRequest`s (`TARGETS`, `TIMESTAMP`, `MULTIPLE`, data and
 //! INCR starts), feeds INCR chunks on property deletes and drops ownership on `SelectionClear`.
 
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11, Event as XEvent,
     xproto::{
         AtomEnum, ChangeWindowAttributesAux, EventMask, PropMode, Property,

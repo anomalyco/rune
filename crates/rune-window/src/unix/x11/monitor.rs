@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use rune_core::linux_x11::{self as x11, randr};
+use rune_x11::{self as x11, randr};
 
 use crate::dpi::{PhysicalPosition, PhysicalSize, validate_scale_factor};
 use crate::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};

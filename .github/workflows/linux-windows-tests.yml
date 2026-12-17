@@ -83,7 +83,7 @@ jobs:
           -p rune-http -p rune-hunspell -p rune-jpeg -p rune-json -p rune-libm
           -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
           -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
-          -p rune-zstd -p rune-dbus -p rune-unix -p rune-xkb
+          -p rune-zstd -p rune-dbus -p rune-unix -p rune-xkb -p rune-wayland -p rune-x11
           --features rune-perf-monitor/ui
 
   linux-rune-core:

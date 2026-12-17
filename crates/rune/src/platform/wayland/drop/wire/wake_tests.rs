@@ -5,18 +5,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_wayland::Connection;
-use rune_core::linux_wayland::globals::registry_queue_init;
-use rune_core::linux_wayland::protocol::wl_buffer;
-use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
-use rune_core::linux_wayland::protocol::wl_data_device;
-use rune_core::linux_wayland::protocol::wl_data_device_manager::{self, WlDataDeviceManager};
-use rune_core::linux_wayland::protocol::wl_data_source;
-use rune_core::linux_wayland::protocol::wl_registry;
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_shm;
-use rune_core::linux_wayland::protocol::wl_shm_pool;
-use rune_core::linux_wayland::protocol::wl_surface;
+use rune_wayland::Connection;
+use rune_wayland::globals::registry_queue_init;
+use rune_wayland::protocol::wl_buffer;
+use rune_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_wayland::protocol::wl_data_device;
+use rune_wayland::protocol::wl_data_device_manager::{self, WlDataDeviceManager};
+use rune_wayland::protocol::wl_data_source;
+use rune_wayland::protocol::wl_registry;
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_shm;
+use rune_wayland::protocol::wl_shm_pool;
+use rune_wayland::protocol::wl_surface;
 
 use super::super::app_drag::{AppDragStep, Event as AdEvent};
 use super::{

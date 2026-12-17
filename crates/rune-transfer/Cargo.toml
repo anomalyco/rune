@@ -12,10 +12,10 @@ default = ["png", "x11"]
 # `DragImage::from_rgba` encode with the dependency-free stored-block PNG writer while PNG decode
 # paths and `ClipboardImage::to_rgba` are omitted.
 png = ["rune-image/png", "dep:rune-codecs"]
-# Linux and the BSDs: native X11 clipboard and primary selection (`rune-core/x11`). Off, the clipboard
+# Linux and the BSDs: native X11 clipboard and primary selection (`rune-x11`). Off, the clipboard
 # and primary selection fallback go through Wayland (`ext_data_control_v1` /
 # `zwlr_data_control_v1`) without linking any X library. No effect on other platforms.
-x11 = ["rune-core/x11"]
+x11 = ["dep:rune-x11"]
 
 [dependencies]
 rune-codecs = { workspace = true, default-features = false, optional = true }
@@ -41,7 +41,8 @@ rune-objc = { workspace = true, features = ["foundation"] }
 rune-win32 = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-rune-core = { workspace = true, features = ["wayland"] }
+rune-wayland = { workspace = true, features = ["wayland"] }
+rune-x11 = { workspace = true, optional = true }
 
 [dev-dependencies]
 rune-edit = { workspace = true }

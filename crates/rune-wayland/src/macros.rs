@@ -4,10 +4,10 @@
 #[cfg(all(
     unix,
     not(any(
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "android",
-        target_os = "redox"
+        target_os = "redox",
+        target_family = "wasm"
     )),
     any(feature = "wayland", feature = "wayland-core")
 ))]
@@ -17,8 +17,8 @@ macro_rules! event_created_child {
     ($(@< $( $lt:tt $( : $clt:tt $(+ $dlt:tt )* )? ),+ >)? $selftype:ty, $iface:ty, [$($opcode:pat => ($child_iface:ty, $child_udata:expr)),* $(,)?]) => {
         fn event_created_child(
             opcode: u16,
-            qhandle: &$crate::linux_wayland::QueueHandle<$selftype>,
-        ) -> ::std::sync::Arc<dyn $crate::linux_wayland::backend::ObjectData> {
+            qhandle: &$crate::QueueHandle<$selftype>,
+        ) -> ::std::sync::Arc<dyn $crate::backend::ObjectData> {
             match opcode {
                 $(
                     $opcode => qhandle.make_data::<$child_iface, _>({ $child_udata }),
@@ -27,7 +27,7 @@ macro_rules! event_created_child {
                     panic!(
                         "Missing event_created_child specialization for event opcode {} of {}",
                         opcode,
-                        <$iface as $crate::linux_wayland::Proxy>::interface().name,
+                        <$iface as $crate::Proxy>::interface().name,
                     );
                 }
             }
@@ -39,10 +39,10 @@ macro_rules! event_created_child {
 #[cfg(all(
     unix,
     not(any(
-        target_os = "macos",
-        target_os = "ios",
+        target_vendor = "apple",
         target_os = "android",
-        target_os = "redox"
+        target_os = "redox",
+        target_family = "wasm"
     )),
     any(feature = "wayland", feature = "wayland-core")
 ))]
@@ -50,28 +50,28 @@ macro_rules! event_created_child {
 #[macro_export]
 macro_rules! delegate_noop {
     ($(@< $( $lt:tt $( : $clt:tt $(+ $dlt:tt )* )? ),+ >)? $dispatch_from:ty : $interface:ty) => {
-        impl$(< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $crate::linux_wayland::Dispatch<$interface, ()> for $dispatch_from {
+        impl$(< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $crate::Dispatch<$interface, ()> for $dispatch_from {
             fn event(
                 _: &mut Self,
                 _: &$interface,
-                _: <$interface as $crate::linux_wayland::Proxy>::Event,
+                _: <$interface as $crate::Proxy>::Event,
                 _: &(),
-                _: &$crate::linux_wayland::Connection,
-                _: &$crate::linux_wayland::QueueHandle<Self>,
+                _: &$crate::Connection,
+                _: &$crate::QueueHandle<Self>,
             ) {
                 unreachable!();
             }
         }
     };
     ($(@< $( $lt:tt $( : $clt:tt $(+ $dlt:tt )* )? ),+ >)? $dispatch_from:ty : ignore $interface:ty) => {
-        impl$(< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $crate::linux_wayland::Dispatch<$interface, ()> for $dispatch_from {
+        impl$(< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $crate::Dispatch<$interface, ()> for $dispatch_from {
             fn event(
                 _: &mut Self,
                 _: &$interface,
-                _: <$interface as $crate::linux_wayland::Proxy>::Event,
+                _: <$interface as $crate::Proxy>::Event,
                 _: &(),
-                _: &$crate::linux_wayland::Connection,
-                _: &$crate::linux_wayland::QueueHandle<Self>,
+                _: &$crate::Connection,
+                _: &$crate::QueueHandle<Self>,
             ) {
             }
         }
@@ -212,28 +212,28 @@ macro_rules! wl_proxy_struct {
     ($name:ident, $desc:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct $name {
-            pub(crate) inner: $crate::linux_wayland::types::ProxyInner,
+            pub(crate) inner: $crate::types::ProxyInner,
         }
         #[allow(unused_variables, unreachable_code)]
-        impl $crate::linux_wayland::types::Proxy for $name {
+        impl $crate::types::Proxy for $name {
             type Event = Event;
             #[inline]
-            fn interface() -> &'static $crate::linux_wayland::types::Interface { &$desc }
+            fn interface() -> &'static $crate::types::Interface { &$desc }
             #[inline]
-            fn from_inner(inner: $crate::linux_wayland::types::ProxyInner) -> Self {
-                if $crate::linux_wayland::types::same_interface(inner.id.interface(), &$desc) {
+            fn from_inner(inner: $crate::types::ProxyInner) -> Self {
+                if $crate::types::same_interface(inner.id.interface(), &$desc) {
                     Self { inner }
                 } else {
-                    Self { inner: $crate::linux_wayland::types::ProxyInner::inert(inner.backend, &$desc) }
+                    Self { inner: $crate::types::ProxyInner::inert(inner.backend, &$desc) }
                 }
             }
             #[inline]
-            fn inner(&self) -> &$crate::linux_wayland::types::ProxyInner { &self.inner }
+            fn inner(&self) -> &$crate::types::ProxyInner { &self.inner }
             fn parse_event(
-                conn: &$crate::linux_wayland::queue::Connection,
-                msg: $crate::linux_wayland::types::RawMessage,
-                sender_data: Option<::std::sync::Arc<dyn $crate::linux_wayland::types::ObjectData>>,
-            ) -> Result<(Self, Event), $crate::linux_wayland::types::DispatchError> {
+                conn: &$crate::queue::Connection,
+                msg: $crate::types::RawMessage,
+                sender_data: Option<::std::sync::Arc<dyn $crate::types::ObjectData>>,
+            ) -> Result<(Self, Event), $crate::types::DispatchError> {
                 parse_event_impl(conn, msg, sender_data)
             }
         }

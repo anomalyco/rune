@@ -3,7 +3,7 @@
 
 use std::io::ErrorKind;
 
-use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
+use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{MouseScrollDelta, TouchPhase};

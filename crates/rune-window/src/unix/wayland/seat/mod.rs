@@ -14,11 +14,11 @@ pub(crate) mod touch;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rune_core::linux_wayland::backend::ObjectId;
-use rune_core::linux_wayland::protocol::wl_seat::{self, Capability, WlSeat};
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::backend::ObjectId;
+use rune_wayland::protocol::wl_seat::{self, Capability, WlSeat};
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
+use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1;
 
 use crate::event::{Modifiers, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::ModifiersState;
@@ -49,7 +49,7 @@ pub(crate) struct SeatState {
     pub(crate) pointer: Option<PointerState>,
     #[cfg(feature = "wayland-full")]
     pub(crate) pinch_gesture: Option<ZwpPointerGesturePinchV1>,
-    pub(crate) touch: Option<rune_core::linux_wayland::protocol::wl_touch::WlTouch>,
+    pub(crate) touch: Option<rune_wayland::protocol::wl_touch::WlTouch>,
     pub(crate) touch_points: HashMap<i32, TouchPoint>,
     #[cfg(feature = "wayland-full")]
     pub(crate) text_input: Option<TextInputState>,
@@ -80,7 +80,7 @@ impl SeatState {
     pub(crate) fn ensure_text_input(
         &mut self,
         manager: Option<
-            &rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+            &rune_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3,
         >,
         qh: &QueueHandle<WaylandState>,
     ) {

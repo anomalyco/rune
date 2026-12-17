@@ -7,11 +7,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
-use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::protocol::{wl_keyboard, wl_pointer, wl_seat};
-use rune_core::linux_wayland::{Connection, EventQueue, Proxy};
+use rune_wayland::globals::{GlobalList, registry_queue_init};
+use rune_wayland::protocol::wl_compositor::WlCompositor;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::protocol::{wl_keyboard, wl_pointer, wl_seat};
+use rune_wayland::{Connection, EventQueue, Proxy};
 
 use super::super::dispatch::QueueState;
 use super::super::keymap::SeatKeymap;

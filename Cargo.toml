@@ -74,10 +74,12 @@ members = [
     "crates/rune-perf",
     "crates/rune-perf-monitor",
     "crates/rune-psychoscript",
+    "crates/rune-wayland",
     "crates/rune-webp",
     "crates/rune-wgsl",
     "crates/rune-win32",
     "crates/rune-window",
+    "crates/rune-x11",
     "crates/rune-xkb",
     "crates/rune-zstd",
     "themes/opencode",
@@ -155,6 +157,7 @@ default-members = [
     "crates/rune-text",
     "crates/rune-transfer",
     "crates/rune-vector",
+    "crates/rune-wayland",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -172,6 +175,7 @@ default-members = [
     "crates/rune-perf-monitor",
     "crates/rune-layout",
     "crates/rune-window",
+    "crates/rune-x11",
     "themes/opencode",
 ]
 exclude = ["crates/rune-engine-dylib", "crates/rune-dylib", "tools/rune-dev-guard", "tools/mermaid-wasm", "tools/shader-precompile", "tools/mermaid-wasm/rune-shim", "tools/spell-wasm", "tools/ratex-math-wasm", "tools/ratex-math-wasm/pack"]
@@ -253,10 +257,12 @@ rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-url = { path = "crates/rune-url" }
 rune-vector = { path = "crates/rune-vector", default-features = false }
+rune-wayland = { path = "crates/rune-wayland", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-wgsl = { path = "crates/rune-wgsl" }
 rune-win32 = { path = "crates/rune-win32" }
 rune-window = { path = "crates/rune-window", default-features = false }
+rune-x11 = { path = "crates/rune-x11" }
 rune-xkb = { path = "crates/rune-xkb" }
 rune-zstd = { path = "crates/rune-zstd" }
 rune-theme-opencode = { path = "themes/opencode" }

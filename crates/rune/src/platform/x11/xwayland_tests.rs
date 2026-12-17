@@ -216,7 +216,7 @@ fn xwayland_logical_size_and_monitor_window_rect_match_gnome_125_and_defaults() 
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod x11_input_tests {
-    use rune_core::linux_x11::{
+    use rune_x11::{
         Event,
         xproto::{ButtonPressEvent, KeyButMask, LeaveNotifyEvent, MotionNotifyEvent},
     };

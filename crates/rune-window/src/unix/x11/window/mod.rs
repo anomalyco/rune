@@ -14,7 +14,7 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle, XcbDisplayHandle,
     XcbWindowHandle,
 };
-use rune_core::linux_x11::{
+use rune_x11::{
     self as x11,
     properties::WmHints,
     shape::{SK, SO},

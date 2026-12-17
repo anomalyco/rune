@@ -262,7 +262,7 @@ pub(crate) const fn dri3_reply_rdev(
 #[cfg(all(target_os = "linux", feature = "x11"))]
 mod x11_dri3 {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
-    use rune_core::linux_x11 as x11;
+    use rune_x11 as x11;
 
     /// Queries the X server's DRM render device `st_rdev` via DRI3 `Open` on the default
     /// screen's root window (`provider = None`, as Mesa's `wsi_dri3_open` does) over a

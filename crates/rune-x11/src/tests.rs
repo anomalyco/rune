@@ -1,4 +1,4 @@
-//! Unit tests for `rune_core::linux_x11` wire encoding, `iov[-2..-1]` framing, XI2 byte-32
+//! Unit tests for `rune_x11` wire encoding, `iov[-2..-1]` framing, XI2 byte-32
 //! `full_sequence` splice, setup/reply/property/resource parsing, and hostname lookup.
 
 use super::conn::{ExtensionInformation, ExtensionSet};

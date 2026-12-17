@@ -183,9 +183,9 @@ impl DataControlBoard {
                 Arc<SelectionOwnership>,
                 Arc<StopSignal>,
             ) -> Option<(
-                rune_core::linux_wayland::Connection,
-                rune_core::linux_wayland::globals::GlobalList,
-                rune_core::linux_wayland::EventQueue<wire::WlState>,
+                rune_wayland::Connection,
+                rune_wayland::globals::GlobalList,
+                rune_wayland::EventQueue<wire::WlState>,
                 wire::WlState,
             )> + Send
             + 'static,
@@ -235,12 +235,12 @@ impl DataControlBoard {
     }
 
     #[cfg(test)]
-    pub(super) fn open_with_connection(conn: rune_core::linux_wayland::Connection) -> Option<Self> {
+    pub(super) fn open_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
     }
 
     #[cfg(test)]
-    pub(super) fn open_primary_with_connection(conn: rune_core::linux_wayland::Connection) -> Option<Self> {
+    pub(super) fn open_primary_with_connection(conn: rune_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| {
             wire::connect_data_control_on(conn, ownership, wake)
                 .filter(|(_, _, _, state)| state.supports_primary_selection())

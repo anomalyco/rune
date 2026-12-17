@@ -70,8 +70,8 @@ impl<C> QueryCache<C> {
 /// Maps an X11 query result into `QueryOutcome`: X11 protocol errors and missing extensions
 /// leave the connection healthy, while transport errors mean the connection must be dropped.
 #[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyError>) -> QueryOutcome<T> {
-    use rune_core::linux_x11::{ConnectionError, ReplyError};
+pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_x11::ReplyError>) -> QueryOutcome<T> {
+    use rune_x11::{ConnectionError, ReplyError};
     match result {
         Ok(Some(value)) => QueryOutcome::Answer(value),
         Ok(None)
@@ -85,8 +85,8 @@ pub(crate) fn classify_reply<T>(result: Result<Option<T>, rune_core::linux_x11::
 /// errors and missing extensions leave the connection healthy, while transport errors or an
 /// exhausted XID range mean the connection must be dropped.
 #[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, rune_core::linux_x11::ReplyOrIdError>) -> QueryOutcome<T> {
-    use rune_core::linux_x11::{ConnectionError, ReplyOrIdError};
+pub(crate) fn classify_reply_or_id<T>(result: Result<Option<T>, rune_x11::ReplyOrIdError>) -> QueryOutcome<T> {
+    use rune_x11::{ConnectionError, ReplyOrIdError};
     match result {
         Ok(Some(value)) => QueryOutcome::Answer(value),
         Ok(None)

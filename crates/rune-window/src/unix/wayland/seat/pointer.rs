@@ -1,35 +1,35 @@
 //! Wayland `wl_pointer` (v1..=9 with `AxisValue120`), relative pointer, and pointer constraints.
 
-use rune_core::linux_wayland::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
-use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
-use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use rune_wayland::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
+use rune_wayland::protocol::wl_seat::WlSeat;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
     self, ZwpConfinedPointerV1,
 };
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
     self, ZwpLockedPointerV1,
 };
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     self, ZwpPointerConstraintsV1,
 };
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
+use rune_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
     self, WpPointerWarpV1,
 };
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
+use rune_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
     self, ZwpRelativePointerManagerV1,
 };
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
+use rune_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
-use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::dpi::LogicalPosition;
 #[cfg(feature = "wayland-full")]
@@ -145,7 +145,7 @@ fn wayland_button_to_mouse(button: u32) -> MouseButton {
     }
 }
 
-fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_core::linux_wayland::backend::ObjectId) {
+fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_wayland::backend::ObjectId) {
     let Some(seat) = state.seats.get_mut(seat_id) else {
         return;
     };

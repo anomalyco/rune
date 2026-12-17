@@ -16,12 +16,12 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
 };
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::{Connection, Proxy};
 #[cfg(feature = "wayland-full")]
-use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
-use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
-use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
-use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
+use rune_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
+use rune_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+use rune_wayland::protocol::wl_surface::WlSurface;
+use rune_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
 
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;

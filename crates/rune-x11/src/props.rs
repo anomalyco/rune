@@ -451,19 +451,19 @@ macro_rules! x11_atom_manager {
         #[allow(non_snake_case)]
         #[derive(Clone, Copy, Debug)]
         $vis struct $struct_name {
-            $(pub $field: $crate::linux_x11::xproto::Atom,)*
+            $(pub $field: $crate::xproto::Atom,)*
         }
 
         #[allow(non_snake_case)]
         $vis struct $cookie_name<'a> {
-            $($field: $crate::linux_x11::ReplyCookie<'a, $crate::linux_x11::xproto::InternAtomReply>,)*
+            $($field: $crate::ReplyCookie<'a, $crate::xproto::InternAtomReply>,)*
         }
 
         impl $struct_name {
             /// Pipelined 1-RTT interning of every declared atom (zero flushes between requests).
             $vis fn new<'a>(
-                conn: &'a $crate::linux_x11::XcbConn,
-            ) -> Result<$cookie_name<'a>, $crate::linux_x11::ConnectionError> {
+                conn: &'a $crate::XcbConn,
+            ) -> Result<$cookie_name<'a>, $crate::ConnectionError> {
                 Ok($cookie_name {
                     $($field: conn.intern_atom(
                         false,
@@ -475,7 +475,7 @@ macro_rules! x11_atom_manager {
 
         impl $cookie_name<'_> {
             /// Awaits all pipelined `InternAtom` replies in order.
-            $vis fn reply(self) -> Result<$struct_name, $crate::linux_x11::ReplyError> {
+            $vis fn reply(self) -> Result<$struct_name, $crate::ReplyError> {
                 Ok($struct_name {
                     $($field: self.$field.reply()?.atom,)*
                 })

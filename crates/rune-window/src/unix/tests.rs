@@ -59,7 +59,7 @@ fn timer_queue_orders_cancels_and_pops_due() {
 
 #[cfg(any(feature = "wayland", feature = "wayland-core"))]
 mod wayland_tests {
-    use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
+    use rune_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
     use crate::event::{MouseScrollDelta, TouchPhase};
@@ -283,8 +283,8 @@ mod wayland_tests {
 mod x11_tests {
     use std::path::PathBuf;
 
-    use rune_core::linux_x11::sync;
-    use rune_core::linux_x11::xinput::{NotifyDetail, NotifyMode};
+    use rune_x11::sync;
+    use rune_x11::xinput::{NotifyDetail, NotifyMode};
 
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
     use crate::unix::x11::dnd::{Dnd, DndDataParseError, DndState};

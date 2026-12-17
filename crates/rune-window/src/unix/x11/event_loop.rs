@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
-use rune_core::linux_x11::{
+use rune_x11::{
     Event as XrbEvent, randr, xinput,
     xproto::{self, ConfigureWindowAux, EventMask},
 };

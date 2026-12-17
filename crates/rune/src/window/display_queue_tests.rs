@@ -288,9 +288,9 @@ fn stop_all_drops_captured_handles_rejects_new_watches_and_reset_closed_preserve
 #[allow(unsafe_code)]
 fn real_libwayland_foreign_queue_dispatches_wl_callback_through_watch_display_queue() -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
-    use rune_core::linux_wayland::backend::Backend;
-    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
-    use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+    use rune_wayland::backend::Backend;
+    use rune_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle};
 
     use crate::platform::wayland::wire_test_support::{host_read_once, send_done};
 

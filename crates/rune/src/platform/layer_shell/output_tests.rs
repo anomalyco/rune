@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use rune_core::linux_wayland::{Connection, Proxy};
+use rune_wayland::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use super::{LayerSurface, NewError};
@@ -424,11 +424,11 @@ fn peer_surface_resolves_released_output_when_sibling_drains_global_remove_first
     // Now simulate wl_display.delete_id(out10_id) freeing that client ID, followed by the host
     // (winit) binding its own foreign WlOutput for live output 20 that reuses out10_id.
     struct HostDummy;
-    impl rune_core::linux_wayland::Dispatch<rune_core::linux_wayland::protocol::wl_registry::WlRegistry, ()> for HostDummy {
-        fn event(_: &mut Self, _: &rune_core::linux_wayland::protocol::wl_registry::WlRegistry, _: rune_core::linux_wayland::protocol::wl_registry::Event, _: &(), _: &Connection, _: &rune_core::linux_wayland::QueueHandle<Self>) {}
+    impl rune_wayland::Dispatch<rune_wayland::protocol::wl_registry::WlRegistry, ()> for HostDummy {
+        fn event(_: &mut Self, _: &rune_wayland::protocol::wl_registry::WlRegistry, _: rune_wayland::protocol::wl_registry::Event, _: &(), _: &Connection, _: &rune_wayland::QueueHandle<Self>) {}
     }
-    impl rune_core::linux_wayland::Dispatch<rune_core::linux_wayland::protocol::wl_output::WlOutput, ()> for HostDummy {
-        fn event(_: &mut Self, _: &rune_core::linux_wayland::protocol::wl_output::WlOutput, _: rune_core::linux_wayland::protocol::wl_output::Event, _: &(), _: &Connection, _: &rune_core::linux_wayland::QueueHandle<Self>) {}
+    impl rune_wayland::Dispatch<rune_wayland::protocol::wl_output::WlOutput, ()> for HostDummy {
+        fn event(_: &mut Self, _: &rune_wayland::protocol::wl_output::WlOutput, _: rune_wayland::protocol::wl_output::Event, _: &(), _: &Connection, _: &rune_wayland::QueueHandle<Self>) {}
     }
     let mut peer_c = LayerSurface::new(display, "test-peer-c", default_placement(), false, &OverlayOptions::default(), None, false)
         .expect("peer c");
@@ -440,7 +440,7 @@ fn peer_surface_resolves_released_output_when_sibling_drains_global_remove_first
     send_msg(&mut mock.server_tx, 1, 1, &out10_id.to_ne_bytes())?;
     host_read_once(&host);
     host.backend().dispatch_inner_queue().ok();
-    let foreign_out = host_reg.bind::<rune_core::linux_wayland::protocol::wl_output::WlOutput, _, _>(20, 4, &host_qh, ());
+    let foreign_out = host_reg.bind::<rune_wayland::protocol::wl_output::WlOutput, _, _>(20, 4, &host_qh, ());
     host_q.flush().ok();
     assert_eq!(
         foreign_out.id().protocol_id(),

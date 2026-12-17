@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use rune_core::linux_x11::{ConnectionError, VoidCookie, XcbConn, render, xproto};
+use rune_x11::{ConnectionError, VoidCookie, XcbConn, render, xproto};
 
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 
