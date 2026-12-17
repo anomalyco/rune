@@ -7,9 +7,10 @@ license.workspace = true
 [dependencies]
 # Request `text-system-core` instead of the `text-system` umbrella (which also enables
 # `rune-text/lite-api`). Because `rune-text::lite_api` gates `SystemTextEngine` delegation on
-# `text-system-core` (#9053), full-runtime builds without `text-full` (Apple, Android, or unified
-# `flat-core` + `full-runtime`) keep `SystemTextEngine` rendering via `rune` / `rune-runtime`'s
-# `rune-text/lite-api` edge, while `flat-core` targets (Linux, Windows) no longer ask for `lite-api`.
+# `text-system-core` (#9053), full-runtime builds without `text-full` (iOS and other non-macOS
+# Apple targets, Android, or unified `flat-core` + `full-runtime`) keep `SystemTextEngine`
+# rendering via `rune` / `rune-runtime`'s `rune-text/lite-api` edge, while `flat-core` targets
+# (Linux, Windows, macOS) no longer ask for `lite-api`.
 rune = { workspace = true, default-features = false, features = ["text-system-core"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -21,9 +22,11 @@ rune = { workspace = true, default-features = false, features = ["direct-dx12", 
 [target.'cfg(target_os = "android")'.dependencies]
 rune = { workspace = true, default-features = false, features = ["direct-vulkan", "full-runtime"] }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-# Temporary until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`.
-rune = { workspace = true, default-features = false, features = ["direct-metal", "uber-shaders"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-metal", "flat-core"] }
+
+[target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-metal", "full-runtime"] }
 
 [target.'cfg(not(any(target_os = "linux", windows, target_os = "android", target_vendor = "apple")))'.dependencies]
 rune = { workspace = true, default-features = false, features = ["full-runtime"] }

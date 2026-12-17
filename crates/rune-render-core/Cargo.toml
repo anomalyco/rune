@@ -21,8 +21,8 @@ gles = []
 # native-surface renderer hooks and `Vec<PaintSurfaceDraw>` fields compile out. Concrete media
 # backends are registered lazily by `rune` so this crate compiles without a media dependency.
 media = []
-# macOS and iOS: interoperate with Rune's native Metal backend (implies `uber-shaders` until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`).
-metal-backend = ["rune-gpu/metal-backend", "uber-shaders"]
+# macOS and iOS: interoperate with Rune's native Metal backend.
+metal-backend = ["rune-gpu/metal-backend"]
 # Apple: opt-in direct native Metal backend (standard `target_vendor = "apple"` + `metal-backend` cfg).
 direct-metal = ["metal-backend"]
 # Windows: opt-in direct static DX12 backend, forwarded to `rune-gpu/direct-dx12`.
