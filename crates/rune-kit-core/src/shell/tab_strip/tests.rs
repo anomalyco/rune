@@ -122,7 +122,7 @@ fn web_a11y_mirror_exposes_tablist_closable_tabs_and_close_buttons() {
         rt.frame(0.0);
         for _ in 0..30 { rt.frame(1.0 / 60.0); }
 
-        let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+        let items = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
         let tablist_idx = items.iter().position(|e| e["k"] == "group" && e["o"] == "tablist")
             .unwrap_or_else(|| panic!("missing tablist (closable={closable}, hover_none={hover_none}): {items:?}"));
         assert_eq!(items[tablist_idx]["g"], "div");

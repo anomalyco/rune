@@ -7,11 +7,11 @@ fn has_live_key<S>(rt: &Runtime<S>, key: &str) -> bool {
     rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some(key))
 }
 
-fn find_tree_node<'a>(tree: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+fn find_tree_node<'a>(tree: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
     tree["elements"]
         .as_array()?
         .iter()
-        .find(|el| el.get("key").and_then(serde_json::Value::as_str) == Some(key))
+        .find(|el| el.get("key").and_then(rune_json::Value::as_str) == Some(key))
 }
 
 #[test]
@@ -323,7 +323,7 @@ fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_
     crate::tooling::headless(App::new(spec), crate::app::Args::parse_from(argv));
 
     let img = crate::tooling::test_png::open(&snap).unwrap();
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
     assert_eq!(json["t"].as_f64(), Some(0.0));

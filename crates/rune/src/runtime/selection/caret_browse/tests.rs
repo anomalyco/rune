@@ -2,7 +2,7 @@
 //! mounted `El::selectable(true)` text and `El::selection_group(true)` containers.
 
 use rune_a11y::{Action as Ak, ActionData, Role, TextPosition, TextSelection as AkSel};
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
@@ -603,7 +603,7 @@ fn accessibility_tree_and_web_mirror_publish_caret_and_selection() {
     assert_eq!(role_of(sel0.anchor.node), Some(Role::TextRun));
 
     // Web mirror focus proxy publishes read-only flag and collapsed selection at p1:0.
-    let f0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus 0")).unwrap();
+    let f0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus 0")).unwrap();
     assert_eq!(f0["ro"], Value::Bool(true));
     assert_eq!(f0["sel"]["a"], Value::from(0));
     assert_eq!(f0["sel"]["f"], Value::from(0));
@@ -634,7 +634,7 @@ fn accessibility_tree_and_web_mirror_publish_caret_and_selection() {
         (Some(Role::TextRun), Some(Role::TextRun)),
     );
 
-    let f1: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus updated")).unwrap();
+    let f1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut web_mirror).expect("web focus updated")).unwrap();
     assert_eq!(f1["sel"]["a"], Value::from(5));
     assert!(f1["sel"]["ap"].as_str().unwrap().ends_with("/p1"));
     assert!(f1["sel"]["fp"].as_str().unwrap().ends_with("/p2"));

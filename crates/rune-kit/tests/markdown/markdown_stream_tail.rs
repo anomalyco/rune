@@ -78,7 +78,7 @@ fn a_stream_types_without_swaps_or_jumps() {
 #[test]
 fn streaming_150_block_windowed_and_eager_a11y_json_parity() {
     use rune::ScrollSpec;
-    use serde_json::Value;
+    use rune::rune_json::Value;
 
     struct State { src: String, windowed: bool }
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -109,7 +109,10 @@ fn streaming_150_block_windowed_and_eager_a11y_json_parity() {
         for _ in 0..12 { rt.frame(1.0 / 60.0); }
     }
     fn parse(rt: &Runtime<State>) -> Vec<(String, Option<u64>, String)> {
-        let vals: Vec<Value> = serde_json::from_str(&rt.a11y_json()).expect("valid a11y_json");
+        let vals = rune::rune_json::parse_owned(&rt.a11y_json())
+            .expect("valid a11y_json")
+            .into_array()
+            .expect("a11y_json array");
         vals.into_iter()
             .filter_map(|v| {
                 let k = v.get("k")?.as_str()?.to_owned();

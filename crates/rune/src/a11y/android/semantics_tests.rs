@@ -5,7 +5,7 @@ use rune_a11y::{
     Action, ActionData, CustomAction, Node, NodeId, Orientation, Rect, Role, TreeId, TreeInfo,
     TreeUpdate,
 };
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::{AccessibilityLink, Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
 
@@ -242,8 +242,8 @@ fn runtime_custom_actions_query_and_dispatch_end_to_end() {
 
     // Serialized JSON payload contains both custom actions and collection item info.
     let json_str = sem.to_json().expect("non-empty semantics json");
-    let parsed: Value = serde_json::from_str(&json_str).expect("valid json");
-    assert_eq!(parsed["a"].as_array().map(Vec::len), Some(2));
+    let parsed: Value = rune_json::parse_owned(&json_str).expect("valid json");
+    assert_eq!(parsed["a"].as_array().map(<[Value]>::len), Some(2));
     assert_eq!(parsed["a"][0][1].as_str(), Some("Open"));
     assert_eq!(parsed["a"][1][1].as_str(), Some("Delete"));
     assert_eq!(parsed["i"][0].as_i64(), Some(0));

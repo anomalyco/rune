@@ -410,7 +410,7 @@ fn markdown_link_help_shows_on_keyboard_focus_and_in_web_a11y_mirror() {
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("This address opens on your device."));
 
     // The web accessibility mirror exposes the link's text, href, and help description.
-    let items: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let items = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let run = items.iter()
         .filter_map(|it| it["u"].as_array())
         .flatten()

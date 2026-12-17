@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use rune_a11y::Role;
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::runtime::ElementInfo;
 use crate::{
@@ -640,7 +640,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     };
 
     check_a11y_row(&rt, 0);
-    let web0: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r0")).unwrap();
+    let web0: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r0")).unwrap();
     assert_eq!(web0["f"], "Transcript");
     assert_eq!(web0["ro"], true);
     assert!(web0["t"].as_str().unwrap_or("").contains("message 000"), "web proxy announces row 0: {web0}");
@@ -662,7 +662,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     rt.frame(0.0);
     assert!(rt.a11y_update().is_some());
     check_a11y_row(&rt, 1);
-    let web1: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r1")).unwrap();
+    let web1: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r1")).unwrap();
     assert!(web1["t"].as_str().unwrap_or("").contains("message 001"), "web proxy announces row 1: {web1}");
     assert_eq!(web1["sel"]["a"], 0);
     assert!(web1["sel"]["fp"].as_str().unwrap_or("").ends_with("/m1"));
@@ -673,7 +673,7 @@ fn accessibility_updates_text_selection_active_descendant_and_web_mirror() {
     rt.frame(0.0);
     assert!(rt.a11y_update().is_some());
     check_a11y_row(&rt, 8);
-    let web8: Value = serde_json::from_str(rt.core().web_a11y_focus(&mut mirror).expect("web focus r8")).unwrap();
+    let web8: Value = rune_json::parse_owned(rt.core().web_a11y_focus(&mut mirror).expect("web focus r8")).unwrap();
     assert!(web8["t"].as_str().unwrap_or("").contains("message 008"));
     assert!(web8["sel"]["fp"].as_str().unwrap_or("").ends_with("/m8"));
 

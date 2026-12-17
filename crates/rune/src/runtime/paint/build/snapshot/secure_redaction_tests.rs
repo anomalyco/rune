@@ -76,48 +76,48 @@ pub(super) fn runs_for<'a>(snap: &'a FrameSnapshot, key: &str) -> Vec<&'a PaintT
         .collect()
 }
 
-fn color_json(c: Color) -> serde_json::Value {
-    serde_json::json!([c.r, c.g, c.b, c.a])
+fn color_json(c: Color) -> rune_json::Value {
+    rune_json::json!([c.r, c.g, c.b, c.a])
 }
 
 /// Serializes the complete [`FrameSnapshot`] (every command, text run, cluster, link URL,
 /// diagnostic, caret, fill, icon, and image metadata) to JSON for exhaustive zero-leak assertions.
-pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
-    let commands: Vec<serde_json::Value> = snap
+pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> rune_json::Value {
+    let commands: Vec<rune_json::Value> = snap
         .commands
         .iter()
         .map(|cmd| match cmd {
-            PaintCommand::PushTransform(m) => serde_json::json!({ "op": "PushTransform", "m": m }),
-            PaintCommand::PushClip(b) => serde_json::json!({ "op": "PushClip", "rect": b.rect, "radii": b.radii }),
-            PaintCommand::PushOpacityGroup(a) => serde_json::json!({ "op": "PushOpacityGroup", "alpha": a }),
-            PaintCommand::Pop => serde_json::json!({ "op": "Pop" }),
+            PaintCommand::PushTransform(m) => rune_json::json!({ "op": "PushTransform", "m": *m }),
+            PaintCommand::PushClip(b) => rune_json::json!({ "op": "PushClip", "rect": b.rect, "radii": b.radii }),
+            PaintCommand::PushOpacityGroup(a) => rune_json::json!({ "op": "PushOpacityGroup", "alpha": a }),
+            PaintCommand::Pop => rune_json::json!({ "op": "Pop" }),
             PaintCommand::Fill { element_index, key, role, shape, color, text_line_index, text_bytes, decoration_style, composition_target, .. } => {
-                serde_json::json!({
+                rune_json::json!({
                     "op": "Fill",
-                    "element_index": element_index,
+                    "element_index": *element_index,
                     "key": key.as_deref(),
                     "role": role,
                     "rect": shape.rect,
                     "radii": shape.radii,
                     "color": color_json(*color),
-                    "text_line_index": text_line_index,
+                    "text_line_index": *text_line_index,
                     "text_bytes": text_bytes.as_ref().map(|r| [r.start, r.end]),
                     "decoration_style": decoration_style.map(|d| format!("{d:?}")),
                     "composition_target": composition_target,
                 })
             }
-            PaintCommand::Border { element_index, shape, widths, color, dash, .. } => serde_json::json!({
+            PaintCommand::Border { element_index, shape, widths, color, dash, .. } => rune_json::json!({
                 "op": "Border",
-                "element_index": element_index,
+                "element_index": *element_index,
                 "rect": shape.rect,
                 "radii": shape.radii,
-                "widths": widths,
+                "widths": *widths,
                 "color": color_json(*color),
-                "dash": dash,
+                "dash": *dash,
             }),
-            PaintCommand::Outline { element_index, shape, width, offset, color, .. } => serde_json::json!({
+            PaintCommand::Outline { element_index, shape, width, offset, color, .. } => rune_json::json!({
                 "op": "Outline",
-                "element_index": element_index,
+                "element_index": *element_index,
                 "rect": shape.rect,
                 "radii": shape.radii,
                 "width": width,
@@ -125,12 +125,12 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 "color": color_json(*color),
             }),
             PaintCommand::Text(r) => {
-                let clusters: Vec<serde_json::Value> = r
+                let clusters: Vec<rune_json::Value> = r
                     .clusters
                     .iter()
-                    .map(|cl| serde_json::json!({ "bytes": [cl.bytes.start, cl.bytes.end], "x": cl.x, "advance": cl.advance }))
+                    .map(|cl| rune_json::json!({ "bytes": [cl.bytes.start, cl.bytes.end], "x": cl.x, "advance": cl.advance }))
                     .collect();
-                serde_json::json!({
+                rune_json::json!({
                     "op": "Text",
                     "element_index": r.element_index,
                     "key": r.key.as_deref(),
@@ -162,45 +162,45 @@ pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
                 byte_offset,
                 anchor_x,
                 ..
-            } => serde_json::json!({
+            } => rune_json::json!({
                 "op": "Caret",
-                "element_index": element_index,
-                "rect": rect,
+                "element_index": *element_index,
+                "rect": *rect,
                 "color": color_json(*color),
                 "style": format!("{style:?}"),
                 "kind": format!("{kind:?}"),
-                "line_index": line_index,
-                "byte_offset": byte_offset,
-                "anchor_x": anchor_x,
+                "line_index": *line_index,
+                "byte_offset": *byte_offset,
+                "anchor_x": *anchor_x,
             }),
-            PaintCommand::Icon { element_index, rect, name, svg, view_box, tint, rotation, .. } => serde_json::json!({
+            PaintCommand::Icon { element_index, rect, name, svg, view_box, tint, rotation, .. } => rune_json::json!({
                 "op": "Icon",
-                "element_index": element_index,
-                "rect": rect,
+                "element_index": *element_index,
+                "rect": *rect,
                 "name": name.as_ref(),
                 "svg": svg.as_ref(),
-                "view_box": view_box,
+                "view_box": *view_box,
                 "tint": tint.map(color_json),
                 "rotation": rotation,
             }),
-            PaintCommand::Image { element_index, rect, size_px, rgba8, crop, tint, .. } => serde_json::json!({
+            PaintCommand::Image { element_index, rect, size_px, rgba8, crop, tint, .. } => rune_json::json!({
                 "op": "Image",
-                "element_index": element_index,
-                "rect": rect,
-                "size_px": size_px,
+                "element_index": *element_index,
+                "rect": *rect,
+                "size_px": *size_px,
                 "rgba8_len": rgba8.len(),
-                "crop": crop,
+                "crop": *crop,
                 "tint": tint.map(color_json),
             }),
             other => panic!("unexpected PaintCommand variant: {other:?}"),
         })
         .collect();
-    let diagnostics: Vec<serde_json::Value> = snap
+    let diagnostics: Vec<rune_json::Value> = snap
         .diagnostics
         .iter()
-        .map(|d| serde_json::json!({ "feature": d.feature, "element_key": d.element_key }))
+        .map(|d| rune_json::json!({ "feature": d.feature, "element_key": d.element_key.as_deref() }))
         .collect();
-    serde_json::json!({
+    rune_json::json!({
         "viewport": snap.viewport,
         "device_scale": snap.device_scale,
         "clear_color": color_json(snap.clear_color),
@@ -229,7 +229,7 @@ pub(super) fn assert_valid_masked_run(run: &PaintTextRun, expected_mask: &str) {
 }
 
 pub(super) fn assert_zero_leak(snap: &FrameSnapshot, seen: &[String], secrets: &[&str]) {
-    let serialized = serde_json::to_string(&snapshot_to_json(snap)).expect("snapshot JSON serialization");
+    let serialized = rune_json::to_string(&snapshot_to_json(snap)).expect("snapshot JSON serialization");
     let debug_repr = format!("{snap:?}");
     for secret in secrets {
         for observed in seen {

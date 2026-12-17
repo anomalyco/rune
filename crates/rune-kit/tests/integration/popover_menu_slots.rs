@@ -272,7 +272,7 @@ fn menu_item_help_shows_tooltip_on_hover_and_respects_description_priority() {
     );
 
     // Accessibility: help supplies description when none was set, and explicit description wins.
-    let nodes: Vec<serde_json::Value> = serde_json::from_str(&rt.a11y_json()).unwrap();
+    let nodes = rune::rune_json::parse_owned(&rt.a11y_json()).unwrap().into_array().unwrap();
     let find_a11y = |name: &str| {
         nodes
             .iter()

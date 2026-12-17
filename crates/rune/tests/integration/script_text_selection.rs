@@ -22,7 +22,7 @@ fn run(events: &str, name: &str) -> Vec<(String, String)> {
         .args(["--script", script.to_str().unwrap(), "--tree", tree.to_str().unwrap()].map(String::from))
         .try_run()
         .unwrap();
-    let tree: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     tree["elements"].as_array().unwrap().iter()
         .filter_map(|e| Some((e["key"].as_str()?.to_owned(), e["selected"].as_str()?.to_owned())))
