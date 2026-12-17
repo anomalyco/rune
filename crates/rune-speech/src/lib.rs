@@ -121,11 +121,21 @@ impl Speech {
     }
 
     /// Returns `true` when the underlying speech synthesizer is available on this platform.
+    ///
+    /// On Linux (`speech-dispatcher`), the first call performs a bounded connection/handshake
+    /// probe and caches the connection (with a retry cooldown after a failed probe). On Windows
+    /// (SAPI 5), the first call performs a one-time lazy startup that can block until SAPI
+    /// initialization completes and caches the result. Prefer calling this during startup
+    /// (`on_ready`) or off the UI frame loop rather than on the first render pass.
     pub fn is_available(&self) -> bool {
         self.owner.engine.is_available()
     }
 
     /// Returns the currently known platform voice catalog.
+    ///
+    /// Like [`Speech::is_available`], the first call may trigger lazy backend initialization
+    /// (a bounded probe on Linux `speech-dispatcher`, or a one-time startup that can block until
+    /// SAPI is ready on Windows) before returning the cached catalog.
     pub fn voices(&self) -> Arc<[SpeechVoice]> {
         self.owner.engine.voices()
     }

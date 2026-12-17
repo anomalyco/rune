@@ -2,93 +2,37 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod session;
 pub(crate) mod ssip;
 #[cfg(test)]
 mod ssip_tests;
 
 #[cfg(target_os = "linux")]
+const SHUTDOWN_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[cfg(target_os = "linux")]
 mod client {
     use std::collections::HashMap;
-    use std::io::{self, BufRead, BufReader, Read, Write};
-    use std::net::{Shutdown, TcpStream};
-    use std::os::unix::net::UnixStream;
-    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
+    use rune_core::time::Instant;
+
     use crate::machine::{SpeechBackend, SpeechSink};
     use crate::model::{SpeechError, SpeechOptions, SpeechVoice, UtteranceId};
 
-    use super::ssip::{
-        SsipEndpoint, SsipEvent, SsipMessage, SsipParser, SsipReply, build_ssml_with_marks,
-        dot_stuff_payload, map_pitch, map_rate, map_volume, parse_voice_list, parse_word_mark,
-        resolve_endpoint, sanitize_command_arg,
+    use super::SHUTDOWN_ACK_TIMEOUT;
+    use super::session::{
+        Cmd, Transport, connect_endpoint, reader_loop, try_spawn_speechd, writer_loop,
     };
+    use super::ssip::{SsipEndpoint, SsipReply, resolve_endpoint};
 
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
-    const SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_millis(500);
-    const SPAWN_WAIT_BUDGET: Duration = Duration::from_millis(500);
-
-    enum Transport {
-        Unix(UnixStream),
-        Tcp(TcpStream),
-    }
-
-    impl Transport {
-        fn try_clone(&self) -> io::Result<Self> {
-            match self {
-                Self::Unix(s) => s.try_clone().map(Self::Unix),
-                Self::Tcp(s) => s.try_clone().map(Self::Tcp),
-            }
-        }
-
-        fn shutdown_both(&self) {
-            match self {
-                Self::Unix(s) => {
-                    let _ok = s.shutdown(Shutdown::Both).is_ok();
-                }
-                Self::Tcp(s) => {
-                    let _ok = s.shutdown(Shutdown::Both).is_ok();
-                }
-            }
-        }
-    }
-
-    impl Read for Transport {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            match self {
-                Self::Unix(s) => s.read(buf),
-                Self::Tcp(s) => s.read(buf),
-            }
-        }
-    }
-
-    impl Write for Transport {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            match self {
-                Self::Unix(s) => s.write(buf),
-                Self::Tcp(s) => s.write(buf),
-            }
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            match self {
-                Self::Unix(s) => s.flush(),
-                Self::Tcp(s) => s.flush(),
-            }
-        }
-    }
-
-    enum Cmd {
-        Speak { id: UtteranceId, text: String, options: SpeechOptions },
-        Pause,
-        Resume,
-        Stop,
-        RefreshVoices,
-        Shutdown(mpsc::SyncSender<()>),
-    }
+    const PROBE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
     struct Connection {
         tx: mpsc::Sender<Cmd>,
@@ -99,6 +43,11 @@ mod client {
         reader: Option<JoinHandle<()>>,
     }
 
+    enum ConnState {
+        Disconnected { last_failed: Option<Instant> },
+        Connected(Connection),
+    }
+
     fn join_if_not_current(handle: Option<JoinHandle<()>>) {
         if let Some(h) = handle {
             if h.thread().id() != thread::current().id() {
@@ -107,12 +56,23 @@ mod client {
         }
     }
 
+    fn teardown_connection(mut conn: Connection) {
+        conn.shutting_down.store(true, Ordering::Release);
+        drop(conn.tx);
+        conn.stream.shutdown_both();
+        join_if_not_current(conn.writer.take());
+        join_if_not_current(conn.reader.take());
+    }
+
     pub(crate) struct LinuxBackend {
         sink: SpeechSink,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
-        conn: Mutex<Option<Connection>>,
+        conn: Mutex<ConnState>,
         spawn_attempted: AtomicBool,
         endpoint_override: Option<SsipEndpoint>,
+        connect_timeout: Duration,
+        reply_timeout: Duration,
+        probe_retry_cooldown: Duration,
     }
 
     impl LinuxBackend {
@@ -120,9 +80,12 @@ mod client {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
+                conn: Mutex::new(ConnState::Disconnected { last_failed: None }),
                 spawn_attempted: AtomicBool::new(false),
                 endpoint_override: None,
+                connect_timeout: CONNECT_TIMEOUT,
+                reply_timeout: REPLY_TIMEOUT,
+                probe_retry_cooldown: PROBE_RETRY_COOLDOWN,
             })
         }
 
@@ -131,30 +94,84 @@ mod client {
             endpoint: SsipEndpoint,
             sink: SpeechSink,
         ) -> Arc<dyn SpeechBackend> {
+            Self::with_endpoint_and_timeouts(
+                endpoint,
+                sink,
+                CONNECT_TIMEOUT,
+                REPLY_TIMEOUT,
+                PROBE_RETRY_COOLDOWN,
+            )
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_endpoint_and_timeouts(
+            endpoint: SsipEndpoint,
+            sink: SpeechSink,
+            connect_timeout: Duration,
+            reply_timeout: Duration,
+            probe_retry_cooldown: Duration,
+        ) -> Arc<dyn SpeechBackend> {
             Arc::new(Self {
                 sink,
                 voices: Arc::new(Mutex::new(Arc::from([]))),
-                conn: Mutex::new(None),
+                conn: Mutex::new(ConnState::Disconnected { last_failed: None }),
                 spawn_attempted: AtomicBool::new(true),
                 endpoint_override: Some(endpoint),
+                connect_timeout,
+                reply_timeout,
+                probe_retry_cooldown,
             })
         }
 
-        fn ensure_connected(&self) -> Result<(), SpeechError> {
-            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.as_ref() {
-                if !existing.disconnected.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if let Some(mut dead) = guard.take() {
-                    dead.shutting_down.store(true, Ordering::Release);
-                    drop(dead.tx);
-                    dead.stream.shutdown_both();
-                    join_if_not_current(dead.writer.take());
-                    join_if_not_current(dead.reader.take());
+        fn ensure_connected(&self, respect_cooldown: bool) -> Result<(), SpeechError> {
+            loop {
+                let dead = {
+                    let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        ConnState::Connected(existing) => {
+                            if !existing.disconnected.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let prev = std::mem::replace(
+                                &mut *guard,
+                                ConnState::Disconnected { last_failed: None },
+                            );
+                            match prev {
+                                ConnState::Connected(c) => Some(c),
+                                ConnState::Disconnected { .. } => None,
+                            }
+                        }
+                        ConnState::Disconnected { last_failed } => {
+                            if respect_cooldown
+                                && last_failed
+                                    .is_some_and(|at| at.elapsed() < self.probe_retry_cooldown)
+                            {
+                                return Err(SpeechError::Unavailable(
+                                    "speech-dispatcher probe recently failed".into(),
+                                ));
+                            }
+                            match self.connect_new() {
+                                Ok(conn) => {
+                                    *guard = ConnState::Connected(conn);
+                                    return Ok(());
+                                }
+                                Err(err) => {
+                                    *guard = ConnState::Disconnected {
+                                        last_failed: Some(rune_core::time::now()),
+                                    };
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(dead) = dead {
+                    teardown_connection(dead);
                 }
             }
+        }
 
+        fn connect_new(&self) -> Result<Connection, SpeechError> {
             let stream = self.open_transport()?;
             let reader_stream = stream
                 .try_clone()
@@ -162,6 +179,7 @@ mod client {
             let writer_stream = stream
                 .try_clone()
                 .map_err(|e| SpeechError::Unavailable(format!("clone speechd stream: {e}")))?;
+            writer_stream.set_write_timeout(Some(self.reply_timeout));
 
             let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
             let (reply_tx, reply_rx) = mpsc::channel::<SsipReply>();
@@ -185,6 +203,8 @@ mod client {
 
             let w_voices = self.voices.clone();
             let w_sink = self.sink.clone();
+            let w_disc = disconnected.clone();
+            let w_timeout = self.reply_timeout;
             let writer = thread::Builder::new()
                 .name("rune-speech-ssip-write".into())
                 .spawn(move || {
@@ -194,24 +214,24 @@ mod client {
                         reply_rx,
                         pending_id,
                         w_voices,
+                        w_disc,
                         w_sink,
                         ready_tx,
+                        w_timeout,
                     )
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP writer: {e}")))?;
 
-            match ready_rx.recv_timeout(REPLY_TIMEOUT) {
-                Ok(Ok(())) => {
-                    *guard = Some(Connection {
-                        tx: cmd_tx,
-                        stream,
-                        shutting_down,
-                        disconnected,
-                        writer: Some(writer),
-                        reader: Some(reader),
-                    });
-                    Ok(())
-                }
+            let ready_wait = self.reply_timeout + Duration::from_millis(100);
+            match ready_rx.recv_timeout(ready_wait) {
+                Ok(Ok(())) => Ok(Connection {
+                    tx: cmd_tx,
+                    stream,
+                    shutting_down,
+                    disconnected,
+                    writer: Some(writer),
+                    reader: Some(reader),
+                }),
                 Ok(Err(err)) => {
                     shutting_down.store(true, Ordering::Release);
                     drop(cmd_tx);
@@ -248,7 +268,7 @@ mod client {
                     })?
             };
 
-            if let Ok(t) = connect_endpoint(&endpoint) {
+            if let Ok(t) = connect_endpoint(&endpoint, self.connect_timeout) {
                 return Ok(t);
             }
 
@@ -257,7 +277,7 @@ mod client {
                 && !self.spawn_attempted.swap(true, Ordering::AcqRel)
             {
                 try_spawn_speechd();
-                if let Ok(t) = connect_endpoint(&endpoint) {
+                if let Ok(t) = connect_endpoint(&endpoint, self.connect_timeout) {
                     return Ok(t);
                 }
             }
@@ -267,25 +287,58 @@ mod client {
             ))
         }
 
-        fn send_cmd(&self, cmd: Cmd) -> Result<(), SpeechError> {
-            self.ensure_connected()?;
-            let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(conn) = guard.as_ref() else {
-                return Err(SpeechError::Unavailable("speech-dispatcher disconnected".into()));
-            };
-            conn.tx
-                .send(cmd)
-                .map_err(|_| SpeechError::Unavailable("speech-dispatcher worker stopped".into()))
+        fn send_cmd(&self, mut cmd: Cmd) -> Result<(), SpeechError> {
+            for attempt in 0..2 {
+                self.ensure_connected(false)?;
+                let dead = {
+                    let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    let returned = match &*guard {
+                        ConnState::Connected(conn) => {
+                            if conn.disconnected.load(Ordering::Acquire) {
+                                cmd
+                            } else {
+                                match conn.tx.send(cmd) {
+                                    Ok(()) => return Ok(()),
+                                    Err(mpsc::SendError(returned)) => returned,
+                                }
+                            }
+                        }
+                        ConnState::Disconnected { .. } => {
+                            return Err(SpeechError::Unavailable(
+                                "speech-dispatcher disconnected".into(),
+                            ));
+                        }
+                    };
+                    cmd = returned;
+                    if attempt == 1 {
+                        return Err(SpeechError::Unavailable(
+                            "speech-dispatcher worker stopped".into(),
+                        ));
+                    }
+                    let prev = std::mem::replace(
+                        &mut *guard,
+                        ConnState::Disconnected { last_failed: None },
+                    );
+                    match prev {
+                        ConnState::Connected(c) => Some(c),
+                        ConnState::Disconnected { .. } => None,
+                    }
+                };
+                if let Some(dead) = dead {
+                    teardown_connection(dead);
+                }
+            }
+            Err(SpeechError::Unavailable("speech-dispatcher worker stopped".into()))
         }
     }
 
     impl SpeechBackend for LinuxBackend {
         fn is_available(&self) -> bool {
-            self.ensure_connected().is_ok()
+            self.ensure_connected(true).is_ok()
         }
 
         fn voices(&self) -> Arc<[SpeechVoice]> {
-            let _ok = self.ensure_connected().is_ok();
+            let _ok = self.ensure_connected(true).is_ok();
             self.voices.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
 
@@ -316,14 +369,19 @@ mod client {
 
         fn stop(&self) {
             let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(conn) = guard.as_ref() {
-                let _ok = conn.tx.send(Cmd::Stop).is_ok();
+            if let ConnState::Connected(conn) = &*guard {
+                if !conn.disconnected.load(Ordering::Acquire) {
+                    let _ok = conn.tx.send(Cmd::Stop).is_ok();
+                }
             }
         }
 
         fn shutdown(&self) {
-            let taken = self.conn.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(mut conn) = taken else {
+            let prev = {
+                let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, ConnState::Disconnected { last_failed: None })
+            };
+            let ConnState::Connected(mut conn) = prev else {
                 return;
             };
             conn.shutting_down.store(true, Ordering::Release);
@@ -342,327 +400,6 @@ mod client {
             join_if_not_current(conn.writer.take());
             join_if_not_current(conn.reader.take());
         }
-    }
-
-    fn connect_endpoint(ep: &SsipEndpoint) -> io::Result<Transport> {
-        match ep {
-            SsipEndpoint::Unix(path) => UnixStream::connect(path).map(Transport::Unix),
-            SsipEndpoint::Tcp { host, port } => TcpStream::connect((host.as_str(), *port))
-                .map(Transport::Tcp),
-        }
-    }
-
-    fn try_spawn_speechd() {
-        let Ok(mut child) = Command::new("speech-dispatcher")
-            .arg("--spawn")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return;
-        };
-        let start = rune_core::time::now();
-        while start.elapsed() < SPAWN_WAIT_BUDGET {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn reader_loop(
-        stream: Transport,
-        reply_tx: mpsc::Sender<SsipReply>,
-        msg_map: Arc<Mutex<HashMap<u64, UtteranceId>>>,
-        pending_id: Arc<Mutex<Option<UtteranceId>>>,
-        shutting_down: Arc<AtomicBool>,
-        disconnected: Arc<AtomicBool>,
-        sink: SpeechSink,
-    ) {
-        let mut reader = BufReader::new(stream);
-        let mut parser = SsipParser::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let Some(msg) = parser.feed_line(&line) else {
-                continue;
-            };
-            match msg {
-                SsipMessage::Reply(reply) => {
-                    // Bind `225-<msg_id>` to the pending utterance BEFORE reading any subsequent
-                    // async `701 BEGIN` / `700 INDEX MARK` / `702 END` lines from the same read.
-                    if reply.code == 225 {
-                        if let Some(msg_id) =
-                            reply.lines.first().and_then(|s| s.trim().parse::<u64>().ok())
-                        {
-                            if let Some(id) =
-                                pending_id.lock().unwrap_or_else(|e| e.into_inner()).take()
-                            {
-                                msg_map.lock().unwrap_or_else(|e| e.into_inner()).insert(msg_id, id);
-                            }
-                        }
-                    }
-                    if reply_tx.send(reply).is_err() {
-                        break;
-                    }
-                }
-                SsipMessage::Event(ev) => dispatch_event(ev, &msg_map, &sink),
-            }
-        }
-
-        disconnected.store(true, Ordering::Release);
-        if !shutting_down.load(Ordering::Acquire) {
-            let mut abandoned: Vec<UtteranceId> =
-                msg_map.lock().unwrap_or_else(|e| e.into_inner()).drain().map(|(_, id)| id).collect();
-            if let Some(pending) = pending_id.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                if !abandoned.contains(&pending) {
-                    abandoned.push(pending);
-                }
-            }
-            for id in abandoned {
-                sink.on_failed(
-                    id,
-                    SpeechError::Unavailable("speech-dispatcher connection closed unexpectedly".into()),
-                );
-            }
-        }
-    }
-
-    fn dispatch_event(
-        ev: SsipEvent,
-        msg_map: &Mutex<HashMap<u64, UtteranceId>>,
-        sink: &SpeechSink,
-    ) {
-        match ev {
-            SsipEvent::Begin { msg_id } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).get(&msg_id).copied();
-                if let Some(id) = id {
-                    sink.on_started(id);
-                }
-            }
-            SsipEvent::IndexMark { msg_id, mark } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).get(&msg_id).copied();
-                if let (Some(id), Some(range)) = (id, parse_word_mark(&mark)) {
-                    sink.on_word(id, range);
-                }
-            }
-            SsipEvent::Pause { msg_id } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).get(&msg_id).copied();
-                if let Some(id) = id {
-                    sink.on_paused(id);
-                }
-            }
-            SsipEvent::Resume { msg_id } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).get(&msg_id).copied();
-                if let Some(id) = id {
-                    sink.on_resumed(id);
-                }
-            }
-            SsipEvent::End { msg_id } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&msg_id);
-                if let Some(id) = id {
-                    sink.on_finished(id);
-                }
-            }
-            SsipEvent::Cancel { msg_id } => {
-                let id = msg_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&msg_id);
-                if let Some(id) = id {
-                    sink.on_cancelled(id);
-                }
-            }
-        }
-    }
-
-    fn send_line(
-        stream: &mut Transport,
-        reply_rx: &mpsc::Receiver<SsipReply>,
-        cmd: &str,
-    ) -> Result<SsipReply, SpeechError> {
-        stream
-            .write_all(cmd.as_bytes())
-            .and_then(|()| stream.write_all(b"\r\n"))
-            .and_then(|()| stream.flush())
-            .map_err(|e| SpeechError::Backend(format!("SSIP write failed: {e}")))?;
-        reply_rx
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|_| SpeechError::Backend("SSIP reply timed out".into()))
-    }
-
-    struct VoiceDefaults {
-        voice: Option<String>,
-        language: Option<String>,
-        overridden: bool,
-    }
-
-    fn writer_loop(
-        mut stream: Transport,
-        cmd_rx: mpsc::Receiver<Cmd>,
-        reply_rx: mpsc::Receiver<SsipReply>,
-        pending_id: Arc<Mutex<Option<UtteranceId>>>,
-        voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
-        sink: SpeechSink,
-        ready_tx: mpsc::SyncSender<Result<(), SpeechError>>,
-    ) {
-        let mut defaults = VoiceDefaults { voice: None, language: None, overridden: false };
-        let init_res = (|| -> Result<(), SpeechError> {
-            let r1 = send_line(&mut stream, &reply_rx, "SET SELF CLIENT_NAME rune:speech:main")?;
-            if !r1.is_ok() {
-                return Err(SpeechError::Unavailable(format!(
-                    "SSIP CLIENT_NAME failed: {}",
-                    r1.message
-                )));
-            }
-            let r_notif = send_line(&mut stream, &reply_rx, "SET SELF NOTIFICATION ALL ON")?;
-            if !r_notif.is_ok() {
-                return Err(SpeechError::Unavailable(format!(
-                    "SSIP NOTIFICATION ALL ON rejected: {}",
-                    r_notif.message
-                )));
-            }
-            let _ok = send_line(&mut stream, &reply_rx, "SET SELF SSML_MODE ON");
-            if let Ok(vr) = send_line(&mut stream, &reply_rx, "LIST SYNTHESIS_VOICES") {
-                if vr.is_ok() {
-                    let parsed = parse_voice_list(&vr.lines);
-                    if let Some(first) = parsed.first() {
-                        defaults.voice = (!first.id.is_empty()).then(|| first.id.clone());
-                        defaults.language =
-                            (!first.language.is_empty()).then(|| first.language.clone());
-                    }
-                    *voices.lock().unwrap_or_else(|e| e.into_inner()) = Arc::from(parsed);
-                }
-            }
-            Ok(())
-        })();
-
-        let ok = init_res.is_ok();
-        let _ok = ready_tx.send(init_res).is_ok();
-        if !ok {
-            return;
-        }
-
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                Cmd::Speak { id, text, options } => {
-                    if let Err(err) = exec_speak(
-                        &mut stream,
-                        &reply_rx,
-                        &pending_id,
-                        &mut defaults,
-                        id,
-                        &text,
-                        &options,
-                    ) {
-                        *pending_id.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        sink.on_failed(id, err);
-                    }
-                }
-                Cmd::Pause => {
-                    let _ok = send_line(&mut stream, &reply_rx, "PAUSE SELF");
-                }
-                Cmd::Resume => {
-                    let _ok = send_line(&mut stream, &reply_rx, "RESUME SELF");
-                }
-                Cmd::Stop => {
-                    let _ok = send_line(&mut stream, &reply_rx, "CANCEL SELF");
-                }
-                Cmd::RefreshVoices => {
-                    if let Ok(vr) = send_line(&mut stream, &reply_rx, "LIST SYNTHESIS_VOICES") {
-                        if vr.is_ok() {
-                            *voices.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Arc::from(parse_voice_list(&vr.lines));
-                            sink.on_voices_changed();
-                        }
-                    }
-                }
-                Cmd::Shutdown(done_tx) => {
-                    let _ok = send_line(&mut stream, &reply_rx, "CANCEL SELF");
-                    let _ok = send_line(&mut stream, &reply_rx, "QUIT");
-                    let _ok = stream.flush().is_ok();
-                    let _ok = done_tx.send(()).is_ok();
-                    break;
-                }
-            }
-        }
-    }
-
-    fn exec_speak(
-        stream: &mut Transport,
-        reply_rx: &mpsc::Receiver<SsipReply>,
-        pending_id: &Mutex<Option<UtteranceId>>,
-        defaults: &mut VoiceDefaults,
-        id: UtteranceId,
-        text: &str,
-        options: &SpeechOptions,
-    ) -> Result<(), SpeechError> {
-        let rate = map_rate(options.rate_value());
-        let pitch = map_pitch(options.pitch_value());
-        let volume = map_volume(options.volume_value());
-        let _ok = send_line(stream, reply_rx, &format!("SET SELF RATE {rate}"));
-        let _ok = send_line(stream, reply_rx, &format!("SET SELF PITCH {pitch}"));
-        let _ok = send_line(stream, reply_rx, &format!("SET SELF VOLUME {volume}"));
-        if let Some(voice) = options.voice_id() {
-            let clean = sanitize_command_arg(voice);
-            if !clean.is_empty() {
-                let _ok = send_line(stream, reply_rx, &format!("SET SELF SYNTHESIS_VOICE {clean}"));
-                defaults.overridden = true;
-            }
-        } else if let Some(lang) = options.language_tag() {
-            let clean = sanitize_command_arg(lang);
-            if !clean.is_empty() {
-                let _ok = send_line(stream, reply_rx, &format!("SET SELF LANGUAGE {clean}"));
-                defaults.overridden = true;
-            }
-        } else if defaults.overridden {
-            if let Some(ref lang) = defaults.language {
-                let clean = sanitize_command_arg(lang);
-                if !clean.is_empty() {
-                    let _ok = send_line(stream, reply_rx, &format!("SET SELF LANGUAGE {clean}"));
-                }
-            }
-            if let Some(ref voice) = defaults.voice {
-                let clean = sanitize_command_arg(voice);
-                if !clean.is_empty() {
-                    let _ok =
-                        send_line(stream, reply_rx, &format!("SET SELF SYNTHESIS_VOICE {clean}"));
-                }
-            } else {
-                let _ok = send_line(stream, reply_rx, "SET SELF VOICE MALE1");
-            }
-            defaults.overridden = false;
-        }
-
-        let r_start = send_line(stream, reply_rx, "SPEAK")?;
-        if !r_start.is_ok() {
-            return Err(SpeechError::Backend(format!(
-                "SSIP SPEAK rejected: {}",
-                r_start.message
-            )));
-        }
-
-        *pending_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-
-        let ssml = build_ssml_with_marks(text);
-        let stuffed = dot_stuff_payload(&ssml);
-        stream
-            .write_all(stuffed.as_bytes())
-            .and_then(|()| stream.flush())
-            .map_err(|e| SpeechError::Backend(format!("SSIP data write failed: {e}")))?;
-
-        let r_queued = reply_rx
-            .recv_timeout(REPLY_TIMEOUT)
-            .map_err(|_| SpeechError::Backend("SSIP SPEAK queue reply timed out".into()))?;
-        if !r_queued.is_ok() {
-            return Err(SpeechError::Backend(format!(
-                "SSIP SPEAK failed: {}",
-                r_queued.message
-            )));
-        }
-        Ok(())
     }
 }
 
