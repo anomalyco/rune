@@ -55,6 +55,10 @@ export function measurePrefixes(font, text, rtl, lang, ends) {
     return Float64Array.from(ends, (end) => c.measureText(text.slice(0, end)).width);
 }
 
+// Above this grapheme count per word, measure prefixes linearly (whole word + unique isolated
+// grapheme slices scaled to the exact whole-word width) to avoid O(n^2) `measureText` work.
+const LONG_WORD_PREFIX_LIMIT = 64;
+
 // Batched prefix measurements across all words/spaces of one run in a single JS call.
 // `spans` holds triples `[startUtf16, endUtf16, prefixCount]`; `ends` holds the UTF-16 prefix
 // lengths relative to each span's `startUtf16`.
@@ -65,10 +69,61 @@ export function measureRun(font, text, rtl, lang, spans, ends) {
     let outIdx = 0;
     for (let s = 0; s + 2 < spans.length; s += 3) {
         const start = spans[s];
-        const count = spans[s + 2];
-        for (let k = 0; k < count && outIdx < ends.length; k++, outIdx++) {
-            out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width;
+        const count = Math.min(spans[s + 2], ends.length - outIdx);
+        if (count <= 0) continue;
+        if (count <= LONG_WORD_PREFIX_LIMIT) {
+            for (let k = 0; k < count; k++, outIdx++) {
+                out[outIdx] = c.measureText(text.slice(start, start + ends[outIdx])).width;
+            }
+            continue;
         }
+        const rawFull = c.measureText(text.slice(start, start + ends[outIdx + count - 1])).width;
+        const full = Number.isFinite(rawFull) && rawFull > 0 ? rawFull : 0;
+        if (full === 0) {
+            outIdx += count;
+            continue;
+        }
+        const segWidths = new Map();
+        const isolated = new Float64Array(count);
+        let prevEnd = 0;
+        let sum = 0;
+        for (let k = 0; k < count; k++) {
+            const end = ends[outIdx + k];
+            let w = 0;
+            if (end > prevEnd) {
+                const seg = text.slice(start + prevEnd, start + end);
+                const cached = segWidths.get(seg);
+                if (cached !== undefined) {
+                    w = cached;
+                } else {
+                    const rw = c.measureText(seg).width;
+                    w = Number.isFinite(rw) && rw > 0 ? rw : 0;
+                    segWidths.set(seg, w);
+                }
+                prevEnd = end;
+            }
+            isolated[k] = w;
+            sum += w;
+        }
+        let acc = 0;
+        let prevOut = 0;
+        if (sum > 0) {
+            const scale = full / sum;
+            for (let k = 0; k < count; k++) {
+                acc += isolated[k] * scale;
+                const val = Math.max(prevOut, Math.min(full, acc));
+                out[outIdx + k] = val;
+                prevOut = val;
+            }
+        } else {
+            for (let k = 0; k < count; k++) {
+                const val = Math.max(prevOut, Math.min(full, full * ((k + 1) / count)));
+                out[outIdx + k] = val;
+                prevOut = val;
+            }
+        }
+        out[outIdx + count - 1] = full;
+        outIdx += count;
     }
     return out;
 }
