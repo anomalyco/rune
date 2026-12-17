@@ -109,7 +109,7 @@ impl Keycaps {
     }
 
     /// A chord (a global shortcut or a physical key press).
-    pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
+    pub(crate) fn chord(&mut self, t: f64, shortcut: &rune_el::shortcuts::Shortcut) {
         let name = shortcut.to_string();
         let key = name.rsplit_once('+').map_or(name.as_str(), |(_, k)| k);
         let mut label = key_table::modifier_glyphs(shortcut.modifiers());
@@ -223,7 +223,7 @@ impl Overlay {
         if let Some(k) = &mut self.keys { k.key(t, ev) }
     }
 
-    pub(crate) fn chord(&mut self, t: f64, shortcut: &crate::Shortcut) {
+    pub(crate) fn chord(&mut self, t: f64, shortcut: &rune_el::shortcuts::Shortcut) {
         if let Some(k) = &mut self.keys { k.chord(t, shortcut) }
     }
 
@@ -414,7 +414,7 @@ impl Overlay {
     }
     pub(crate) fn set_srgb_blend(&mut self, _: bool) { match self.0 {} }
     pub(crate) fn key(&mut self, _: f64, _: &KeyEvent) { match self.0 {} }
-    pub(crate) fn chord(&mut self, _: f64, _: &crate::Shortcut) { match self.0 {} }
+    pub(crate) fn chord(&mut self, _: f64, _: &rune_el::shortcuts::Shortcut) { match self.0 {} }
     pub(crate) fn press(&mut self, _: f64, _: f32, _: f32) { match self.0 {} }
     pub(crate) fn frame(&mut self, _: f64, _: f64, _: bool) -> &mut Runtime<Scene> { match self.0 {} }
 }

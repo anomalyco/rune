@@ -1,10 +1,22 @@
 //! Thread-safe handle for driving a running [`App`](super::App) from any thread.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use rune_el::open_url::scheme::{
+    Reply as UrlSchemeReply, Request as UrlSchemeRequest, Slot as UrlSchemeSlot,
+    UrlSchemeRestoreToken, check as check_url_scheme,
+};
+use rune_el::shortcuts::{
+    DoublePress, GlobalShortcutEvent, Shortcut, ShortcutError, ShortcutId, Trigger,
+};
 
 use crate::el::Tx;
 
 use super::Shared;
+use super::shell_hooks::{
+    ClaimUrlScheme, RegisterUrlScheme, RestoreUrlScheme, SessionLockEvent, SessionLockHandle,
+    UrlSchemeStatusFuture,
+};
 
 /// Opens, focuses, closes and feeds a running `App` from any thread. Every call wakes the event
 /// loop; nothing polls. Window requests collapse to the latest.
@@ -276,8 +288,8 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn lock_session(
         &self,
-        on_event: impl FnMut(crate::SessionLockEvent) + Send + 'static,
-    ) -> crate::SessionLockHandle {
+        on_event: impl FnMut(SessionLockEvent) + Send + 'static,
+    ) -> SessionLockHandle {
         lock_session_core(&self.shared.core, Box::new(on_event))
     }
 
@@ -327,6 +339,232 @@ impl<S: 'static> AppHandle<S> {
         check_running_for_desktop_pointer(&self.shared.core)?;
         super::shell_hooks::observe_desktop_pointer(on_event)
     }
+
+    /// Make this app the system's default handler for `scheme` (`"myapp"`, without `:` or `//`),
+    /// so `myapp://` links reach [`App::on_open_url`](crate::App::on_open_url) even when another
+    /// app handled the scheme before: for an app replacing another under the same scheme, or a
+    /// "make this my default" setting. Callable from any thread; the request runs on the UI
+    /// thread as an [`AppHandle::update`](crate::AppHandle::update) does, and the returned future
+    /// answers it.
+    ///
+    /// - **macOS 12 and later**: `NSWorkspace` makes the running `.app` bundle the scheme's
+    ///   default handler. The system may ask the user to confirm; the answer arrives once it's
+    ///   settled. A binary not running from a bundle, or an older macOS, gets
+    ///   [`UrlSchemeError::Unsupported`](crate::UrlSchemeError::Unsupported). Keep declaring the
+    ///   scheme in `Info.plist`.
+    /// - **Windows**: writes `HKEY_CURRENT_USER\Software\Classes\<scheme>` (`URL Protocol`, and
+    ///   `shell\open\command` running this executable with the link), replacing what another app
+    ///   wrote there for the user.
+    /// - **Linux**: reuses an installed `<app-id>.desktop` declaring `x-scheme-handler/<scheme>`
+    ///   when present, or atomically writes/updates `$XDG_DATA_HOME/applications/<app-id>.desktop`,
+    ///   and sets `[Default Applications]` via `xdg-mime` with an atomic `mimeapps.list` fallback.
+    /// - **Web, iOS, Android**:
+    ///   [`UrlSchemeError::Unsupported`](crate::UrlSchemeError::Unsupported), so the app can fall
+    ///   back.
+    ///
+    /// Headless runs and tests don't touch the system: they record the scheme for
+    /// [`Runtime::take_url_scheme_requests`](crate::Runtime::take_url_scheme_requests) and answer
+    /// `Ok(())`.
+    ///
+    /// To capture the previous handler so it can be restored later, prefer
+    /// [`Self::claim_url_scheme`].
+    pub fn register_url_scheme(&self, scheme: &str) -> RegisterUrlScheme {
+        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+        let reply = UrlSchemeReply(slot.clone());
+        match check_url_scheme(scheme) {
+            Err(e) => reply.send(Err(e)),
+            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Register { scheme, reply }),
+        }
+        RegisterUrlScheme { slot }
+    }
+
+    /// Queries the system's current default handler for `scheme` (`"myapp"`, without `:` or `//`)
+    /// and whether this build can claim the scheme at runtime.
+    ///
+    /// Callable from any thread; headless runs and tests answer from the runtime's in-memory
+    /// handler map without touching the host OS.
+    pub fn url_scheme_status(&self, scheme: &str) -> UrlSchemeStatusFuture {
+        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+        let reply = UrlSchemeReply(slot.clone());
+        match check_url_scheme(scheme) {
+            Err(e) => reply.send(Err(e)),
+            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Status { scheme, reply }),
+        }
+        UrlSchemeStatusFuture { slot }
+    }
+
+    /// Snapshots the prior default handler for `scheme` and makes this app the system's default
+    /// handler, returning an opaque [`UrlSchemeRestoreToken`] that can be persisted (for example
+    /// via `Display`/`FromStr` or `serde` when the `json` feature is enabled) and later passed to
+    /// [`Self::restore_url_scheme`].
+    ///
+    /// Headless runs and tests record the scheme for
+    /// [`Runtime::take_url_scheme_requests`](crate::Runtime::take_url_scheme_requests) and update
+    /// the in-memory handler map without touching the host OS.
+    pub fn claim_url_scheme(&self, scheme: &str) -> ClaimUrlScheme {
+        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+        let reply = UrlSchemeReply(slot.clone());
+        match check_url_scheme(scheme) {
+            Err(e) => reply.send(Err(e)),
+            Ok(scheme) => enqueue_url_scheme(self, UrlSchemeRequest::Claim { scheme, reply }),
+        }
+        ClaimUrlScheme { slot }
+    }
+
+    /// Restores the previous default handler captured by [`Self::claim_url_scheme`], or removes
+    /// this app's per-user registration when `previous` is `None`.
+    ///
+    /// Always checks whether this app is currently the default handler first: if another
+    /// application has taken over `scheme`, returns
+    /// `Ok(UrlSchemeRestore::NotCurrentDefault)` without modifying system registrations.
+    pub fn restore_url_scheme(
+        &self,
+        scheme: &str,
+        previous: Option<&UrlSchemeRestoreToken>,
+    ) -> RestoreUrlScheme {
+        let slot = Arc::new(Mutex::new(UrlSchemeSlot::default()));
+        let reply = UrlSchemeReply(slot.clone());
+        match check_url_scheme(scheme) {
+            Err(e) => reply.send(Err(e)),
+            Ok(scheme) => enqueue_url_scheme(
+                self,
+                UrlSchemeRequest::Restore {
+                    scheme,
+                    previous: previous.cloned(),
+                    reply,
+                },
+            ),
+        }
+        RestoreUrlScheme { slot }
+    }
+
+    /// Removes this app's per-user default registration for `scheme` if this app is still the
+    /// current default handler. Alias for `self.restore_url_scheme(scheme, None)`.
+    pub fn unregister_url_scheme(&self, scheme: &str) -> RestoreUrlScheme {
+        self.restore_url_scheme(scheme, None)
+    }
+
+    /// Register a shortcut and return the actual backend result. On the app thread this is
+    /// immediate; on macOS/Windows other threads wait for the loop to process the request.
+    /// Do not join such callers from the app thread. Linux registrations can run off-thread;
+    /// use a worker for Wayland consent dialogs to keep the UI responsive. Portal consent is
+    /// bounded to two minutes and the user may choose a different trigger.
+    pub fn register_shortcut(
+        &self,
+        shortcut: Shortcut,
+        handler: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_press(
+            &self.shared.shortcuts,
+            Trigger::Chord(shortcut),
+            None,
+            Arc::new(handler),
+        )
+    }
+
+    /// Register a shortcut at runtime with a stable desktop `id` and user-facing `description`
+    /// for Wayland's GlobalShortcuts portal. A blank `id` falls back to the canonical chord and
+    /// a blank `description` falls back to `"Shortcut <chord>"`.
+    pub fn register_shortcut_named(
+        &self,
+        shortcut: Shortcut,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        handler: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_press(
+            &self.shared.shortcuts,
+            Trigger::Chord(shortcut),
+            Some((id.into(), description.into())),
+            Arc::new(handler),
+        )
+    }
+
+    /// Register a global shortcut that delivers both
+    /// [`ShortcutPhase::Pressed`](crate::ShortcutPhase::Pressed) on key-down and
+    /// [`ShortcutPhase::Released`](crate::ShortcutPhase::Released) on key-up (for hold-to-talk).
+    /// Unregistering while held synthesizes a clean `Released` event.
+    pub fn register_hold_shortcut(
+        &self,
+        shortcut: Shortcut,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_phase(
+            &self.shared.shortcuts,
+            Trigger::Chord(shortcut),
+            None,
+            Arc::new(handler),
+        )
+    }
+
+    /// Like [`Self::register_hold_shortcut`], with a stable desktop `id` and user-facing
+    /// `description` for Wayland's GlobalShortcuts portal.
+    pub fn register_hold_shortcut_named(
+        &self,
+        shortcut: Shortcut,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_phase(
+            &self.shared.shortcuts,
+            Trigger::Chord(shortcut),
+            Some((id.into(), description.into())),
+            Arc::new(handler),
+        )
+    }
+
+    /// Register a global modifier double-press shortcut (default 350 ms interval, configurable
+    /// via [`DoublePress::within`]). Cancelled if another key is pressed in between.
+    /// Returns `ShortcutError::Unsupported` on Wayland's GlobalShortcuts portal.
+    pub fn register_double_press(
+        &self,
+        trigger: impl Into<DoublePress>,
+        handler: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_press(
+            &self.shared.shortcuts,
+            Trigger::DoublePress(trigger.into()),
+            None,
+            Arc::new(handler),
+        )
+    }
+
+    /// Like [`Self::register_double_press`], delivering
+    /// [`ShortcutPhase::Pressed`](crate::ShortcutPhase::Pressed) on the second modifier press and
+    /// [`ShortcutPhase::Released`](crate::ShortcutPhase::Released) when that modifier is released
+    /// (hold-to-talk after double-tap).
+    pub fn register_double_press_hold(
+        &self,
+        trigger: impl Into<DoublePress>,
+        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut Tx) + Send + Sync + 'static,
+    ) -> Result<ShortcutId, ShortcutError> {
+        super::shell_hooks::shortcut_register_phase(
+            &self.shared.shortcuts,
+            Trigger::DoublePress(trigger.into()),
+            None,
+            Arc::new(handler),
+        )
+    }
+
+    /// Release a registration owned by this app. Already queued activations become no-ops.
+    pub fn unregister_shortcut(&self, id: ShortcutId) -> Result<(), ShortcutError> {
+        super::shell_hooks::shortcut_unregister(&self.shared.shortcuts, id)
+    }
+
+    /// Who holds `shortcut`, when Rune or the desktop can say: this App or another Rune App in
+    /// the process (its title), or on macOS a system shortcut ("Spotlight", "Mission Control",
+    /// "macOS" for others). None when unknown, including other apps' Carbon, Win32, X11 and
+    /// portal grabs, before the app runs and for chords headless runs didn't register.
+    /// Ask after `ShortcutError::Conflict` to name the owner in a message.
+    pub fn shortcut_owner(&self, shortcut: &Shortcut) -> Option<String> {
+        super::shell_hooks::shortcut_owner(&self.shared.shortcuts.core, shortcut)
+    }
+
+    /// Drain startup registration failures. Runtime methods return their errors directly.
+    pub fn take_shortcut_errors(&self) -> Vec<ShortcutError> {
+        super::shell_hooks::shortcut_errors(&self.shared.shortcuts.core)
+    }
 }
 
 #[inline(never)]
@@ -345,39 +583,48 @@ fn sample_primary_memory_core(core: &super::SharedCore) -> Option<super::IslandM
     }
 }
 
+/// Holds a queued request inside an `AppHandle::update_if` closure; answers `Failed` if the
+/// update is dropped without running.
+struct PendingUrlScheme(Option<UrlSchemeRequest>);
+
+impl Drop for PendingUrlScheme {
+    fn drop(&mut self) {
+        if let Some(request) = self.0.take() {
+            request.fail_dropped();
+        }
+    }
+}
+
+fn enqueue_url_scheme<S: 'static>(handle: &AppHandle<S>, request: UrlSchemeRequest) {
+    let mut pending = PendingUrlScheme(Some(request));
+    handle.update_if(move |_, tx| {
+        if let Some(req) = pending.0.take() {
+            tx.cold_mut().url_schemes.push(req);
+        }
+        false
+    });
+}
+
 #[inline(never)]
 fn lock_session_core(
     core: &super::SharedCore,
-    on_event: Box<dyn FnMut(crate::SessionLockEvent) + Send>,
-) -> crate::SessionLockHandle {
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-    {
-        let _ = core;
-        let mut on_event = on_event;
-        on_event(crate::SessionLockEvent::Unsupported(
-            "session lock requires Wayland (ext_session_lock_v1)".into(),
-        ));
-        crate::SessionLockHandle::disconnected()
-    }
+    on_event: Box<dyn FnMut(SessionLockEvent) + Send + 'static>,
+) -> SessionLockHandle {
+    let handle = super::shell_hooks::session_lock_push_lock(on_event);
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    {
-        let handle = super::shell_hooks::session_lock_push_lock(on_event);
-        core.wake();
-        handle
-    }
+    core.wake();
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    let _ = core;
+    handle
 }
 
 #[inline(never)]
 fn unlock_session_core(core: &super::SharedCore) {
+    super::shell_hooks::session_lock_push_unlock();
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    {
-        super::shell_hooks::session_lock_push_unlock();
-        core.wake();
-    }
+    core.wake();
     #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-    {
-        let _ = core;
-    }
+    let _ = core;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

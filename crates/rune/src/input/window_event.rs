@@ -10,7 +10,7 @@
 
 use rune_core::wipe::wipe;
 
-use crate::{GesturePhase, Ime, Mods, PhysicalKeyCode, PointerButton, TouchPhase, Tx, WheelDelta};
+use crate::{GesturePhase, Ime, Mods, PointerButton, TouchPhase, Tx, WheelDelta};
 
 /// UI-thread hook signature for [`App::on_window_event`](crate::App::on_window_event).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -30,7 +30,7 @@ pub(crate) struct WindowEventOutcome {
     pub sync_host: bool,
 }
 
-/// Platform-specific raw key identifier when a key has no standard [`PhysicalKeyCode`] or
+/// Platform-specific raw key identifier when a key has no standard [`PhysicalKeyCode`](crate::PhysicalKeyCode) or
 /// [`LogicalKey`] mapping.
 ///
 /// Gives unidentified keys a stable per-platform identity so press and release transitions can be
@@ -55,7 +55,7 @@ pub enum NativeKeyCode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicalKey {
     /// A standard W3C UI Events physical key code.
-    Code(PhysicalKeyCode),
+    Code(rune_el::shortcuts::PhysicalKeyCode),
     /// A hardware key without a standard code, preserving its platform scancode when available.
     Unidentified(NativeKeyCode),
 }
