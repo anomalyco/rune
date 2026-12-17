@@ -491,7 +491,7 @@ impl TextSystem {
             let mut w_cursor = 0usize;
             let mut line_offset = 0u32;
             let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = None;
-            let (mut rebreak_reuse, mut fresh_reuse) = (rebreak_reuse::RebreakReuseCache::default(), rebreak_reuse::FreshRowReuse::new(source.prev().is_none() && other.is_none() && !pretty_active && can_share_blank, epoch_start));
+            let (mut rebreak_reuse, mut fresh_reuse) = (rebreak_reuse::RebreakReuseCache::default(), rebreak_reuse::FreshRowReuse::for_pass(other.is_none() && !pretty_active && can_share_blank, source.prev().is_some(), input && !rebreak && !rebreak_first && !prev_poisoned, n.saturating_sub(before.saturating_add(after)), epoch_start));
             let mut again: Vec<Found> = Vec::new();
             let mut last_placed_flow = start_flow;
             let prev_wrap_cache = can_rebreak_fw_cached.then(|| source.prev().and_then(|p| p.lazy.as_deref()).and_then(|l| l.wrap_cache.clone())).flatten();
@@ -568,7 +568,7 @@ impl TextSystem {
                     false
                 };
                 let rebreak_shareable = a < b && !pretty_active && again_shared && check_plain_shareable();
-                let fresh_eligible = fresh_reuse.begin_row(a < b && ts.shaped_epoch == epoch_start, &check_plain_shareable);
+                let fresh_eligible = fresh_reuse.begin_row(a < b && ts.shaped_epoch == epoch_start && kept_idx.is_none() && !has_again && !para_rebreak, &check_plain_shareable);
                 let words = &content[a..b];
                 let para_text = |isolates: &[(u32, u32)]| -> Cow<'_, str> {
                     if isolates.is_empty() { Cow::Borrowed(words) } else { Cow::Owned(with_isolates(words, isolates)) }

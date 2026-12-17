@@ -83,8 +83,27 @@ struct FreshRowSlot {
     epoch: u64,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FRESH_ROW_REUSE_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with pass-level [`FreshRowReuse`] disabled so test oracles never share adjacent rows.
+#[cfg(test)]
+pub(in crate::paragraphs) fn without_fresh_row_reuse<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FRESH_ROW_REUSE_DISABLED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = FRESH_ROW_REUSE_DISABLED.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Single-slot pass-local reuse of the immediately preceding identical plain nonempty paragraph
-/// during a fresh layout pass (`source.prev().is_none() && other.is_none() && !pretty_active`).
+/// during a fresh layout pass or an eligible multi-row incremental `input` pass.
 ///
 /// Stores the preceding output index in `paragraphs` rather than an `Rc` clone so unique rows keep
 /// `Rc::strong_count == 1` (preserving in-place rebreak and avoiding `has_shaped_blank` when no
@@ -99,6 +118,25 @@ impl FreshRowReuse {
     #[inline]
     pub(in crate::paragraphs) const fn new(enabled: bool, epoch: u64) -> Self {
         Self { enabled, epoch, slot: None }
+    }
+
+    /// Creates a [`FreshRowReuse`] for a `lay_out_paragraphs` pass. Enables reuse on fresh passes
+    /// (`!has_prev`) and on eligible incremental passes (`incremental_ok`) replacing at least two
+    /// contiguous rows (`replaced_len >= 2`), while honoring [`without_fresh_row_reuse`] in tests.
+    #[inline]
+    pub(in crate::paragraphs) fn for_pass(
+        can_enable: bool,
+        has_prev: bool,
+        incremental_ok: bool,
+        replaced_len: usize,
+        epoch: u64,
+    ) -> Self {
+        let mut enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
+        #[cfg(test)]
+        {
+            enabled &= !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
+        }
+        Self::new(enabled, epoch)
     }
 
     #[inline]
