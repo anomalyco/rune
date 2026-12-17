@@ -333,7 +333,7 @@ fn would_join_inline(
         && !scaled_now
         && (prev_r.flags & F_POSITIONED_TEXT) == 0
         && !n.has_live_geometry()
-        && (core.scene.is_all_resting() || core.scene.is_resting(n.id))
+        && (core.scene.is_all_resting() || core.scene.is_pose_settled(n.id))
     {
         SkipVerdict::SkipFast(len)
     } else {

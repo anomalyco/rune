@@ -180,6 +180,38 @@ impl Scene {
         }
     }
 
+    /// True when `id` is present and its last-presented pose is at rest: either in the lazy
+    /// resting tier, or in an active slot that is presented, clean, not retiring, not following a
+    /// path, not riding a parent's trailing or vertical edge, presence-resting, stationary at its
+    /// exact resting origin/frame, and has no animating store tracks.
+    ///
+    /// Unlike [`Self::is_resting`], this returns `true` for settled active-tier nodes (which may
+    /// still carry static transforms or blur), so callers that assume zero transforms/blur must
+    /// keep calling [`Self::is_resting`]. Evaluates `id`'s own last-presented state; call after
+    /// [`Self::frame_at`] so ancestor mutations have cascaded.
+    #[inline]
+    pub fn is_pose_settled(&self, id: NodeId) -> bool {
+        match self.slot_ref(id) {
+            Some(SlotRef::Resting(_)) => true,
+            Some(SlotRef::Active(i)) => {
+                let n = &self.nodes[i];
+                let r = &self.rests[i];
+                n.last.is_presented()
+                    && !n.is_dirty()
+                    && !n.is_retiring()
+                    && !n.has_path()
+                    && !n.ride_trailing()
+                    && !n.has_ride_vertical()
+                    && self.presence_resting(i)
+                    && !r.moving
+                    && r.origin_x == r.rest_x
+                    && r.origin_y == r.rest_y
+                    && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn ensure_prop<T: Animatable>(&mut self, i: usize, p: Prop<T>) {
         if !self.has_track(i, p)
             && let Some(base) = self.base::<T>(i, p.id)
@@ -358,5 +390,75 @@ mod tests {
 
         s.remove(id);
         assert!(!s.is_resting_at(id, r1), "exiting node is not resting");
+    }
+
+    #[test]
+    fn is_pose_settled_distinguishes_settled_active_from_moving_or_riding() {
+        let mut s = Scene::new();
+        let rest_id = NodeId(1);
+        let id = NodeId(2);
+        let r0 = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let r1 = Rect::new(10.0, 0.0, 40.0, 20.0);
+
+        assert!(!s.is_pose_settled(id), "missing node is not pose-settled");
+
+        s.insert_lazy_resting(rest_id, None, None, r0, 1.0, Corners::ZERO, Color::TRANSPARENT, None, false, 0.0);
+        assert!(s.is_resting(rest_id));
+        assert!(s.is_pose_settled(rest_id));
+
+        s.insert(id, NodeSpec::new(r0), Mount::Initial);
+        assert!(!s.is_resting(id));
+        assert!(!s.is_pose_settled(id), "unpresented active node is not pose-settled");
+
+        s.frame_at(0.0);
+        assert!(!s.is_resting(id), "active tier remains unchanged");
+        assert!(s.is_pose_settled(id), "presented stationary active node is pose-settled");
+
+        s.set_frame(id, r1, Spring::SMOOTH);
+        assert!(!s.is_pose_settled(id), "dirty active node before frame_at");
+        s.frame_at(1.0 / 60.0);
+        assert!(!s.is_pose_settled(id), "still springing toward r1");
+        assert!(s.is_pose_settled(rest_id), "unrelated resting node stays pose-settled");
+
+        s.frame_at(5.0);
+        assert!(!s.is_resting(id), "settled active node remains in active tier");
+        assert!(s.is_pose_settled(id), "settled active node is pose-settled");
+
+        // Static non-zero offset is dirty until stepped, then settled again.
+        s.set(id, prop::OFFSET, Vec2::new(12.0, -4.0));
+        assert!(!s.is_pose_settled(id), "offset update marks active node dirty before frame_at");
+        s.frame_at(6.0);
+        assert!(s.is_pose_settled(id), "static offset is pose-settled once presented");
+
+        // Active node riding a parent's trailing or vertical edge stays excluded.
+        s.set_ride_trailing(id, true);
+        s.frame_at(7.0);
+        assert!(!s.is_pose_settled(id), "ride_trailing node must not be pose-settled");
+        s.set_ride_trailing(id, false);
+        s.frame_at(8.0);
+        assert!(s.is_pose_settled(id));
+
+        s.set_ride_vertical(id, 1.0);
+        s.frame_at(9.0);
+        assert!(!s.is_pose_settled(id), "ride_vertical node must not be pose-settled");
+        s.set_ride_vertical(id, 0.0);
+        s.frame_at(10.0);
+        assert!(s.is_pose_settled(id));
+
+        // Active property track and retiring flag both block pose-settled.
+        s.animate(id, prop::OPACITY, 0.5, Spring::SMOOTH);
+        assert!(!s.is_pose_settled(id), "active property track blocks pose-settled");
+        s.frame_at(15.0);
+        assert!(s.is_pose_settled(id));
+
+        let Some(SlotRef::Active(slot)) = s.slot_ref(id) else {
+            panic!("expected active slot");
+        };
+        s.nodes[slot].set_retiring(true);
+        assert!(!s.is_pose_settled(id), "retiring node must not be pose-settled");
+        s.nodes[slot].set_retiring(false);
+
+        s.remove(id);
+        assert!(!s.is_pose_settled(id), "removed node is not pose-settled");
     }
 }
