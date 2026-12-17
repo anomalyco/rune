@@ -706,7 +706,9 @@ impl Renderer<'_> {
             }
         }
         if rendered_len < col_count {
-            r = self.append_trailing_cell_spacer(r, geom, rendered_len, col_count, full, widest_first, live_cols);
+            r = self.append_trailing_cell_spacer(
+                r, geom, rendered_len, col_count, pad_x, full, widest_first, live_cols,
+            );
         }
         r
     }

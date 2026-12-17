@@ -200,6 +200,7 @@ impl Renderer<'_> {
         geom: &Geometry,
         rendered_len: usize,
         col_count: usize,
+        pad_x: f32,
         full: bool,
         widest_first: bool,
         live_cols: bool,
@@ -240,10 +241,16 @@ impl Renderer<'_> {
                 let b_max = nat.max(mn) * k;
                 let grow = if full { k * WIDEST_FIRST_CELL_GROW } else { k };
                 base.grow(grow).min_w(b_min).max_w(b_max)
-            } else if full {
-                base.w_frac(b_nat / geom.total).shrink().min_w(b_min)
             } else {
-                base.w(b_nat).shrink().min_w(b_min)
+                // Match each omitted border-box cell's horizontal padding (`2 * pad_x` per column,
+                // since `rendered_len >= 1`) so `inner_flex_basis = flex_basis - pb_main` and the
+                // resulting CSS Flexbox scaled shrink factor equal the sum of the `k` real cells.
+                let b_pad = pad_x * k;
+                if full {
+                    base.w_frac(b_nat / geom.total).shrink().min_w(b_min).pl(b_pad).pr(b_pad)
+                } else {
+                    base.w(b_nat).shrink().min_w(b_min).pl(b_pad).pr(b_pad)
+                }
             };
             let spacer = col_motion(spacer, live_cols);
             r = r.child(if bi == 0 { with_leading_rule(spacer) } else { spacer });

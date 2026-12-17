@@ -244,4 +244,29 @@ fn sparse_row_keeps_leading_column_divider_and_matches_header_under_constrained_
         assert!(!els.iter().any(|e| e.path.ends_with("/r1/c1")));
         assert!(els.iter().any(|e| e.path.ends_with("/r1/ct")));
     }
+
+    // Multiple identical trailing columns bucketed (`k = 4`) must match the header's shrink ratio.
+    let multi = concat!(
+        "| Primary Column Value | Long Identical Col | Long Identical Col | Long Identical Col | Long Identical Col |\n",
+        "|---|---|---|---|---|\n",
+        "| Primary Column Value | Long Identical Col | Long Identical Col | Long Identical Col | Long Identical Col |\n",
+        "| Primary Column Value |\n",
+    );
+    for style in [
+        MarkdownStyle::neutral(true).table_shrink(TableShrink::Proportional),
+        MarkdownStyle::neutral(true).table_shrink(TableShrink::Proportional).table_full_width(true),
+    ] {
+        let rt = run_eager(multi, style, 360.0, false);
+        let els = rt.elements();
+        let th0 = els.iter().find(|e| e.path.ends_with("/th/c0")).expect("th/c0");
+        let r1c0 = els.iter().find(|e| e.path.ends_with("/r1/c0")).expect("r1/c0");
+        assert!(
+            (th0.rect[2] - r1c0.rect[2]).abs() <= 1.0,
+            "bucketed identical trailing cols must match header c0 width: th={:?} r1={:?}",
+            th0.rect,
+            r1c0.rect
+        );
+        assert!(els.iter().any(|e| e.path.ends_with("/r1/ct")));
+        assert!(!els.iter().any(|e| e.path.ends_with("/r1/ct1")));
+    }
 }
