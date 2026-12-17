@@ -91,6 +91,27 @@ unsafe extern "C" fn preedit_caret_cb(_ic: XIC, _client_data: XPointer, _call_da
     0
 }
 
+/// Creates an `XIC` without preedit callbacks using the supplied `inputStyle`.
+///
+/// # Safety
+///
+/// `im` must be a live `XIM` handle belonging to the display behind `xlib`.
+unsafe fn create_simple_ic(xlib: &XlibFfi, im: XIM, window: u32, style: XIMStyle) -> XIC {
+    // SAFETY: Caller guarantees `im` is live; attribute names, window XIDs, and NULL terminator are valid.
+    unsafe {
+        (xlib.XCreateIC)(
+            im,
+            c"inputStyle".as_ptr(),
+            style,
+            c"clientWindow".as_ptr(),
+            ffi::Window::from(window),
+            c"focusWindow".as_ptr(),
+            ffi::Window::from(window),
+            ptr::null::<c_void>(),
+        )
+    }
+}
+
 /// Owned per-window XIM input context (`XIC`).
 pub(crate) struct ImeContext {
     pub(crate) ic: XIC,
@@ -107,13 +128,14 @@ impl ImeContext {
         window: u32,
         allowed: bool,
         style: XIMStyle,
+        none_style: XIMStyle,
         sender: Sender<(u32, ImeEvent)>,
     ) -> Option<Self> {
         let mut client_data = Box::new(PreeditClientData { window, sender, text: Vec::new() });
         let client_ptr: XPointer = (&mut *client_data as *mut PreeditClientData).cast();
-        let use_preedit = allowed && (style & XIMPreeditCallbacks) != 0;
+        let want_preedit = allowed && (style & XIMPreeditCallbacks) != 0;
 
-        let ic = if use_preedit {
+        let (ic, has_preedit_style) = if want_preedit {
             let mut start_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_start_cb) };
             let mut done_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_done_cb) };
             let mut draw_cb = XICCallback { client_data: client_ptr, callback: Some(preedit_draw_cb) };
@@ -134,41 +156,41 @@ impl ImeContext {
                     ptr::null::<c_void>(),
                 )
             };
-            // SAFETY: Valid `im`, attribute names, window XID, and NULL terminator.
-            let ic = unsafe {
-                (xlib.XCreateIC)(
-                    im,
-                    c"inputStyle".as_ptr(),
-                    style,
-                    c"clientWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    c"focusWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    c"preeditAttributes".as_ptr(),
-                    preedit_attrs,
-                    ptr::null::<c_void>(),
-                )
-            };
-            if !preedit_attrs.is_null() {
-                // SAFETY: `preedit_attrs` was allocated by `XVaCreateNestedList`.
+            let preedit_ic = if !preedit_attrs.is_null() {
+                // SAFETY: Valid `im`, attribute names, window XID, non-null `preedit_attrs`, and NULL terminator.
+                let ic = unsafe {
+                    (xlib.XCreateIC)(
+                        im,
+                        c"inputStyle".as_ptr(),
+                        style,
+                        c"clientWindow".as_ptr(),
+                        ffi::Window::from(window),
+                        c"focusWindow".as_ptr(),
+                        ffi::Window::from(window),
+                        c"preeditAttributes".as_ptr(),
+                        preedit_attrs,
+                        ptr::null::<c_void>(),
+                    )
+                };
+                // SAFETY: `preedit_attrs` is non-null and was allocated by `XVaCreateNestedList`.
                 unsafe { (xlib.XFree)(preedit_attrs) };
+                ic
+            } else {
+                ptr::null_mut()
+            };
+            if !preedit_ic.is_null() {
+                (preedit_ic, true)
+            } else {
+                let fallback_style = XIMPreeditNothing | XIMStatusNothing;
+                // SAFETY: `im` is a live `XIM` handle passed by the caller.
+                let fallback_ic = unsafe { create_simple_ic(xlib, im, window, fallback_style) };
+                (fallback_ic, false)
             }
-            ic
         } else {
-            let basic_style = XIMPreeditNothing | XIMStatusNothing;
-            // SAFETY: Valid `im`, attribute names, window XID, and NULL terminator.
-            unsafe {
-                (xlib.XCreateIC)(
-                    im,
-                    c"inputStyle".as_ptr(),
-                    basic_style,
-                    c"clientWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    c"focusWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    ptr::null::<c_void>(),
-                )
-            }
+            let simple_style = if allowed { style } else { none_style };
+            // SAFETY: `im` is a live `XIM` handle passed by the caller.
+            let simple_ic = unsafe { create_simple_ic(xlib, im, window, simple_style) };
+            (simple_ic, false)
         };
 
         if ic.is_null() {
@@ -178,7 +200,7 @@ impl ImeContext {
             ic,
             spot: XPoint { x: 0, y: 0 },
             allowed,
-            has_preedit_style: use_preedit,
+            has_preedit_style,
             _client_data: client_data,
         })
     }

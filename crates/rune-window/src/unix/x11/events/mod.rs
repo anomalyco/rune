@@ -88,7 +88,9 @@ impl X11EventProcessor {
     }
 
     pub(crate) fn has_pending_ime_events(&self) -> bool {
-        !self.pending_ime_events.is_empty() || !self.pending_xim_drained.is_empty()
+        !self.pending_ime_events.is_empty()
+            || !self.pending_xim_drained.is_empty()
+            || self.xim.as_ref().is_some_and(XimManager::has_queued_events)
     }
 
     pub(crate) fn allows_raw_device_events(&self) -> bool {
