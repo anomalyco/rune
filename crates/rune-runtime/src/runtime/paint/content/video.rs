@@ -51,7 +51,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
     ctx: SurfacePaintCtx<'_>,
     surface: &rune_core::hosted_surface::HostedSurface,
     args: SurfaceLeafArgs,
-    video_clock: crate::video::Clock,
+    video_clock: crate::native_surface::Clock,
     video_signature: &mut u64,
 ) {
     let Some(surface) = surface.downcast_ref::<crate::NativeSurface>() else {
@@ -69,7 +69,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
             .due
             .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
         match wait {
-            Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
+            Some(wait) if pulled.active && wait > crate::native_surface::WAKE_MIN => {
                 let wake = ctx.clock + wait;
                 ctx.paint.keep.cycles.other_deadline();
                 ctx.motion
@@ -77,7 +77,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
             }
             _ => ctx.paint.videos_active |= pulled.active,
         }
-        *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
+        *video_signature = crate::native_surface::fold(*video_signature, pulled.generation, surface.key());
     }
     ctx.surfaces.push(
         crate::native_surface::SurfaceDraw {
@@ -103,7 +103,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
     i: usize,
     dims: (f32, f32, f64),
     key: Option<&str>,
-    video_clock: crate::video::Clock,
+    video_clock: crate::native_surface::Clock,
     video_signature: &mut u64,
 ) {
     let Some((surface, _)) = &rt.tree.nodes[i].vis.surface else {
@@ -122,7 +122,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
             .due
             .map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());
         match wait {
-            Some(wait) if pulled.active && wait > crate::video::WAKE_MIN => {
+            Some(wait) if pulled.active && wait > crate::native_surface::WAKE_MIN => {
                 let wake = rt.clock + wait;
                 rt.paint.keep.cycles.other_deadline();
                 rt.motion
@@ -130,7 +130,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
             }
             _ => rt.paint.videos_active |= pulled.active,
         }
-        *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
+        *video_signature = crate::native_surface::fold(*video_signature, pulled.generation, surface.key());
     }
     rt.paint.snapshot_warn("native_surface", key);
 }
@@ -145,25 +145,25 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
         debug_assert!(false, "HostedSurface did not contain rune_media::NativeSurface");
         return signature;
     };
-    crate::video::fold_unpulled(signature, surface)
+    surface.fold_unpulled_video(signature)
 }
 
 /// Whether any surface draw in `surfaces` carries a pull-driven video player.
 #[inline]
 #[doc(hidden)] pub fn has_pull_video(surfaces: &[crate::native_surface::SurfaceDraw]) -> bool {
-    surfaces.iter().any(|s| s.surface.video().is_some())
+    surfaces.iter().any(|s| s.surface.has_video_source())
 }
 
 /// Collects mounted video elements' playback state by element path, for `--tree`.
 #[doc(hidden)] pub fn inspect_videos(
     nodes: &[types::Node],
-) -> HashMap<String, crate::video::Snapshot> {
+) -> HashMap<String, crate::native_surface::Snapshot> {
     nodes
         .iter()
         .filter_map(|n| {
             Some((
                 n.path.to_string(),
-                n.vis.surface.as_ref()?.0.downcast_ref::<crate::NativeSurface>()?.video()?.snapshot(),
+                n.vis.surface.as_ref()?.0.downcast_ref::<crate::NativeSurface>()?.video_snapshot()?,
             ))
         })
         .collect()

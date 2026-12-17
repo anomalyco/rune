@@ -11,8 +11,6 @@
 //! automatically with zero feature-flag friction.
 
 use std::rc::Rc;
-#[cfg(all(target_os = "windows", feature = "media"))]
-use std::sync::Arc;
 use std::sync::OnceLock;
 
 use super::*;
@@ -409,15 +407,14 @@ impl RuntimeCore {
     }
 }
 
-/// Dispatch table for `El::video` / `El::native_surface` media frame pulling, inspection, and
-/// Windows DirectComposition video layers.
+/// Dispatch table for `El::video` / `El::native_surface` media frame pulling and inspection.
 #[cfg(feature = "media")]
 #[doc(hidden)] pub struct VideoHooks {
     #[doc(hidden)] pub paint_surface: fn(
         super::paint::content::video::SurfacePaintCtx<'_>,
         &rune_core::hosted_surface::HostedSurface,
         super::paint::content::video::SurfaceLeafArgs,
-        crate::video::Clock,
+        crate::native_surface::Clock,
         &mut u64,
     ),
     #[doc(hidden)] pub snapshot_surface: fn(
@@ -425,20 +422,13 @@ impl RuntimeCore {
         usize,
         (f32, f32, f64),
         Option<&str>,
-        crate::video::Clock,
+        crate::native_surface::Clock,
         &mut u64,
     ),
     #[doc(hidden)] pub fold_unpulled: fn(u64, &rune_core::hosted_surface::HostedSurface) -> u64,
     #[doc(hidden)] pub has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     #[doc(hidden)] pub inspect_videos:
-        fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)] pub video_layer:
-        fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)] pub video_layer_showing: fn(&Arc<crate::video::Shared>, (u32, u32)) -> bool,
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)] pub video_unlayer: fn(&Arc<crate::video::Shared>, &crate::NativeSurface),
+        fn(&[types::Node]) -> HashMap<String, crate::native_surface::Snapshot>,
 }
 
 #[cfg(feature = "media")]
@@ -467,12 +457,6 @@ fn register_video_cold() {
         fold_unpulled: vp.fold_unpulled,
         has_pull_video: vp.has_pull_video,
         inspect_videos: vp.inspect_videos,
-        #[cfg(target_os = "windows")]
-        video_layer: crate::video::layer,
-        #[cfg(target_os = "windows")]
-        video_layer_showing: crate::video::layer_showing,
-        #[cfg(target_os = "windows")]
-        video_unlayer: crate::video::unlayer,
     });
 }
 
@@ -491,27 +475,13 @@ fn register_video_cold() {
     None
 }
 
-/// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs` or
-/// `platform/web.rs`) without registering `VIDEO_HOOK`.
-///
-/// `crate::video::enable_playback()` flips the live-playback atomic and invokes the backend's
-/// `enable()` only through an internal `OnceLock` populated on first `Player` creation, so
-/// `Player`-free builds keep LTO dead-stripping while apps that create a `Player` before
-/// rendering any `El::video` surface never deadlock waiting on `VIDEO_HOOK`.
-#[cfg(feature = "media")]
-#[cfg_attr(all(target_arch = "wasm32", not(feature = "web-video")), allow(dead_code))]
-#[inline]
-#[doc(hidden)] pub fn enable_video_playback() {
-    crate::video::enable_playback();
-}
-
 #[cfg(feature = "media")]
 #[inline]
 #[doc(hidden)] pub fn paint_surface_leaf(
     ctx: super::paint::content::video::SurfacePaintCtx<'_>,
     surface: &rune_core::hosted_surface::HostedSurface,
     args: super::paint::content::video::SurfaceLeafArgs,
-    video_clock: crate::video::Clock,
+    video_clock: crate::native_surface::Clock,
     video_signature: &mut u64,
 ) {
     let Some(h) = video() else {
@@ -531,7 +501,7 @@ fn register_video_cold() {
     i: usize,
     dims: (f32, f32, f64),
     key: Option<&str>,
-    video_clock: crate::video::Clock,
+    video_clock: crate::native_surface::Clock,
     video_signature: &mut u64,
 ) {
     let Some(h) = video() else {
@@ -577,7 +547,7 @@ fn register_video_cold() {
 #[inline]
 #[doc(hidden)] pub fn inspect_videos(
     nodes: &[types::Node],
-) -> HashMap<String, crate::video::Snapshot> {
+) -> HashMap<String, crate::native_surface::Snapshot> {
     let Some(h) = video() else {
         return HashMap::default();
     };

@@ -430,18 +430,24 @@ pub struct VideoPaintHooks {
         paint_mod::content::video::SurfacePaintCtx<'_>,
         &rune_core::hosted_surface::HostedSurface,
         paint_mod::content::video::SurfaceLeafArgs,
-        crate::video::Clock,
+        crate::native_surface::Clock,
         &mut u64,
     ),
     #[doc(hidden)]
-    pub snapshot_surface:
-        fn(&mut RuntimeCore, usize, (f32, f32, f64), Option<&str>, crate::video::Clock, &mut u64),
+    pub snapshot_surface: fn(
+        &mut RuntimeCore,
+        usize,
+        (f32, f32, f64),
+        Option<&str>,
+        crate::native_surface::Clock,
+        &mut u64,
+    ),
     #[doc(hidden)]
     pub fold_unpulled: fn(u64, &rune_core::hosted_surface::HostedSurface) -> u64,
     #[doc(hidden)]
     pub has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     #[doc(hidden)]
-    pub inspect_videos: fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
+    pub inspect_videos: fn(&[types::Node]) -> HashMap<String, crate::native_surface::Snapshot>,
 }
 
 #[cfg(feature = "media")]

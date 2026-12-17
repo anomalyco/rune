@@ -205,7 +205,7 @@ impl types::TreeState {
 
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
-    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::video::Snapshot> {
+    #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
         crate::runtime::hooks::inspect_videos(&self.nodes)
     }
 

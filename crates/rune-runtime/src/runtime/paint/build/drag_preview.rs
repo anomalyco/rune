@@ -613,7 +613,7 @@ impl PaintBuildDragPreviewCoreExt for RuntimeCore {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let snap_px = |v: f32| grid(v, s) * s;
         #[cfg(feature = "media")]
-        let video_clock = crate::video::Clock::Virtual(self.clock);
+        let video_clock = crate::native_surface::Clock::Virtual(self.clock);
         #[cfg(not(feature = "media"))]
         let video_clock = super::finish::VideoClock;
         let (n_nodes, now) = (self.tree.nodes.len(), self.t);

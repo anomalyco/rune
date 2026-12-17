@@ -214,6 +214,17 @@ pub struct ShareHostHooks {
     pub forget_native: fn(&rune_el::runtime_pods::share::Sharing),
 }
 
+/// Headless media clock callbacks (`recorder` and `video`) supplied by the host crate when
+/// `feature = "media"` is enabled.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub struct MediaHeadlessHooks {
+    #[doc(hidden)]
+    pub headless_reset: fn(),
+    #[doc(hidden)]
+    pub headless_frame: fn(f64),
+}
+
 fn default_ensure_el_hooks() {
     rune_el::hooks::register_text(rune_el::hooks::TextHooks {
         primary_extents: crate::text::primary_extents,
@@ -350,18 +361,27 @@ static DEFAULT_SUBTREE_CPU: SubtreeCpuHooks = SubtreeCpuHooks {
         Err("CPU subtree capture host hook is not registered".to_owned())
     },
 };
+#[cfg(feature = "media")]
+static DEFAULT_MEDIA_HEADLESS: MediaHeadlessHooks = MediaHeadlessHooks {
+    headless_reset: || {},
+    headless_frame: |_| {},
+};
 
 static PLATFORM: OnceLock<PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW: OnceLock<WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST: OnceLock<ShareHostHooks> = OnceLock::new();
 static SUBTREE_CPU: OnceLock<SubtreeCpuHooks> = OnceLock::new();
+#[cfg(feature = "media")]
+static MEDIA_HEADLESS: OnceLock<MediaHeadlessHooks> = OnceLock::new();
 
 static PLATFORM_BOOTSTRAP: OnceLock<fn() -> &'static PlatformRuntimeHooks> = OnceLock::new();
 static WINDOW_BOOTSTRAP: OnceLock<fn() -> &'static WindowRuntimeHooks> = OnceLock::new();
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 static SHARE_HOST_BOOTSTRAP: OnceLock<fn() -> &'static ShareHostHooks> = OnceLock::new();
 static SUBTREE_CPU_BOOTSTRAP: OnceLock<fn() -> &'static SubtreeCpuHooks> = OnceLock::new();
+#[cfg(feature = "media")]
+static MEDIA_HEADLESS_BOOTSTRAP: OnceLock<fn() -> &'static MediaHeadlessHooks> = OnceLock::new();
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 static HOT_DLOPEN_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 static RUNTIME_TOOLING_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
@@ -391,6 +411,13 @@ pub fn register_share_host_bootstrap(boot: fn() -> &'static ShareHostHooks) {
 #[doc(hidden)]
 pub fn register_subtree_cpu_bootstrap(boot: fn() -> &'static SubtreeCpuHooks) {
     SUBTREE_CPU_BOOTSTRAP.get_or_init(|| boot);
+}
+
+/// Registers the lazy headless-media bootstrap callback; the first registration wins.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub fn register_media_headless_bootstrap(boot: fn() -> &'static MediaHeadlessHooks) {
+    MEDIA_HEADLESS_BOOTSTRAP.get_or_init(|| boot);
 }
 
 /// Registers the lazy hot-reload dynamic-loader bootstrap callback; the first registration wins.
@@ -467,6 +494,13 @@ pub fn register_subtree_cpu(hooks: SubtreeCpuHooks) -> &'static SubtreeCpuHooks 
     SUBTREE_CPU.get_or_init(|| hooks)
 }
 
+/// Registers the lazy headless-media hook table; the first registration wins.
+#[cfg(feature = "media")]
+#[doc(hidden)]
+pub fn register_media_headless(hooks: MediaHeadlessHooks) -> &'static MediaHeadlessHooks {
+    MEDIA_HEADLESS.get_or_init(|| hooks)
+}
+
 #[inline(always)]
 fn platform() -> &'static PlatformRuntimeHooks {
     if let Some(hooks) = PLATFORM.get() {
@@ -512,6 +546,31 @@ fn subtree_cpu() -> &'static SubtreeCpuHooks {
         return boot();
     }
     &DEFAULT_SUBTREE_CPU
+}
+
+#[cfg(feature = "media")]
+#[inline(always)]
+fn media_headless() -> &'static MediaHeadlessHooks {
+    if let Some(hooks) = MEDIA_HEADLESS.get() {
+        return hooks;
+    }
+    media_headless_cold()
+}
+
+#[cfg(feature = "media")]
+#[cold]
+#[inline(never)]
+fn media_headless_cold() -> &'static MediaHeadlessHooks {
+    if MEDIA_HEADLESS_BOOTSTRAP.get().is_none() {
+        ensure_el_hooks();
+    }
+    if let Some(hooks) = MEDIA_HEADLESS.get() {
+        return hooks;
+    }
+    if let Some(boot) = MEDIA_HEADLESS_BOOTSTRAP.get() {
+        return boot();
+    }
+    &DEFAULT_MEDIA_HEADLESS
 }
 
 /// Thread-local guard restoring the active view scroll-bar preference scope on drop.
@@ -978,4 +1037,18 @@ pub fn paint_prepared_subtree_pixels(
     images: &crate::pixels::ImageAtlas,
 ) -> Result<crate::Pixels, String> {
     (subtree_cpu().paint_prepared_subtree_pixels)(capture, key, atlas, images)
+}
+
+#[cfg(feature = "media")]
+#[inline]
+#[doc(hidden)]
+pub fn media_headless_reset() {
+    (media_headless().headless_reset)();
+}
+
+#[cfg(feature = "media")]
+#[inline]
+#[doc(hidden)]
+pub fn media_headless_frame(clock: f64) {
+    (media_headless().headless_frame)(clock);
 }

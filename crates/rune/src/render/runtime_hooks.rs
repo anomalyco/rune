@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_os = "windows", feature = "media"))]
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::cpu_boot::CpuPainter;
@@ -276,6 +278,66 @@ pub(crate) fn prepare_gpu_surfaces(
         return;
     };
     (h.prepare_gpu_surfaces)(renderer, device, queue, rt, size);
+}
+
+/// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs`,
+/// `platform/ios/driver.rs`, or `platform/web.rs`) without registering `VIDEO_HOOK`.
+///
+/// `crate::video::enable_playback()` flips the live-playback atomic and invokes the backend's
+/// `enable()` only through an internal `OnceLock` populated on first `Player` creation, so
+/// `Player`-free builds keep LTO dead-stripping while apps that create a `Player` before
+/// rendering any `El::video` surface never deadlock waiting on `VIDEO_HOOK`.
+#[cfg(feature = "media")]
+#[cfg_attr(
+    any(
+        all(target_arch = "wasm32", not(feature = "web-video")),
+        target_os = "android",
+    ),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn enable_video_playback() {
+    crate::video::enable_playback();
+}
+
+/// Dispatch table for Windows DirectComposition video layers (`window::win32::video_layer`),
+/// mirroring the lazy `USED_VIDEO` latch so apps without `El::video` or `El::native_surface`
+/// dead-strip the Win32 video-layer backend under Thin LTO.
+#[cfg(all(target_os = "windows", feature = "media"))]
+pub(crate) struct VideoLayerHooks {
+    pub(crate) video_layer:
+        fn(&Arc<crate::video::Shared>, Option<(u32, u32)>) -> crate::video::LayerStatus,
+    pub(crate) video_layer_showing: fn(&Arc<crate::video::Shared>, (u32, u32)) -> bool,
+    pub(crate) video_unlayer: fn(&Arc<crate::video::Shared>, &crate::NativeSurface),
+}
+
+#[cfg(all(target_os = "windows", feature = "media"))]
+static VIDEO_LAYER_HOOK: HookSlot<VideoLayerHooks> = HookSlot::new();
+
+#[cfg(all(target_os = "windows", feature = "media"))]
+#[cold]
+#[inline(never)]
+fn register_video_layer_cold() {
+    VIDEO_LAYER_HOOK.register(VideoLayerHooks {
+        video_layer: crate::video::layer,
+        video_layer_showing: crate::video::layer_showing,
+        video_unlayer: crate::video::unlayer,
+    });
+}
+
+/// Returns the registered Windows video-layer hooks, or `None` if no video/surface element or
+/// `Runtime::surfaces` API has been used in this process.
+#[cfg(all(target_os = "windows", feature = "media"))]
+#[inline(always)]
+pub(crate) fn video_layer() -> Option<&'static VideoLayerHooks> {
+    if let Some(h) = VIDEO_LAYER_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VIDEO.load(Ordering::Relaxed) {
+        register_video_layer_cold();
+        return VIDEO_LAYER_HOOK.get();
+    }
+    None
 }
 
 /// Validates pending [`Tx::capture_subtree`](crate::Tx::capture_subtree) requests against

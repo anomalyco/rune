@@ -180,7 +180,7 @@ impl VideoLayers {
         punch_ready: bool,
         fixed_alpha: bool,
     ) -> Frame {
-        let Some(hooks) = crate::runtime::hooks::video() else {
+        let Some(hooks) = crate::render::runtime_hooks::video_layer() else {
             debug_assert!(
                 draws.is_empty() && self.entries.is_empty(),
                 "video draws or layers present without video hook registered"
@@ -435,7 +435,7 @@ impl VideoLayers {
     /// switch is queued, or a layered clip stopped running or showing and needs `unlayer`.
     pub(in crate::window) fn needs_frame(&self) -> bool {
         self.needs_frame_with(|video, size| {
-            crate::runtime::hooks::video().is_some_and(|h| (h.video_layer_showing)(video, size))
+            crate::render::runtime_hooks::video_layer().is_some_and(|h| (h.video_layer_showing)(video, size))
         })
     }
 
@@ -565,7 +565,7 @@ fn retire_drawn_visual<V>(phase: Phase, kept: &mut Option<(V, u64)>, remove: imp
 }
 
 fn release(handover: Option<&Handover>, e: &Entry) {
-    if let Some(h) = crate::runtime::hooks::video() {
+    if let Some(h) = crate::render::runtime_hooks::video_layer() {
         (h.video_layer)(&e.video, None);
     }
     if let (Some(h), Some((v, _))) = (handover, &e.visual) {
