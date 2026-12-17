@@ -107,6 +107,8 @@ pub(crate) struct Shared {
     default_depth_stencil: OnceLock<Obj<MTLDepthStencilState>>,
     /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
     pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibSet<Obj<MTLLibrary>>>,
+    /// Bounded per-device LRU cache of runtime-compiled WGSL-to-MSL stages.
+    pub(super) stage_cache: Mutex<super::shader::StageCache>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Tracks the active single-threaded callback dispatch turn so concurrent `PollType::Wait`
@@ -435,6 +437,11 @@ impl Shared {
     #[cfg(test)]
     pub(super) fn take_fault(&self, bit: u32) -> bool {
         self.faults.fetch_and(!bit, Ordering::Relaxed) & bit != 0
+    }
+
+    #[cfg(test)]
+    pub(in crate::metal) fn stage_cache_stats(&self) -> (u64, u64, usize) {
+        self.stage_cache.lock().stats()
     }
 }
 
