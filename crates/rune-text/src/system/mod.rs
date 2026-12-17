@@ -1,6 +1,7 @@
 //! `TextSystem` construction, primary font queries, smoothing pipelines, frame lifecycle, and icon quads.
 
 mod config;
+pub(crate) mod epochs;
 mod fonts;
 mod frame;
 mod icons;

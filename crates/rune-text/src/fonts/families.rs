@@ -3,12 +3,16 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::fonts::css::FontFamilyName;
-use crate::BrokenParagraph;
 use rune_core::tok::Family;
 use rune_font::{FontRef, name_id};
+use rune_text_types::is_hidden_size;
 
-use crate::{TextLayout, TextSystem, family_list, is_hidden_size, measure, named_list, named_list_uses_system_mono, names_system_mono};
+use crate::BrokenParagraph;
+use crate::fonts::css::FontFamilyName;
+use crate::{TextSystem, family_list, named_list, named_list_uses_system_mono, names_system_mono};
+
+#[path = "measure_scope.rs"]
+pub(crate) mod measure_scope;
 
 /// Cache-line-isolated counter packing the monotonic global font epoch (low 48 bits, starting at
 /// `1`) and active scoped thread-local override count (high 16 bits).
@@ -141,7 +145,7 @@ pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
 impl TextSystem {
     /// A window's or overlay's text system: in the families chosen for every window when the
     /// app has chosen, else in `families`. Opening one after a switch then never sends
-    /// [`measure`](super::measure) back to the launch families.
+    /// [`crate::measure`] back to the launch families.
     #[doc(hidden)]
     pub fn for_window(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
         CHOSEN.with_borrow(|chosen| {
@@ -149,7 +153,7 @@ impl TextSystem {
             let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
             let (_, scripts) = super::script_fonts::chosen_snapshot();
             let (_, family_feats) = super::family_features::chosen_snapshot();
-            measure::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
+            measure_scope::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
             let mut text = TextSystem::new_local(fonts, families);
             text.apply_emoji_family(emoji);
             text.chosen = chosen.epoch;
@@ -159,11 +163,11 @@ impl TextSystem {
 
     /// Builds a child-surface [`TextSystem`] (such as an anchored popup owned by a parent window)
     /// inheriting the app's currently registered fonts, families, and emoji preference without
-    /// calling `measure::note_fonts*`, so opening a child surface never overwrites custom fonts or
-    /// bumps [`measure::font_epoch`].
+    /// calling `measure_scope::note_fonts*`, so opening a child surface never overwrites custom
+    /// fonts or bumps [`crate::font_epoch`].
     #[doc(hidden)]
     pub fn for_child_surface() -> Self {
-        let (fonts, snap_families, snap_emoji) = measure::active_fonts_snapshot();
+        let (fonts, snap_families, snap_emoji) = measure_scope::active_fonts_snapshot();
         CHOSEN.with_borrow(|chosen| {
             let families = chosen.families.as_ref().map_or(
                 (snap_families.0.as_str(), snap_families.1.as_str()),
@@ -231,14 +235,14 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_emoji_family(next.as_deref());
+            measure_scope::note_emoji_family(next.as_deref());
         }
         self.apply_emoji_family(next.as_deref());
         true
     }
 
     /// Updates this text system's preferred emoji family without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_emoji_family(&mut self, family: Option<&str>) {
         let next = normalize_emoji_family(family);
         if self.preferred_emoji == next {
@@ -250,7 +254,7 @@ impl TextSystem {
 
     /// Puts `sans` and `mono` (CSS lists, as `AppSpec::families` takes them) behind the slots.
     /// Styles name slots, not families, so every `Family::Sans` and `Family::Mono` text follows.
-    /// Every layout shaped in the old families goes, and [`measure`] follows
+    /// Every layout shaped in the old families goes, and [`crate::measure`] follows
     /// too. Glyphs stay in the atlas under their own font's key until they age out. A family
     /// that isn't registered or installed falls back as it would at launch. Returns false,
     /// dropping nothing, when the slots already hold these families.
@@ -259,14 +263,14 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_families(sans, mono);
+            measure_scope::note_families(sans, mono);
         }
         self.apply_families(sans, mono);
         true
     }
 
     /// Updates this text system's slots without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_families(&mut self, sans: &str, mono: &str) {
         if self.families.0 == sans && self.families.1 == mono {
             return;
@@ -289,15 +293,6 @@ impl TextSystem {
             || (self.slot_system_mono[1] && (family == rune_core::tok::Family::Mono || has_mono_span))
             || (self.slot_system_mono[0] && matches!(family, rune_core::tok::Family::Sans | rune_core::tok::Family::Named(_)))
             || matches!(family, rune_core::tok::Family::Named(list) if named_list_uses_system_mono(list))
-    }
-
-    /// Generation counter incremented whenever [`Self::drop_shaped`] clears shaped caches (font
-    /// families, runtime faces, async fallbacks, script fallbacks, emoji family, or language
-    /// changes). Retained text layouts from an older epoch must be re-shaped.
-    #[doc(hidden)]
-    #[inline]
-    pub fn text_epoch(&self) -> u64 {
-        self.shaped_epoch
     }
 
     /// Synchronizes global language and script-fallback changes before layout checks
@@ -338,70 +333,6 @@ impl TextSystem {
         // reset to `0` so the warm fast path stays bypassed until all overrides drop.
         let next = if (raw >> TLS_OVERRIDE_SHIFT) == 0 { raw } else { 0 };
         self.layouts.set_last_global_epoch(next);
-    }
-
-    fn clear_non_paragraph_shaped_caches(&mut self) {
-        self.has_unresolved_fallback = false;
-        self.last_plain_hit = None;
-        self.layouts.clear();
-        self.grid_layouts.clear();
-        self.shape_index.clear();
-        self.superseded.clear();
-        self.elisions.clear();
-        self.runs.clear();
-        self.ascii.clear();
-        self.tabular.clear();
-        self.incremental_edit.clear();
-        self.last_paragraphs = None;
-        self.primary_traks.clear();
-        self.primary_axes.clear();
-        self.primary_family_features.clear();
-        self.family_feature_blobs.clear();
-    }
-
-    /// Drops every layout, run and measurement shaped so far, for new families or a new
-    /// language. Glyphs stay in the atlas under their own font's key until they age out.
-    pub(crate) fn drop_shaped(&mut self) {
-        self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
-        self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
-        self.clear_non_paragraph_shaped_caches();
-        self.paragraphs.clear();
-    }
-
-    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
-    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
-    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
-    pub(crate) fn invalidate_for_system_fallback(&mut self) {
-        let prev = self.shaped_epoch;
-        let next = prev.wrapping_add(1);
-        self.shaped_epoch = next;
-        if next > prev {
-            if self.fallback_chain.1 == prev {
-                self.fallback_chain.1 = next;
-            } else {
-                self.fallback_chain = (prev, next);
-            }
-        } else {
-            self.fallback_chain = (next, next);
-        }
-        self.clear_non_paragraph_shaped_caches();
-    }
-
-    /// Whether `epoch` is strictly older than `self.shaped_epoch` and separated from it solely by
-    /// consecutive additive system fallback registrations (`invalidate_for_system_fallback`).
-    #[inline]
-    pub(crate) fn is_system_fallback_epoch(&self, epoch: u64) -> bool {
-        let (base, head) = self.fallback_chain;
-        head == self.shaped_epoch && base < head && epoch >= base && epoch < head
-    }
-
-    /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
-    /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
-    pub(crate) fn drop_shaped_if_unresolved(&mut self) {
-        if self.has_unresolved_fallback {
-            self.invalidate_for_system_fallback();
-        }
-        self.sync_fonts_gauge();
     }
 
     /// Whether families, the emoji family, or runtime faces changed since this text system last
@@ -487,20 +418,7 @@ impl TextSystem {
 
 /// The OpenType family name of the first visible shaped run in `layout` (`TypographicFamily`,
 /// falling back to `Family`), or `None` when `layout` has no visible glyph runs.
-pub fn resolved_family_of(layout: &TextLayout) -> Option<String> {
-    match layout {
-        TextLayout::Single(l) => layout_resolved_family(l),
-        TextLayout::Columns(c) => layout_resolved_family(&c.layout),
-        TextLayout::Custom(_) => None,
-        TextLayout::Paragraphs(p) => p
-            .paragraphs
-            .iter()
-            .filter(|para| para.is_shaped())
-            .find_map(|para| layout_resolved_family(&para.layout)),
-    }
-}
-
-fn layout_resolved_family(layout: &BrokenParagraph) -> Option<String> {
+pub(crate) fn layout_resolved_family(layout: &BrokenParagraph) -> Option<String> {
     for line in layout.lines() {
         for item in line.items() {
             let crate::PositionedItem::GlyphRun(gr) = item else { continue };

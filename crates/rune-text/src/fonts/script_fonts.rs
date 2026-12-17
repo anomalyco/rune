@@ -13,7 +13,8 @@ use std::ops::Range;
 
 use rune_unicode::{Script as UScript, has_script_extension, script, script_extensions};
 
-use crate::{TextSystem, fonts::fallback, measure};
+use super::families::measure_scope;
+use crate::{TextSystem, fonts::fallback};
 
 pub use rune_text_types::font_types::{
     ScriptFallbackMap, ScriptTag, build_script_map, parse_script_families,
@@ -84,7 +85,7 @@ pub fn choose_script_fallback(script: ScriptTag, family: Option<&str>) {
         }
     });
     if let Some(map) = updated {
-        measure::note_script_fallbacks(&map);
+        measure_scope::note_script_fallbacks(&map);
     }
 }
 
@@ -101,7 +102,7 @@ pub fn choose_script_fallbacks(map: ScriptFallbackMap) {
         Some(chosen.map.clone())
     });
     if let Some(map) = updated {
-        measure::note_script_fallbacks(&map);
+        measure_scope::note_script_fallbacks(&map);
     }
 }
 
@@ -150,7 +151,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -180,7 +181,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -198,7 +199,7 @@ impl TextSystem {
             return false;
         }
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -217,7 +218,7 @@ impl TextSystem {
         }
         self.script_fallbacks = next;
         if !self.isolated {
-            measure::note_script_fallbacks(&self.script_fallbacks);
+            measure_scope::note_script_fallbacks(&self.script_fallbacks);
         }
         self.drop_shaped();
         true
@@ -237,7 +238,7 @@ impl TextSystem {
     }
 
     /// Updates this text system's script fallback map without touching measurement state, for
-    /// [`measure::with_text`]'s thread-local measurer.
+    /// `measure::with_text`'s thread-local measurer.
     pub(crate) fn apply_script_fallbacks(&mut self, map: &ScriptFallbackMap) {
         if self.script_fallbacks == *map {
             return;

@@ -14,6 +14,9 @@ use super::blob::FontBlob;
 use super::collection::{FaceInfo, FamilyId, FontCollection, FontInfoOverride, scan};
 use super::locale::FontWeight;
 
+#[path = "shared_fonts.rs"]
+pub(crate) mod shared_fonts;
+
 /// One face's declared weights: the face of `family` whose own weight (its `OS/2` weight class)
 /// is `weight` answers every weight in `range`, of either style.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,7 +239,7 @@ pub(crate) fn register_canonical_blob_with(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn warm_default_fonts_store(_shared: &crate::system::shared_fonts::SharedDefaultFonts) {
+fn warm_default_fonts_store(_shared: &shared_fonts::SharedDefaultFonts) {
     // Keep `Medium500` and `SemiBold600` lazily inflated per requested weight in
     // `TextSystem::ensure_bundled_inter_for_weight` rather than decompressing unused weights on
     // cold launch.
@@ -245,7 +248,7 @@ fn warm_default_fonts_store(_shared: &crate::system::shared_fonts::SharedDefault
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn warm_default_fonts() {
-    let shared = crate::system::shared_fonts::SharedDefaultFonts::global();
+    let shared = shared_fonts::SharedDefaultFonts::global();
     warm_default_fonts_store(shared);
 }
 
@@ -255,7 +258,7 @@ pub fn warm_fonts(fonts: &'static [&'static [u8]]) {
     if fonts.is_empty() {
         warm_default_fonts();
     } else {
-        let _ = crate::system::shared_fonts::SharedDefaultFonts::for_custom(fonts);
+        let _ = shared_fonts::SharedDefaultFonts::for_custom(fonts);
     }
 }
 
