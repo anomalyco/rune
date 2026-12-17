@@ -1,0 +1,363 @@
+//! Two-level hierarchical memo chunking for settled items in long streaming Markdown lists.
+//!
+//! Mirrors `render/chunks.rs` above [`LEAF_SIZE`] (`32`) items: items `0..n` live at permanent
+//! paths `g{k / 1024}/c{(k % 1024) / 32}/i{k}` inside role-less `col().w_full()` wrappers so
+//! container fan-out stays `<= 32` per level, `Commit` reuses whole flattened subtrees, and
+//! accessibility trees still expose `listitem`s directly under `list`.
+
+use std::hash::Hash;
+use std::ops::Range;
+
+use rune::{El, col};
+
+use super::stack::{RenderFrame, item_counts};
+use super::{list_item_gap, list_real_count};
+use crate::markdown::render::chunks::{GROUP_BLOCKS, GROUP_SIZE, LEAF_SIZE, note_memo_lookup};
+use crate::markdown::render::{Flow, Renderer};
+use crate::markdown::{Block, BlockMap, bidi, memo, plain};
+
+/// Distinct memo tags (`7..=10` are taken by top-level chunks, windowed blocks, and diff lines).
+const LIST_LEAF_MEMO_TAG: u8 = 11;
+const LIST_GROUP_MEMO_TAG: u8 = 12;
+
+#[derive(Clone, Copy)]
+struct ListCtx<'a> {
+    start: Option<u64>,
+    items: &'a [Vec<Block>],
+    pre_items: Option<&'a [memo::PreItem]>,
+    item_maps: &'a [Vec<BlockMap>],
+    saved_flow: Flow,
+    indent: f32,
+    open_tail: bool,
+    set_size: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct ListChunkPlan {
+    digest: (u64, u64),
+    src_n: usize,
+    diff_n: usize,
+    task_n: usize,
+}
+
+impl Renderer<'_> {
+    fn prepare_list_leaf(
+        &self,
+        ctx: ListCtx<'_>,
+        range: Range<usize>,
+        src_at: usize,
+        diff_at: usize,
+        task_at: usize,
+        dirs: &bidi::Dirs,
+    ) -> Option<ListChunkPlan> {
+        let (mut src_cur, mut diff_cur, mut task_cur) = (src_at, diff_at, task_at);
+        let mut h = memo::PairHasher::new();
+        (LIST_LEAF_MEMO_TAG, range.start, range.end, ctx.set_size, ctx.indent.to_bits(), ctx.start)
+            .hash(&mut h);
+        for k in range {
+            let item = &ctx.items[k];
+            let ipre = ctx.pre_items.and_then(|ps| ps.get(k));
+            let imap = ctx.item_maps.get(k).map_or(&[][..], Vec::as_slice);
+            if matches!(imap, [BlockMap::DeepTail { .. }]) {
+                return None;
+            }
+            let item_task_idx = task_cur;
+            let inner_task_at = item_task_idx + 1;
+            let task = self.task_at(item_task_idx).flatten();
+            if task.is_some() && self.on_task.is_some() && !self.tasks_read_only {
+                return None;
+            }
+            let (src_n, diff_n, inner_task_n) = item_counts(item, ipre);
+            self.flow.set(self.list_item_flow(ctx.saved_flow, ctx.indent, ctx.start, k, task, false));
+            let gap_mt = list_item_gap(self.s, ctx.items, k);
+            let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
+            let row_digest = self.settled_list_item_digest(
+                item,
+                ipre,
+                imap,
+                (src_cur, src_n),
+                (inner_task_at, inner_task_n),
+                k,
+                gap_mt,
+                ctx.indent,
+                item_dir,
+                ctx.start,
+                task.map(|(state, _)| state),
+                ctx.set_size,
+            )?;
+            row_digest.hash(&mut h);
+            src_cur += src_n;
+            diff_cur += diff_n;
+            task_cur = inner_task_at + inner_task_n;
+        }
+        let src_n = src_cur - src_at;
+        let diff_n = diff_cur - diff_at;
+        let task_n = task_cur - task_at;
+        if src_n > 0 {
+            src_at.hash(&mut h);
+        }
+        if task_n > 0 {
+            task_at.hash(&mut h);
+        }
+        Some(ListChunkPlan { digest: h.finish128(), src_n, diff_n, task_n })
+    }
+
+    fn prepare_list_group(
+        &self,
+        ctx: ListCtx<'_>,
+        g_start: usize,
+        g_end: usize,
+        src_at: usize,
+        diff_at: usize,
+        task_at: usize,
+        dirs: &bidi::Dirs,
+    ) -> Option<ListChunkPlan> {
+        let (mut src_cur, mut diff_cur, mut task_cur) = (src_at, diff_at, task_at);
+        let mut h = memo::PairHasher::new();
+        (LIST_GROUP_MEMO_TAG, g_start, g_end, ctx.set_size, ctx.indent.to_bits(), ctx.start)
+            .hash(&mut h);
+        for c in 0..GROUP_SIZE {
+            let l_start = g_start + c * LEAF_SIZE;
+            let leaf = self.prepare_list_leaf(
+                ctx,
+                l_start..l_start + LEAF_SIZE,
+                src_cur,
+                diff_cur,
+                task_cur,
+                dirs,
+            )?;
+            leaf.digest.hash(&mut h);
+            src_cur += leaf.src_n;
+            diff_cur += leaf.diff_n;
+            task_cur += leaf.task_n;
+        }
+        Some(ListChunkPlan {
+            digest: h.finish128(),
+            src_n: src_cur - src_at,
+            diff_n: diff_cur - diff_at,
+            task_n: task_cur - task_at,
+        })
+    }
+
+    fn render_list_item_range(
+        &self,
+        ctx: ListCtx<'_>,
+        range: Range<usize>,
+        allow_memo: bool,
+        space: &mut Option<f32>,
+        dirs: &bidi::Dirs,
+        quote_plain_cache: &mut plain::QuotePlainCache,
+    ) -> El {
+        let n = ctx.items.len();
+        let mut leaf = col().w_full();
+        for k in range {
+            let item = &ctx.items[k];
+            let ipre = ctx.pre_items.and_then(|ps| ps.get(k));
+            let imap = ctx.item_maps.get(k).map_or(&[][..], Vec::as_slice);
+            let is_deep_tail = matches!(imap, [BlockMap::DeepTail { .. }]);
+            let item_open_tail = ctx.open_tail && k + 1 == n;
+            let gap_mt = list_item_gap(self.s, ctx.items, k);
+            let task_idx = self.next_task.get();
+            self.next_task.set(task_idx + 1);
+            let task = if is_deep_tail { None } else { self.task_at(task_idx).flatten() };
+            let flow = self.list_item_flow(ctx.saved_flow, ctx.indent, ctx.start, k, task, is_deep_tail);
+            self.flow.set(flow);
+            let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
+            let task_memo_ok = task.is_none() || self.on_task.is_none() || self.tasks_read_only;
+            if !is_deep_tail && task_memo_ok && allow_memo && !item_open_tail {
+                let (src_n, diff_n, task_n) = item_counts(item, ipre);
+                let (src_at, diff_at, task_at) =
+                    (self.next_source.get(), self.next_diff.get(), self.next_task.get());
+                if let Some(row_digest) = self.settled_list_item_digest(
+                    item,
+                    ipre,
+                    imap,
+                    (src_at, src_n),
+                    (task_at, task_n),
+                    k,
+                    gap_mt,
+                    ctx.indent,
+                    item_dir,
+                    ctx.start,
+                    task.map(|(state, _)| state),
+                    ctx.set_size,
+                ) {
+                    let mut local_space = *space;
+                    let item_el = rune::memo::cached(row_digest, || {
+                        memo::note_block_build();
+                        self.next_source.set(src_at);
+                        self.next_diff.set(diff_at);
+                        self.next_task.set(task_at);
+                        self.flow.set(flow);
+                        let mut sub_qpc = plain::QuotePlainCache::default();
+                        let body = self.run_frames(
+                            vec![RenderFrame::blocks(
+                                item,
+                                ipre.map(|p| &*p.inner),
+                                imap,
+                                false,
+                                true,
+                                false,
+                                false,
+                                col().w_full(),
+                            )],
+                            dirs,
+                            &mut sub_qpc,
+                            None,
+                        );
+                        debug_assert_eq!(self.next_source.get(), src_at + src_n);
+                        debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
+                        debug_assert_eq!(self.next_task.get(), task_at + task_n);
+                        self.finish_list_item(
+                            ctx.start, k, ctx.indent, &mut local_space, gap_mt, item, body,
+                            item_dir, task, false, ctx.set_size,
+                        )
+                    });
+                    *space = local_space;
+                    self.next_source.set(src_at + src_n);
+                    self.next_diff.set(diff_at + diff_n);
+                    self.next_task.set(task_at + task_n);
+                    leaf = leaf.child(item_el);
+                    continue;
+                }
+            }
+            let body = self.run_frames(
+                vec![RenderFrame::blocks(
+                    item,
+                    ipre.map(|p| &*p.inner),
+                    imap,
+                    false,
+                    true,
+                    item_open_tail,
+                    !is_deep_tail && allow_memo,
+                    col().w_full(),
+                )],
+                dirs,
+                quote_plain_cache,
+                None,
+            );
+            let item_el = self.finish_list_item(
+                ctx.start, k, ctx.indent, space, gap_mt, item, body, item_dir, task, is_deep_tail,
+                ctx.set_size,
+            );
+            leaf = leaf.child(item_el);
+        }
+        leaf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_chunked_list(
+        &self,
+        start: Option<u64>,
+        items: &[Vec<Block>],
+        pre_items: Option<&[memo::PreItem]>,
+        item_maps: &[Vec<BlockMap>],
+        saved_flow: Flow,
+        indent: f32,
+        space: &mut Option<f32>,
+        open_tail: bool,
+        mut root: El,
+        dirs: &bidi::Dirs,
+        quote_plain_cache: &mut plain::QuotePlainCache,
+    ) -> El {
+        let n = items.len();
+        let real_n = list_real_count(n, item_maps);
+        let set_size = (!(self.streaming && open_tail)).then_some(real_n);
+        let settled_end = if open_tail { n.saturating_sub(1) } else { n };
+        let ctx = ListCtx { start, items, pre_items, item_maps, saved_flow, indent, open_tail, set_size };
+        let group_count = n.div_ceil(GROUP_BLOCKS);
+
+        for g in 0..group_count {
+            let g_start = g * GROUP_BLOCKS;
+            let g_end = (g_start + GROUP_BLOCKS).min(n);
+            if g_end <= settled_end && g_end - g_start == GROUP_BLOCKS {
+                let (src_at, diff_at, task_at) =
+                    (self.next_source.get(), self.next_diff.get(), self.next_task.get());
+                if let Some(plan) =
+                    self.prepare_list_group(ctx, g_start, g_end, src_at, diff_at, task_at, dirs)
+                {
+                    note_memo_lookup();
+                    let space_init = *space;
+                    let group_el = rune::memo::cached(plan.digest, || {
+                        memo::note_block_builds(g_end - g_start);
+                        self.next_source.set(src_at);
+                        self.next_diff.set(diff_at);
+                        self.next_task.set(task_at);
+                        let mut local_space = space_init;
+                        let mut sub_qpc = plain::QuotePlainCache::default();
+                        let mut g_col = col().key(format!("g{g}")).w_full();
+                        for c in 0..GROUP_SIZE {
+                            let l_start = g_start + c * LEAF_SIZE;
+                            let leaf = self.render_list_item_range(
+                                ctx,
+                                l_start..l_start + LEAF_SIZE,
+                                false,
+                                &mut local_space,
+                                dirs,
+                                &mut sub_qpc,
+                            );
+                            g_col = g_col.child(leaf.key(format!("c{c}")));
+                        }
+                        debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
+                        debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
+                        debug_assert_eq!(self.next_task.get(), task_at + plan.task_n);
+                        g_col
+                    });
+                    self.next_source.set(src_at + plan.src_n);
+                    self.next_diff.set(diff_at + plan.diff_n);
+                    self.next_task.set(task_at + plan.task_n);
+                    root = root.child(group_el);
+                    continue;
+                }
+            }
+
+            let leaf_count = (g_end - g_start).div_ceil(LEAF_SIZE);
+            let mut g_col = col().key(format!("g{g}")).w_full();
+            for c in 0..leaf_count {
+                let l_start = g_start + c * LEAF_SIZE;
+                let l_end = (l_start + LEAF_SIZE).min(g_end);
+                if l_end <= settled_end && l_end - l_start == LEAF_SIZE {
+                    let (src_at, diff_at, task_at) =
+                        (self.next_source.get(), self.next_diff.get(), self.next_task.get());
+                    if let Some(plan) =
+                        self.prepare_list_leaf(ctx, l_start..l_end, src_at, diff_at, task_at, dirs)
+                    {
+                        note_memo_lookup();
+                        let space_init = *space;
+                        let leaf_el = rune::memo::cached(plan.digest, || {
+                            memo::note_block_builds(l_end - l_start);
+                            self.next_source.set(src_at);
+                            self.next_diff.set(diff_at);
+                            self.next_task.set(task_at);
+                            let mut local_space = space_init;
+                            let mut sub_qpc = plain::QuotePlainCache::default();
+                            let leaf = self.render_list_item_range(
+                                ctx,
+                                l_start..l_end,
+                                false,
+                                &mut local_space,
+                                dirs,
+                                &mut sub_qpc,
+                            );
+                            debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
+                            debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
+                            debug_assert_eq!(self.next_task.get(), task_at + plan.task_n);
+                            leaf.key(format!("c{c}"))
+                        });
+                        self.next_source.set(src_at + plan.src_n);
+                        self.next_diff.set(diff_at + plan.diff_n);
+                        self.next_task.set(task_at + plan.task_n);
+                        g_col = g_col.child(leaf_el);
+                        continue;
+                    }
+                }
+                let leaf = self.render_list_item_range(
+                    ctx, l_start..l_end, true, space, dirs, quote_plain_cache,
+                );
+                g_col = g_col.child(leaf.key(format!("c{c}")));
+            }
+            root = root.child(g_col);
+        }
+        root
+    }
+}

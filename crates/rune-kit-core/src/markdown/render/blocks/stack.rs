@@ -2,7 +2,7 @@
 
 use super::window::default_block_key_cow;
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
-use crate::markdown::render::chunks::{BlockCursor, note_memo_lookup};
+use crate::markdown::render::chunks::{BlockCursor, LEAF_SIZE, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
 use crate::markdown::{Block, BlockMap, MarkdownStyle, QuoteFrame, TaskState, bidi, memo, plain};
 use rune::{El, col, el, row};
@@ -30,6 +30,13 @@ fn item_key(k: usize) -> Cow<'static, str> {
         Some(&s) => Cow::Borrowed(s),
         None => Cow::Owned(format!("i{k}")),
     }
+}
+
+pub(super) fn item_counts(item: &[Block], ipre: Option<&memo::PreItem>) -> (usize, usize, usize) {
+    let src_n = ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize);
+    let diff_n = ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize);
+    let task_n = ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize);
+    (src_n, diff_n, task_n)
 }
 
 fn finish_block_el(
@@ -169,6 +176,96 @@ impl<'a> RenderFrame<'a> {
 }
 
 impl Renderer<'_> {
+    pub(super) fn list_item_flow(
+        &self,
+        sf: Flow,
+        indent: f32,
+        start: Option<u64>,
+        k: usize,
+        task: Option<(TaskState, usize)>,
+        is_deep_tail: bool,
+    ) -> Flow {
+        if is_deep_tail {
+            return Flow { lists: sf.lists + 1, inset: sf.inset + indent, cols: sf.cols, lead: None, ..sf };
+        }
+        let lead = match (task, start) {
+            (Some((state, _)), _) => Lead::Task(state),
+            (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
+            (None, None) => Lead::Bullet,
+        };
+        let item_inset = if task.is_some() { self.s.task_inset(indent) } else { indent };
+        Flow {
+            lists: sf.lists + 1,
+            inset: sf.inset + item_inset,
+            cols: sf.cols + lead.width(),
+            lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })),
+            ..sf
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settled_list_item_digest(
+        &self,
+        item: &[Block],
+        ipre: Option<&memo::PreItem>,
+        imap: &[BlockMap],
+        srcs: (usize, usize),
+        tasks: (usize, usize),
+        k: usize,
+        gap_mt: f32,
+        indent: f32,
+        item_dir: Option<rune::Direction>,
+        start: Option<u64>,
+        task_state: Option<TaskState>,
+        set_size: Option<usize>,
+    ) -> Option<(u64, u64)> {
+        let body_digest = self.settled_item_digest(item, ipre, imap, srcs, tasks)?;
+        Some(rune::memo::digest(&(
+            4u8,
+            body_digest,
+            k,
+            gap_mt.to_bits(),
+            indent.to_bits(),
+            item_dir,
+            start,
+            task_state,
+            set_size,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_list_item(
+        &self,
+        start: Option<u64>,
+        k: usize,
+        indent: f32,
+        space: &mut Option<f32>,
+        gap_mt: f32,
+        item: &[Block],
+        item_body: El,
+        item_dir: Option<rune::Direction>,
+        task: Option<(TaskState, usize)>,
+        is_deep_tail: bool,
+        set_size: Option<usize>,
+    ) -> El {
+        let row_el = if is_deep_tail {
+            row().key(item_key(k)).w_full().mt(gap_mt).pl(indent).child(item_body.shrink())
+        } else if let Some((state, marker_offset)) = task {
+            self.task_item_body((k, set_size), indent, item, item_body, marker_offset, state).mt(gap_mt)
+        } else {
+            let marker = self.with_reveal(self.list_marker(start, k, indent, space));
+            let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
+            let mut r = row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
+                .child(marker)
+                .child(item_body.shrink());
+            if let Some(sz) = set_size {
+                r = r.position_in_set(k + 1, sz);
+            }
+            r
+        };
+        bidi::directed(row_el, item_dir)
+    }
+
     pub(super) fn unmemoised_block(
         &self,
         b: &Block,
@@ -408,32 +505,28 @@ impl Renderer<'_> {
                 }
                 RenderFrame::List { start, items, pre_items, item_maps, saved_flow, indent, space, open_tail, allow_memo, idx, col: list_col, pending_item, .. } => {
                     let n = items.len();
+                    if *idx == 0 && pending_item.is_none() && self.streaming && *allow_memo && n > LEAF_SIZE {
+                        let Some(RenderFrame::List {
+                            list_dir, start, items, pre_items, item_maps, saved_flow, indent, mut space, open_tail, col: list_col, ..
+                        }) = stack.pop() else { unreachable!() };
+                        let done = self.render_chunked_list(
+                            start, items, pre_items, item_maps, saved_flow, indent, &mut space, open_tail, list_col, dirs, quote_plain_cache,
+                        );
+                        self.flow.set(saved_flow);
+                        ret = Some(bidi::directed(done, list_dir));
+                        continue;
+                    }
                     let real_n = list_real_count(n, item_maps);
+                    let set_size = (!(self.streaming && *open_tail)).then_some(real_n);
                     if let Some(item_body) = ret.take() {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
                         let item_dir = (*pre_items)
                             .and_then(|ps| ps.get(k))
                             .map_or_else(|| dirs.of_slice(&items[k]), memo::PreItem::dir);
-                        if is_deep_tail {
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(item_key(k)).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
-                                item_dir,
-                            ));
-                        } else if let Some((state, marker_offset)) = task {
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                self.task_item_body((k, real_n), *indent, &items[k], item_body, marker_offset, state).mt(gap_mt),
-                                item_dir,
-                            ));
-                        } else {
-                            let marker = self.with_reveal(self.list_marker(*start, k, *indent, space));
-                            let marker = if start.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                            *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
-                                row().key(item_key(k)).role("listitem").position_in_set(k + 1, real_n).w_full().mt(gap_mt)
-                                    .child(marker)
-                                    .child(item_body.shrink()),
-                                item_dir,
-                            ));
-                        }
+                        let item_el = self.finish_list_item(
+                            *start, k, *indent, space, gap_mt, &items[k], item_body, item_dir, task, is_deep_tail, set_size,
+                        );
+                        *list_col = std::mem::replace(list_col, el()).child(item_el);
                         continue;
                     }
                     if *idx < n {
@@ -454,40 +547,22 @@ impl Renderer<'_> {
                         let sf = *saved_flow;
                         let ind = *indent;
                         let st = *start;
+                        let task = if is_deep_tail { None } else { self.task_at(task_idx).flatten() };
+                        self.flow.set(self.list_item_flow(sf, ind, st, k, task, is_deep_tail));
                         if is_deep_tail {
-                            self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + ind, cols: sf.cols, lead: None, ..sf });
                             *pending_item = Some((k, gap_mt, None, true));
                             stack.push(RenderFrame::blocks(item, ipre.map(|p| &*p.inner), imap, false, true, item_open_tail, false, col().w_full()));
                         } else {
-                            let task = self.task_at(task_idx).flatten();
-                            let lead = match (task, st) {
-                                (Some((state, _)), _) => Lead::Task(state),
-                                (None, Some(num)) => Lead::Number(num.saturating_add(k as u64)),
-                                (None, None) => Lead::Bullet,
-                            };
-                            let item_inset = if task.is_some() {
-                                self.s.task_inset(ind)
-                            } else {
-                                ind
-                            };
-                            self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + item_inset, cols: sf.cols + lead.width(), lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })), ..sf });
                             let task_memo_ok = task.is_none() || self.on_task.is_none() || self.tasks_read_only;
                             if task_memo_ok && am && !item_open_tail {
-                                let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize));
-                                let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize));
-                                let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize));
-                                if let Some(body_digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
-                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
-                                    let row_digest = rune::memo::digest(&(
-                                        4u8,
-                                        body_digest,
-                                        k,
-                                        gap_mt.to_bits(),
-                                        ind.to_bits(),
-                                        item_dir,
-                                        st,
-                                        task.map(|(state, _)| state),
-                                    ));
+                                let (src_n, diff_n, task_n) = item_counts(item, ipre);
+                                let (src_at, diff_at, task_at) =
+                                    (self.next_source.get(), self.next_diff.get(), self.next_task.get());
+                                let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
+                                if let Some(row_digest) = self.settled_list_item_digest(
+                                    item, ipre, imap, (src_at, src_n), (task_at, task_n),
+                                    k, gap_mt, ind, item_dir, st, task.map(|(state, _)| state), set_size,
+                                ) {
                                     let item_el = rune::memo::cached(row_digest, || {
                                         memo::note_block_build();
                                         self.next_source.set(src_at);
@@ -503,23 +578,10 @@ impl Renderer<'_> {
                                         debug_assert_eq!(self.next_source.get(), src_at + src_n);
                                         debug_assert_eq!(self.next_diff.get(), diff_at + diff_n);
                                         debug_assert_eq!(self.next_task.get(), task_at + task_n);
-                                        if let Some((state, marker_offset)) = task {
-                                            bidi::directed(
-                                                self.task_item_body((k, 0), ind, item, body, marker_offset, state).mt(gap_mt),
-                                                item_dir,
-                                            )
-                                        } else {
-                                            let marker = self.with_reveal(self.list_marker(st, k, ind, space));
-                                            let marker = if st.is_some() { marker.role("list-marker") } else { marker.a11y_hidden() };
-                                            bidi::directed(
-                                                row().key(item_key(k)).role("listitem").w_full().mt(gap_mt)
-                                                    .child(marker)
-                                                    .child(body.shrink()),
-                                                item_dir,
-                                            )
-                                        }
-                                    })
-                                    .position_in_set(k + 1, real_n);
+                                        self.finish_list_item(
+                                            st, k, ind, space, gap_mt, item, body, item_dir, task, false, set_size,
+                                        )
+                                    });
                                     self.next_source.set(src_at + src_n);
                                     self.next_diff.set(diff_at + diff_n);
                                     self.next_task.set(task_at + task_n);

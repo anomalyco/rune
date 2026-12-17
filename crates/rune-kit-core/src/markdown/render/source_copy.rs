@@ -146,9 +146,12 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
         }
         SrcNode::List(items) => {
             let mut touched: Option<(usize, usize)> = None;
+            let mut chunked_list = false;
             for t in sel.texts().iter().filter(|t| t.is_selected()) {
                 let rest = under_prefix(t.path(), prefix)?;
-                let idx = parse_prefixed_index(first_segment(rest), 'i')?;
+                let stripped = strip_chunk_prefix(rest);
+                chunked_list |= stripped.len() != rest.len();
+                let idx = parse_prefixed_index(first_segment(stripped), 'i')?;
                 touched = Some(touched.map_or((idx, idx), |(a, b)| (a.min(idx), b.max(idx))));
             }
             let (first, last) = touched?;
@@ -158,7 +161,7 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Are all non-empty selectable texts belonging to touched items `first..=last` whole?
             let all_touched_whole = sel.texts().iter().filter(|t| {
                 under_prefix(t.path(), prefix)
-                    .and_then(|r| parse_prefixed_index(first_segment(r), 'i'))
+                    .and_then(|r| parse_prefixed_index(first_segment(strip_chunk_prefix(r)), 'i'))
                     .is_some_and(|idx| (first..=last).contains(&idx))
             }).all(|t| t.is_whole() || t.is_empty());
             if all_touched_whole {
@@ -172,7 +175,15 @@ fn slice_within_node(block_src: &str, node: &SrcNode, prefix: &str, sel: &rune::
             // Partial selection within a single item: descend into a nested list or quote if
             // all selected texts live inside one child block of that item.
             if first == last {
-                let body_prefix = format!("{prefix}/i{first}/#1");
+                let body_prefix = if chunked_list {
+                    format!(
+                        "{prefix}/g{}/c{}/i{first}/#1",
+                        first / super::GROUP_BLOCKS,
+                        (first % super::GROUP_BLOCKS) / super::LEAF_SIZE,
+                    )
+                } else {
+                    format!("{prefix}/i{first}/#1")
+                };
                 let mut child_idx: Option<usize> = None;
                 for t in sel.texts().iter().filter(|t| t.is_selected()) {
                     let rest = under_prefix(t.path(), &body_prefix)?;

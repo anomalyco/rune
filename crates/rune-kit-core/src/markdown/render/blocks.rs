@@ -3,6 +3,7 @@
 
 mod copy;
 mod estimate;
+mod list_chunks;
 mod stack;
 mod window;
 
@@ -106,7 +107,7 @@ impl Renderer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn task_item_body(&self, (k, n): (usize, usize), indent: f32, item: &[Block], item_body: El, item_idx: usize, state: TaskState) -> El {
+    fn task_item_body(&self, (k, set_size): (usize, Option<usize>), indent: f32, item: &[Block], item_body: El, item_idx: usize, state: TaskState) -> El {
         let t = &self.s.task;
         let interactive = self.on_task.is_some() && !self.tasks_read_only;
         let checked = state == TaskState::Done;
@@ -144,12 +145,14 @@ impl Renderer<'_> {
         let r = row().key(format!("i{k}")).role("checkbox").label(item_label(item));
         let mut r = if active.is_some() { r.checked_mixed().description_static("In progress") } else { r.checked(checked) }
             .read_only(!interactive)
-            .position_in_set(k + 1, n)
             .focus_selected(checked)
             .focusable(interactive)
             .w_full()
             .child(control)
             .child(item_body.shrink());
+        if let Some(sz) = set_size {
+            r = r.position_in_set(k + 1, sz);
+        }
         if let Some(on_task) = self.on_task.as_ref().filter(|_| !self.tasks_read_only) {
             let block_key = self.current_block_key.borrow().clone();
             // An open or in-progress box checks; a checked one unchecks.
