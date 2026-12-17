@@ -905,36 +905,49 @@ fn live_vulkan_staging_batch_coalesced_uploads_and_hazard_controls() {
     assert_eq!(&out[64..128], &p1);
     assert_eq!(&out[128..192], &p2);
 
-    // Overlapping-write (WAW), dependent-copy (RAW), and WAR ordering controls.
+    // Overlapping-write (WAW) and dependent-copy (RAW) ordering controls.
     let ov = mk(64, uniform);
-    let (a, b, c, d) = (mk(64, rw), mk(64, rw), mk(64, rw), mk(64, rw));
+    let (a, b, c) = (mk(64, rw), mk(64, rw), mk(64, rw));
+    let (wa, wb, wd) = (mk(64, rw), mk(64, rw), mk(64, rw));
     let mut seed = staging.write_batch();
     seed.write_buffer(&ov, 0, &[0xAAu8; 64]);
     seed.write_buffer(&ov, 16, &[0x55u8; 32]);
     seed.write_buffer(&a, 0, &[0x12u8; 64]);
     seed.write_buffer(&b, 0, &[0x34u8; 64]);
     seed.write_buffer(&c, 0, &[0x56u8; 64]);
-    seed.write_buffer(&d, 0, &[0x78u8; 64]);
+    seed.write_buffer(&wa, 0, &[0x9Au8; 64]);
+    seed.write_buffer(&wb, 0, &[0xBCu8; 64]);
+    seed.write_buffer(&wd, 0, &[0xDEu8; 64]);
     drop(seed);
 
-    let rb2 = mk(256, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
     let mut enc2 = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
-        label: Some("hazard_controls"),
+        label: Some("waw_raw_controls"),
     });
     staging.flush(&mut enc2);
     enc2.copy_buffer_to_buffer(&a, 0, &b, 0, Some(64));
     enc2.copy_buffer_to_buffer(&b, 0, &c, 0, Some(64));
-    enc2.copy_buffer_to_buffer(&d, 0, &a, 0, Some(64));
-    enc2.copy_buffer_to_buffer(&ov, 0, &rb2, 0, Some(64));
-    enc2.copy_buffer_to_buffer(&a, 0, &rb2, 64, Some(64));
-    enc2.copy_buffer_to_buffer(&b, 0, &rb2, 128, Some(64));
-    enc2.copy_buffer_to_buffer(&c, 0, &rb2, 192, Some(64));
-    let done2 = arm_readback(&mut enc2, &rb2);
-    let out2 = finish_readback(&rb2, queue.submit([enc2.finish()]), &done2);
+    enc2.copy_buffer_to_buffer(&ov, 0, &rb, 0, Some(64));
+    enc2.copy_buffer_to_buffer(&b, 0, &rb, 64, Some(64));
+    enc2.copy_buffer_to_buffer(&c, 0, &rb, 128, Some(64));
+    let done2 = arm_readback(&mut enc2, &rb);
+    let out2 = finish_readback(&rb, queue.submit([enc2.finish()]), &done2);
     assert_eq!(&out2[0..16], &[0xAAu8; 16]);
     assert_eq!(&out2[16..48], &[0x55u8; 32]);
     assert_eq!(&out2[48..64], &[0xAAu8; 16]);
-    assert_eq!(&out2[64..128], &[0x78u8; 64]);
+    assert_eq!(&out2[64..128], &[0x12u8; 64]);
     assert_eq!(&out2[128..192], &[0x12u8; 64]);
-    assert_eq!(&out2[192..256], &[0x12u8; 64]);
+
+    // Isolated WAR control on a fresh encoder (no intervening RAW/WAW flush before wd -> wa);
+    // the exact 2-barrier count is asserted via pub(crate) transfer_write_barriers in copy_check.
+    let mut enc3 = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+        label: Some("war_control"),
+    });
+    enc3.copy_buffer_to_buffer(&wa, 0, &wb, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wd, 0, &wa, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wa, 0, &rb, 0, Some(64));
+    enc3.copy_buffer_to_buffer(&wb, 0, &rb, 64, Some(64));
+    let done3 = arm_readback(&mut enc3, &rb);
+    let out3 = finish_readback(&rb, queue.submit([enc3.finish()]), &done3);
+    assert_eq!(&out3[0..64], &[0xDEu8; 64]);
+    assert_eq!(&out3[64..128], &[0x9Au8; 64]);
 }

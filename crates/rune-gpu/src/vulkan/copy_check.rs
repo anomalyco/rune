@@ -535,11 +535,9 @@ mod tests {
         let (ur0, mut g0) = queue.alloc_upload_slice(64, 4).expect("ur0");
         g0.copy_from_slice(&[0x33; 64]);
         g0.flush().expect("f0");
-        drop(g0);
         let (ur1, mut g1) = queue.alloc_upload_slice(64, 4).expect("ur1");
         g1.copy_from_slice(&[0x44; 64]);
         g1.flush().expect("f1");
-        drop(g1);
         let mut enc_up = dev.create_command_encoder().expect("enc_up");
         enc_up.copy_upload_to_buffer(&ur0, &u0, 0, 64).expect("up0");
         enc_up.copy_upload_to_buffer(&ur1, &u1, 0, 64).expect("up1");
