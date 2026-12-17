@@ -5,17 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rune = { workspace = true, default-features = false, features = ["text-system"] }
+rune = { workspace = true, default-features = false }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-vulkan"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-vulkan", "flat-core", "text-system-core"] }
 
 [target.'cfg(windows)'.dependencies]
-rune = { workspace = true, default-features = false, features = ["direct-dx12"] }
+rune = { workspace = true, default-features = false, features = ["direct-dx12", "flat-core", "text-system-core"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rune = { workspace = true, default-features = false, features = ["direct-vulkan", "text-system"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Temporary until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`.
-rune = { workspace = true, default-features = false, features = ["direct-metal", "uber-shaders"] }
+rune = { workspace = true, default-features = false, features = ["direct-metal", "text-system", "uber-shaders"] }
 
 [lints]
 workspace = true

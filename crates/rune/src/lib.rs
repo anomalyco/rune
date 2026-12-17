@@ -10,14 +10,35 @@ compile_error!(
     "web does not support Rune's hot or native-file-dialog features; disable them for wasm32"
 );
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_arch = "wasm32",
-    all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+#[cfg(all(
+    not(all(feature = "flat-core", not(feature = "full-runtime"))),
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        target_arch = "wasm32",
+        all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
+    )
 ))]
 extern crate rune_window as winit;
 
+#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
+mod flat_core;
+#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
+pub use flat_core::{AppSpec, run};
+#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
+pub use rune_core::{Waker, tok};
+#[cfg(all(feature = "flat-core", not(feature = "full-runtime")))]
+pub use rune_el::{Cx, El, KeyEvent, Tx, col, el, row, text};
+
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+macro_rules! full_runtime {
+    ($($item:item)*) => {
+        $($item)*
+    };
+}
+
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+full_runtime! {
 mod app;
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
 #[path = "tooling/devtools.rs"]
@@ -694,6 +715,7 @@ pub use windows::{
     TransientParent, WindowOptions, WindowPlacement, WindowSpec, WindowsWindowOptions, open_window,
     scene_window,
 };
+}
 
 /// Exports the Android JNI entry point (`JNI_OnLoad`) for a Rune app compiled as a `cdylib`.
 ///
@@ -723,9 +745,11 @@ macro_rules! android_main {
 
 #[cfg(test)]
 #[cfg(feature = "split")]
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 extern crate self as rune;
 
 #[cfg(test)]
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 mod color_reexport_tests {
     #[test]
     fn crate_root_hex_matches_color_srgb_constructors() {
@@ -747,12 +771,14 @@ mod color_reexport_tests {
     }
 }
 
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[inline]
 pub(crate) fn ensure_el_hooks() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(init_rune_el_hooks_cold);
 }
 
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cold]
 #[inline(never)]
 fn init_rune_el_hooks_cold() {

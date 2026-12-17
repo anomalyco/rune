@@ -20,8 +20,8 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     .expect("read crates/rune-render/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"media = ["dep:rune-media", "rune-render/media", "rune-el/media"]"#),
-        "rune must define media feature enabling dep:rune-media, rune-render/media, and rune-el/media"
+        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media"]"#),
+        "rune must define media feature enabling full-runtime, dep:rune-media, rune-render/media, and rune-el/media"
     );
 
     let rune_default = rune_manifest

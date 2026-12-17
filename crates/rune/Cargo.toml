@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "uber-shaders", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
 # (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
 # Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", 
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
+json = ["full-runtime", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -23,14 +23,14 @@ json = ["dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "run
 # Metal or DX12 builds) to omit the software rasterizer (~0.35 MiB of release code) and open
 # windows directly on the GPU. `CpuFirst` stays intact as a public type and acts as GPU-first
 # when this feature is off.
-cpu-boot = []
+cpu-boot = ["full-runtime"]
 # Cross-frame retained paint reuse (`PaintKeep`, `plan_layout_shift`, `paint::keep_scan`,
 # `paint::shift`, `paint::reclip`, `paint::slide`, `paint::cycle` loop-only `loop_step` /
 # `paint_cycle_tick` / quiet-loop patching, and `upload_prefix` certified GPU instance prefix
 # tracking). On by default (and in unit-test builds); disable with `default-features = false`
 # so lean builds omit those modules and repaint directly each frame while keeping public
 # `Runtime` APIs, `PaintState` scratch trimming, layer closing, and direct `DotCycle` painting.
-retained-paint = []
+retained-paint = ["full-runtime"]
 # Cross-frame partial-damage diffing and scroll-blit planning (`window::surface::damage`:
 # instance diffing, primitive clustering, flat-rect/occluder subtraction, dirty image atlas
 # mapping, scroll-blit matching, Wayland `VK_KHR_incremental_present` overlay tracking, and
@@ -38,11 +38,26 @@ retained-paint = []
 # tracking and `pixel_check`). On by default (and in unit-test builds via
 # `rune-render/test-hooks`); disable with `default-features = false` so lean builds omit those
 # modules and redraw whole swap-chain frames via thin stubs while keeping all public APIs intact.
-partial-damage = ["rune-render/partial-damage"]
+partial-damage = ["full-runtime", "rune-render/partial-damage"]
 # Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
-text-full = ["rune-text/text-full"]
+text-full = ["full-runtime", "rune-text/text-full"]
+# Opt-in minimal flat-core single-window runtime (`crates/rune/src/flat_core/`): skips mounting
+# the full runtime modules when `full-runtime` is disabled, while staying inert whenever
+# `full-runtime` is also unified (such as `default` or workspace-wide builds). Implies
+# `text-system-core`.
+flat-core = ["text-system-core"]
+# Full Rune runtime (`app`, `runtime`, `render`, `window`, `overlay`, `input`, `frame`, and
+# companion subsystem modules). Enabled by `default` and by every full-runtime feature so
+# Cargo feature unification never switches a full-runtime consumer onto `flat-core`. Bare
+# `--no-default-features` (without `flat-core`) still compiles the full runtime unchanged, so
+# runtime dependencies remain unconditional until bare lean callers opt into `full-runtime`.
+full-runtime = []
+# Opt-in minimal OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`),
+# forwarded to `rune-text/text-system-core` without `rune-text/lite-api`. Strictly opt-in;
+# default builds keep `text-full`.
+text-system-core = ["rune-text/text-system-core"]
 # Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`),
 # forwarded to `rune-text/text-system` (DirectWrite on Windows, CoreText/CoreGraphics on Apple,
 # runtime `dlopen` Fontconfig/FreeType on Unix). Strictly opt-in; default builds keep `text-full`.
@@ -87,7 +102,7 @@ webgl = []
 # Disable with `default-features = false` (without enabling `devtools`, `tooling`, or `hot`) so
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
-headless = ["rune-el/headless"]
+headless = ["full-runtime", "rune-el/headless"]
 devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools"]
 tooling = ["devtools", "headless", "rune-el/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
@@ -110,7 +125,7 @@ alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-rend
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = ["rune-el/desktop-shell"]
+desktop-shell = ["full-runtime", "rune-el/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
 hot = ["dep:subsecond", "devtools"]
@@ -138,7 +153,7 @@ windows-system-material = ["desktop-shell"]
 # disable with `default-features = false` when an app never shows a `NativeSurface` or plays/records
 # media so `rune-media` and its native surface/video pipeline are not linked. `SurfaceFit`,
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["dep:rune-media", "rune-render/media", "rune-el/media"]
+media = ["full-runtime", "dep:rune-media", "rune-render/media", "rune-el/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `symphonia` and `opuscule`. Off by default so minimal
 # windows avoid compiling the audio codec crates; uncompressed WAV and raw PCM stay available.
@@ -279,13 +294,13 @@ hunspell = ["spellcheck", "rune-spell?/hunspell"]
 # Platform spellchecking (`rune::spell`, `El::spellcheck`) via `rune-spell`. On by default and
 # implied by `hunspell`. Disable with `default-features = false` so lean builds omit `rune-spell`
 # and fall back to a no-op stub module.
-spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
+spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck"]
 # Rich and single-line text-field editing (`TextEdit`, `SecretInput`, undo history, IME
 # composition, and HTML import/export) via `rune-edit`. On by default; disable with
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["dep:rune-edit", "rune-el/text-edit"]
+text-edit = ["full-runtime", "dep:rune-edit", "rune-el/text-edit"]
 # Linux/Wayland compatibility feature (no-op). Rune now renders its own GPU Linux/Wayland system
 # headerbar directly on compositors without server-side decorations (`zxdg_decoration_manager_v1`
 # absent) without `sctk-adwaita` or `ab_glyph`. Retained in `default` so downstream manifests
@@ -343,7 +358,7 @@ layer-effects = ["uber-shaders", "rune-gpu/effects-shaders", "rune-present/retai
 # `rune-render/test-hooks`); disable with `default-features = false` (such as
 # `examples/hello-400k`) so `Renderer` boots in `Uber::FlatCore` (`rect_fast` +
 # `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an outset feathered `Kind::Rect`.
-uber-shaders = ["rune-gpu/uber-shaders", "rune-render/uber-shaders"]
+uber-shaders = ["full-runtime", "rune-gpu/uber-shaders", "rune-render/uber-shaders"]
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
 gles = []
@@ -353,7 +368,7 @@ wgpu-metal-fallback = []
 # (`crates/rune/src/a11y/**` and `rune-a11y`). Enabled by `default`, implied by `accessibility`,
 # and enabled in unit-test builds. Disable with `default-features = false` so lean builds omit
 # `rune-a11y` and compile no-op stubs (`a11y_stub.rs`).
-a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree"]
+a11y-tree = ["full-runtime", "dep:rune-a11y", "rune-el/a11y-tree"]
 # Every window and overlay exposes its elements to the OS accessibility API through `rune-a11y`:
 # UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, AccessibilityNodeProvider
 # on Android, and UIAccessibility on iOS (README, "Accessibility"). Nothing is built until an
@@ -362,7 +377,7 @@ a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree"]
 accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a11y?/linux", "rune-a11y?/android", "rune-el/accessibility"]
 # `Tx::at` and `Tx::requested`, for calling an app's `poll` and handlers directly in tests.
 # Enable from `[dev-dependencies]` only.
-test-support = ["rune-el/test-support"]
+test-support = ["full-runtime", "rune-el/test-support"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
