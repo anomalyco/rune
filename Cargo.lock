@@ -1973,6 +1973,7 @@ dependencies = [
  "rune-core",
  "rune-edit",
  "rune-image",
+ "rune-json",
  "rune-objc",
  "rune-win32",
  "serde_json",

@@ -837,6 +837,9 @@ pub use edit_stub as edit;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub use rune_image as image;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+pub use rune_json;
+#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "media")]
 pub use rune_media as media;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]

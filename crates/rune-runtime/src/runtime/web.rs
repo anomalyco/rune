@@ -159,7 +159,7 @@ fn register_web_hooks() {
         #[cfg(target_arch = "wasm32")]
         web_a11y_focus: <crate::runtime::RuntimeCore as a11y::focus::WebA11yFocusCoreExt>::web_a11y_focus,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-        web_a11y_action: <crate::runtime::RuntimeCore as a11y::actions::WebA11yActionsCoreExt>::web_a11y_action,
+        web_a11y_action: <crate::runtime::RuntimeCore as a11y::actions::WebA11yActionsCoreExt>::web_a11y_action::<serde_json::Value>,
         export_nodes: <crate::runtime::RuntimeCore as export::WebExportCoreExt>::export_nodes,
         snapshot_static_html,
         #[cfg(target_arch = "wasm32")]
@@ -171,9 +171,9 @@ fn register_web_hooks() {
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         web_context: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_context,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-        web_key: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_key,
+        web_key: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_key::<serde_json::Value>,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-        web_ime: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_ime,
+        web_ime: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_ime::<serde_json::Value>,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         web_secure: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_secure,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
@@ -181,7 +181,7 @@ fn register_web_hooks() {
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
         web_autofill: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_autofill,
         #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-        web_edit: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_edit,
+        web_edit: <crate::runtime::RuntimeCore as self::runtime::WebRuntimeCoreExt>::web_edit::<serde_json::Value>,
     });
 }
 
@@ -203,7 +203,7 @@ impl crate::runtime::RuntimeCore {
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
     #[inline(always)]
     #[doc(hidden)]
-    pub fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool {
+    pub fn web_a11y_action(&mut self, event: &impl crate::AsRuneJson) -> bool {
         a11y::actions::WebA11yActionsCoreExt::web_a11y_action(self, event)
     }
 
@@ -499,7 +499,7 @@ impl crate::runtime::RuntimeCore {
     pub fn web_ime(
         &mut self,
         app: &dyn crate::runtime::AppDriver,
-        event: &serde_json::Value,
+        event: &impl crate::AsRuneJson,
         mirror: &mut self::runtime::Mirror,
     ) -> bool {
         self::runtime::WebRuntimeCoreExt::web_ime(self, app, event, mirror)
@@ -539,7 +539,7 @@ impl crate::runtime::RuntimeCore {
     pub fn web_key(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
-        event: &serde_json::Value,
+        event: &impl crate::AsRuneJson,
     ) -> bool {
         self::runtime::WebRuntimeCoreExt::web_key(self, app, event)
     }
@@ -582,7 +582,7 @@ impl crate::runtime::RuntimeCore {
     pub fn web_edit(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
-        event: &serde_json::Value,
+        event: &impl crate::AsRuneJson,
         mirror: &mut self::runtime::Mirror,
     ) {
         self::runtime::WebRuntimeCoreExt::web_edit(self, app, event, mirror);
