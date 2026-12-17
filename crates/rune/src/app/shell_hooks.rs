@@ -523,6 +523,11 @@ pub(crate) struct MenusHub<S: 'static> {
     _marker: PhantomData<fn(&mut S)>,
 }
 
+// Backing `native_menu::Hub` / `HubCore` guard all mutable state with `Mutex` and atomics,
+// preserving the `UnwindSafe` / `RefUnwindSafe` auto-traits of `AppHandle<S>`.
+impl<S: 'static> std::panic::UnwindSafe for MenusHub<S> {}
+impl<S: 'static> std::panic::RefUnwindSafe for MenusHub<S> {}
+
 impl<S: 'static> Default for MenusHub<S> {
     fn default() -> Self {
         Self {
@@ -704,6 +709,9 @@ pub(crate) struct ShortcutsCore {
     inner: Box<dyn ShortcutsCoreHost>,
 }
 
+impl std::panic::UnwindSafe for ShortcutsCore {}
+impl std::panic::RefUnwindSafe for ShortcutsCore {}
+
 #[rustfmt::skip]
 #[allow(dead_code)]
 impl ShortcutsCore {
@@ -724,6 +732,11 @@ pub(crate) struct ShortcutsHub<S: 'static = ()> {
     hub: OnceLock<ErasedShellCore>,
     _marker: PhantomData<fn(&mut S)>,
 }
+
+// Backing `shortcuts::service::Hub` / `HubCoreInner` guard all mutable state with `Mutex`,
+// `OnceLock`, and atomics, preserving `UnwindSafe` / `RefUnwindSafe` on `AppHandle<S>`.
+impl<S: 'static> std::panic::UnwindSafe for ShortcutsHub<S> {}
+impl<S: 'static> std::panic::RefUnwindSafe for ShortcutsHub<S> {}
 
 impl<S: 'static> Default for ShortcutsHub<S> {
     fn default() -> Self {
