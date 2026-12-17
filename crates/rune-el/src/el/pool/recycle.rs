@@ -199,87 +199,169 @@ fn set_scratch_bytes(bytes: usize) {
     RECYCLE_SCRATCH_BYTES.try_with(Cell::get).unwrap_or(0)
 }
 
+/// Parks all harvested `bufs`, `specs`, and `strs` into `EL_POOL` under a single `try_borrow_mut`
+/// + `sync_gauge()`, dropping any rejected (or unborrowed) entries strictly outside the borrow.
+fn flush_harvested(
+    scratch: &mut RecycleScratch,
+    is_tls: bool,
+    synced_bytes: &mut usize,
+    need_hooks: &mut bool,
+) {
+    if scratch.bufs.is_empty() && scratch.specs.is_empty() && scratch.strs.is_empty() {
+        return;
+    }
+    let mut borrowed = false;
+    EL_POOL
+        .try_with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return;
+            };
+            borrowed = true;
+            #[cfg(any(test, feature = "test-helpers"))]
+            bump_park_borrows();
+            *need_hooks |= pool.take_needs_hook_registration();
+            for v in scratch.bufs.drain(..) {
+                if let Some(r) = pool.park_any_children_no_sync(v) {
+                    scratch.rej_bufs.push(r);
+                }
+            }
+            for r in scratch.specs.drain(..) {
+                if let Some(rej) = pool.park_text_spec_no_sync(r) {
+                    scratch.rej_specs.push(rej);
+                }
+            }
+            for (len, b) in scratch.strs.drain(..) {
+                if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
+                    scratch.rej_strs.push(rej);
+                }
+            }
+            if is_tls {
+                let bytes = scratch.heap_bytes();
+                set_scratch_bytes(bytes);
+                *synced_bytes = bytes;
+            }
+            pool.sync_gauge();
+        })
+        .ok();
+    if borrowed {
+        scratch.rej_bufs.clear();
+        scratch.rej_specs.clear();
+        scratch.rej_strs.clear();
+    } else {
+        scratch.bufs.clear();
+        scratch.specs.clear();
+        scratch.strs.clear();
+    }
+}
+
+#[inline]
+fn push_harvested_buf(
+    scratch: &mut RecycleScratch,
+    buf: Vec<El>,
+    is_tls: bool,
+    synced_bytes: &mut usize,
+    need_hooks: &mut bool,
+) {
+    if scratch.bufs.len() == MAX_RETAINED_SCRATCH_CAP {
+        flush_harvested(scratch, is_tls, synced_bytes, need_hooks);
+    }
+    scratch.bufs.push(buf);
+}
+
 /// Returns `true` if `RECYCLE_SCRATCH_BYTES` changed relative to the last `EL_POOL` gauge sync
 /// and the caller should refresh `rune.el.pool` once `RECYCLE_SCRATCH` is released.
 fn recycle_with_scratch(root: Vec<El>, scratch: &mut RecycleScratch, is_tls: bool) -> bool {
     let mut synced_bytes = if is_tls { scratch_bytes() } else { 0 };
+    let mut need_hooks = false;
     {
         let guard = ScratchClear { scratch, is_tls };
-        guard.scratch.work.push(root);
-        while let Some(mut cur) = guard.scratch.work.pop() {
-            for mut el in cur.drain(..) {
+        let mut cur = root;
+        loop {
+            while let Some(mut el) = cur.pop() {
                 if let Some(t) = el.text.take() {
                     let (rc, sb) = harvest_text_spec(t.into_rc());
                     if let Some(r) = rc {
+                        if guard.scratch.specs.len() == MAX_RETAINED_SCRATCH_CAP {
+                            flush_harvested(
+                                &mut *guard.scratch,
+                                is_tls,
+                                &mut synced_bytes,
+                                &mut need_hooks,
+                            );
+                        }
                         guard.scratch.specs.push(r);
                     }
                     if let Some(str_buf) = sb {
+                        if guard.scratch.strs.len() == MAX_RETAINED_SCRATCH_CAP {
+                            flush_harvested(
+                                &mut *guard.scratch,
+                                is_tls,
+                                &mut synced_bytes,
+                                &mut need_hooks,
+                            );
+                        }
                         guard.scratch.strs.push(str_buf);
                     }
                 }
-                if el.children.capacity() != 0 {
-                    let nested = std::mem::take(&mut el.children);
+                let nested = (el.children.capacity() != 0)
+                    .then(|| std::mem::take(&mut el.children));
+                drop(el);
+                if let Some(nested) = nested {
                     if !nested.is_empty() {
-                        guard.scratch.work.push(nested);
+                        if !cur.is_empty() {
+                            guard.scratch.work.push(cur);
+                        } else if children_cap_poolable(cur.capacity()) {
+                            push_harvested_buf(
+                                &mut *guard.scratch,
+                                cur,
+                                is_tls,
+                                &mut synced_bytes,
+                                &mut need_hooks,
+                            );
+                        }
+                        cur = nested;
                     } else if children_cap_poolable(nested.capacity()) {
-                        guard.scratch.bufs.push(nested);
+                        push_harvested_buf(
+                            &mut *guard.scratch,
+                            nested,
+                            is_tls,
+                            &mut synced_bytes,
+                            &mut need_hooks,
+                        );
                     }
                 }
-                drop(el);
             }
             if children_cap_poolable(cur.capacity()) {
-                guard.scratch.bufs.push(cur);
+                push_harvested_buf(
+                    &mut *guard.scratch,
+                    cur,
+                    is_tls,
+                    &mut synced_bytes,
+                    &mut need_hooks,
+                );
             }
+            let Some(next) = guard.scratch.work.pop() else {
+                break;
+            };
+            cur = next;
         }
-        let mut need_hooks = false;
-        if !guard.scratch.bufs.is_empty()
-            || !guard.scratch.specs.is_empty()
-            || !guard.scratch.strs.is_empty()
-        {
-            EL_POOL
-                .try_with(|cell| {
-                    let Ok(mut pool) = cell.try_borrow_mut() else {
-                        return;
-                    };
-                    #[cfg(any(test, feature = "test-helpers"))]
-                    bump_park_borrows();
-                    need_hooks = pool.take_needs_hook_registration();
-                    let s = &mut *guard.scratch;
-                    for v in s.bufs.drain(..) {
-                        if let Some(r) = pool.park_any_children_no_sync(v) {
-                            s.rej_bufs.push(r);
-                        }
-                    }
-                    for r in s.specs.drain(..) {
-                        if let Some(rej) = pool.park_text_spec_no_sync(r) {
-                            s.rej_specs.push(rej);
-                        }
-                    }
-                    for (len, b) in s.strs.drain(..) {
-                        if let Some(rej) = pool.park_exact_str_buf_no_sync(len, b) {
-                            s.rej_strs.push(rej);
-                        }
-                    }
-                    if is_tls {
-                        let bytes = s.heap_bytes();
-                        set_scratch_bytes(bytes);
-                        synced_bytes = bytes;
-                    }
-                    pool.sync_gauge();
-                })
-                .ok();
-        }
-        drop(guard);
-        if need_hooks {
-            register_rest_hooks_cold();
-        }
+        flush_harvested(
+            &mut *guard.scratch,
+            is_tls,
+            &mut synced_bytes,
+            &mut need_hooks,
+        );
+    }
+    if need_hooks {
+        register_rest_hooks_cold();
     }
     is_tls && scratch_bytes() != synced_bytes
 }
 
 /// Clears `children` strictly outside any TLS borrow, recursively harvesting uniquely-owned
-/// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking the
-/// batch under a single `EL_POOL` `try_borrow_mut` + `sync_gauge()`.
+/// `Rc<TextSpec>`, exact-length `TextStr` buffers, and nested `Vec<El>` buffers before parking in
+/// bounded chunks of up to `MAX_RETAINED_SCRATCH_CAP` entries per scratch vector (a single
+/// `EL_POOL` `try_borrow_mut` + `sync_gauge()` when all harvested vectors fit in one chunk).
 #[inline]
 #[doc(hidden)] pub fn recycle_children(mut children: Vec<El>) {
     if children.is_empty() {
