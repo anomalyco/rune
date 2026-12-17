@@ -172,10 +172,9 @@ fn scaled_capacity(gaps: f64, space: f64, flex: f64, chars: f64, tracking: f64) 
 
 /// Returns the finite value closest to `candidate` between `0.0` and `candidate` (inclusive)
 /// satisfying a downward-monotone predicate `fits`, in at most 63 steps via IEEE-754 `u64`
-/// bit-level binary search. Returns `0.0` immediately when `candidate == 0.0` or `!fits(0.0)`.
+/// bit-level binary search. Returns `0.0` immediately when `candidate` is non-finite, `0.0`, or `!fits(0.0)`.
 fn bisect_toward_zero(candidate: f64, fits: impl Fn(f64) -> bool) -> f64 {
-    debug_assert!(candidate.is_finite());
-    if candidate == 0.0 {
+    if !candidate.is_finite() || candidate == 0.0 {
         return 0.0;
     }
     if fits(candidate) {
