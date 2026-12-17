@@ -205,7 +205,7 @@ fn headless_script_delivers_text_subject_html_mime_and_files_to_on_share() {
     let seen = Arc::new(Mutex::new(Vec::<SharedContent>::new()));
     let seen_cb = Arc::clone(&seen);
 
-    let script = serde_json::json!([
+    let script = rune_json::json!([
         {"t": 0.0, "share": "hi"},
         {
             "t": 0.05,
@@ -289,13 +289,13 @@ fn headless_script_delivers_text_subject_html_mime_and_files_to_on_share() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn headless_script_share_parser_rejects_empty_and_invalid_payloads() {
-    assert!(try_parse_script(serde_json::json!([{"share": ""}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {}}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {"mime": "text/plain"}}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {"bogus": 1}}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {"files": [{"name": "a", "bytes": [1], "text": "x"}]}}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {"files": [{"name": ""}]}}])).is_err());
-    assert!(try_parse_script(serde_json::json!([{"share": {"files": [""]}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": ""}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {"mime": "text/plain"}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {"bogus": 1}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {"files": [{"name": "a", "bytes": [1], "text": "x"}]}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {"files": [{"name": ""}]}}])).is_err());
+    assert!(try_parse_script(rune_json::json!([{"share": {"files": [""]}}])).is_err());
 }
 
 #[cfg(target_pointer_width = "64")]

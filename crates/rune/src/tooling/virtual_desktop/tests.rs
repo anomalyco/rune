@@ -113,7 +113,7 @@ impl Member for Fake {
     fn render(&mut self, _: &Gpu, _: &Slot, _: (u32, u32), _: f64, _: f64, _: Instant) -> Result<(), String> { Ok(()) }
     fn flush_interaction(&mut self) {}
     fn backdrop_dark(&self) -> Option<bool> { None }
-    fn tree(&self, _: f64) -> serde_json::Value { serde_json::Value::Null }
+    fn tree(&self, _: f64) -> rune_json::Value { rune_json::Value::Null }
     fn trace(&mut self, _: &mut Trace, _: f64, _: f64) {}
     fn summary(&mut self, _: &rune_gpu::Device) -> Option<String> { None }
 }

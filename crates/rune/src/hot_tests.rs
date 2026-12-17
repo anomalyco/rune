@@ -128,7 +128,7 @@ fn app_try_run_snaps_the_selected_secondary_window_at_its_own_size() {
         crate::App::new(AppSpec::new("settings", (60.0, 40.0), || 0u16, |_, _| el().key("settings-root").size(10.0, 10.0)))));
     let args = ["--snap-on-patch", png.to_str().unwrap(), "--hot-control", control.to_str().unwrap(), "--window", "settings", "--scale", "1"];
     app.args(args.map(String::from)).try_run().unwrap();
-    let tree: Value = serde_json::from_slice(&std::fs::read(png.with_extension("json")).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(png.with_extension("json")).unwrap()).unwrap();
     let png_size = crate::tooling::test_png::dimensions(&png).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let keys: Vec<&str> = tree["elements"].as_array().unwrap().iter().filter_map(|e| e["key"].as_str()).collect();

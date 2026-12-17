@@ -1,6 +1,6 @@
 //! Offscreen frame acquisition, rendering, presentation and capture.
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{
@@ -9,7 +9,7 @@ use crate::frame::host_step::{
 };
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::tooling::{FrameTiming, crop, tree_json_core};
+use crate::tooling::{FrameTiming, crop, tree_rune_json_core};
 
 use super::super::app::HeadlessRenderArgs;
 use super::super::report_traffic_light_overlaps;
@@ -593,13 +593,13 @@ impl<F: FnMut(FrameShot, crate::tooling::record::DecodedFrame) -> Result<(), Str
             let at_snap = self.k == s.snap_frame;
             let has_extra = s.tree_frames.iter().any(|&(f, _)| f == self.k);
             if at_snap || has_extra {
-                let mut tree = tree_json_core(self.app.rt(), self.real_t);
+                let mut tree = tree_rune_json_core(self.app.rt(), self.real_t);
                 if let Some(placed) = &s.placed { tree["placed"] = placed.clone(); }
                 if let Some(outcome) = s.settle_outcome {
                     tree["settle"] = outcome.to_json();
                 }
-                crate::tooling::apply_tree_hook(&mut tree);
-                let text = serde_json::to_string_pretty(&tree).unwrap();
+                crate::tooling::apply_rune_tree_hook(&mut tree);
+                let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
                     s.record_error(err);
                 }

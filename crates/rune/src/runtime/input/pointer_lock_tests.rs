@@ -515,7 +515,7 @@ fn unsupported_host_never_captures_and_leaves_input_unchanged() {
 
 #[test]
 fn script_pointer_motion_parses_and_dispatches() {
-    let json = serde_json::json!([
+    let json = rune_json::json!([
         {"t": 0.1, "type": "pointer-motion", "dx": 40, "dy": -2.5}
     ]);
     let events = load_script(&json);

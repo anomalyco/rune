@@ -253,7 +253,7 @@ fn headless_script_service_event_dispatches_multiple_messages_into_state_and_tx(
     let seen_a = Arc::clone(&seen);
     let seen_b = Arc::clone(&seen);
 
-    let script = serde_json::json!([
+    let script = rune_json::json!([
         {
             "t": 0.0,
             "service": {

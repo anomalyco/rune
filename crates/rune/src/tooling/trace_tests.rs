@@ -48,7 +48,7 @@ fn keyed_churn_prunes_dictionaries_and_never_reuses_retired_ids() {
     }
 
     let text = std::fs::read_to_string(&tmp.0).unwrap();
-    let frames: Vec<Value> = text.lines().skip(1).map(|line| serde_json::from_str(line).unwrap()).collect();
+    let frames: Vec<Value> = text.lines().skip(1).map(|line| rune_json::parse_owned(line).unwrap()).collect();
     assert_eq!(frames.len(), live_counts.len());
 
     let mut live = HashSet::new();
@@ -123,7 +123,7 @@ fn trace_records_refresh_rate_changes_for_present_summary() {
         }
     }
     let text = std::fs::read_to_string(&tmp.0).unwrap();
-    let frames: Vec<Value> = text.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frames: Vec<Value> = text.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     assert!(frames[0].get("hz").is_none(), "unchanged rate is omitted: {}", frames[0]);
     assert_eq!(frames[1]["hz"], 120.0, "rate change is recorded on the frame where it settled");
     assert!(frames[2].get("hz").is_none(), "sub-0.01 Hz jitter does not repeat hz: {}", frames[2]);
@@ -144,13 +144,13 @@ fn tree_json_emits_radius_matching_element_info() {
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let els = rt.elements();
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     for (key, expected) in [("sharp", 0.0), ("pill", 12.5)] {
         let info = els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
         assert_eq!(info.radius, expected);
         let node = tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
-        assert_eq!(node["radius"], serde_json::json!(expected), "{key} radius in --tree: {node}");
+        assert_eq!(node["radius"], rune_json::json!(expected), "{key} radius in --tree: {node}");
     }
 }
 
@@ -193,7 +193,7 @@ fn element_info_and_tree_report_resolved_text_style_and_fallbacks() {
     rt.frame(0.0);
 
     let els = rt.elements();
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let el = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing {key}"));
     let json_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("missing json {key}"));
@@ -201,7 +201,7 @@ fn element_info_and_tree_report_resolved_text_style_and_fallbacks() {
     // Non-text element has text_style: None and omits textStyle in --tree.
     assert_eq!(el("plain-box").text_style, None);
     assert!(json_el("plain-box").get("textStyle").is_none(), "non-text must omit textStyle: {}", json_el("plain-box"));
-    assert_eq!(json_el("plain-box")["radius"], serde_json::json!(6.0));
+    assert_eq!(json_el("plain-box")["radius"], rune_json::json!(6.0));
 
     // MissingFont, IBM Plex Mono resolves to IBM Plex Mono; explicit line_height, tracking, italic match.
     assert_eq!(
@@ -217,13 +217,13 @@ fn element_info_and_tree_report_resolved_text_style_and_fallbacks() {
     );
     assert_eq!(
         json_el("named-hit")["textStyle"],
-        serde_json::json!({
-            "family": "IBM Plex Mono",
+        rune_json::json!({
             "size": 15.0,
             "weight": 600.0,
             "lineHeight": 22.5,
             "tracking": 0.45,
             "italic": true,
+            "family": "IBM Plex Mono",
         }),
     );
 
@@ -241,13 +241,13 @@ fn element_info_and_tree_report_resolved_text_style_and_fallbacks() {
     );
     assert_eq!(
         json_el("named-miss")["textStyle"],
-        serde_json::json!({
-            "family": "Inter",
+        rune_json::json!({
             "size": 16.0,
             "weight": 400.0,
             "lineHeight": 20.0,
             "tracking": 0.0,
             "italic": false,
+            "family": "Inter",
         }),
     );
 
@@ -302,7 +302,7 @@ fn trace_records_matched_handover_with_ids_and_rects() {
     }
 
     let text = std::fs::read_to_string(&tmp.0).unwrap();
-    let frames: Vec<Value> = text.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let frames: Vec<Value> = text.lines().skip(1).map(|l| rune_json::parse_owned(l).unwrap()).collect();
     assert!(frames[0].get("handover").is_none());
     assert!(frames[1].get("handover").is_none());
     assert!(frames[3].get("handover").is_none());
@@ -341,20 +341,20 @@ fn tree_json_emits_material_fallback_only_when_exceeding_cap() {
     };
     let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
     for k in 0..crate::MAX_NATIVE_MATERIALS {
         let node = find_json(&format!("mat-{k}"));
         assert!(node.get("materialFallback").is_none(), "mat-{k} within cap must omit materialFallback: {node}");
     }
-    assert_eq!(find_json("mat-4")["materialFallback"], serde_json::json!(true));
+    assert_eq!(find_json("mat-4")["materialFallback"], rune_json::json!(true));
     assert!(find_json("mat-dim").get("materialFallback").is_none(), "dimmed material must omit materialFallback");
 
     // Raising the cap clears materialFallback from --tree on the next frame.
     rt.set_max_native_materials(6);
     rt.frame(0.0);
-    let raised = tree_json(&rt, 0.0);
+    let raised = tree_rune_json(&rt, 0.0);
     let raised_els = raised["elements"].as_array().unwrap();
     let fifth = raised_els.iter().find(|e| e["key"].as_str() == Some("mat-4")).unwrap();
     assert!(fifth.get("materialFallback").is_none(), "mat-4 within raised cap must omit materialFallback: {fifth}");
@@ -372,16 +372,16 @@ fn tree_json_emits_description_and_border_color_when_present() {
     };
     let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
     assert!(find_json("plain").get("description").is_none());
     assert!(find_json("plain").get("borderColor").is_none());
-    assert_eq!(find_json("described")["description"], serde_json::json!("2 running"));
-    assert_eq!(find_json("described")["help"], serde_json::json!("Tooltip"));
+    assert_eq!(find_json("described")["description"], rune_json::json!("2 running"));
+    assert_eq!(find_json("described")["help"], rune_json::json!("Tooltip"));
     assert!(find_json("empty-desc").get("description").is_none(), "empty description must omit JSON field");
-    assert_eq!(find_json("bordered")["borderColor"], serde_json::json!(ACCENT.hex()));
+    assert_eq!(find_json("bordered")["borderColor"], rune_json::json!(ACCENT.hex()));
 }
 
 #[test]
@@ -399,20 +399,20 @@ fn tree_json_emits_layer_opacity_matching_element_info() {
     };
     let mut rt = Runtime::new((), view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_json = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
-    assert_eq!(find_json("plain")["opacity"], serde_json::json!(1.0));
-    assert_eq!(find_json("plain")["layerOpacity"], serde_json::json!(1.0));
-    assert_eq!(find_json("box")["opacity"], serde_json::json!(1.0));
-    assert_eq!(find_json("box")["layerOpacity"], serde_json::json!(0.65));
-    assert_eq!(find_json("label")["opacity"], serde_json::json!(1.0));
-    assert_eq!(find_json("label")["layerOpacity"], serde_json::json!(0.65));
-    assert_eq!(find_json("nested")["layerOpacity"], serde_json::json!(0.325));
-    assert_eq!(find_json("both")["layerOpacity"], serde_json::json!(0.65));
-    assert_eq!(find_json("zero")["opacity"], serde_json::json!(1.0));
-    assert_eq!(find_json("zero")["layerOpacity"], serde_json::json!(0.0));
+    assert_eq!(find_json("plain")["opacity"], rune_json::json!(1.0));
+    assert_eq!(find_json("plain")["layerOpacity"], rune_json::json!(1.0));
+    assert_eq!(find_json("box")["opacity"], rune_json::json!(1.0));
+    assert_eq!(find_json("box")["layerOpacity"], rune_json::json!(0.65));
+    assert_eq!(find_json("label")["opacity"], rune_json::json!(1.0));
+    assert_eq!(find_json("label")["layerOpacity"], rune_json::json!(0.65));
+    assert_eq!(find_json("nested")["layerOpacity"], rune_json::json!(0.325));
+    assert_eq!(find_json("both")["layerOpacity"], rune_json::json!(0.65));
+    assert_eq!(find_json("zero")["opacity"], rune_json::json!(1.0));
+    assert_eq!(find_json("zero")["layerOpacity"], rune_json::json!(0.0));
 }
 
 #[test]
@@ -455,35 +455,35 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     };
 
     // At rest: plain has backdropBlur 0 and omits stuck/shadows; bar has backdropBlur 24 and omits stuck/shadows.
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let plain = find_in(&tree, "plain");
-    assert_eq!(plain["blur"], serde_json::json!(0.0));
-    assert_eq!(plain["backdropBlur"], serde_json::json!(0.0));
+    assert_eq!(plain["blur"], rune_json::json!(0.0));
+    assert_eq!(plain["backdropBlur"], rune_json::json!(0.0));
     assert!(plain.get("stuck").is_none());
     assert!(plain.get("stuckXy").is_none());
     assert!(plain.get("shadows").is_none());
 
     let bar_rest = find_in(&tree, "bar");
-    assert_eq!(bar_rest["blur"], serde_json::json!(0.0));
-    assert_eq!(bar_rest["backdropBlur"], serde_json::json!(24.0));
+    assert_eq!(bar_rest["blur"], rune_json::json!(0.0));
+    assert_eq!(bar_rest["backdropBlur"], rune_json::json!(24.0));
     assert!(bar_rest.get("stuck").is_none());
     assert!(bar_rest.get("stuckXy").is_none());
     assert!(bar_rest.get("shadows").is_none());
 
     let ringed = find_in(&tree, "ringed");
-    assert_eq!(ringed["shadows"], serde_json::json!([{
+    assert_eq!(ringed["shadows"], rune_json::json!([{
         "x": 0.0, "y": 1.0, "blur": 0.0, "spread": 0.5, "color": RING.color.hex(), "inset": true,
     }]));
 
     // Halfway through the 8pt sticky shadow ramp: stuck is 4 and shadow alpha is halved.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 4.0));
     rt.frame(1.0 / 120.0);
-    let tree_half = tree_json(&rt, 0.01);
+    let tree_half = tree_rune_json(&rt, 0.01);
     let bar_half = find_in(&tree_half, "bar");
-    assert_eq!(bar_half["stuck"], serde_json::json!(4.0));
-    assert_eq!(bar_half["stuckXy"], serde_json::json!([0.0, 4.0]));
-    assert_eq!(bar_half["backdropBlur"], serde_json::json!(24.0));
-    assert_eq!(bar_half["shadows"], serde_json::json!([{
+    assert_eq!(bar_half["stuck"], rune_json::json!(4.0));
+    assert_eq!(bar_half["stuckXy"], rune_json::json!([0.0, 4.0]));
+    assert_eq!(bar_half["backdropBlur"], rune_json::json!(24.0));
+    assert_eq!(bar_half["shadows"], rune_json::json!([{
         "x": 0.0, "y": 4.0, "blur": 12.0, "spread": 0.0,
         "color": DROP.color.alpha(DROP.color.a * 0.5).hex(), "inset": false,
     }]));
@@ -491,12 +491,12 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     // Fully stuck at 60pt: stuck is 60 and shadow is at full alpha.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 60.0));
     for _ in 0..4 { rt.frame(1.0 / 120.0); }
-    let tree_full = tree_json(&rt, 0.05);
+    let tree_full = tree_rune_json(&rt, 0.05);
     let bar_full = find_in(&tree_full, "bar");
-    assert_eq!(bar_full["stuck"], serde_json::json!(60.0));
-    assert_eq!(bar_full["stuckXy"], serde_json::json!([0.0, 60.0]));
-    assert_eq!(bar_full["backdropBlur"], serde_json::json!(24.0));
-    assert_eq!(bar_full["shadows"], serde_json::json!([{
+    assert_eq!(bar_full["stuck"], rune_json::json!(60.0));
+    assert_eq!(bar_full["stuckXy"], rune_json::json!([0.0, 60.0]));
+    assert_eq!(bar_full["backdropBlur"], rune_json::json!(24.0));
+    assert_eq!(bar_full["shadows"], rune_json::json!([{
         "x": 0.0, "y": 4.0, "blur": 12.0, "spread": 0.0,
         "color": DROP.color.hex(), "inset": false,
     }]));
@@ -504,11 +504,11 @@ fn tree_json_emits_backdrop_blur_stuck_and_shadows_matching_presented_state() {
     // Under Reduce Transparency, backdropBlur reports 0.0 while stuck and shadows stay intact.
     rt.set_system_reduced_transparency(true);
     rt.frame(0.0);
-    let tree_rt = tree_json(&rt, 0.06);
+    let tree_rt = tree_rune_json(&rt, 0.06);
     let bar_rt = find_in(&tree_rt, "bar");
-    assert_eq!(bar_rt["backdropBlur"], serde_json::json!(0.0));
-    assert_eq!(bar_rt["stuck"], serde_json::json!(60.0));
-    assert_eq!(bar_rt["stuckXy"], serde_json::json!([0.0, 60.0]));
+    assert_eq!(bar_rt["backdropBlur"], rune_json::json!(0.0));
+    assert_eq!(bar_rt["stuck"], rune_json::json!(60.0));
+    assert_eq!(bar_rt["stuckXy"], rune_json::json!([0.0, 60.0]));
     assert_eq!(bar_rt["shadows"].as_array().unwrap().len(), 1);
 }
 
@@ -524,28 +524,28 @@ fn tree_json_emits_stuck_xy_for_two_axis_and_sticky_right() {
     };
     let mut rt = Runtime::new((), view, (200.0, 120.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    let find_in = |tree: &serde_json::Value, key: &str| {
+    let find_in = |tree: &rune_json::Value, key: &str| {
         tree["elements"].as_array().unwrap().iter().find(|e| e["key"].as_str() == Some(key)).unwrap().clone()
     };
 
     // Horizontal-only stuck at scroll (150, 0): corner shifts -150 horizontally, 0 vertically.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 0.0));
     rt.frame(0.0);
-    let h_only = find_in(&tree_json(&rt, 0.01), "corner");
-    assert_eq!(h_only["stuck"], serde_json::json!(-150.0));
-    assert_eq!(h_only["stuckXy"], serde_json::json!([-150.0, 0.0]));
+    let h_only = find_in(&tree_rune_json(&rt, 0.01), "corner");
+    assert_eq!(h_only["stuck"], rune_json::json!(-150.0));
+    assert_eq!(h_only["stuckXy"], rune_json::json!([-150.0, 0.0]));
 
     // Both axes stuck at scroll (150, 40): stuck reports dy (40), stuckXy reports [-150, 40].
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 150.0, 40.0));
     rt.frame(0.0);
-    let both = find_in(&tree_json(&rt, 0.02), "corner");
-    assert_eq!(both["stuck"], serde_json::json!(40.0));
-    assert_eq!(both["stuckXy"], serde_json::json!([-150.0, 40.0]));
+    let both = find_in(&tree_rune_json(&rt, 0.02), "corner");
+    assert_eq!(both["stuck"], rune_json::json!(40.0));
+    assert_eq!(both["stuckXy"], rune_json::json!([-150.0, 40.0]));
 
     // At rest (scroll 300, 0): both stuck and stuckXy are omitted.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 300.0, 0.0));
     rt.frame(0.0);
-    let rest = find_in(&tree_json(&rt, 0.03), "corner");
+    let rest = find_in(&tree_rune_json(&rt, 0.03), "corner");
     assert!(rest.get("stuck").is_none());
     assert!(rest.get("stuckXy").is_none());
 }
@@ -561,23 +561,23 @@ fn tree_json_reports_the_pointer_and_the_cursor_on_the_element_it_is_read_from()
     };
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let cursor_of = |tree: &serde_json::Value, key: &str| {
+    let cursor_of = |tree: &rune_json::Value, key: &str| {
         tree["elements"].as_array().unwrap().iter().find(|e| e["key"].as_str() == Some(key)).unwrap()["cursor"].clone()
     };
     // Before the pointer has been anywhere there is nothing to say.
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert!(tree.get("pointer").is_none(), "{}", tree["pointer"]);
 
     rt.pointer_move(100.0, 20.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert_eq!(tree["pointer"]["cursor"], "col-resize");
-    assert_eq!(tree["pointer"]["at"], serde_json::json!([100.0, 20.0]));
+    assert_eq!(tree["pointer"]["at"], rune_json::json!([100.0, 20.0]));
     assert_eq!(cursor_of(&tree, "handle"), "col-resize");
     assert!(cursor_of(&tree, "button").is_null(), "only the element under the pointer carries it");
 
     // An element with no cursor of its own, under no ancestor that sets one, reports the arrow.
     rt.pointer_move(100.0, 60.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     assert_eq!(tree["pointer"]["cursor"], "default");
     assert_eq!(cursor_of(&tree, "button"), "default");
     assert!(cursor_of(&tree, "handle").is_null());
@@ -725,7 +725,7 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
         rt.frame(1.0 / 60.0);
 
         let els = rt.elements();
-        let tree = tree_json(&rt, 1.0 / 60.0);
+        let tree = tree_rune_json(&rt, 1.0 / 60.0);
         let tree_els = tree["elements"].as_array().unwrap();
         let info = |key: &str| els.iter().find(|e| e.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing info {key}"));
         let json_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap_or_else(|| panic!("missing json {key}"));
@@ -736,16 +736,16 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
         assert!(plain.get("truncate").is_none(), "scale={scale}: {plain}");
         assert!(plain.get("textCut").is_none(), "scale={scale}: {plain}");
         assert!(plain.get("clips").is_none(), "scale={scale}: {plain}");
-        assert_eq!(plain["opacity"], serde_json::json!(1.0));
-        assert_eq!(plain["layerOpacity"], serde_json::json!(1.0));
-        assert_eq!(plain["radius"], serde_json::json!(0.0));
+        assert_eq!(plain["opacity"], rune_json::json!(1.0));
+        assert_eq!(plain["layerOpacity"], rune_json::json!(1.0));
+        assert_eq!(plain["radius"], rune_json::json!(0.0));
 
         // Untruncated text and plain text_input emit textSize matching ElementInfo, omit truncate/textCut/clips.
         for key in ["untruncated", "plain-input"] {
             let e = info(key);
             let node = json_el(key);
             let expected = e.text_size.expect("text_size").map(r2);
-            assert_eq!(node["textSize"], serde_json::json!(expected), "scale={scale} {key}: {node}");
+            assert_eq!(node["textSize"], rune_json::json!(expected), "scale={scale} {key}: {node}");
             assert!(node.get("truncate").is_none(), "scale={scale} {key}: {node}");
             assert!(node.get("textCut").is_none(), "scale={scale} {key}: {node}");
             assert!(node.get("clips").is_none(), "scale={scale} {key}: {node}");
@@ -757,9 +757,9 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
             let node = json_el(key);
             assert!(e.truncate && e.text_cut);
             let expected = e.text_size.expect("text_size").map(r2);
-            assert_eq!(node["textSize"], serde_json::json!(expected), "scale={scale} {key}: {node}");
-            assert_eq!(node["truncate"], serde_json::json!(true), "scale={scale} {key}: {node}");
-            assert_eq!(node["textCut"], serde_json::json!(true), "scale={scale} {key}: {node}");
+            assert_eq!(node["textSize"], rune_json::json!(expected), "scale={scale} {key}: {node}");
+            assert_eq!(node["truncate"], rune_json::json!(true), "scale={scale} {key}: {node}");
+            assert_eq!(node["textCut"], rune_json::json!(true), "scale={scale} {key}: {node}");
         }
 
         // Truncated text that fits emits textSize and truncate: true, and omits textCut.
@@ -768,20 +768,20 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
             let node = json_el(key);
             assert!(e.truncate && !e.text_cut);
             let expected = e.text_size.expect("text_size").map(r2);
-            assert_eq!(node["textSize"], serde_json::json!(expected), "scale={scale} {key}: {node}");
-            assert_eq!(node["truncate"], serde_json::json!(true), "scale={scale} {key}: {node}");
+            assert_eq!(node["textSize"], rune_json::json!(expected), "scale={scale} {key}: {node}");
+            assert_eq!(node["truncate"], rune_json::json!(true), "scale={scale} {key}: {node}");
             assert!(node.get("textCut").is_none(), "scale={scale} {key}: {node}");
         }
 
         // Secure text and secure input never expose textSize or textCut.
         let sec_text = json_el("secure-text");
-        assert_eq!(sec_text["secure"], serde_json::json!(true));
+        assert_eq!(sec_text["secure"], rune_json::json!(true));
         assert!(sec_text.get("textSize").is_none(), "scale={scale} secure-text must omit textSize: {sec_text}");
         assert!(sec_text.get("textCut").is_none(), "scale={scale} secure-text must omit textCut: {sec_text}");
-        assert_eq!(sec_text["truncate"], serde_json::json!(true), "scale={scale} secure-text keeps authored truncate");
+        assert_eq!(sec_text["truncate"], rune_json::json!(true), "scale={scale} secure-text keeps authored truncate");
 
         let sec_input = json_el("secure-input");
-        assert_eq!(sec_input["secure"], serde_json::json!(true));
+        assert_eq!(sec_input["secure"], rune_json::json!(true));
         assert!(sec_input.get("textSize").is_none(), "scale={scale} secure-input must omit textSize: {sec_input}");
         assert!(sec_input.get("textCut").is_none(), "scale={scale} secure-input must omit textCut: {sec_input}");
         assert!(sec_input.get("truncate").is_none(), "scale={scale} secure-input: {sec_input}");
@@ -791,7 +791,7 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
             let e = info(key);
             let node = json_el(key);
             assert!(e.clips, "scale={scale} {key} should clip");
-            assert_eq!(node["clips"], serde_json::json!(true), "scale={scale} {key}: {node}");
+            assert_eq!(node["clips"], rune_json::json!(true), "scale={scale} {key}: {node}");
             assert!(node.get("textSize").is_none(), "scale={scale} {key}: {node}");
             assert!(node.get("truncate").is_none(), "scale={scale} {key}: {node}");
             assert!(node.get("textCut").is_none(), "scale={scale} {key}: {node}");
@@ -800,7 +800,7 @@ fn tree_json_emits_text_size_truncation_and_clips_matching_element_info() {
 }
 #[test]
 fn tree_json_emits_busy_only_when_true() {
-    fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    fn find_a11y<'a>(v: &'a rune_json::Value, key: &str) -> Option<&'a rune_json::Value> {
         if v["key"] == key { return Some(v); }
         v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
     }
@@ -814,21 +814,21 @@ fn tree_json_emits_busy_only_when_true() {
 
     let mut rt = Runtime::new(true, view, (240.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let tree = tree_json(&rt, 0.0);
+    let tree = tree_rune_json(&rt, 0.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let find_el = |key: &str| tree_els.iter().find(|e| e["key"].as_str() == Some(key)).unwrap();
 
     assert!(find_el("plain").get("busy").is_none());
     assert!(find_el("not-busy").get("busy").is_none());
-    assert_eq!(find_el("busy-list")["busy"], serde_json::json!(true));
+    assert_eq!(find_el("busy-list")["busy"], rune_json::json!(true));
 
     assert!(find_a11y(&tree["accessibility"], "plain").unwrap().get("states").is_none());
     assert!(find_a11y(&tree["accessibility"], "not-busy").unwrap().get("states").is_none());
-    assert_eq!(find_a11y(&tree["accessibility"], "busy-list").unwrap()["states"], serde_json::json!(["busy"]));
+    assert_eq!(find_a11y(&tree["accessibility"], "busy-list").unwrap()["states"], rune_json::json!(["busy"]));
 
     rt.update(|busy, _| *busy = false);
     rt.frame(1.0 / 60.0);
-    let tree = tree_json(&rt, 1.0 / 60.0);
+    let tree = tree_rune_json(&rt, 1.0 / 60.0);
     let tree_els = tree["elements"].as_array().unwrap();
     let cleared = tree_els.iter().find(|e| e["key"].as_str() == Some("busy-list")).unwrap();
     assert!(cleared.get("busy").is_none(), "cleared busy must omit busy in --tree elements: {cleared}");

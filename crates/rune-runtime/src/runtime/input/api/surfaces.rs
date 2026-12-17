@@ -254,12 +254,12 @@ impl<S: 'static> Runtime<S> {
     forward_runtime! {
         driver #[doc(hidden)] pub fn cancel_file_dialogs(&mut self);
         #[cfg(any(test, feature = "test-helpers"))]
-        core #[doc(hidden)] pub fn file_dialog_json(&self) -> Option<serde_json::Value>;
+        core #[doc(hidden)] pub fn file_dialog_json(&self) -> Option<rune_json::Value>;
         /// Answers the pending system share sheet request in headless runs and tests.
         core_mut pub fn resolve_share(&mut self, result: crate::ShareResult) -> Result<(), crate::ShareError>;
         driver #[doc(hidden)] pub fn cancel_shares(&mut self);
         #[cfg(any(test, feature = "test-helpers"))]
-        core #[doc(hidden)] pub fn share_json(&self) -> Option<serde_json::Value>;
+        core #[doc(hidden)] pub fn share_json(&self) -> Option<rune_json::Value>;
         core pub fn text_selection(&self) -> Option<(&str, std::ops::Range<usize>)>;
         split pub fn selected_text(&self) -> Option<String>;
         split pub fn selection(&self) -> Option<TextSelection>;

@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::desktop::displays::VirtualDesktop;
 use crate::desktop::{AnyWindowSpecDesktopExt as _, DesktopOverlay};
 use crate::overlay::headless::{HeadlessOverlayPresence, PresenceEffect, PresenceEvent};
-use crate::tooling::{AnyWindowSpecHeadlessExt as _, Args, Kind, try_headless, tree_json_core};
+use crate::tooling::{AnyWindowSpecHeadlessExt as _, Args, Kind, try_headless, tree_rune_json_core};
 use crate::{
     Align, App, AppSpec, Availability, Color, Cx, DisplayTarget, El, KeyPolicy, OverlayInput,
     OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, WindowOptions,
@@ -142,7 +142,7 @@ fn overlay_scenes_apply_in_either_builder_order_and_reject_unknown() {
     assert!(pool.windows[0].transparent);
     assert_eq!(pool.windows[0].app.rt().clear_color(), [0.0; 4]);
     pool.windows[0].app.frame(0.0);
-    let tree = tree_json_core(pool.windows[0].app.rt(), 0.0);
+    let tree = tree_rune_json_core(pool.windows[0].app.rt(), 0.0);
     assert!(
         tree_keys(&tree).contains(&"capture-dragging".to_owned()),
         "scene state and window_key visible in overlay tree: {tree}",
@@ -426,7 +426,7 @@ fn script_window_drag_reaches_overlay_and_duplicate_dynamic_rejected() {
     let entries = log.lock().unwrap();
     assert!(!entries.is_empty(), "overlay on_drag must receive scripted drag events");
     assert!(entries.iter().all(|(_, k)| k.as_deref() == Some("capture")));
-    let tree = tree_json_core(pool.windows[1].app.rt(), 0.05);
+    let tree = tree_rune_json_core(pool.windows[1].app.rt(), 0.05);
     assert!(tree_keys(&tree).contains(&"cap-dragged".to_owned()));
 }
 
@@ -490,7 +490,7 @@ fn gpu_overlay_snap_transparent_scene_and_trace() {
     assert!(inside[1] > 200 && inside[0] < 30 && inside[3] == 255, "scene green rect: {inside:?}");
     assert_eq!(clear[3], 0, "clear overlay area must stay transparent: {clear:?}");
 
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
     assert!(tree_keys(&tree).contains(&"selection-box".to_owned()));
     let trace = std::fs::read_to_string(&trace_path).unwrap();
     assert!(trace.contains("selection-box"), "trace must record overlay element keys: {trace}");

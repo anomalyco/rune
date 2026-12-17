@@ -140,7 +140,7 @@ impl RuntimeCore {
 
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn user_presence_json(&self) -> Option<serde_json::Value> {
+    #[doc(hidden)] pub fn user_presence_json(&self) -> Option<rune_json::Value> {
         self.host
             .user_presence
             .pending()
@@ -168,7 +168,7 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn user_presence_json(&self) -> Option<serde_json::Value> {
+    #[doc(hidden)] pub fn user_presence_json(&self) -> Option<rune_json::Value> {
         self.core().user_presence_json()
     }
 }

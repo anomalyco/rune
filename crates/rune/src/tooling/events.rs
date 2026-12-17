@@ -245,7 +245,7 @@ pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
 fn read_json_file(path: &std::path::Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| path_err(path, &e))?;
-    serde_json::from_str(&text).map_err(|e| path_err(path, &e))
+    rune_json::parse_owned(&text).map_err(|e| path_err(path, &e))
 }
 
 /// `path: e`, built off the hot path only when the file can't be read or parsed.
@@ -404,7 +404,7 @@ pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
 }
 
 pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
-    let list = match script { Value::Object(o) => o.get("events").cloned().unwrap_or_else(|| json!([])), v => v.clone() };
+    let list = if script.is_object() { script.get("events").cloned().unwrap_or_else(|| json!([])) } else { script.clone() };
     try_parse_script(list)
 }
 

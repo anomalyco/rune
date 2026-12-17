@@ -31,7 +31,7 @@ fn headless_tree_json_records_add_to_recent_only_when_opted_out() {
     assert!(!opts.add_to_recent);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
+        rune_json::json!({ "kind": "open", "title": "Pick Subtitle", "filters": [], "addToRecent": false })
     );
 }
 
@@ -70,11 +70,11 @@ fn headless_tree_json_records_allow_directories_only_when_enabled() {
     assert!(opts.allow_directories);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "open",
-            "multiple": true,
             "title": "Attach",
             "filters": [],
+            "multiple": true,
             "allowDirectories": true
         })
     );
@@ -122,7 +122,7 @@ fn a_handlers_dialog_waits_open_and_its_answer_runs_on_a_later_frame() {
     press(&mut rt);
     let (kind, options) = rt.file_dialog().expect("the press asked for a dialog");
     assert_eq!((kind, options.title.as_str(), options.filters.as_slice()), (FileDialogKind::Open, "Import", &[("Export".to_owned(), vec!["json".to_owned()])][..]));
-    assert_eq!(rt.file_dialog_json().unwrap(), serde_json::json!({ "kind": "open", "title": "Import", "filters": [{ "name": "Export", "extensions": ["json"] }] }));
+    assert_eq!(rt.file_dialog_json().unwrap(), rune_json::json!({ "kind": "open", "title": "Import", "filters": [{ "name": "Export", "extensions": ["json"] }] }));
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog().is_some(), "it stays open across frames");
 
@@ -151,7 +151,7 @@ fn a_folder_dialog_waits_open_as_a_folder_and_answers_with_the_folder() {
     rt.frame(0.0);
     press(&mut rt);
     assert_eq!(rt.file_dialog().map(|(kind, o)| (kind, o.title.clone())), Some((FileDialogKind::Folder, "Open Project".into())));
-    assert_eq!(rt.file_dialog_json().unwrap(), serde_json::json!({ "kind": "folder", "title": "Open Project", "filters": [], "directory": "/work" }));
+    assert_eq!(rt.file_dialog_json().unwrap(), rune_json::json!({ "kind": "folder", "title": "Open Project", "filters": [], "directory": "/work" }));
     rt.resolve_file_dialog(Some("/work/notes".into())).unwrap();
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.answers, [Ok(Some("/work/notes".into()))]);
@@ -300,7 +300,7 @@ fn an_open_files_dialog_picks_several_and_a_cancel_picks_none() {
     assert_eq!((kind, rt.file_dialog_multiple(), options.title.as_str()), (FileDialogKind::Open, true, "Import CSVs"));
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "open", "multiple": true, "title": "Import CSVs", "filters": [{ "name": "CSV", "extensions": ["csv"] }] })
+        rune_json::json!({ "kind": "open", "title": "Import CSVs", "filters": [{ "name": "CSV", "extensions": ["csv"] }], "multiple": true })
     );
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog_multiple(), "it stays open across frames");
@@ -413,7 +413,7 @@ fn an_open_folders_dialog_picks_several_and_a_cancel_picks_none() {
     assert_eq!((kind, rt.file_dialog_multiple(), options.title.as_str()), (FileDialogKind::Folder, true, "Add Folders"));
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({ "kind": "folder", "multiple": true, "title": "Add Folders", "filters": [], "directory": "/work" })
+        rune_json::json!({ "kind": "folder", "title": "Add Folders", "filters": [], "multiple": true, "directory": "/work" })
     );
     rt.frame(2.0 / 60.0);
     assert!(rt.state.answers.is_empty() && rt.file_dialog_multiple(), "it stays open across frames");
@@ -529,7 +529,7 @@ fn filter_label_option_defaults_none_and_serializes_when_set() {
     press(&mut rt);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "save",
             "title": "Export",
             "filters": [
@@ -575,7 +575,7 @@ fn custom_label_and_message_options_default_none_and_serialize_when_set() {
     press(&mut rt);
     assert_eq!(
         rt.file_dialog_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "kind": "save",
             "title": "Exporter",
             "filters": [],
@@ -860,7 +860,7 @@ fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
     assert_eq!(tree["kind"], "save");
     assert_eq!(
         tree["checkboxes"],
-        serde_json::json!([
+        rune_json::json!([
             { "id": "headers", "label": "Include headers", "checked": true },
             { "id": "compress", "label": "Compress output", "checked": false },
         ])
@@ -918,7 +918,7 @@ fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
     assert_eq!(rt.state.answers[3], Ok(None));
 
     // 5. Script JSON round-trip with optional "checked" field.
-    let parsed = crate::tooling::try_parse_script(serde_json::json!([
+    let parsed = crate::tooling::try_parse_script(rune_json::json!([
         { "t": 0.1, "type": "file-dialog", "path": "/work/scripted.txt", "checked": ["readonly", "hidden"] }
     ])).unwrap();
     rt.update(|_, tx| {
@@ -948,7 +948,7 @@ fn file_dialog_checkbox_builders_choice_and_headless_round_trip() {
     });
     assert_eq!(
         rt.file_dialog_json().unwrap()["checkboxes"],
-        serde_json::json!([{ "id": "readonly", "label": "Open read-only", "checked": false }])
+        rune_json::json!([{ "id": "readonly", "label": "Open read-only", "checked": false }])
     );
     rt.resolve_file_dialog_choice(Some(FileDialogChoice::new(
         vec![PathBuf::from("/first.txt"), PathBuf::from("/second.txt")],

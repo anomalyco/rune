@@ -157,7 +157,7 @@ fn headless_tree_json_omits_cancel_when_device_credential_allowed() {
     });
     assert_eq!(
         rt.user_presence_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "reason": "Unlock vault",
             "allowDeviceCredential": true,
         })
@@ -175,7 +175,7 @@ fn headless_tree_json_omits_cancel_when_device_credential_allowed() {
     });
     assert_eq!(
         rt.user_presence_json().unwrap(),
-        serde_json::json!({
+        rune_json::json!({
             "reason": "Sign tx",
             "allowDeviceCredential": false,
             "cancel": "Abort",
@@ -491,7 +491,7 @@ fn android_presence_planner_api_matrix_and_jni_decoding() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn headless_script_parses_user_presence_events() {
-    let raw = serde_json::json!([
+    let raw = rune_json::json!([
         {"t": 0.1, "type": "user-presence", "status": "ok"},
         {"t": 0.2, "type": "user-presence", "status": "cancelled"},
         {"t": 0.3, "type": "user-presence", "status": "unavailable"},
@@ -522,10 +522,10 @@ fn headless_script_parses_user_presence_events() {
             Err(UserPresenceError::Cancelled),
         ]
     );
-    let bad = serde_json::json!([{"t": 0.1, "type": "user-presence", "status": "bogus"}]);
+    let bad = rune_json::json!([{"t": 0.1, "type": "user-presence", "status": "bogus"}]);
     assert!(crate::tooling::try_parse_script(bad).is_err());
-    let missing_status = serde_json::json!([{"t": 0.1, "type": "user-presence"}]);
+    let missing_status = rune_json::json!([{"t": 0.1, "type": "user-presence"}]);
     assert!(crate::tooling::try_parse_script(missing_status).is_err());
-    let bad_msg = serde_json::json!([{"t": 0.1, "type": "user-presence", "status": "failed", "message": 123}]);
+    let bad_msg = rune_json::json!([{"t": 0.1, "type": "user-presence", "status": "failed", "message": 123}]);
     assert!(crate::tooling::try_parse_script(bad_msg).is_err());
 }

@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 #[cfg(any(feature = "json", target_arch = "wasm32", test))]
-use serde_json::Value;
+use rune_json::Value;
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 use crate::edit::KeyEvent;
@@ -110,10 +110,24 @@ fn set_tree_hook_inner(hook: TreeHook) {
 pub(crate) fn clear_tree_hook() { TREE_HOOK.with(|slot| *slot.borrow_mut() = None); }
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-pub(crate) fn apply_tree_hook(tree: &mut Value) {
+#[allow(dead_code)]
+pub(crate) fn apply_rune_tree_hook(tree: &mut Value) {
     #[cfg(test)] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
     #[cfg(not(test))] let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(hook) = hook { hook(tree); }
+}
+
+/// Transitional wrapper for `tooling/headless/windows/spec.rs` until DEP-18 PR-final.
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[allow(dead_code)]
+pub(crate) fn apply_tree_hook(tree: &mut serde_json::Value) {
+    #[cfg(test)] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
+    #[cfg(not(test))] let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(hook) = hook {
+        let mut val = rune_json::parse_owned(&tree.to_string()).unwrap_or(Value::Null);
+        hook(&mut val);
+        *tree = serde_json::from_str(&val.to_string()).unwrap_or_default();
+    }
 }
 
 /// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
@@ -148,7 +162,7 @@ pub(crate) fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) ->
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
-use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::RuntimeCore, serde_json::json};
+use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::RuntimeCore, rune_json::json};
 
 #[path = "tooling/args.rs"] mod args;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] #[path = "tooling/crop.rs"] mod crop;
@@ -188,6 +202,21 @@ pub(crate) use headless::*;
 #[cfg(any(feature = "tooling", feature = "devtools", test))] pub(crate) use strip::*;
 #[cfg(test)] pub(crate) use trace::tree_json;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
+
+/// Transitional direct accessor for `trace/tree.rs` (while `trace.rs` stays outside PR-A8's fence).
+#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[allow(dead_code)]
+pub(crate) fn tree_rune_json_core(rt: &RuntimeCore, real_t: f64) -> Value {
+    Trace::tree_rune_json_core(rt, real_t)
+}
+
+/// Transitional test helper while `runtime/web/a11y/test_id_tests.rs` (PR-A6) expects `serde_json::Value`.
+#[cfg(test)]
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) fn tree_rune_json<S>(rt: &Runtime<S>, real_t: f64) -> Value {
+    tree_rune_json_core(rt.core(), real_t)
+}
 #[cfg(any(feature = "tooling", feature = "devtools", test))] use trace::r2;
 
 #[cfg(all(

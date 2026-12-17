@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::tooling::{Args, Kind, ScriptEvent, parse_script};
 use crate::{App, AppSpec, Color, Cx, El, Key, KeyEvent, RunOptions, WindowHandle, WindowOptions, WindowSpec, col, el, open_window};
@@ -77,7 +77,7 @@ fn scene_open_window_is_hosted_and_captured_by_window_flag() {
     let px = img.get_pixel(40, 30).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "snap captured popout-1's blue fill: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Popout Device");
     let keys: Vec<&str> = tree_json["elements"]
         .as_array()
@@ -215,7 +215,7 @@ fn script_opens_window_drives_it_and_switches_windows() {
     let px = img.get_pixel(45, 35).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "popout-1 turned green after click: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Popout");
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -305,7 +305,7 @@ fn duplicate_key_ignored_until_closed_with_handle_then_reopen_replaces() {
     let px = img.get_pixel(35, 25).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "reopened v3 is green: {px:?}");
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "V3");
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -335,7 +335,7 @@ fn on_ready_open_window_under_realtime_is_hosted() {
         .try_run()
         .unwrap();
 
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "From Ready");
     assert!(tree_json["elements"].as_array().unwrap().iter().any(|e| e["key"] == "ready-body"));
 
@@ -400,7 +400,7 @@ fn run_windows_hosts_dynamic_open_window_selected_by_window_flag() {
     assert_eq!(img.dimensions(), (72, 48));
     let px = img.get_pixel(36, 24).0;
     assert!(px[1] > 245 && px[0] < 10 && px[2] < 10, "expected green popout: {px:?}");
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Factory Popout");
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -479,7 +479,7 @@ fn desktop_hosts_open_window_composites_selects_and_closes_it() {
         .unwrap()
         .expect("desktop run returns headless report");
         let img = crate::tooling::test_png::open(&snap_path).unwrap();
-        let tree_val: Value = serde_json::from_str(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
+        let tree_val: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_path).unwrap()).unwrap();
         (img, tree_val, run)
     };
 

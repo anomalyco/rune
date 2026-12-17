@@ -24,12 +24,18 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
 }
 
 pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
-    try_parse_script_bounded(list, None, true)
+    try_parse_rune_script_bounded(list, None, true)
+}
+
+/// Transitional B13 wrapper for `inspect_socket` (PR-A7) until DEP-18 PR-final.
+pub(crate) fn try_parse_script_bounded(list: serde_json::Value, max_events: Option<usize>, allow_file_io: bool) -> Result<Vec<Ev>, String> {
+    let list = rune_json::parse_owned(&list.to_string()).map_err(|e| e.to_string())?;
+    try_parse_rune_script_bounded(list, max_events, allow_file_io)
 }
 
 /// Parses a script event array while charging every gesture/text expansion against `max_events`
 /// BEFORE allocating, and optionally forbidding filesystem reads (`allow_file_io == false`).
-pub(crate) fn try_parse_script_bounded(
+pub(crate) fn try_parse_rune_script_bounded(
     list: Value,
     max_events: Option<usize>,
     allow_file_io: bool,
@@ -59,7 +65,7 @@ pub(crate) fn try_parse_script_bounded(
                 .ok_or_else(|| "a script event's \"window\" must be a non-empty window key string".to_owned())?;
             out.push(Ev { t, kind: Kind::SelectWindow(key.to_owned()), pos: Pos::Rel(0.0, 0.0) });
             let is_switch_only = e.as_object().is_some_and(|obj| {
-                obj.keys().all(|k| k == "t" || k == "window" || (k == "type" && obj[k] == "window"))
+                obj.iter().all(|(k, _)| k == "t" || k == "window" || (k == "type" && e["type"] == "window"))
             });
             if is_switch_only {
                 continue;
@@ -168,7 +174,7 @@ pub(crate) fn try_parse_script_bounded(
         }
         if e.get("prefer").is_some() || e.get("text_scale").is_some() {
             if let Some(obj) = e.as_object() {
-                for key in obj.keys() {
+                for (key, _) in obj {
                     if !matches!(key.as_str(), "t" | "window" | "prefer" | "text_scale") {
                         return Err(format!("unknown key {key:?} in preference script event"));
                     }
@@ -252,7 +258,7 @@ pub(crate) fn try_parse_script_bounded(
         }
         if !e["paste"].is_null() {
             eased_input::check_event_budget(out.len(), 1, max_events)?;
-            let paste = if e["paste"].is_string() { serde_json::json!({ "text": e["paste"] }) } else { e["paste"].clone() };
+            let paste = if e["paste"].is_string() { json!({ "text": &e["paste"] }) } else { e["paste"].clone() };
             out.push(Ev { t, kind: Kind::Paste(paste_content(&paste, allow_file_io)?), pos: Pos::Rel(0.0, 0.0) });
             continue;
         }

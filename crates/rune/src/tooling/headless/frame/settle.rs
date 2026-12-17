@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::SharedCore;
 use crate::frame::host_step::{RenderPrep, StepInfo, prepare_gpu_resources};

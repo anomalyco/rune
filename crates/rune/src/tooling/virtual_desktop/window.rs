@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{Shared, SharedCore, WindowRequest, WindowRequests};
 use crate::compose::Compositor;
@@ -590,7 +590,7 @@ impl Window {
         if let Some(d) = desktop.displays.iter().find(|d| d.id == display) {
             self.visible = d.frame.map(|v| v as f32);
         }
-        let record = json!({ "t": t, "window": self.key, "display": display, "frame": frame });
+        let record = json!({ "t": t, "window": &self.key, "display": display, "frame": frame });
         println!("rune-placed {record}");
         self.placed = Some(record);
         self.position = None;

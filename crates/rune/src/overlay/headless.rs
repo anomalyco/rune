@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{Args, Chrome};
 use crate::el::Shell;
@@ -691,10 +691,7 @@ impl HeadlessOverlay {
     pub(crate) fn print_scenes(host: &OverlayHost, as_json: bool) {
         let names = host.app.scene_names();
         if as_json {
-            // Straight to stdout, with no `serde_json::Value` array built first.
-            let mut out = std::io::stdout().lock();
-            serde_json::to_writer(&mut out, &names).ok();
-            std::io::Write::write_all(&mut out, b"\n").ok();
+            println!("{}", json!(names));
         } else {
             for name in names {
                 println!("{name}");

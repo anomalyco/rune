@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::app::{SharedCore, WindowRequest};
 use crate::desktop::displays::VirtualDesktop;

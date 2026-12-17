@@ -17,14 +17,14 @@ pub(crate) fn key_named(name: &str) -> Option<Key> {
 /// physical Control (`Mods::ctrl`, leaving `Mods::cmd` false): on non-Apple hosts it still
 /// matches `mod+...` chords via `Chord::matches`, but it does not set `Mods::cmd` and will not
 /// match `mod+...` chords on macOS/iOS.
-pub(crate) fn script_mods(e: &serde_json::Value) -> crate::Mods {
+pub(crate) fn script_mods(e: &rune_json::Value) -> crate::Mods {
     let flag = |k: &str| e[k].as_bool().unwrap_or(false);
     key_table::mods_from_script(flag("shift"), flag("ctrl"), flag("alt"), flag("logo"), flag("cmd"))
 }
 
 /// A script key's `Tx::key_base`: its `"base"`, else a one-character name typed without Shift
 /// or Option (which change the character the key types), lowercased.
-pub(crate) fn script_key_base(e: &serde_json::Value, name: &str, mods: crate::Mods) -> Option<char> {
+pub(crate) fn script_key_base(e: &rune_json::Value, name: &str, mods: crate::Mods) -> Option<char> {
     let one = |s: &str| { let mut c = s.chars(); c.next().filter(|_| c.next().is_none()) };
     match e["base"].as_str() {
         Some(base) => one(base),

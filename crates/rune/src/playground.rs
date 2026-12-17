@@ -420,15 +420,16 @@ pub(crate) fn is_stage(key: &str) -> bool {
 }
 
 /// Enumerates registered stories without initializing app state, fonts, a GPU or a window.
-pub(crate) fn manifest<S: 'static>(playground: Playground<S>, spec: &crate::AppSpec<S>) -> serde_json::Value {
+pub(crate) fn manifest<S: 'static>(playground: Playground<S>, spec: &crate::AppSpec<S>) -> rune_json::Value {
     let live = Live::new(playground, spec, false);
-    serde_json::Value::Array(live.core.order.iter().map(|&i| {
+    rune_json::Value::Array(live.core.order.iter().map(|&i| {
         let s = &live.core.stories[i];
-        serde_json::json!({
+        let triggers: Vec<_> = s.triggers.iter().map(|(k, label)| rune_json::json!([k.to_string(), *label])).collect();
+        rune_json::json!({
             "path": s.path, "group": s.group, "name": s.name,
             "layout": match s.layout { Stage::Center => "center", Stage::Scroll => "scroll", Stage::Fill => "fill" },
-            "frame": s.frame, "hasTriggers": s.has_triggers, "triggers": s.triggers,
-            "variants": s.variants, "sideKeys": s.side_keys, "isLivePage": s.is_live_page,
+            "frame": s.frame.map(|(w, h)| [w, h]), "hasTriggers": s.has_triggers, "triggers": triggers,
+            "variants": &s.variants, "sideKeys": s.side_keys, "isLivePage": s.is_live_page,
         })
     }).collect())
 }

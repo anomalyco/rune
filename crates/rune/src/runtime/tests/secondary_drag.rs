@@ -325,7 +325,7 @@ fn secondary_drag_respects_modals_inert_and_keyboard_context_menu() {
 fn scripted_secondary_drag_reaches_on_drag_and_suppresses_secondary_press() {
     let mut rt = Runtime::new(CanvasState::default(), canvas_view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let script = crate::tooling::load_script(&serde_json::json!([
+    let script = crate::tooling::load_script(&rune_json::json!([
         {"t": 0.0, "type": "drag", "button": "secondary", "key": "canvas", "dx": 80, "dy": 20, "dur": 0.05}
     ]));
     let mut last_down = (0.0, 0.0);

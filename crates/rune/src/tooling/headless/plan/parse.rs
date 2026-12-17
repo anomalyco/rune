@@ -3,7 +3,7 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::tooling::script::{MAX_SCRIPT_SECS, parse_prefer_event, parse_text_scale_event};
 use crate::tooling::{Args, PreferPrefs, parse_prefer, parse_size, parse_stage};
@@ -103,7 +103,7 @@ pub(super) fn read_plan_source(path: &Path) -> Result<String, String> {
 /// Parses and validates a `--plan` JSON array into raw shots (expanding paired `at`/`out` arrays
 /// sorted stably by `at` so multi-time captures step strictly forward on one staged story).
 pub(super) fn parse_plan_json(raw: &str) -> Result<Vec<RawPlanShot>, String> {
-    let doc: Value = serde_json::from_str(raw).map_err(|e| format!("invalid --plan JSON: {e}"))?;
+    let doc: Value = rune_json::parse_owned(raw).map_err(|e| format!("invalid --plan JSON: {e}"))?;
     let Some(items) = doc.as_array() else {
         return Err("--plan JSON must be a non-empty array of shot objects".into());
     };
@@ -121,7 +121,7 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
     let Some(obj) = item.as_object() else {
         return Err(shot_err(idx, "expected a JSON object"));
     };
-    for key in obj.keys() {
+    for (key, _) in obj {
         if !matches!(
             key.as_str(),
             "story" | "out" | "variant" | "size" | "stage" | "theme" | "prefer"
@@ -130,32 +130,32 @@ fn parse_shot_object(idx: usize, item: &Value, out: &mut Vec<RawPlanShot>) -> Re
             return Err(shot_err_fmt(idx, format_args!("unknown field {key:?}")));
         }
     }
-    let story = parse_non_empty_string(idx, "story", obj.get("story"))?;
-    let variant = opt_field(obj, "variant").map(|v| parse_variant(idx, v)).transpose()?;
-    let size = opt_field(obj, "size").map(|v| parse_dims(idx, "size", v)).transpose()?;
-    let stage = opt_field(obj, "stage").map(|v| parse_dims(idx, "stage", v)).transpose()?;
+    let story = parse_non_empty_string(idx, "story", item.get("story"))?;
+    let variant = opt_field(item, "variant").map(|v| parse_variant(idx, v)).transpose()?;
+    let size = opt_field(item, "size").map(|v| parse_dims(idx, "size", v)).transpose()?;
+    let stage = opt_field(item, "stage").map(|v| parse_dims(idx, "stage", v)).transpose()?;
     let sizing = match (size, stage) {
         (Some(_), Some(_)) => return Err(shot_err(idx, "\"stage\" conflicts with \"size\"")),
         (Some(s), None) => ShotSizing::Window(s),
         (None, Some(st)) => ShotSizing::Stage(st),
         (None, None) => ShotSizing::Default,
     };
-    let dark = opt_field(obj, "theme").map(|v| parse_theme(idx, v)).transpose()?;
-    let prefer = opt_field(obj, "prefer").map(|v| parse_prefer_json(idx, v)).transpose()?.unwrap_or_default();
-    let text_scale = opt_field(obj, "text_scale")
+    let dark = opt_field(item, "theme").map(|v| parse_theme(idx, v)).transpose()?;
+    let prefer = opt_field(item, "prefer").map(|v| parse_prefer_json(idx, v)).transpose()?.unwrap_or_default();
+    let text_scale = opt_field(item, "text_scale")
         .map(|v| parse_text_scale_event(v).map_err(|e| shot_err(idx, &e)))
         .transpose()?;
-    let crop = opt_field(obj, "crop").map(|v| parse_crop(idx, v)).transpose()?;
-    let scale = opt_field(obj, "scale").map(|v| parse_positive_f32(idx, "scale", v)).transpose()?;
-    let whole_window = opt_field(obj, "whole_window").map(|v| parse_bool(idx, "whole_window", v)).transpose()?;
-    let settle = opt_field(obj, "settle").map(|v| parse_bool(idx, "settle", v)).transpose()?;
-    let fps = opt_field(obj, "fps").map(|v| parse_fps(idx, v)).transpose()?;
+    let crop = opt_field(item, "crop").map(|v| parse_crop(idx, v)).transpose()?;
+    let scale = opt_field(item, "scale").map(|v| parse_positive_f32(idx, "scale", v)).transpose()?;
+    let whole_window = opt_field(item, "whole_window").map(|v| parse_bool(idx, "whole_window", v)).transpose()?;
+    let settle = opt_field(item, "settle").map(|v| parse_bool(idx, "settle", v)).transpose()?;
+    let fps = opt_field(item, "fps").map(|v| parse_fps(idx, v)).transpose()?;
 
-    let raw_out = obj
+    let raw_out = item
         .get("out")
         .filter(|v| !v.is_null())
         .ok_or_else(|| shot_err(idx, "missing required field \"out\""))?;
-    let raw_at = opt_field(obj, "at");
+    let raw_at = opt_field(item, "at");
     let make = |at, path| RawPlanShot {
         index: idx,
         story: story.clone(),
@@ -237,7 +237,7 @@ fn shot_err_fmt(idx: usize, detail: std::fmt::Arguments<'_>) -> String {
     format!("shot #{idx}: {detail}")
 }
 
-fn opt_field<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+fn opt_field<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
     obj.get(key).filter(|v| !v.is_null())
 }
 

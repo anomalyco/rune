@@ -77,7 +77,7 @@ impl RuntimeCore {
     #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
-    #[doc(hidden)] pub fn share_json(&self) -> Option<serde_json::Value> {
+    #[doc(hidden)] pub fn share_json(&self) -> Option<rune_json::Value> {
         self.host.sharing.to_json()
     }
 

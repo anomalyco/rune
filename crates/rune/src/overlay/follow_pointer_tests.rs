@@ -6,7 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use serde_json::json;
+use rune_json::json;
 
 use super::app::{AppOverlayDefaults, OverlayHost};
 use super::headless::HeadlessOverlay;

@@ -2,11 +2,11 @@
 
 use std::io::Write;
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::host_step::{draw_ui, prepare_gpu_resources};
 use crate::frame::stage::{FrameStage, StageGuard};
-use crate::tooling::{FrameTiming, crop, tree_json_core};
+use crate::tooling::{FrameTiming, crop, tree_rune_json_core};
 
 use crate::tooling::headless::app::HeadlessRenderArgs;
 use crate::tooling::headless::frame::{FrameShot, SETTLE_PASSES, settle, step_window_frame, take_window_frame};
@@ -515,15 +515,15 @@ pub(super) fn run_shuttered_frame(
         let at_snap = ctx.k == state.snap_frame;
         let has_extra = state.tree_frames.iter().any(|&(f, _)| f == ctx.k);
         if at_snap || has_extra {
-            let mut tree = tree_json_core(win.app.rt(), ctx.real_t);
+            let mut tree = tree_rune_json_core(win.app.rt(), ctx.real_t);
             if let Some(placed) = &state.placed { tree["placed"] = placed.clone(); }
             if let Some(outcome) = state.settle_outcome {
                 tree["settle"] = outcome.to_json();
             }
-            crate::tooling::apply_tree_hook(&mut tree);
+            crate::tooling::apply_rune_tree_hook(&mut tree);
             if has_extra {
                 // Several files share one rendered text.
-                let text = serde_json::to_string_pretty(&tree).unwrap();
+                let text = rune_json::to_string_pretty(&tree).unwrap();
                 if at_snap && let Err(err) = crate::tooling::try_write_tree_file(base, &text) {
                     state.error.get_or_insert(err);
                 }
@@ -545,19 +545,13 @@ pub(super) fn run_shuttered_frame(
     }
 }
 
-/// Writes `tree` as pretty JSON to `path` through a buffered file, the bytes
-/// `crate::tooling::try_write_tree_file` would write for `serde_json::to_string_pretty`, without
-/// holding the whole text in memory. Creates the parent folder, as it does.
-fn write_tree_pretty(path: &std::path::Path, tree: &serde_json::Value) -> Result<(), String> {
+/// Writes `tree` as pretty JSON to `path`, creating the parent folder when needed.
+fn write_tree_pretty(path: &std::path::Path, tree: &rune_json::Value) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).ok();
     }
-    let written = std::fs::File::create(path).and_then(|file| {
-        let mut out = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut out, tree)?;
-        out.flush()
-    });
-    written.map_err(|e| crate::tooling::path_error(path, &e))
+    let bytes = rune_json::to_vec_pretty(tree).map_err(|e| crate::tooling::path_error(path, &e))?;
+    std::fs::write(path, bytes).map_err(|e| crate::tooling::path_error(path, &e))
 }
