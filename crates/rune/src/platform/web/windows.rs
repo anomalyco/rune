@@ -6,7 +6,7 @@
 //! and routes pointer, wheel, keyboard, and IME events to the topmost / focused in-canvas frame.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rune_window::event::{ElementState, WindowEvent};
 use rune_window::event_loop::EventLoopProxy;
@@ -28,29 +28,25 @@ use super::{Running, Wake, input, web_math};
 thread_local! {
     static OPENED_WAKE: RefCell<Option<EventLoopProxy<Wake>>> = const { RefCell::new(None) };
 }
+static NOTIFY_OPENED: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the primary browser event loop proxy so [`crate::open_window`] wakes the loop even
 /// when called from timers, `on_ready`, or async tasks.
 pub(super) fn install_wake(proxy: &EventLoopProxy<Wake>) {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = Some(proxy.clone());
-    });
+    NOTIFY_OPENED.set(notify_opened_impl).ok();
+    OPENED_WAKE.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
 }
 
 /// Clears the thread-local wake proxy when the browser event loop exits.
-pub(super) fn clear_wake() {
-    OPENED_WAKE.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+pub(super) fn clear_wake() { OPENED_WAKE.with(|slot| *slot.borrow_mut() = None); }
+
+fn notify_opened_impl() {
+    OPENED_WAKE.with(|slot| { if let Some(proxy) = slot.borrow().as_ref() { proxy.send_event(Wake::App).ok(); } });
 }
 
 /// Wakes the running browser event loop when [`crate::open_window`] queues a window spec.
 pub(crate) fn notify_opened() {
-    OPENED_WAKE.with(|slot| {
-        if let Some(proxy) = slot.borrow().as_ref() {
-            proxy.send_event(Wake::App).ok();
-        }
-    });
+    if let Some(&hook) = NOTIFY_OPENED.get() { hook(); }
 }
 
 struct SlotGpu {

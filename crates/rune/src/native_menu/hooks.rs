@@ -136,6 +136,23 @@ fn register_native_menu_cold() {
         #[cfg(target_os = "macos")]
         take_unhandled: standard_macos::take_unhandled,
     });
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "dbus")))]
+    crate::overlay::runtime_hooks::shell_presenters::register_native_menu_host(
+        crate::overlay::runtime_hooks::shell_presenters::NativeMenuHostHooks {
+            #[cfg(all(target_os = "linux", feature = "dbus"))]
+            shutdown,
+            #[cfg(target_os = "macos")]
+            bar_waits,
+            #[cfg(target_os = "macos")]
+            bar_ready,
+            #[cfg(target_os = "macos")]
+            settle_standard_menus,
+            #[cfg(target_os = "macos")]
+            adopt_standard_view,
+            #[cfg(target_os = "macos")]
+            take_unhandled,
+        },
+    );
 }
 
 #[cfg(test)]

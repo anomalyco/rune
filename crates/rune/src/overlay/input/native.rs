@@ -104,7 +104,7 @@ impl OverlayCore {
         let Some(start) = rt.take_drag_out() else { return };
         self.dirty = true;
         let source = match (self.surface.live(), &self.gpu, &self.renderer) {
-            (Some(live), Some(gpu), Some(renderer)) => Some(crate::drag_out::SnapshotSource {
+            (Some(live), Some(gpu), Some(renderer)) => Some(crate::overlay::runtime_hooks::shell_presenters::SnapshotSource {
                 gpu, renderer, size: (live.config.width, live.config.height), scale: live.scale,
             }),
             _ => None,
@@ -112,7 +112,7 @@ impl OverlayCore {
         let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if matches!(self.surface.live().map(|l| &l.backing), Some(Backing::Layer(_))) {
-            let mut image = crate::drag_out::capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
+            let mut image = crate::overlay::runtime_hooks::shell_presenters::drag_out_capture_and_notify(&start.item, rt.clear_color(), start.rect, source);
             if let Some(img) = image.as_mut() {
                 img.align_snapshot_to_bounds(start.rect, start.bounds, start.press);
             }
@@ -138,7 +138,7 @@ impl OverlayCore {
             rt.drag_end_sink().borrow_mut().push((start.path.clone(), crate::DragOutcome::Cancelled));
             return;
         };
-        crate::drag_out::begin_from(&window, rt, start, source, move || {
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_begin_from(&window, rt, start, source, move || {
             if let Some(wake) = &wake { wake(); }
         });
         // The system drag swallows the button release, so let go of capture now rather than after

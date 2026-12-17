@@ -572,7 +572,7 @@ pub(in crate::window) struct FinishCreateState<'a> {
     pub(in crate::window) shared: &'a crate::app::SharedCore,
     pub(in crate::window) native_handle: &'a crate::window::WindowHandle,
     pub(in crate::window) app: &'a mut dyn WindowApp,
-    pub(in crate::window) clipboard: &'a mut crate::clipboard::Client,
+    pub(in crate::window) clipboard: &'a mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
 }
 
 /// Completes a native window creation attempt without touching platform handles.
@@ -633,10 +633,10 @@ pub(in crate::window) struct FinishDestroyedState<'a> {
     pub(in crate::window) closed_for_quit_cleanup: &'a mut bool,
     pub(in crate::window) shared: &'a crate::app::SharedCore,
     pub(in crate::window) native_handle: &'a crate::window::WindowHandle,
-    pub(in crate::window) popup: &'a mut crate::popup_menu::Presenter,
-    pub(in crate::window) file_dialog: &'a mut crate::file_dialog::Presenter,
+    pub(in crate::window) popup: &'a mut dyn crate::overlay::runtime_hooks::shell_presenters::PopupMenuPresenter,
+    pub(in crate::window) file_dialog: &'a mut dyn crate::overlay::runtime_hooks::shell_presenters::FileDialogPresenter,
     pub(in crate::window) app: &'a mut dyn WindowApp,
-    pub(in crate::window) clipboard: &'a mut crate::clipboard::Client,
+    pub(in crate::window) clipboard: &'a mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
 }
 
 /// Terminal vs. reusable outcome of [`finish_destroyed_core`].

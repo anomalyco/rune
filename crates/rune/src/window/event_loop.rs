@@ -275,7 +275,7 @@ fn run_configured(
     // while winit keeps its built-in default Application menu (`⌘Q`, `⌘H`, About, Services).
     #[cfg(all(target_os = "macos", feature = "macos-standard-menus"))]
     if !config.accessory && !activation.prohibited_policy {
-        crate::native_menu::register_native_menu();
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_register_standard();
     }
     // A regular app's menu bar is made once its first window's first frame is on its way, in
     // the same turn of the launch (`native_menu::hooks::bar_ready`): winit's default menu, which
@@ -286,7 +286,7 @@ fn run_configured(
     if !config.accessory
         && !activation.prohibited_policy
         && std::env::var_os("RUNE_MENU_BEFORE_WINDOW").is_none()
-        && crate::native_menu::hooks::bar_waits()
+        && crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_waits()
     {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
@@ -319,7 +319,7 @@ fn run_configured(
     crate::platform::app_icon::launched();
     let proxy = event_loop.create_proxy();
     let turn = proxy.clone();
-    crate::popup_menu::start(std::sync::Arc::new(move || {
+    crate::overlay::runtime_hooks::shell_presenters::popup_menu_start(std::sync::Arc::new(move || {
         // Coalesce pending turns while a modal loop's timer fires so at most one `WakeEvent::Turn`
         // waits in the queue at a time.
         if !TURN_QUEUED.swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -368,7 +368,7 @@ fn run_configured(
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
         power_watch: super::shell_hooks::PowerWatch::default(),
-        clipboard_watch: crate::clipboard::watch::ClipboardWatch::default(),
+        clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),
         network_watch: crate::platform::network::NetworkWatch::default(),
         clock_watch: crate::clock::ClockWatch::default(),
@@ -428,13 +428,13 @@ fn run_configured(
         windows.session_lock.forget_wayland();
         crate::platform::wayland::teardown::shutdown_globals();
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-        crate::drag_out::shutdown_x11();
+        crate::overlay::runtime_hooks::shell_presenters::drag_out_shutdown_x11();
     }
     // The windows' interaction timing queued its last rollups as they closed.
     super::tooling_hooks::flush_interaction();
     let warm_shutdown = crate::render::shutdown_prewarm();
     crate::app::service::shutdown();
-    crate::clipboard::shutdown(); // Also cover an event-loop error before `exiting`.
+    crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown(); // Also cover an event-loop error before `exiting`.
     crate::platform::ready_signal::clear();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let display_error = windows.display_error.take();

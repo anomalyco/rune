@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn offscreen_work(
     app: &mut dyn WindowApp,
-    clipboard: &mut crate::clipboard::Client,
+    clipboard: &mut dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>,
 ) -> Option<crate::compose::OffscreenUpdate> {
     if !app.has_compositor() {

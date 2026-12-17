@@ -61,7 +61,7 @@ impl Windows {
             this.connect_overlays(overlays, event_loop);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
-            crate::native_menu::hooks::bar_ready();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_ready();
             #[cfg(target_os = "macos")]
             {
                 let proxy = this.proxy.clone();
@@ -139,7 +139,7 @@ impl Windows {
             }
             crate::marks::loop_waits();
             #[cfg(target_os = "macos")]
-            crate::native_menu::hooks::settle_standard_menus();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_settle_standard_menus();
             #[cfg(target_os = "macos")]
             crate::platform::macos::launch::settle();
             #[cfg(target_os = "macos")]
@@ -393,7 +393,7 @@ impl Windows {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     crate::window::shell_hooks::tray_remove_all();
-                    crate::native_menu::hooks::shutdown();
+                    crate::overlay::runtime_hooks::shell_presenters::native_menu_shutdown();
                 }
             },
             || {
@@ -401,7 +401,7 @@ impl Windows {
                 app_events::finish_wayland_teardown(event_loop, has_display_error);
                 crate::marks::mark("windows.dropped");
                 crate::app::service::shutdown();
-                crate::clipboard::shutdown();
+                crate::overlay::runtime_hooks::shell_presenters::clipboard_shutdown();
             },
             crate::relaunch::spawn,
             || {

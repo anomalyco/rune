@@ -19,6 +19,9 @@ use crate::render::Gpu;
 use crate::runtime::hooks::HookSlot;
 use crate::window::{AnyHost, WakeEvent, WakeGate};
 
+#[path = "../window/host/events/shell_presenters.rs"]
+pub(crate) mod shell_presenters;
+
 /// Dispatch table for pending overlay draining and event-loop overlay connection.
 #[allow(clippy::type_complexity)]
 pub(crate) struct OverlayHooks {
@@ -74,7 +77,7 @@ fn connect_overlay_batch_impl(
         let ticket_proxy = proxy.clone();
         let app_woken = WakeGate::new();
         let wake = app_woken.waker(move || proxy.send_event(WakeEvent::App(slot)).is_ok());
-        overlay.set_virtual_file_dialogs(crate::file_dialog::Presenter::virtual_dialogs_for(
+        overlay.set_virtual_file_dialogs(shell_presenters::virtual_file_dialogs_for(
             crate::runtime::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         ));

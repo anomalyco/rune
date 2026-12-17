@@ -306,7 +306,7 @@ pub(super) fn cursor_moved_core(
     loop_frame: &mut crate::window::surface::LoopFrame,
     x: f32,
     y: f32,
-) -> (bool, Option<crate::drag_out::DragOutStart>) {
+) -> (bool, Option<rune_transfer::drag_out::DragOutStart>) {
     let window_id = app.rt().residency_window_id();
     if is_subpixel_scroll_hover_jitter(app.rt(), x, y) {
         SUPPRESSED_SCROLL_HOVER.with(|c| c.set(Some((window_id, x, y))));
@@ -331,7 +331,7 @@ pub(super) fn cursor_moved_physical_core(
     loop_frame: &mut crate::window::surface::LoopFrame,
     px: f64,
     py: f64,
-) -> (bool, Option<crate::drag_out::DragOutStart>) {
+) -> (bool, Option<rune_transfer::drag_out::DragOutStart>) {
     let Some((x, y)) = app.map_physical_point(px, py) else {
         clear_suppressed_scroll_hover(app.rt().residency_window_id());
         let redraw = app.rt_mut().observe_pointer_leave();

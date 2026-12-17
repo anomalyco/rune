@@ -56,7 +56,7 @@ impl OverlayCore {
         };
         crate::window::displays::track(&window);
         #[cfg(target_os = "macos")]
-        crate::native_menu::adopt_standard_view();
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_adopt_standard_view();
         self.dark = crate::platform::preferences::window_dark(&window, None);
         app.rt_mut().set_system_dark(self.dark);
         if self.cursor.is_none() { self.cursor = Some(crate::cursor::os::OsCursor::new()); }
