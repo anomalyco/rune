@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+pub mod dwrite;
 pub mod hresult;
 pub mod ole;
 pub mod server;
