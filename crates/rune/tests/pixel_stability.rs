@@ -513,6 +513,8 @@ fn a_fold_carries_an_inner_scroll_that_is_still_settling() {
 #[test]
 fn a_nested_scroll_can_finish_settling_before_its_parent() {
     let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let dt = 1.0 / 120.0;
@@ -547,6 +549,8 @@ fn nested_xy_view(_: &(), _: &mut Cx<()>) -> El {
 #[test]
 fn subpixel_outer_pan_preserves_an_inner_settle_on_the_same_pixel_phase() {
     let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let dt = 1.0 / 120.0;
@@ -580,6 +584,8 @@ fn outer_scroll_takes_over_settling_inner_y_only() {
     // with an outer pan, an instant notch, or a fast wheel ease.
     for (glide, pan) in [(false, Some(2.0)), (false, Some(2.125)), (false, Some(2.25)), (false, None), (true, None)] {
         let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+        rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
         rt.set_paint_keep_strict(true);
         rt.set_wheel_glide(glide);
         rt.set_wheel_curve(rune::WheelCurve::Chromium);
@@ -637,6 +643,8 @@ fn pinned_viewport_tracks_presented_bottom() {
         )
     }
     let mut rt = Runtime::new(false, view, (300.0, 300.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+    rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     rt.update(|s, _| *s = true);

@@ -1,0 +1,1 @@
+- Pin `FontSmoothing::WindfoilChromium` and `Support::Drawn` in the four sub-pixel scroll settle tests from #6937 in `crates/rune/tests/pixel_stability.rs` so macOS runs exercise the fractional outline-glide path instead of snapping to whole pixels under the default `FontSmoothing::On` mode.
