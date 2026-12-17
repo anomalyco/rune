@@ -11,7 +11,7 @@ use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
 use super::super::analyze::Analysis;
-use super::super::ascii_table::scan_plain_ascii;
+use super::super::ascii_table::{MAX_CONTEXT_PAD, scan_plain_ascii};
 use super::super::incremental::VerifiedFace;
 use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
 use super::super::spans::{FlattenedSpans, FlattenedStyles, SpanInput};
@@ -108,6 +108,13 @@ impl Shaper {
     /// `AsciiShapeTable` for `(blob_data, face_index, synthesis, style, Latn, LTR)` certifies that
     /// BOTH `old_text` and `new_text` are 100% clean plain ASCII (with `whole_text = true`) so no
     /// contextual `GSUB`/`GPOS` lookup can fire anywhere in either paragraph.
+    ///
+    /// When `edit = Some((start, old_end, new_end))` is in bounds and the retained prefix and
+    /// suffix match `old_text` byte-for-byte, `new_text` is scanned and checked only across the
+    /// [`MAX_CONTEXT_PAD`]-padded edit window (still with `whole_text = true`) because `old_text`
+    /// is checked in full and `can_shape` predicates are strictly positive, contiguous, and
+    /// anchor-free. Any bounds or prefix/suffix mismatch falls back to checking all of `new_text`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn ascii_table_certifies_texts(
         &mut self,
         blob_id: u64,
@@ -117,12 +124,15 @@ impl Shaper {
         style: &SpanInput<'_>,
         old_text: &str,
         new_text: &str,
+        edit: Option<(usize, usize, usize)>,
     ) -> bool {
         if !self.ascii_fast_path {
             return false;
         }
+        let old_bytes = old_text.as_bytes();
+        let new_check = new_check_slice(old_bytes, new_text.as_bytes(), edit);
         let (Some(old_mask), Some(new_mask)) =
-            (scan_plain_ascii(old_text.as_bytes()), scan_plain_ascii(new_text.as_bytes()))
+            (scan_plain_ascii(old_bytes), scan_plain_ascii(new_check))
         else {
             return false;
         };
@@ -144,8 +154,8 @@ impl Shaper {
         if let Some(state) = self.ascii_cache.get_mut(plan_key) {
             return match state {
                 AsciiTableState::Ready(table) => {
-                    table.can_shape(old_text.as_bytes(), old_mask, true, true)
-                        && table.can_shape(new_text.as_bytes(), new_mask, true, true)
+                    table.can_shape(old_bytes, old_mask, true, true)
+                        && table.can_shape(new_check, new_mask, true, true)
                 }
                 AsciiTableState::Ineligible | AsciiTableState::Cold(_) => false,
             };
@@ -186,8 +196,8 @@ impl Shaper {
         );
         self.buffer = Some(returned);
         let certified = built.as_ref().is_some_and(|t| {
-            t.can_shape(old_text.as_bytes(), old_mask, true, true)
-                && t.can_shape(new_text.as_bytes(), new_mask, true, true)
+            t.can_shape(old_bytes, old_mask, true, true)
+                && t.can_shape(new_check, new_mask, true, true)
         });
         self.ascii_cache.insert(
             plan_key,
@@ -195,6 +205,28 @@ impl Shaper {
         );
         self.sync_retained_bytes();
         certified
+    }
+}
+
+fn new_check_slice<'a>(
+    old: &[u8],
+    new: &'a [u8],
+    edit: Option<(usize, usize, usize)>,
+) -> &'a [u8] {
+    let Some((start, old_end, new_end)) = edit else {
+        return new;
+    };
+    if start <= old_end
+        && old_end <= old.len()
+        && start <= new_end
+        && new_end <= new.len()
+        && old.len() - old_end == new.len() - new_end
+        && old[..start] == new[..start]
+        && old[old_end..] == new[new_end..]
+    {
+        &new[start.saturating_sub(MAX_CONTEXT_PAD)..new_end.saturating_add(MAX_CONTEXT_PAD).min(new.len())]
+    } else {
+        new
     }
 }
 
@@ -326,5 +358,114 @@ pub(super) fn itemize_segments_into(
         });
         seg_start_c = end_c;
         seg_start_b = end_b;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_CONTEXT_PAD, Shaper, new_check_slice};
+    use crate::engine::{FamilyStack, SpanInput};
+    use crate::fonts::locale::Synthesis;
+
+    const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+
+    #[test]
+    fn new_check_slice_narrows_valid_edits_and_falls_back_on_mismatch() {
+        let old = [b'a'; 80];
+        let mut new = Vec::with_capacity(81);
+        new.extend_from_slice(&old[..40]);
+        new.push(b'Z');
+        new.extend_from_slice(&old[40..]);
+
+        let narrowed = new_check_slice(&old, &new, Some((40, 40, 41)));
+        assert_eq!(narrowed.as_ptr(), new[40 - MAX_CONTEXT_PAD..].as_ptr());
+        assert_eq!(narrowed.len(), 1 + 2 * MAX_CONTEXT_PAD);
+
+        // None falls back to full slice.
+        let full = new_check_slice(&old, &new, None);
+        assert_eq!(full.as_ptr(), new.as_ptr());
+        assert_eq!(full.len(), new.len());
+
+        // Clamping at start and end.
+        let mut near_start = vec![b'b'; 40];
+        near_start.insert(3, b'Q');
+        let ns = new_check_slice(&[b'b'; 40], &near_start, Some((3, 3, 4)));
+        assert_eq!(ns.as_ptr(), near_start.as_ptr());
+        assert_eq!(ns.len(), 4 + MAX_CONTEXT_PAD);
+
+        let mut near_end = vec![b'c'; 40];
+        near_end.insert(38, b'R');
+        let ne = new_check_slice(&[b'c'; 40], &near_end, Some((38, 38, 39)));
+        assert_eq!(ne.as_ptr(), near_end[38 - MAX_CONTEXT_PAD..].as_ptr());
+        assert_eq!(ne.len(), near_end.len() - (38 - MAX_CONTEXT_PAD));
+
+        // Pure deletion.
+        let mut deleted = old.to_vec();
+        deleted.drain(40..42);
+        let del = new_check_slice(&old, &deleted, Some((40, 42, 40)));
+        assert_eq!(del.as_ptr(), deleted[40 - MAX_CONTEXT_PAD..].as_ptr());
+        assert_eq!(del.len(), 2 * MAX_CONTEXT_PAD);
+
+        // Invalid / out-of-range bounds fall back to full slice.
+        for bad in [(45, 40, 46), (40, 99, 41), (45, 45, 44), (40, 40, 99), (40, 41, 41)] {
+            let got = new_check_slice(&old, &new, Some(bad));
+            assert_eq!(got.len(), new.len(), "bad edit {bad:?} must fall back");
+        }
+
+        // Hidden changes outside claimed edit span fall back to full slice.
+        let mut bad_prefix = new.clone();
+        bad_prefix[2] = b'!';
+        assert_eq!(new_check_slice(&old, &bad_prefix, Some((40, 40, 41))).len(), bad_prefix.len());
+
+        let mut bad_suffix = new.clone();
+        bad_suffix[79] = b'!';
+        assert_eq!(new_check_slice(&old, &bad_suffix, Some((40, 40, 41))).len(), bad_suffix.len());
+    }
+
+    #[test]
+    fn ascii_table_certifies_texts_matches_full_check_for_inter_cold_and_warm() {
+        let style = SpanInput::plain(FamilyStack::from_slice(&[]), 14.0);
+        let synth = Synthesis::default();
+        let pad = "amber lantern orchard quiet harbor ".repeat(2);
+        let mut warm = Shaper::new();
+
+        let check = |shaper: &mut Shaper, old: &str, new: &str, edit: Option<(usize, usize, usize)>| {
+            shaper.ascii_table_certifies_texts(1, INTER, 0, &synth, &style, old, new, edit)
+        };
+
+        // Clean plain-ASCII edit passes on both cold (build) and warm (cached) paths.
+        let clean_old = format!("{pad}hello{pad}");
+        let clean_new = format!("{pad}hallo{pad}");
+        let e_pos = pad.len() + 1;
+        assert!(check(&mut Shaper::new(), &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1))));
+        assert!(check(&mut warm, &clean_old, &clean_new, Some((e_pos, e_pos + 1, e_pos + 1))));
+
+        // Real Inter contextual arrow `-->` formed by deleting `'x'` from `"--x>"` is rejected.
+        let pre_arrow = format!("{pad}a --x> b{pad}");
+        let post_arrow = format!("{pad}a --> b{pad}");
+        let x_pos = pad.len() + 4;
+        assert!(check(&mut warm, &pre_arrow, &pre_arrow, Some((x_pos, x_pos, x_pos))));
+        assert!(!check(&mut Shaper::new(), &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos))));
+        assert!(!check(&mut warm, &pre_arrow, &post_arrow, Some((x_pos, x_pos + 1, x_pos))));
+
+        // Non-ASCII insertion inside the edit window is rejected.
+        let non_ascii = format!("{pad}h\u{00E9}llo{pad}");
+        assert!(!check(&mut warm, &clean_old, &non_ascii, Some((e_pos, e_pos + 1, e_pos + 2))));
+
+        // Out-of-range bounds still reject a dirty `new_text` via full fallback.
+        assert!(!check(&mut warm, "hello", &post_arrow, Some((999, 999, 1001))));
+
+        // Hidden change far outside the claimed edit span falls back and rejects.
+        let hidden_old = format!("a --x> b {pad}hello");
+        let hidden_new = format!("a -->  b {pad}hallo");
+        let he = hidden_old.len() - 4;
+        assert_eq!(hidden_old.len(), hidden_new.len());
+        assert!(!check(&mut warm, &hidden_old, &hidden_new, Some((he, he + 1, he + 1))));
+
+        // Unchanged failing `old_text` is still rejected even when `new_text` edits a clean tail.
+        let dirty_old = format!("a --> b {pad}hello");
+        let dirty_new = format!("a --> b {pad}hallo");
+        let de = dirty_old.len() - 4;
+        assert!(!check(&mut warm, &dirty_old, &dirty_new, Some((de, de + 1, de + 1))));
     }
 }

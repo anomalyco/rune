@@ -25,7 +25,10 @@ use super::context::{
     ContextRule, ContextRuleSet, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST,
     push_or_merge_rule,
 };
-use super::{ASCII_START, AsciiShapeTable, PRINTABLE_MASK, has_byte, scan_plain_ascii};
+use super::{
+    ASCII_COUNT, ASCII_START, AsciiShapeTable, MAX_CONTEXT_PAD, PRINTABLE_MASK, has_byte,
+    scan_plain_ascii,
+};
 
 const INTER: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
@@ -681,4 +684,102 @@ fn inter_multiglyph_ligature_prefixes_stay_fast_and_match_full_shaping_0ulp() {
             }
         }
     }
+}
+
+#[test]
+fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
+    assert_eq!(MAX_CONTEXT_PAD, 16);
+    // 17-byte rule (`bl = 6`, `in0 = 1`, `rl = 4`, `ll = 6`): matches `b"abcdefG1234UVWXYZ"`.
+    let pat = b"abcdefG1234UVWXYZ";
+    let rule = make_rule(
+        bit(b'G'),
+        &[bit(b'f'), bit(b'e'), bit(b'd'), bit(b'c'), bit(b'b'), bit(b'a')],
+        &[bit(b'1'), bit(b'2'), bit(b'3'), bit(b'4')],
+        &[bit(b'U'), bit(b'V'), bit(b'W'), bit(b'X'), bit(b'Y'), bit(b'Z')],
+    );
+    let context_rules = ContextRuleSet::from_audited(vec![rule], PRINTABLE_MASK).expect("rule set");
+    let (anchor_mask, adj_union_mask) = (context_rules.anchor_mask, context_rules.adj_union_mask);
+    let mut fallback_next_mask = [0_u128; ASCII_COUNT];
+    fallback_next_mask[slot(b'-')] |= bit(b'>');
+    let table = AsciiShapeTable {
+        eligible_mask: PRINTABLE_MASK,
+        non_ascii_context_unsafe_mask: 0,
+        edge_context_unsafe_mask: 0,
+        fallback_first_mask: anchor_mask | bit(b'-'),
+        fallback_second_mask: adj_union_mask | bit(b'>'),
+        pair_first_mask: bit(b'-'),
+        pair_second_mask: bit(b'>'),
+        fallback_next_mask,
+        context_rules: Some(context_rules),
+        kern_first_mask: 0,
+        kern_second_mask: 0,
+        glyph_id: [1; ASCII_COUNT],
+        base_x_advance: [1; ASCII_COUNT],
+        kern_offsets: [0; ASCII_COUNT + 1],
+        kern_right: Box::default(),
+        kern_delta: Box::default(),
+        normalized_coords: Box::default(),
+        segment_guard: 0,
+        segment_pad: 0,
+    };
+
+    let full_ok = |bytes: &[u8]| {
+        scan_plain_ascii(bytes).is_some_and(|m| table.can_shape(bytes, m, true, true))
+    };
+    let window_ok = |old: &[u8], new: &[u8], start: usize, new_end: usize| {
+        if !full_ok(old) {
+            return false;
+        }
+        let lo = start.saturating_sub(MAX_CONTEXT_PAD);
+        let hi = new_end.saturating_add(MAX_CONTEXT_PAD).min(new.len());
+        let slice = &new[lo..hi];
+        scan_plain_ascii(slice).is_some_and(|m| table.can_shape(slice, m, true, true))
+    };
+
+    assert!(!full_ok(pat), "17-byte rule must reject full pattern");
+    let offset = 24usize;
+    let margin = vec![b'_'; offset];
+
+    // Inserting the missing byte at every position 0..17 completes the 17-byte rule.
+    for pos in 0..pat.len() {
+        let mut old = margin.clone();
+        old.extend_from_slice(&pat[..pos]);
+        old.extend_from_slice(&pat[pos + 1..]);
+        old.extend_from_slice(&margin);
+        let mut new = old.clone();
+        new.insert(offset + pos, pat[pos]);
+        assert!(full_ok(&old), "incomplete pattern missing byte {pos} must pass");
+        assert!(!full_ok(&new), "completed pattern at byte {pos} must fail");
+        assert!(!window_ok(&old, &new, offset + pos, offset + pos + 1), "insert {pos}");
+
+        let mut benign = old.clone();
+        benign.insert(offset + pos, b'.');
+        assert_eq!(window_ok(&old, &benign, offset + pos, offset + pos + 1), full_ok(&benign));
+    }
+
+    // Deleting a separator byte at every interior join 1..17 completes the 17-byte rule.
+    for pos in 1..pat.len() {
+        let mut old = margin.clone();
+        old.extend_from_slice(&pat[..pos]);
+        old.push(b'!');
+        old.extend_from_slice(&pat[pos..]);
+        old.extend_from_slice(&margin);
+        let mut new = old.clone();
+        new.remove(offset + pos);
+        assert!(full_ok(&old), "split pattern at join {pos} must pass");
+        assert!(!full_ok(&new), "joined pattern at join {pos} must fail");
+        assert!(!window_ok(&old, &new, offset + pos, offset + pos), "delete join {pos}");
+    }
+
+    // Contextual 2-byte pair `->` formed by deleting `'!'`.
+    let old_pair = [margin.as_slice(), b"-!>", margin.as_slice()].concat();
+    let new_pair = [margin.as_slice(), b"->", margin.as_slice()].concat();
+    assert!(full_ok(&old_pair));
+    assert!(!window_ok(&old_pair, &new_pair, offset + 1, offset + 1));
+
+    // Unchanged `old` containing the 17-byte rule is still rejected on a distant edit.
+    let dirty_old = [margin.as_slice(), pat.as_slice(), margin.as_slice()].concat();
+    let mut dirty_new = dirty_old.clone();
+    dirty_new.push(b'.');
+    assert!(!window_ok(&dirty_old, &dirty_new, dirty_old.len(), dirty_new.len()));
 }

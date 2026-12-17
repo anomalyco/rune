@@ -241,6 +241,7 @@ pub(crate) fn try_shape_incremental(
             p.default_span,
             p.old_text,
             p.new_text,
+            Some((p.edit_start, p.old_edit_end, p.new_edit_end)),
         ) {
             return None;
         }
