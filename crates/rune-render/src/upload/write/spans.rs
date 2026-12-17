@@ -20,9 +20,27 @@ pub(super) fn push_dirty_bytes(
     offset: u64,
     bytes_len: usize,
 ) {
-    let stride = std::mem::size_of::<Instance>();
-    let start = (offset as usize) / stride;
-    let end = start + (bytes_len / stride);
+    push_dirty_bytes_with_stride(dirty, offset, bytes_len, std::mem::size_of::<Instance>());
+}
+
+#[inline]
+pub(super) fn push_dirty_bytes_with_stride(
+    dirty: &mut Vec<(Range<usize>, SpanImageScan)>,
+    offset: u64,
+    bytes_len: usize,
+    stride: usize,
+) {
+    if stride == 0 {
+        return;
+    }
+    let start_u64 = offset / (stride as u64);
+    let Ok(start) = usize::try_from(start_u64) else {
+        return;
+    };
+    let count = bytes_len / stride;
+    let Some(end) = start.checked_add(count) else {
+        return;
+    };
     if start >= end {
         return;
     }

@@ -2,7 +2,7 @@
 
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 use super::GlyphAtlas;
-use super::{ATLAS_SIZE, ATLAS_START_ROWS, GPU_ATLAS_COPY_ON_SHRINK, Renderer, variant};
+use super::{ATLAS_START_ROWS, GPU_ATLAS_COPY_ON_SHRINK, Renderer, variant};
 
 impl Renderer {
     /// 4× hysteresis shrink of oversized glyph atlas GPU pages during `trim_unused` / `give_back`:
@@ -27,7 +27,7 @@ impl Renderer {
         let mut copied = false;
 
         if let Some(&used0) = self.uploads.atlas_used_rows.first() {
-            let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let target0 = variant::windfoil_warm::checked_atlas_rows_pow2(used0, ATLAS_START_ROWS);
             let can_gpu_copy = self.allow_atlas_t2t_copy
                 && self.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
             if self.atlas.height() >= target0.saturating_mul(4) && (can_gpu_copy || shared_textures) {
@@ -48,7 +48,7 @@ impl Renderer {
         }
         for index in 0..self.atlas_pages.len() {
             let Some(&used) = self.uploads.atlas_used_rows.get(index + 1) else { continue };
-            let target = used.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
+            let target = variant::windfoil_warm::checked_atlas_rows_pow2(used, ATLAS_START_ROWS);
             let can_gpu_copy = self.allow_atlas_t2t_copy
                 && self.atlas_pages[index].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
             if self.atlas_pages[index].0.height() >= target.saturating_mul(4)

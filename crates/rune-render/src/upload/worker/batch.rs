@@ -5,10 +5,18 @@ use std::sync::Arc;
 
 use rune_image::{GpuImageUploader, GpuUploadPayload};
 
-use super::encode::upload_payload;
+use super::encode::{
+    expected_mip_dims, finish_tail_only_payload, plan_block_levels, plan_rgba_levels,
+    run_validated_head_before_tail, upload_payload, validate_rgba_mip_chain_header,
+    validate_rgba_mip_level,
+};
 use super::{ImageUploadWorker, UploadedImageTexture};
 use crate::Renderer;
 use crate::upload::compressed::{all_mip_block_grids_match, block_wgpu_format};
+use crate::upload::head_control::{
+    checked_block_phys_dims, checked_rgba_write_layout, max_mip_level_count,
+};
+use crate::upload::tail_pool::validate_block_fallback_source;
 
 /// Maximum staging bytes packed into a single batched `CommandEncoder` submission on non-Shared
 /// backends.
@@ -51,6 +59,7 @@ struct PreparedHead<'a> {
 
 enum StagedHeadPlan<'a> {
     Ready(PreparedHead<'a>),
+    TailOnly,
     Oversized,
     Invalid,
 }
@@ -114,6 +123,77 @@ fn accumulate_staged_level(
     } else {
         LevelCheck::Ok(next)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_planned_level<'a>(
+    estimated: usize,
+    max_buf: usize,
+    align: usize,
+    mip_level: u32,
+    width: u32,
+    height: u32,
+    bpr: u32,
+    rows: u32,
+    bytes: std::borrow::Cow<'a, [u8]>,
+) -> Result<(usize, PreparedLevel<'a>), LevelCheck> {
+    let (Some(src_row_bytes), Some(rows_usize)) =
+        (usize::try_from(bpr).ok(), usize::try_from(rows).ok())
+    else {
+        return Err(LevelCheck::Invalid);
+    };
+    let next = match accumulate_staged_level(
+        estimated,
+        max_buf,
+        align,
+        src_row_bytes,
+        rows_usize,
+        bytes.len(),
+    ) {
+        LevelCheck::Ok(next) => next,
+        other => return Err(other),
+    };
+    Ok((
+        next,
+        PreparedLevel {
+            mip_level,
+            bytes,
+            src_row_bytes,
+            rows: rows_usize,
+            extent: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precheck_block_fallback_level(
+    base_dims: Option<(u32, u32)>,
+    rel_lv: u32,
+    remaining: u32,
+    w: u32,
+    h: u32,
+    max_dim: u32,
+    estimated: usize,
+    max_buf: usize,
+    align: usize,
+) -> LevelCheck {
+    let valid_dims = match base_dims {
+        None => validate_rgba_mip_chain_header(w, h, remaining, max_dim),
+        Some((bw0, bh0)) => (w, h) == expected_mip_dims(bw0, bh0, rel_lv),
+    };
+    if !valid_dims {
+        return LevelCheck::Invalid;
+    }
+    let Some(bpr) = checked_rgba_write_layout(w, h, max_dim, usize::MAX) else {
+        return LevelCheck::Invalid;
+    };
+    let (Some(row_bytes), Some(rows)) = (usize::try_from(bpr).ok(), usize::try_from(h).ok()) else {
+        return LevelCheck::Invalid;
+    };
+    let Some(min_bytes) = row_bytes.checked_mul(rows) else {
+        return LevelCheck::Invalid;
+    };
+    accumulate_staged_level(estimated, max_buf, align, row_bytes, rows, min_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,11 +414,12 @@ pub(super) fn upload_batch_shared_encoder(
             }
             continue;
         }
-        if budgeted && !payload.has_live_tail(device_key) {
-            let _ = worker.ensure_tail(device, queue, payload);
-        }
         let plan = match prepare_staged_head(worker, device, payload, budgeted, max_buf) {
             StagedHeadPlan::Ready(plan) => plan,
+            StagedHeadPlan::TailOnly => {
+                finish_tail_only_payload(worker, device, queue, device_key, payload, budgeted);
+                continue;
+            }
             StagedHeadPlan::Oversized => {
                 flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
                 upload_payload(worker, device, queue, payload);
@@ -375,7 +456,15 @@ pub(super) fn upload_batch_shared_encoder(
                 extent: level.extent,
             });
         }
-        if !ok {
+        if run_validated_head_before_tail(
+            budgeted && !payload.has_live_tail(device_key),
+            || ok.then_some(()),
+            || {
+                let _ = worker.ensure_tail(device, queue, payload);
+            },
+        )
+        .is_none()
+        {
             // Roll back any already-staged mip copies BEFORE destroying `plan.texture`.
             rollback_staged_payload(&mut staging, &mut copies, staging_checkpoint, copies_checkpoint);
             if let Some((_, ctrl, _)) = plan.budget_head {
@@ -402,21 +491,24 @@ fn prepare_staged_head<'a>(
     max_buf: usize,
 ) -> StagedHeadPlan<'a> {
     let device_key = worker.device_key();
+    let max_dim = worker.max_texture_dim();
     let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
     if payload.is_blocks() {
         let Some(info) = payload.block_info() else {
             return StagedHeadPlan::Invalid;
         };
-        let (bw, bh) = info.format.block_dimensions();
-        if bw == 0 || bh == 0 || info.base_size[0] == 0 || info.base_size[1] == 0 {
+        if !info.format.is_valid() {
             return StagedHeadPlan::Invalid;
         }
-        let (Some(phys_base_w), Some(phys_base_h)) = (
-            info.base_size[0].checked_next_multiple_of(bw),
-            info.base_size[1].checked_next_multiple_of(bh),
-        ) else {
+        let Some((phys_base_w, phys_base_h)) =
+            checked_block_phys_dims(info.format, info.base_size[0], info.base_size[1], u32::MAX)
+        else {
             return StagedHeadPlan::Invalid;
         };
+        if info.mip_count == 0 || info.mip_count > max_mip_level_count(phys_base_w, phys_base_h) {
+            return StagedHeadPlan::Invalid;
+        }
+        let (bw, bh) = info.format.block_dimensions();
         let feats = device.features();
         let native_ok = match info.format {
             rune_image::BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
@@ -431,13 +523,10 @@ fn prepare_staged_head<'a>(
             info.mip_count
         };
         if effective_mips == 0 {
-            if budgeted {
-                payload.release_gpu_only_cpu();
-            }
-            return StagedHeadPlan::Invalid;
+            return StagedHeadPlan::TailOnly;
         }
         let multi_mip_ok = native_ok
-            && phys_base_w.max(phys_base_h) <= worker.max_texture_dim()
+            && phys_base_w.max(phys_base_h) <= max_dim
             && ((info.base_size[0].is_multiple_of(bw) && info.base_size[1].is_multiple_of(bh))
                 || effective_mips <= 1
                 || all_mip_block_grids_match(
@@ -448,48 +537,37 @@ fn prepare_staged_head<'a>(
                     bh,
                 ));
         if multi_mip_ok {
-            let mut levels = Vec::with_capacity((effective_mips as usize).min(32));
+            let Some(planned) = plan_block_levels(
+                info.format,
+                phys_base_w,
+                phys_base_h,
+                effective_mips,
+                max_dim,
+                |lv| payload.block_level(lv as usize),
+            ) else {
+                return StagedHeadPlan::Invalid;
+            };
+            let mut levels = Vec::with_capacity(planned.len());
             let mut estimated = 0usize;
-            for lv in 0..effective_mips {
-                let Some((virt_w, virt_h, bytes)) = payload.block_level(lv as usize) else {
-                    return StagedHeadPlan::Invalid;
-                };
-                if virt_w == 0 || virt_h == 0 {
-                    return StagedHeadPlan::Invalid;
-                }
-                let (Some(pw), Some(ph)) =
-                    (virt_w.checked_next_multiple_of(bw), virt_h.checked_next_multiple_of(bh))
-                else {
-                    return StagedHeadPlan::Invalid;
-                };
-                let Some(row_bytes) = usize::try_from(pw / bw)
-                    .ok()
-                    .and_then(|blocks| blocks.checked_mul(16))
-                else {
-                    return StagedHeadPlan::Invalid;
-                };
-                let Some(rows) = usize::try_from(ph / bh).ok() else {
-                    return StagedHeadPlan::Invalid;
-                };
-                estimated = match accumulate_staged_level(
+            for (lv, pw, ph, row_bytes, rows, bytes) in planned {
+                match stage_planned_level(
                     estimated,
                     max_buf,
                     align,
+                    lv,
+                    pw,
+                    ph,
                     row_bytes,
                     rows,
-                    bytes.len(),
+                    std::borrow::Cow::Borrowed(bytes),
                 ) {
-                    LevelCheck::Ok(next) => next,
-                    LevelCheck::Oversized => return StagedHeadPlan::Oversized,
-                    LevelCheck::Invalid => return StagedHeadPlan::Invalid,
-                };
-                levels.push(PreparedLevel {
-                    mip_level: lv,
-                    bytes: std::borrow::Cow::Borrowed(bytes),
-                    src_row_bytes: row_bytes,
-                    rows,
-                    extent: rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
-                });
+                    Ok((next, level)) => {
+                        estimated = next;
+                        levels.push(level);
+                    }
+                    Err(LevelCheck::Oversized) => return StagedHeadPlan::Oversized,
+                    Err(LevelCheck::Invalid | LevelCheck::Ok(_)) => return StagedHeadPlan::Invalid,
+                }
             }
             let texture = Renderer::block_image_texture(
                 device,
@@ -515,76 +593,69 @@ fn prepare_staged_head<'a>(
 
         let mut base_mip = 0usize;
         let mut base_dims = None;
+        let total_mips = effective_mips as usize;
         let mut levels = Vec::new();
         let mut estimated = 0usize;
-        for lv in 0..effective_mips as usize {
-            if let Some((w, h, _)) = payload.block_level(lv) {
-                if base_dims.is_none()
-                    && (w == 0 || h == 0 || w.max(h) > worker.max_texture_dim())
-                {
-                    base_mip = lv + 1;
-                    continue;
-                }
-                if w == 0 || h == 0 {
-                    return StagedHeadPlan::Invalid;
-                }
-                let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
-                    return StagedHeadPlan::Invalid;
-                };
-                let Some(rows) = usize::try_from(h).ok() else {
-                    return StagedHeadPlan::Invalid;
-                };
-                let Some(min_bytes) = row_bytes.checked_mul(rows) else {
-                    return StagedHeadPlan::Invalid;
-                };
-                match accumulate_staged_level(estimated, max_buf, align, row_bytes, rows, min_bytes)
-                {
-                    LevelCheck::Ok(_) => {}
-                    LevelCheck::Oversized => return StagedHeadPlan::Oversized,
-                    LevelCheck::Invalid => return StagedHeadPlan::Invalid,
-                }
+        for lv in 0..total_mips {
+            let rel_lv = levels.len() as u32;
+            let remaining = (total_mips - lv) as u32;
+            let Some((src_w, src_h, src_bytes)) = payload.block_level(lv) else {
+                return StagedHeadPlan::Invalid;
+            };
+            if base_dims.is_none() && (src_w == 0 || src_h == 0 || src_w.max(src_h) > max_dim) {
+                base_mip = lv + 1;
+                continue;
+            }
+            if !validate_block_fallback_source(info.format, src_w, src_h, max_dim, src_bytes.len())
+            {
+                return StagedHeadPlan::Invalid;
+            }
+            match precheck_block_fallback_level(
+                base_dims, rel_lv, remaining, src_w, src_h, max_dim, estimated, max_buf, align,
+            ) {
+                LevelCheck::Ok(_) => {}
+                LevelCheck::Oversized => return StagedHeadPlan::Oversized,
+                LevelCheck::Invalid => return StagedHeadPlan::Invalid,
             }
             let Some((w, h, rgba)) = payload.decode_block_level_rgba(lv) else {
                 return StagedHeadPlan::Invalid;
             };
-            if base_dims.is_none() {
-                if w == 0 || h == 0 || w.max(h) > worker.max_texture_dim() {
-                    base_mip = lv + 1;
-                    continue;
-                }
-                base_mip = lv;
-                base_dims = Some((w, h));
-            } else if w == 0 || h == 0 {
+            if (w, h) != (src_w, src_h) {
                 return StagedHeadPlan::Invalid;
             }
-            let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
+            let (bw0, bh0) = match base_dims {
+                None => {
+                    if !validate_rgba_mip_chain_header(w, h, remaining, max_dim) {
+                        return StagedHeadPlan::Invalid;
+                    }
+                    base_mip = lv;
+                    base_dims = Some((w, h));
+                    (w, h)
+                }
+                Some(dims) => dims,
+            };
+            let Some(bpr) = validate_rgba_mip_level(bw0, bh0, rel_lv, w, h, max_dim, rgba.len())
+            else {
                 return StagedHeadPlan::Invalid;
             };
-            let Some(rows) = usize::try_from(h).ok() else {
-                return StagedHeadPlan::Invalid;
-            };
-            estimated = match accumulate_staged_level(
+            match stage_planned_level(
                 estimated,
                 max_buf,
                 align,
-                row_bytes,
-                rows,
-                rgba.len(),
+                rel_lv,
+                w,
+                h,
+                bpr,
+                h,
+                std::borrow::Cow::Owned(rgba),
             ) {
-                LevelCheck::Ok(next) => next,
-                LevelCheck::Oversized => return StagedHeadPlan::Oversized,
-                LevelCheck::Invalid => return StagedHeadPlan::Invalid,
-            };
-            let Some(mip_level) = u32::try_from(levels.len()).ok() else {
-                return StagedHeadPlan::Invalid;
-            };
-            levels.push(PreparedLevel {
-                mip_level,
-                bytes: std::borrow::Cow::Owned(rgba),
-                src_row_bytes: row_bytes,
-                rows,
-                extent: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            });
+                Ok((next, level)) => {
+                    estimated = next;
+                    levels.push(level);
+                }
+                Err(LevelCheck::Oversized) => return StagedHeadPlan::Oversized,
+                Err(LevelCheck::Invalid | LevelCheck::Ok(_)) => return StagedHeadPlan::Invalid,
+            }
         }
         let Some((bw0, bh0)) = base_dims else {
             return StagedHeadPlan::Invalid;
@@ -594,6 +665,9 @@ fn prepare_staged_head<'a>(
         else {
             return StagedHeadPlan::Invalid;
         };
+        if !validate_rgba_mip_chain_header(bw0, bh0, gpu_mips, max_dim) {
+            return StagedHeadPlan::Invalid;
+        }
         let fallback_format = if info.srgb {
             rune_gpu::TextureFormat::Rgba8UnormSrgb
         } else {
@@ -617,19 +691,21 @@ fn prepare_staged_head<'a>(
     }
 
     let total_mips = payload.mip_count();
-    if total_mips == 0 {
+    let base_size = payload.size();
+    if total_mips == 0
+        || base_size[0] == 0
+        || base_size[1] == 0
+        || total_mips > max_mip_level_count(base_size[0], base_size[1]) as usize
+    {
         return StagedHeadPlan::Invalid;
     }
     let effective_mips = if budgeted {
-        rune_image::head_mip_count(payload.size(), total_mips)
+        rune_image::head_mip_count(base_size, total_mips)
     } else {
         total_mips
     };
     if effective_mips == 0 {
-        if budgeted {
-            payload.release_gpu_only_cpu();
-        }
-        return StagedHeadPlan::Invalid;
+        return StagedHeadPlan::TailOnly;
     }
     let mut base_mip = 0usize;
     let mut base_dims = (0u32, 0u32);
@@ -637,7 +713,7 @@ fn prepare_staged_head<'a>(
         if let Some((w, h, _)) = payload.rgba_mip(base_mip)
             && w > 0
             && h > 0
-            && w.max(h) <= worker.max_texture_dim()
+            && w.max(h) <= max_dim
         {
             base_dims = (w, h);
             break;
@@ -653,40 +729,32 @@ fn prepare_staged_head<'a>(
     ) else {
         return StagedHeadPlan::Invalid;
     };
-    let mut levels = Vec::with_capacity((gpu_mips as usize).min(32));
+    let Some(planned) = plan_rgba_levels(base_dims.0, base_dims.1, gpu_mips, max_dim, |lv| {
+        payload.rgba_mip(base_mip + lv as usize)
+    }) else {
+        return StagedHeadPlan::Invalid;
+    };
+    let mut levels = Vec::with_capacity(planned.len());
     let mut estimated = 0usize;
-    for lv in 0..gpu_mips {
-        let Some((w, h, bytes)) = payload.rgba_mip(base_mip + lv as usize) else {
-            return StagedHeadPlan::Invalid;
-        };
-        if w == 0 || h == 0 {
-            return StagedHeadPlan::Invalid;
-        }
-        let Some(row_bytes) = usize::try_from(w).ok().and_then(|v| v.checked_mul(4)) else {
-            return StagedHeadPlan::Invalid;
-        };
-        let Some(rows) = usize::try_from(h).ok() else {
-            return StagedHeadPlan::Invalid;
-        };
-        estimated = match accumulate_staged_level(
+    for (lv, w, h, bpr, bytes) in planned {
+        match stage_planned_level(
             estimated,
             max_buf,
             align,
-            row_bytes,
-            rows,
-            bytes.len(),
+            lv,
+            w,
+            h,
+            bpr,
+            h,
+            std::borrow::Cow::Borrowed(bytes),
         ) {
-            LevelCheck::Ok(next) => next,
-            LevelCheck::Oversized => return StagedHeadPlan::Oversized,
-            LevelCheck::Invalid => return StagedHeadPlan::Invalid,
-        };
-        levels.push(PreparedLevel {
-            mip_level: lv,
-            bytes: std::borrow::Cow::Borrowed(bytes),
-            src_row_bytes: row_bytes,
-            rows,
-            extent: rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        });
+            Ok((next, level)) => {
+                estimated = next;
+                levels.push(level);
+            }
+            Err(LevelCheck::Oversized) => return StagedHeadPlan::Oversized,
+            Err(LevelCheck::Invalid | LevelCheck::Ok(_)) => return StagedHeadPlan::Invalid,
+        }
     }
     let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
     let texture =
@@ -708,9 +776,19 @@ fn prepare_staged_head<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use rune_image::BlockFormat;
+
+    use crate::upload::tail_pool::validate_block_fallback_source;
+
+    use super::super::encode::{
+        plan_block_levels, plan_rgba_levels, run_validated_head_before_tail,
+    };
     use super::{
         LevelCheck, MAX_BATCH_STAGING_BYTES, STAGING_SLICE_ALIGN, accumulate_staged_level,
-        append_staged_rows, checked_align_up, max_batch_buffer_cap, rollback_staged_payload,
+        append_staged_rows, checked_align_up, max_batch_buffer_cap, precheck_block_fallback_level,
+        rollback_staged_payload, stage_planned_level,
     };
 
     /// Regression test (#6505): cancelling a payload between mip levels rolls back both its
@@ -816,5 +894,172 @@ mod tests {
             ),
             LevelCheck::Invalid,
         );
+    }
+
+    #[test]
+    fn stage_planned_level_and_precheck_block_fallback_guard_layouts() {
+        let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let rgba64 = [0u8; 64];
+        let ok = stage_planned_level(
+            0,
+            MAX_BATCH_STAGING_BYTES,
+            align,
+            0,
+            4,
+            4,
+            16,
+            4,
+            Cow::Borrowed(&rgba64[..]),
+        );
+        let Ok((next, level)) = ok else {
+            panic!("expected valid 4x4 RGBA level to stage");
+        };
+        assert_eq!(next, STAGING_SLICE_ALIGN + align * 4);
+        assert_eq!((level.mip_level, level.src_row_bytes, level.rows), (0, 16, 4));
+
+        assert!(matches!(
+            stage_planned_level(
+                0,
+                MAX_BATCH_STAGING_BYTES,
+                align,
+                0,
+                4,
+                4,
+                16,
+                4,
+                Cow::Borrowed(&rgba64[..63]),
+            ),
+            Err(LevelCheck::Invalid),
+        ));
+        assert!(matches!(
+            stage_planned_level(
+                0,
+                MAX_BATCH_STAGING_BYTES,
+                align,
+                0,
+                4,
+                4,
+                0,
+                4,
+                Cow::Borrowed(&rgba64[..]),
+            ),
+            Err(LevelCheck::Invalid),
+        ));
+        assert!(matches!(
+            stage_planned_level(
+                0,
+                STAGING_SLICE_ALIGN + align,
+                align,
+                0,
+                4,
+                4,
+                16,
+                4,
+                Cow::Borrowed(&rgba64[..]),
+            ),
+            Err(LevelCheck::Oversized),
+        ));
+
+        // Block-to-RGBA fallback precheck enforces mip-chain count, exact dims, u32 bpr, and cap.
+        assert!(matches!(
+            precheck_block_fallback_level(None, 0, 5, 16, 16, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Ok(_),
+        ));
+        assert_eq!(
+            precheck_block_fallback_level(None, 0, 6, 16, 16, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Invalid,
+        );
+        assert_eq!(
+            precheck_block_fallback_level(None, 0, 1, 0, 16, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Invalid,
+        );
+        assert_eq!(
+            precheck_block_fallback_level(None, 0, 1, 16, 16, 8, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Invalid,
+        );
+        assert_eq!(
+            precheck_block_fallback_level(None, 0, 1, u32::MAX, 1, u32::MAX, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Invalid,
+        );
+        assert!(matches!(
+            precheck_block_fallback_level(Some((16, 16)), 1, 4, 8, 8, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Ok(_),
+        ));
+        assert_eq!(
+            precheck_block_fallback_level(Some((16, 16)), 1, 4, 4, 8, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Invalid,
+        );
+        assert_eq!(
+            precheck_block_fallback_level(None, 0, 1, 2048, 2048, 4096, 0, MAX_BATCH_STAGING_BYTES, align),
+            LevelCheck::Oversized,
+        );
+
+        // Shared planners reject invalid block formats, excessive mips, and short sub-mips up front.
+        let blk16 = [0u8; 16];
+        let rgba32 = [0u8; 32];
+        assert!(plan_block_levels(BlockFormat::Astc { w: 0, h: 0 }, 4, 4, 1, 4096, |_| {
+            Some((4, 4, &blk16[..]))
+        })
+        .is_none());
+        assert!(plan_block_levels(BlockFormat::Bc7, 8, 8, 2, 4096, |lv| match lv {
+            0 => Some((8, 8, &rgba64[..])),
+            1 => Some((4, 4, &blk16[..15])),
+            _ => None,
+        })
+        .is_none());
+        assert!(plan_rgba_levels(4, 4, 2, 4096, |lv| match lv {
+            0 => Some((4, 4, &rgba64[..])),
+            1 => Some((4, 2, &rgba32[..])),
+            _ => None,
+        })
+        .is_none());
+
+        // Fallback rejects truncated compressed bytes before decode, and invalid heads skip tail allocation.
+        assert!(!validate_block_fallback_source(BlockFormat::Bc7, 8, 8, 4096, 63));
+        assert!(validate_block_fallback_source(BlockFormat::Bc7, 8, 8, 4096, 64));
+        let events = std::cell::RefCell::new(Vec::new());
+        assert!(run_validated_head_before_tail(
+            true,
+            || {
+                events.borrow_mut().push("stage");
+                stage_planned_level(
+                    0,
+                    MAX_BATCH_STAGING_BYTES,
+                    align,
+                    0,
+                    4,
+                    4,
+                    16,
+                    4,
+                    Cow::Borrowed(&rgba64[..63]),
+                )
+                .ok()
+            },
+            || events.borrow_mut().push("tail"),
+        )
+        .is_none());
+        assert_eq!(*events.borrow(), vec!["stage"]);
+        events.borrow_mut().clear();
+        assert!(run_validated_head_before_tail(
+            true,
+            || {
+                events.borrow_mut().push("stage");
+                stage_planned_level(
+                    0,
+                    MAX_BATCH_STAGING_BYTES,
+                    align,
+                    0,
+                    4,
+                    4,
+                    16,
+                    4,
+                    Cow::Borrowed(&rgba64[..]),
+                )
+                .ok()
+            },
+            || events.borrow_mut().push("tail"),
+        )
+        .is_some());
+        assert_eq!(*events.borrow(), vec!["stage", "tail"]);
     }
 }

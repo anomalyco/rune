@@ -11,12 +11,12 @@ use std::sync::{
 use super::{
     RetainedWarmedEffects, WarmWorkResult, WindfoilWarmAction, WindfoilWarmCoordinator,
     WindfoilWarmEvent, WindfoilWarmPhase, adopt_windfoil_preserving_atlas,
-    atlas_needs_replacement, effective_outline_support_for,
+    atlas_needs_replacement, checked_atlas_rows_pow2, effective_outline_support_for,
     is_windfoil_cache_ready, should_adopt_windfoil_on_android,
-    should_defer_effect_warm_for_android, step_windfoil_warm,
+    should_defer_effect_warm_for_android, step_windfoil_warm, windfoil_page_height,
 };
 use crate::{
-    ATLAS_PAGE0_START_ROWS, OFFSCREEN_FORMAT, Renderer,
+    ATLAS_PAGE0_START_ROWS, ATLAS_SIZE, ATLAS_START_ROWS, OFFSCREEN_FORMAT, Renderer,
     effect_warm::{self, EffectWarm, PrewarmEffects, WarmedEffects},
     variant::Uber,
 };
@@ -522,4 +522,30 @@ fn adopt_windfoil_preserves_render_attachment_atlas_without_invalidation() {
     assert!(!cpu_fill.atlas.usage().contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT));
     assert!(!cpu_fill.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC));
     assert!(cpu_atlas.dirty.is_none());
+}
+
+#[test]
+fn checked_atlas_rows_pow2_and_windfoil_page_height_never_overflow() {
+    assert_eq!(checked_atlas_rows_pow2(0, ATLAS_PAGE0_START_ROWS), ATLAS_PAGE0_START_ROWS);
+    assert_eq!(checked_atlas_rows_pow2(1, ATLAS_START_ROWS), ATLAS_START_ROWS);
+    assert_eq!(checked_atlas_rows_pow2(ATLAS_START_ROWS, ATLAS_START_ROWS), ATLAS_START_ROWS);
+    assert_eq!(
+        checked_atlas_rows_pow2(ATLAS_START_ROWS + 1, ATLAS_START_ROWS),
+        (ATLAS_START_ROWS * 2).min(ATLAS_SIZE),
+    );
+    assert_eq!(checked_atlas_rows_pow2(ATLAS_SIZE, ATLAS_START_ROWS), ATLAS_SIZE);
+    assert_eq!(checked_atlas_rows_pow2(1 << 31, ATLAS_START_ROWS), ATLAS_SIZE);
+    assert_eq!(checked_atlas_rows_pow2((1 << 31) + 1, ATLAS_START_ROWS), ATLAS_SIZE);
+    assert_eq!(checked_atlas_rows_pow2(u32::MAX, ATLAS_PAGE0_START_ROWS), ATLAS_SIZE);
+    assert_eq!(checked_atlas_rows_pow2(128, ATLAS_SIZE.saturating_add(1)), ATLAS_SIZE);
+
+    assert_eq!(windfoil_page_height(0, 1024, 0, 0), ATLAS_PAGE0_START_ROWS);
+    assert_eq!(windfoil_page_height(1, 1024, 0, 0), ATLAS_START_ROWS);
+    assert_eq!(windfoil_page_height(0, 1024, 16, 0), 1024);
+    assert_eq!(
+        windfoil_page_height(0, ATLAS_PAGE0_START_ROWS, 0, ATLAS_PAGE0_START_ROWS + 1),
+        (ATLAS_PAGE0_START_ROWS * 2).min(ATLAS_SIZE),
+    );
+    assert_eq!(windfoil_page_height(0, ATLAS_PAGE0_START_ROWS, 0, (1 << 31) + 1), ATLAS_SIZE);
+    assert_eq!(windfoil_page_height(2, ATLAS_START_ROWS, 0, u32::MAX), ATLAS_SIZE);
 }

@@ -35,6 +35,21 @@ pub(crate) fn atlas_needs_replacement(usage: rune_gpu::TextureUsages) -> bool {
     !usage.contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
 }
 
+/// Rounds `rows` up to the next power of two and clamps to `min_rows.min(ATLAS_SIZE)..=ATLAS_SIZE`
+/// without overflowing `u32::next_power_of_two` for inputs above `1 << 31`.
+#[inline]
+pub(crate) fn checked_atlas_rows_pow2(rows: u32, min_rows: u32) -> u32 {
+    rows.checked_next_power_of_two()
+        .unwrap_or(ATLAS_SIZE)
+        .clamp(min_rows.min(ATLAS_SIZE), ATLAS_SIZE)
+}
+
+#[inline]
+fn windfoil_page_height(page: usize, cur: u32, ext: u32, rows: u32) -> u32 {
+    let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
+    if rows == 0 && ext == 0 { min_rows } else { cur.max(checked_atlas_rows_pow2(rows, min_rows)) }
+}
+
 /// Adopts Windfoil on `renderer`, preserving existing `self.atlas` and `self.atlas_pages`
 /// textures (and avoiding `atlas.invalidate()`) whenever their usage already includes
 /// `TextureUsages::RENDER_ATTACHMENT`.
@@ -56,13 +71,7 @@ pub(crate) fn adopt_windfoil_preserving_atlas(
         atlas_changed = true;
     }
     let page_height = |page: usize, cur: u32, ext: u32| {
-        let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
-        let rows = atlas.page_rows(page);
-        if rows == 0 && ext == 0 {
-            min_rows
-        } else {
-            cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
-        }
+        windfoil_page_height(page, cur, ext, atlas.page_rows(page))
     };
     let need_rt = !renderer.cpu_atlas_fills;
     let allow_t2t = renderer.allow_atlas_t2t_copy;
