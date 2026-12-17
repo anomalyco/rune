@@ -10,7 +10,7 @@ use super::bindings::{FnScope, ReachabilityWalker, ResolvedGlobals};
 use super::ext_sizes::scalar_of_type;
 use super::helpers::{LoopFrame, entry_stage, msl_ident, msl_uniform_array_wrap};
 use super::stage_in::RetWrap;
-use crate::ast::{Stmt, TypeExpr};
+use crate::ast::{Expr, Stmt, TemplateArg, TypeExpr};
 use crate::check::{Type, ValidatedModule};
 
 /// Computes a per-helper [`FnScope`] containing only globals transitively referenced by each
@@ -117,6 +117,15 @@ pub(super) fn collect_helper_scopes(
             (name.to_owned(), FnScope { globals, workgroup_globals, private_globals, sizes_buffer })
         })
         .collect()
+}
+
+fn has_unsized_array(ty: &Type) -> bool {
+    match ty {
+        Type::Ptr { .. } => false,
+        Type::Array { len: None, .. } => true,
+        Type::Array { elem, .. } => has_unsized_array(elem),
+        _ => false,
+    }
 }
 
 fn collect_continuing_hoists<'a>(body: &'a [Stmt], cont: &'a [Stmt]) -> HashSet<&'a str> {
@@ -230,7 +239,7 @@ impl MslWriter<'_> {
         let exp = declared.as_ref().and_then(scalar_of_type);
         let resolved_ty = declared.or_else(|| init.and_then(|e| self.resolve_msl_expr_type(e, exp)));
         let Some(ty_str) =
-            self.resolve_hoisted_loop_type(ty, init_u.as_ref(), resolved_ty.as_ref())
+            self.resolve_hoisted_loop_type(ty, init, init_u.as_ref(), resolved_ty.as_ref())
         else {
             return false;
         };
@@ -254,9 +263,22 @@ impl MslWriter<'_> {
         true
     }
 
+    pub(super) fn resolve_array_ctor_len(
+        &self,
+        template_args: &[TemplateArg],
+        arg_len: usize,
+    ) -> Option<u32> {
+        let from_tpl = match template_args.get(1) {
+            Some(TemplateArg::Expr(e)) => self.module.eval_const_u32(e),
+            _ => None,
+        };
+        from_tpl.or_else(|| u32::try_from(arg_len).ok().filter(|&n| n > 0))
+    }
+
     fn resolve_hoisted_loop_type(
         &self,
         ty: Option<&TypeExpr>,
+        init: Option<&Expr>,
         init_u: Option<&Type>,
         resolved_ty: Option<&Type>,
     ) -> Option<String> {
@@ -282,6 +304,22 @@ impl MslWriter<'_> {
                 _ => {}
             }
         }
-        resolved_ty.map(|t| self.msl_type_resolved(t))
+        if let Some(t) = resolved_ty
+            && !has_unsized_array(t)
+        {
+            return Some(self.msl_type_resolved(t));
+        }
+        if let Some(Expr::Call { callee, template_args, .. }) = init
+            && callee == "array"
+            && let [TemplateArg::Type(elem_te), TemplateArg::Expr(len_expr)] =
+                template_args.as_slice()
+        {
+            return Some(format!(
+                "metal::array<{}, {}>",
+                self.msl_type_expr(elem_te),
+                self.emit_expr(len_expr)
+            ));
+        }
+        None
     }
 }

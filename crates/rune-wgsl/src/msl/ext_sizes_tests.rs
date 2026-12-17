@@ -559,3 +559,52 @@ struct Buf {
     assert!(!out.source.contains("arrayLength"), "MSL:\n{}", out.source);
     verify_msl_with_xcrun("ext_sizes_rta_ptr_aliases", &out.source);
 }
+
+#[test]
+fn issue_9173_loop_continuing_hoists_inferred_and_nested_arrays() {
+    let src = r#"
+const LEN: u32 = 2u;
+fn sum_arrays() -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        let explicit_a = array<u32, 2>(1u, 2u);
+        let inferred_a = array(3u, 4u);
+        let nested_a = array(array(1u, 2u), array(3u, 4u));
+        let zero_a = array<u32, LEN>();
+        if (i == 1u) { continue; }
+        acc += i;
+        continuing {
+            i += explicit_a[0u];
+            acc += inferred_a[1u] + nested_a[1u][0u] + zero_a[0u];
+            break if i >= 2u;
+        }
+    }
+    return acc;
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(sum_arrays()), 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile hoisted inferred arrays MSL");
+    let do_pos = out.source.find("do {").expect("missing do {");
+    for decl in [
+        "metal::array<uint, 2> explicit_a = {};",
+        "metal::array<uint, 2> inferred_a = {};",
+        "metal::array<metal::array<uint, 2>, 2> nested_a = {};",
+        "metal::array<uint, 2> zero_a = {};",
+    ] {
+        let pos = out.source.find(decl).unwrap_or_else(|| panic!("missing `{decl}`:\n{}", out.source));
+        assert!(pos < do_pos, "`{decl}` must hoist above do block:\n{}", out.source);
+    }
+    for assign in [
+        "explicit_a = metal::array<uint, 2>{1u, 2u};",
+        "inferred_a = metal::array<uint, 2>{3u, 4u};",
+        "nested_a = metal::array<metal::array<uint, 2>, 2>{metal::array<uint, 2>{1u, 2u}, metal::array<uint, 2>{3u, 4u}};",
+        "zero_a = metal::array<uint, 2>{};",
+    ] {
+        assert!(out.source.contains(assign), "missing `{assign}`:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_9173_hoisted_inferred_arrays", &out.source);
+}
