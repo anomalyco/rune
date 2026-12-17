@@ -32,6 +32,7 @@ pub(crate) fn rasterize(
 /// Temporary DEP-6 Wave 2 signature bridge for `crate::layout::symbol_spacing` (ported in parallel
 /// PR 8); delegates directly to [`Colr::glyph_bounds`] and drops the `skrifa` wrapper in PR 10
 /// once `symbol_spacing` cuts over.
+#[allow(dead_code)] // Removed once PR 10 drops skrifa.
 pub(crate) fn bounds(
     font: &skrifa::FontRef<'_>,
     glyph: u32,

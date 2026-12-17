@@ -20,11 +20,13 @@ const MAX_DIM: u32 = 1024;
 /// Temporary DEP-6 Wave 2 signature bridge for `crate::layout::symbol_spacing` (ported in parallel
 /// PR 8); delegates directly to [`color_bounds_x_font`] and switches to `&rune_font::FontRef<'_>`
 /// in PR 10 once `symbol_spacing` cuts over.
+#[allow(dead_code)] // Removed once PR 10 drops skrifa.
 pub(crate) fn color_bounds_x(font: &skrifa::FontRef<'_>, glyph: u32, size: f32) -> Option<(f32, f32)> {
     let font = FontRef::from_index(font.data().as_bytes(), font.ttc_index().unwrap_or(0)).ok()?;
     color_bounds_x_font(&font, glyph, size)
 }
 
+#[allow(dead_code)] // Removed once PR 10 drops skrifa.
 fn color_bounds_x_font(font: &FontRef<'_>, glyph: u32, size: f32) -> Option<(f32, f32)> {
     if !size.is_finite() || size <= 0.0 {
         return None;

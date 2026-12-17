@@ -423,9 +423,19 @@ fn web_hinting_options(kind: HintKind, has_glyf: bool, has_hinting: bool) -> Opt
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn hinting_options(kind: HintKind, _font: &FontRef<'_>, _has_glyf: bool) -> Option<HintMode> {
+fn hinting_options(kind: HintKind, font: &FontRef<'_>, has_glyf: bool) -> Option<HintMode> {
     Some(match kind {
-        HintKind::TrueType => HintMode::AutoFallback,
+        // Match the prior `AutoFallback` + `SmoothMode::Lcd` behavior: use the LCD interpreter
+        // target (clearing `GETINFO` grayscale ClearType) for hinted TrueType (e.g. CJK <= 24 ppem)
+        // and for CFF/CFF2 (which bypasses `AutoLight` and emits scaled outlines in
+        // `outline_glyph_hinted`); only unhinted TrueType falls back to `AutoLight`.
+        HintKind::TrueType => {
+            if !has_glyf || font.has_cff() || font.has_hinting() {
+                HintMode::SmoothLcd
+            } else {
+                HintMode::AutoLight
+            }
+        }
         HintKind::Vertical => HintMode::Vertical,
         HintKind::Auto => HintMode::AutoLight,
     })
