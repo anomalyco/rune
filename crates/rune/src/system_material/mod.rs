@@ -41,7 +41,6 @@ pub mod windows {
     #[path = "windows/tests.rs"]
     mod tests;
     #[cfg(test)]
-    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     #[doc(hidden)]
     #[path = "."]
     pub mod policy {

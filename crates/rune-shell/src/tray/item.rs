@@ -35,6 +35,13 @@ impl TrayItem {
         Self::Submenu { label: label.into(), enabled: true, items: items.into_iter().collect() }
     }
 
+    /// Test-only constructor building `TrayItem::KeyEquivalent` without unwrapping nested layers.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn key_equivalent_raw(item: Self, shortcut: Shortcut) -> Self {
+        Self::KeyEquivalent { item: Box::new(item), shortcut }
+    }
+
     /// Attaches a display-only keyboard shortcut hint beside an [`Action`](Self::Action) or
     /// [`Check`](Self::Check) item, matching [`MenuItem::key_equivalent`](crate::MenuItem::key_equivalent)
     /// and [`PopupItem::key_equivalent`](crate::PopupItem::key_equivalent). Does not register a
@@ -52,12 +59,6 @@ impl TrayItem {
     /// let item = TrayItem::action("quit", "Quit").key_equivalent(shortcut.clone());
     /// assert_eq!(item.key_equivalent_shortcut(), Some(&shortcut));
     /// ```
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn key_equivalent_raw(item: Self, shortcut: Shortcut) -> Self {
-        Self::KeyEquivalent { item: Box::new(item), shortcut }
-    }
-
     pub fn key_equivalent(self, shortcut: Shortcut) -> Self {
         let (inner, _) = self.unwrap_key_equivalent();
         match inner {

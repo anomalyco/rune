@@ -492,7 +492,7 @@ impl VisualSpec {
 
 #[doc(hidden)] pub mod acrylic;
 #[doc(hidden)] pub mod controller;
-#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[cfg(any(test, feature = "test-hooks", all(target_os = "windows", feature = "windows-system-material")))]
 #[doc(hidden)] pub mod policy;
 #[doc(hidden)] pub mod probe;
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]

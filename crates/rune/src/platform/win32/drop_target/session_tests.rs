@@ -619,10 +619,6 @@ fn dev_reference_matches_non_reentrant_lifecycle_walk() {
 #[cfg(not(target_os = "windows"))]
 use crate::platform::win32_drop_target as drop_target_portable;
 
-#[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
-#[path = "../../../system_material/windows/policy.rs"]
-mod policy_portable;
-
 #[cfg(not(target_os = "windows"))]
 #[test]
 fn ole_apartment_balances_once_per_registration_and_com_guard_catches_panics() {
