@@ -384,7 +384,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
-            self.window_focused,
+            self.window_focused, self.a11y_active,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -542,6 +542,7 @@ impl Measurement<'_> {
         self.caret_read |= replayed.caret;
         self.window_size_read = self.window_size_read.merge(replayed.window_size);
         self.window_focused_read |= replayed.window_focused;
+        if replayed.a11y_active && let Some(r) = &mut self.a11y_view { **r = Some(self.a11y_active); }
         self.edr_headroom_read |= replayed.edr_headroom;
         for hash in replayed.shader_statuses {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);

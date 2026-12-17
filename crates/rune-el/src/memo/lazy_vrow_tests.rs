@@ -21,7 +21,7 @@ fn enter_test_scope(cache: MemoCache) -> crate::memo::Guard {
         [0; 6],
         (800.0, 600.0),
         ViewportMetrics::from_window_size((800.0, 600.0)),
-        true,
+        true, false,
         None,
         LayoutRects::default(),
     )

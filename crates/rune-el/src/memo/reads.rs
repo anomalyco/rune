@@ -15,7 +15,7 @@ mod api;
 mod dep_scratch;
 
 #[doc(hidden)] pub use api::{
-    read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
+    read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_external_generation,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
@@ -59,6 +59,8 @@ pub use api::{
     KeyboardResizesViewport(bool),
     /// A `Cx::window_focused` read, and the focused state it returned.
     WindowFocused(bool),
+    /// A `Cx::a11y_active` read, and the active state it returned.
+    A11yActive(bool),
     /// A `Cx::popup_menu_fallback_open` or `PopupMenuRequest::is_open` read: its live shared flag
     /// and the open state it returned.
     PopupOpen(Rc<Cell<bool>>, bool),
@@ -99,6 +101,7 @@ impl PartialEq for Read {
             (Read::UnoccludedViewportSize(a), Read::UnoccludedViewportSize(b)) => a == b,
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
             (Read::WindowFocused(a), Read::WindowFocused(b)) => a == b,
+            (Read::A11yActive(a), Read::A11yActive(b)) => a == b,
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
@@ -120,6 +123,7 @@ impl PartialEq for Read {
     pub window_size: (f32, f32),
     #[doc(hidden)] pub viewport_metrics: crate::runtime::ViewportMetrics,
     pub window_focused: bool,
+    pub a11y_active: bool,
 }
 
 impl Seen {
@@ -139,6 +143,7 @@ impl Seen {
             Read::UnoccludedViewportSize(size) => self.viewport_metrics.unoccluded == *size,
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
             Read::WindowFocused(focused) => self.window_focused == *focused,
+            Read::A11yActive(active) => self.a11y_active == *active,
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
             Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
@@ -181,6 +186,7 @@ impl Seen {
                 replayed.window_size = crate::runtime::WindowSizeRead::BOTH;
             }
             Read::WindowFocused(..) => replayed.window_focused = true,
+            Read::A11yActive(..) => replayed.a11y_active = true,
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
             Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
@@ -243,6 +249,7 @@ impl Seen {
     pub caret: bool,
     #[doc(hidden)] pub window_size: crate::runtime::WindowSizeRead,
     pub window_focused: bool,
+    #[doc(hidden)] pub a11y_active: bool,
     #[doc(hidden)] pub edr_headroom: bool,
     pub shader_statuses: Vec<u64>,
     #[doc(hidden)] pub network_status: bool,

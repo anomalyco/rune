@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) fn scope(cache: MemoCache) -> Guard {
     enter(cache, crate::Env::default(), crate::SystemAccent::DEFAULT, false, false, false, 0, true,
-        [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), false, None, LayoutRects::default())
+        [0; 6], (200.0, 200.0), crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)), false, false, None, LayoutRects::default())
 }
 
 #[test]
@@ -245,4 +245,52 @@ fn region_invalidates_when_dropped_tracked_slot_is_reused() {
     })
     .join()
     .expect("region ABA thread panicked");
+}
+
+#[test]
+fn a11y_active_read_replays_on_reuse_and_invalidates_on_flip() {
+    let enter_a11y = |cache: MemoCache, a11y: bool| {
+        enter(
+            cache,
+            crate::Env::default(),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
+            a11y,
+            None,
+            LayoutRects::default(),
+        )
+    };
+    let builds = Cell::new(0usize);
+    let run = |cache: MemoCache, a11y: bool| {
+        let guard = enter_a11y(cache, a11y);
+        let _ = memo("a11y-outer", 0u32, || {
+            memo("a11y-inner", 0u32, || {
+                builds.set(builds.get() + 1);
+                read_a11y_active(a11y);
+                el()
+            })
+        });
+        guard.finish()
+    };
+    let (cache, rep0) = run(MemoCache::default(), false);
+    assert_eq!((builds.get(), rep0.a11y_active), (1, false));
+    // Reused nested memo replays `a11y_active` to the enclosing build.
+    let (cache, rep1) = run(cache, false);
+    assert_eq!((builds.get(), rep1.a11y_active), (1, true));
+    // Flipping `false -> true` invalidates and rebuilds.
+    let (cache, rep2) = run(cache, true);
+    assert_eq!((builds.get(), rep2.a11y_active), (2, false));
+    let (cache, rep3) = run(cache, true);
+    assert_eq!((builds.get(), rep3.a11y_active), (2, true));
+    // Flipping `true -> false` invalidates and rebuilds again.
+    let (_cache, rep4) = run(cache, false);
+    assert_eq!((builds.get(), rep4.a11y_active), (3, false));
 }

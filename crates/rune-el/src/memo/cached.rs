@@ -645,6 +645,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::UnoccludedViewportSize(_) => "unoccluded_viewport_size".into(),
             Read::KeyboardResizesViewport(_) => "keyboard_resizes_viewport".into(),
             Read::WindowFocused(_) => "window_focused".into(),
+            Read::A11yActive(_) => "a11y_active".into(),
             Read::PopupOpen(..) => "popup_menu_fallback_open".into(),
             Read::EdrHeadroom(..) => "edr_headroom".into(),
             Read::ShaderStatus(_, hash, _) => format!("shader_status {hash:#x}"),

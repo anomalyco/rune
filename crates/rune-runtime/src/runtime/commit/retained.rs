@@ -127,7 +127,7 @@ impl Measurement<'_> {
             self.memo_chrome_bits(),
             self.window_size,
             self.viewport_metrics,
-            self.window_focused,
+            self.window_focused, self.a11y_active,
             self.caret.clone(),
             self.layout_seen.clone(),
         );
@@ -314,6 +314,7 @@ impl Measurement<'_> {
         let (memo, replayed) = memo_guard.finish();
         drop(view_time);
         self.restore_memo(memo);
+        extra_a11y_read |= replayed.a11y_active;
         self.caret_read |= extra_caret_read || replayed.caret;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
