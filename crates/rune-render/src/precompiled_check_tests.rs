@@ -321,42 +321,45 @@ mod fs_tests {
             tree.write(&format!("shaders/dxbc/{name}"), b"DXBC");
         }
 
-        let mut pass_file = format!(
-            "pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{}\";\n\
-             pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{}\";\n\
+        let mut core_pass_file = format!(
+            "pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{}\";\n",
+            blake3_hex(wgsl.surface_alpha.as_bytes()),
+        );
+        let mut fx_pass_file = format!(
+            "pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{}\";\n\
              pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{}\";\n\
              pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{}\";\n",
-            blake3_hex(wgsl.surface_alpha.as_bytes()),
             blake3_hex(wgsl.layer_blur.as_bytes()),
             blake3_hex(wgsl.backdrop_blur.as_bytes()),
             blake3_hex(format!("{clip}\n{}", wgsl.backdrop_composite).as_bytes()),
         );
         let glyph_compact_h = blake3_hex(format!("{clip}\n{}", wgsl.glyph_compact).as_bytes());
         let paired_and_inline = [
-            ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), TEST_COMPACT_ABI),
-            ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), TEST_UBER_ABI),
-            ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), TEST_UBER_ABI),
-            ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_compact_lcd).as_bytes()), TEST_COMPACT_ABI),
-            ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_lcd_atlas).as_bytes()), TEST_UBER_ABI),
-            ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes()), TEST_PASS_ABI),
-            ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{clip}\n{}", wgsl.blur_atlas_composite).as_bytes()), TEST_UBER_ABI),
-            ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), TEST_COMPACT_ABI),
-            ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), TEST_COMPACT_ABI),
-            ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), TEST_UBER_ABI),
-            ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", blake3_hex(format!("{clip}\n// filter").as_bytes()), TEST_PASS_ABI),
-            ("affine", "AFFINE", blake3_hex(format!("{clip}\n// affine").as_bytes()), TEST_UBER_ABI),
-            ("layer_mask", "LAYER_MASK", blake3_hex(format!("{clip}\n// mask").as_bytes()), TEST_PASS_ABI),
-            ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", blake3_hex(b"// pass1\n// gauss"), TEST_PASS_ABI),
-            ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", blake3_hex(format!("{clip}\n// comp\n// gauss").as_bytes()), TEST_PASS_ABI),
-            ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", blake3_hex(b"// ds_blur"), TEST_PASS_ABI),
-            ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", blake3_hex(format!("{clip}\n// ds_comp").as_bytes()), TEST_PASS_ABI),
-            ("cutout", "CUTOUT", blake3_hex(format!("{clip}\n// cutout").as_bytes()), TEST_PASS_ABI),
-            ("motion_blur", "MOTION_BLUR", blake3_hex(format!("{clip}\n// motion_blur").as_bytes()), TEST_PASS_ABI),
+            ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), TEST_COMPACT_ABI, false),
+            ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), TEST_UBER_ABI, false),
+            ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), TEST_UBER_ABI, false),
+            ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_compact_lcd).as_bytes()), TEST_COMPACT_ABI, false),
+            ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{clip}\n{}", wgsl.glyph_lcd_atlas).as_bytes()), TEST_UBER_ABI, false),
+            ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes()), TEST_PASS_ABI, true),
+            ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{clip}\n{}", wgsl.blur_atlas_composite).as_bytes()), TEST_UBER_ABI, true),
+            ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), TEST_COMPACT_ABI, false),
+            ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), TEST_COMPACT_ABI, false),
+            ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), TEST_UBER_ABI, false),
+            ("backdrop_filter_composite", "BACKDROP_FILTER_COMPOSITE", blake3_hex(format!("{clip}\n// filter").as_bytes()), TEST_PASS_ABI, true),
+            ("affine", "AFFINE", blake3_hex(format!("{clip}\n// affine").as_bytes()), TEST_UBER_ABI, true),
+            ("layer_mask", "LAYER_MASK", blake3_hex(format!("{clip}\n// mask").as_bytes()), TEST_PASS_ABI, true),
+            ("scroll_fade_blur_pass1", "SCROLL_FADE_BLUR_PASS1", blake3_hex(b"// pass1\n// gauss"), TEST_PASS_ABI, true),
+            ("scroll_fade_blur_composite", "SCROLL_FADE_BLUR_COMPOSITE", blake3_hex(format!("{clip}\n// comp\n// gauss").as_bytes()), TEST_PASS_ABI, true),
+            ("drop_shadow_alpha_blur", "DROP_SHADOW_ALPHA_BLUR", blake3_hex(b"// ds_blur"), TEST_PASS_ABI, true),
+            ("drop_shadow_composite", "DROP_SHADOW_COMPOSITE", blake3_hex(format!("{clip}\n// ds_comp").as_bytes()), TEST_PASS_ABI, true),
+            ("cutout", "CUTOUT", blake3_hex(format!("{clip}\n// cutout").as_bytes()), TEST_PASS_ABI, true),
+            ("motion_blur", "MOTION_BLUR", blake3_hex(format!("{clip}\n// motion_blur").as_bytes()), TEST_PASS_ABI, true),
         ];
-        for (stem, ident, wgsl_h, abi) in paired_and_inline {
+        for (stem, ident, wgsl_h, abi, is_fx) in paired_and_inline {
             tree.write(&format!("shaders/dxbc/{stem}.vs.dxbc"), b"DXBC");
             tree.write(&format!("shaders/dxbc/{stem}.fs.dxbc"), b"DXBC");
-            pass_file.push_str(&format!(
+            let target = if is_fx { &mut fx_pass_file } else { &mut core_pass_file };
+            target.push_str(&format!(
                 "pub const {ident}_DXBC_WGSL_BLAKE3: &str = \"{wgsl_h}\";\n\
                  pub const {ident}_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
                  pub const {ident}_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n\
@@ -364,13 +367,14 @@ mod fs_tests {
             ));
         }
         tree.write("shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", b"DXBC");
-        pass_file.push_str(&format!(
+        core_pass_file.push_str(&format!(
             "pub const GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_h}\";\n\
              pub const GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
              pub const GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3: &str = \"{blob_hash}\";\n\
              pub const GLYPH_COMPACT_LCD_GRAY_DXBC_ABI_FNV64: u64 = {TEST_COMPACT_ABI:#018x};\n"
         ));
-        tree.write("src/uber/pass_dxbc_hash.rs", pass_file.as_bytes());
+        tree.write("src/uber/pass_dxbc_hash.rs", core_pass_file.as_bytes());
+        tree.write("src/uber/fx_pass_dxbc_hash.rs", fx_pass_file.as_bytes());
         tree
     }
 
@@ -465,15 +469,17 @@ mod fs_tests {
               const COMPOSITE_BODY_WGSL: &str = r#\"// comp\"#;\n",
         );
         tree.write("src/shaders/surface_alpha.wgsl", b"// surface_alpha v2");
+        tree.write("src/shaders/backdrop_blur.wgsl", b"// backdrop_blur v2");
         tree.write("src/shaders/rect_fast.wgsl", b"// rect_fast v2");
         let orig_pinned = std::fs::read_to_string(tree.path().join("src/uber/dxbc_pinned_hash.rs")).unwrap();
         let bad_pinned = orig_pinned.replacen("UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 7] = [\"", "UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 7] = [\"stale_", 1);
         tree.write("src/uber/dxbc_pinned_hash.rs", bad_pinned.as_bytes());
         let (dxbc_stale, _) = run_dxbc(tree.path(), &[]);
-        assert!(dxbc_stale.messages.iter().any(|m| m.contains("affine")));
-        assert!(dxbc_stale.messages.iter().any(|m| m.contains("scroll_fade_blur_pass1")));
-        assert!(dxbc_stale.messages.iter().any(|m| m.contains("alpha")));
-        assert!(dxbc_stale.messages.iter().any(|m| m.contains("rect_fast")));
+        assert!(dxbc_stale.messages.iter().any(|m| m.contains("affine") && m.contains("/fx_pass_dxbc_hash.rs")));
+        assert!(dxbc_stale.messages.iter().any(|m| m.contains("scroll_fade_blur_pass1") && m.contains("/fx_pass_dxbc_hash.rs")));
+        assert!(dxbc_stale.messages.iter().any(|m| m.contains("backdrop_blur") && m.contains("/fx_pass_dxbc_hash.rs")));
+        assert!(dxbc_stale.messages.iter().any(|m| m.contains("alpha") && m.contains("/pass_dxbc_hash.rs")));
+        assert!(dxbc_stale.messages.iter().any(|m| m.contains("rect_fast") && m.contains("/pass_dxbc_hash.rs")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("k0")));
     }
 
@@ -493,14 +499,70 @@ mod fs_tests {
         assert!(metal_abi.messages.iter().any(|m| m.contains("UBER_ABI_FNV64")));
         assert!(metal_abi.messages.iter().any(|m| m.contains("WINDFOIL_ABI_FNV64")));
 
-        // Zeroed recorded ABI or shared-layout drift is caught even without live expected ABIs.
+        // Zeroed recorded ABI or shared-layout drift is caught in both core and FX tables.
         let orig_pass = std::fs::read_to_string(tree.path().join("src/uber/pass_dxbc_hash.rs")).unwrap();
         let bad_pass = orig_pass.replace(
             &format!("RECT_FAST_DXBC_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x}"),
             "RECT_FAST_DXBC_ABI_FNV64: u64 = 0x0000000000000000",
         );
         tree.write("src/uber/pass_dxbc_hash.rs", bad_pass.as_bytes());
-        assert!(run_dxbc(tree.path(), &[]).0.messages.iter().any(|m| m.contains("rect_fast")));
+        let orig_fx = std::fs::read_to_string(tree.path().join("src/uber/fx_pass_dxbc_hash.rs")).unwrap();
+        let bad_fx = orig_fx
+            .replace(
+                &format!("BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {TEST_PASS_ABI:#018x}"),
+                "BLUR_ATLAS_DXBC_ABI_FNV64: u64 = 0x0000000000000000",
+            )
+            .replace(
+                &format!("AFFINE_DXBC_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x}"),
+                "AFFINE_DXBC_ABI_FNV64: u64 = 0x0000000000000000",
+            );
+        tree.write("src/uber/fx_pass_dxbc_hash.rs", bad_fx.as_bytes());
+        let (zero_report, _) = run_dxbc(tree.path(), &[]);
+        assert!(zero_report.messages.iter().any(|m| m.contains("rect_fast") && m.contains("/pass_dxbc_hash.rs")));
+        assert!(zero_report.messages.iter().any(|m| m.contains("blur_atlas") && m.contains("/fx_pass_dxbc_hash.rs")));
+        assert!(zero_report.messages.iter().any(|m| m.contains("affine") && m.contains("/fx_pass_dxbc_hash.rs")));
+    }
+
+    #[test]
+    fn pass_hash_partition_catches_duplicates_and_misplaced_consts() {
+        let tree = make_fresh_fixture("partition");
+        let mut clean = StaleReport::default();
+        super::super::dxbc_freshness::check_pass_hash_tables_partition(
+            tree.path(),
+            &mut clean,
+            &mut |_| {},
+        );
+        assert!(clean.messages.is_empty(), "fresh partition should pass: {:#?}", clean.messages);
+
+        let fx_orig = std::fs::read_to_string(tree.path().join("src/uber/fx_pass_dxbc_hash.rs")).unwrap();
+        let dup_line = "pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"0\";\n";
+        tree.write("src/uber/fx_pass_dxbc_hash.rs", format!("{fx_orig}{dup_line}").as_bytes());
+        let mut dup_report = StaleReport::default();
+        super::super::dxbc_freshness::check_pass_hash_tables_partition(
+            tree.path(),
+            &mut dup_report,
+            &mut |_| {},
+        );
+        assert!(dup_report.messages.iter().any(|m| m.contains("ALPHA_DXBC_WGSL_BLAKE3") && m.contains("duplicated")));
+        assert!(dup_report.messages.iter().any(|m| m.contains("fx_pass_dxbc_hash.rs") && m.contains("unexpected")));
+
+        let without_layer_blur: String = fx_orig
+            .lines()
+            .filter(|l| !l.contains("LAYER_BLUR_DXBC_WGSL_BLAKE3"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        tree.write("src/uber/fx_pass_dxbc_hash.rs", without_layer_blur.as_bytes());
+        let mut missing_report = StaleReport::default();
+        super::super::dxbc_freshness::check_pass_hash_tables_partition(
+            tree.path(),
+            &mut missing_report,
+            &mut |_| {},
+        );
+        assert!(missing_report.messages.iter().any(|m| {
+            m.contains("fx_pass_dxbc_hash.rs")
+                && m.contains("missing")
+                && m.contains("LAYER_BLUR_DXBC_WGSL_BLAKE3")
+        }));
     }
 
     #[test]
