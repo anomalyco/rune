@@ -283,6 +283,74 @@ fn uniform_layout_matches_wgsl() {
     }
 }
 
+/// Guards against #8972 / #8770 regressing untyped `vec2` literals in `composite::SHADER`
+/// from `int2` back to `float2` when lowering WGSL to MSL.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composite_shader_lowers_to_msl_with_integer_vectors() {
+    use rune_gpu::wgsl::{MslOptions, msl::emit_msl, parse_and_validate};
+    use super::composite::SHADER;
+
+    let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
+    let msl = emit_msl(&module, &MslOptions::default())
+        .unwrap_or_else(|e| panic!("virtual_desktop: emit_msl failed: {e}"));
+    for expected in [
+        "(q >= int2(0))",
+        "blur(p.xy, int2(1, 0),",
+        "blur(p.xy, int2(0, 1),",
+    ] {
+        assert!(msl.source.contains(expected), "missing `{expected}` in MSL:\n{}", msl.source);
+    }
+    assert!(!msl.source.contains("q >= float2(0)"), "MSL:\n{}", msl.source);
+    assert!(!msl.source.contains("blur(p.xy, float2("), "MSL:\n{}", msl.source);
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let has_metal = Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "--version"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_metal {
+            let out_air = std::env::temp_dir()
+                .join(format!("rune_virtual_desktop_composite_{}.air", std::process::id()));
+            let mut child = Command::new("xcrun")
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-x",
+                    "metal",
+                    "-std=metal3.0",
+                    "-Wno-unused-variable",
+                    "-c",
+                    "-",
+                    "-o",
+                ])
+                .arg(&out_air)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn xcrun metal");
+            child.stdin.take().unwrap().write_all(msl.source.as_bytes()).unwrap();
+            let out = child.wait_with_output().expect("wait xcrun metal");
+            drop(std::fs::remove_file(&out_air));
+            assert!(
+                out.status.success(),
+                "virtual_desktop: xcrun metal failed:\n{}{}\n--- MSL ---\n{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout),
+                msl.source,
+            );
+        }
+    }
+}
+
 #[test]
 fn virtual_desktop_window_follows_fit_content_height_and_resize_window() {
     use crate::{App, AppSpec, El, WindowSpec, col, el};
