@@ -562,7 +562,7 @@ fn zero_compression_and_widow_penalties_preserve_optimum_under_extreme_overflow(
 
 #[test]
 fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
-    let assert_all_finite = |layout: &Layout, label: &str| {
+    let assert_all_finite = |p: &Paragraph, layout: &Layout, label: &str| {
         assert!(layout.cost.is_finite(), "{label}: cost {}", layout.cost);
         for l in &layout.lines {
             assert!(l.width.is_finite(), "{label}: width");
@@ -573,9 +573,11 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
             assert!(l.opening.is_finite(), "{label}: opening");
             assert!(l.residual.is_finite(), "{label}: residual");
             assert!(l.cost.is_finite(), "{label}: cost");
+            assert!(l.set_width(p).is_finite(), "{label}: set_width");
         }
     };
 
+    let half_max = 2f64.powi(1023);
     for mode in [Mode::Balanced, Mode::Strict] {
         // Exact fit (delta == 0.0) with both budgets infinite on last and non-last lines.
         let mut exact_last = Paragraph::new(1e200);
@@ -590,7 +592,7 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
             ..Options::default()
         };
         let r = solve(&exact_last, &[24.0], &inf_opts).unwrap();
-        assert_all_finite(&r, "exact_last");
+        assert_all_finite(&exact_last, &r, "exact_last");
         assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (0.0, 0.0, 0.0));
         assert_eq!(r.lines[0].cost, 1.0);
 
@@ -599,9 +601,22 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         exact_mid.push_gap(4.0, 1);
         exact_mid.push_word(10.0, 1.0, 0);
         let r = solve(&exact_mid, &[10.0, 10.0], &Options { lines: Some(LineCount::Exactly(2)), ..inf_opts }).unwrap();
-        assert_all_finite(&r, "exact_mid");
+        assert_all_finite(&exact_mid, &r, "exact_mid");
         assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (0.0, 0.0, 0.0));
         assert_eq!(r.lines[0].cost, 1.0);
+
+        // Exact scaled ratio when space_budget overflows: space = 2^1023, gaps = 2, shrink = 1,
+        // delta = -1.5 * 2^1023 => ratio = -0.75, fitness = 0, cost = 1 + 100 * 0.75^3 * 2 = 85.375.
+        let mut exact_ratio = Paragraph::new(half_max);
+        exact_ratio.push_word(1.75 * half_max, 1.0, 2);
+        let o = Options { mode, shrink: 1.0, tracking: 0.0, compression_penalty: 2.0, lines: Some(LineCount::Exactly(1)), ..Options::default() };
+        let r = solve(&exact_ratio, &[0.25 * half_max], &o).unwrap();
+        assert_all_finite(&exact_ratio, &r, "exact_scaled_ratio");
+        assert_eq!(r.lines[0].word_spacing, -0.75 * half_max);
+        assert_eq!(r.lines[0].residual, 0.0);
+        assert_eq!(r.lines[0].fitness, 0);
+        assert_eq!(r.lines[0].cost, 85.375);
+        assert_eq!(r.lines[0].set_width(&exact_ratio), 0.25 * half_max);
 
         // space_budget infinite, track_budget finite (stretch and shrink).
         let mut sp_stretch = Paragraph::new(1e200);
@@ -610,15 +625,16 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         sp_stretch.push_word(10.0, 1.0, 0);
         let o = Options { mode, stretch: 1e200, tracking: 0.5, lines: Some(LineCount::Exactly(2)), ..Options::default() };
         let r = solve(&sp_stretch, &[26.0, 20.0], &o).unwrap();
-        assert_all_finite(&r, "space_inf_stretch");
+        assert_all_finite(&sp_stretch, &r, "space_inf_stretch");
         assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (8.0, 0.0, 0.0));
 
         let mut sp_shrink = Paragraph::new(1e308);
         sp_shrink.push_word(100.0, 1.0, 2);
         let o = Options { mode, shrink: 1.0, tracking: 0.5, lines: Some(LineCount::Exactly(1)), ..Options::default() };
         let r = solve(&sp_shrink, &[50.0], &o).unwrap();
-        assert_all_finite(&r, "space_inf_shrink");
-        assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (-25.0, 0.0, 0.0));
+        assert_all_finite(&sp_shrink, &r, "space_inf_shrink");
+        assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (-25.0, 0.0));
+        assert!(r.lines[0].tracking < 0.0 && r.lines[0].tracking.abs() < 1e-306);
 
         // space_budget finite, track_budget infinite (with gaps == 0 and gaps > 0).
         for inner in [0, 1] {
@@ -628,25 +644,27 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
             tr.push_word(10.0, 1.0, 0);
             let o = Options { mode, stretch: 0.6, tracking: 1e200, lines: Some(LineCount::Exactly(2)), ..Options::default() };
             let r = solve(&tr, &[110.0, 100.0], &o).unwrap();
-            assert_all_finite(&r, "track_inf");
+            assert_all_finite(&tr, &r, "track_inf");
             assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (0.0, 0.0));
             assert!(r.lines[0].tracking > 0.0);
         }
 
-        // Both budgets infinite (shrink and stretch).
+        // Both budgets infinite: unequal (2e308 vs 2e400) and proportional 2:1 (2e400 vs 1e400).
         let mut both_shrink = Paragraph::new(1e308);
         both_shrink.push_word(100.0, 1e200, 0);
         both_shrink.push_gap(0.0, 2);
         both_shrink.push_word(100.0, 1e200, 0);
         let o = Options { mode, shrink: 1.0, tracking: 1e200, lines: Some(LineCount::Exactly(1)), ..Options::default() };
         let r = solve(&both_shrink, &[100.0], &o).unwrap();
-        assert_all_finite(&r, "both_inf_shrink");
-        assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (-25.0, 0.0));
+        assert_all_finite(&both_shrink, &r, "both_inf_shrink");
+        assert_eq!(r.lines[0].residual, 0.0);
+        assert!(r.lines[0].word_spacing < 0.0 && r.lines[0].word_spacing.abs() < 1e-89);
         assert!(r.lines[0].tracking < 0.0);
 
-        let r = solve(&exact_mid, &[30.0, 30.0], &Options { lines: Some(LineCount::Exactly(2)), ..inf_opts }).unwrap();
-        assert_all_finite(&r, "both_inf_stretch");
-        assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (5.0, 0.0));
+        let r = solve(&exact_mid, &[40.0, 30.0], &Options { lines: Some(LineCount::Exactly(2)), ..inf_opts }).unwrap();
+        assert_all_finite(&exact_mid, &r, "both_inf_stretch");
+        close(r.lines[0].word_spacing, 10.0, "2:1 scaled word_spacing");
+        assert_eq!(r.lines[0].residual, 0.0);
         assert!(r.lines[0].tracking > 0.0);
 
         // Both budgets individually finite, but their sum overflows capacity to +Inf.
@@ -656,7 +674,7 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         sum_inf.push_word(10.0, 1.0, 0);
         let o = Options { mode, stretch: 1.0, tracking: 5e307, lines: Some(LineCount::Exactly(2)), ..Options::default() };
         let r = solve(&sum_inf, &[120.0, 40.0], &o).unwrap();
-        assert_all_finite(&r, "sum_inf");
+        assert_all_finite(&sum_inf, &r, "sum_inf");
         assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (50.0, 25.0, 0.0));
 
         // gaps * space overflows while flex == 0.0, plus chars == 0.0 with infinite space_budget.
@@ -666,7 +684,7 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         zero_flex.push_word(10.0, 1.0, 0);
         let o = Options { mode, stretch: 0.0, shrink: 0.0, tracking: 0.0, lines: Some(LineCount::Exactly(2)), ..Options::default() };
         let r = solve(&zero_flex, &[120.0, 40.0], &o).unwrap();
-        assert_all_finite(&r, "zero_flex");
+        assert_all_finite(&zero_flex, &r, "zero_flex");
         if mode == Mode::Balanced {
             assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (50.0, 0.0));
         } else {
@@ -678,10 +696,10 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         no_chars.push_gap(0.0, 0);
         no_chars.push_word(10.0, 0.0, 0);
         let r = solve(&no_chars, &[60.0, 40.0], &Options { lines: Some(LineCount::Exactly(2)), ..inf_opts }).unwrap();
-        assert_all_finite(&r, "no_chars");
+        assert_all_finite(&no_chars, &r, "no_chars");
         assert_eq!((r.lines[0].word_spacing, r.lines[0].tracking, r.lines[0].residual), (20.0, 0.0, 0.0));
 
-        // Target and delta overflow to +Inf, plus finish() where (f64::MAX / 3.0) * 3.0 overflows.
+        // Target/delta overflow to +Inf, and finish() caps (f64::MAX / 3.0) so set_width is finite.
         let mut target_inf = Paragraph::new(4.0);
         target_inf.push_word(-1e308, 1.0, 3);
         target_inf.set_start_hang(0, 1e308);
@@ -690,13 +708,60 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
         target_inf.push_word(10.0, 1.0, 0);
         let o = Options { mode, hanging: 1.0, opening: 1.0, stretch: 0.0, tracking: 0.0, lines: Some(LineCount::Exactly(2)), ..Options::default() };
         let r = solve(&target_inf, &[1e308, 100.0], &o).unwrap();
-        assert_all_finite(&r, "target_inf");
+        assert_all_finite(&target_inf, &r, "target_inf");
         if mode == Mode::Balanced {
-            assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (f64::MAX / 3.0, 0.0));
+            let expected_ws = (f64::MAX / 3.0).next_down();
+            assert_eq!(r.lines[0].word_spacing, expected_ws);
+            assert_eq!(r.lines[0].residual, f64::MAX - expected_ws * 3.0);
         } else {
             assert_eq!((r.lines[0].word_spacing, r.lines[0].residual), (0.0, f64::MAX));
         }
     }
+
+    // finish() with natural + word_spacing * gaps + tracking * chars near f64::MAX stays finite.
+    let mut sum_cap = Paragraph::new(4.0);
+    sum_cap.push_word(0.0, 1.0, 3);
+    sum_cap.set_end_hang(0, 1e308);
+    sum_cap.push_gap(0.0, 0);
+    sum_cap.push_word(0.0, 1.0, 0);
+    let o = Options { mode: Mode::Balanced, hanging: 1.0, stretch: 0.0, tracking: 0.5 * f64::MAX, lines: Some(LineCount::Exactly(2)), ..Options::default() };
+    let r = solve(&sum_cap, &[1e308, 100.0], &o).unwrap();
+    assert_all_finite(&sum_cap, &r, "sum_cap");
+
+    // Emergency stretch and Ending::Fit preserve exact scaled ratios past f64::MAX.
+    let mut emerg = Paragraph::new(half_max);
+    emerg.push_word(-0.5 * half_max, 1.0, 2);
+    emerg.push_gap(0.0, 0);
+    emerg.push_word(0.5 * half_max, 1.0, 0);
+    let o = Options { stretch: 1.0, tracking: 0.0, emergency_stretch: 1.0, adjacent_penalty: 0.0, lines: Some(LineCount::Exactly(2)), ..Options::default() };
+    let r = solve(&emerg, &[half_max, 0.25 * half_max], &o).unwrap();
+    assert_all_finite(&emerg, &r, "emerg_scaled");
+    assert_eq!(r.lines[0].cost, 13.5);
+
+    let mut end_fit = Paragraph::new(half_max);
+    end_fit.push_word(half_max, 1.0, 0);
+    end_fit.push_gap(0.0, 0);
+    end_fit.push_word(0.0, 1.0, 2);
+    let o = Options { mode: Mode::Strict, stretch: 1.0, tracking: 0.0, last_line: 1.0, widow_penalty: 300.0, ending: Ending::Fit, adjacent_penalty: 0.0, lines: Some(LineCount::Exactly(2)), ..Options::default() };
+    let r = solve(&end_fit, &[half_max, half_max], &o).unwrap();
+    assert_all_finite(&end_fit, &r, "end_fit_scaled");
+    assert_eq!(r.lines[1].cost, 13.5);
+
+    // Pruning predicate avoids Inf * 0.0 = NaN when spaces * p.space overflows and shrink == 0.0.
+    let build_five = |space| {
+        let mut p = Paragraph::new(space);
+        for i in 0..5 {
+            if i > 0 {
+                p.push_gap(0.0, 2);
+            }
+            p.push_word(10.0, 1.0, 2);
+        }
+        p
+    };
+    let mono_opts = Options { mode: Mode::Strict, stretch: 0.0, shrink: 0.0, tracking: 0.0, emergency_stretch: 0.0, adjacent_penalty: 0.0, widow_penalty: 0.0, ..Options::default() };
+    let small_p = build_five(4.0);
+    let huge_p = build_five(1e308);
+    assert_eq!(solve(&small_p, &[20.0], &mono_opts).unwrap(), solve(&huge_p, &[20.0], &mono_opts).unwrap());
 
     // finish() with residual / gaps overflowing to +Inf clamps word_spacing to f64::MAX.
     let mut tiny_gap = Paragraph::new(4.0);
@@ -706,7 +771,7 @@ fn overflowing_flexibility_budgets_and_targets_keep_lines_finite() {
     tiny_gap.inner = vec![0.0, 1e-308, 1e-308];
     let o = Options { mode: Mode::Balanced, stretch: 0.0, tracking: 0.0, lines: Some(LineCount::Exactly(2)), ..Options::default() };
     let r = solve(&tiny_gap, &[1e200, 100.0], &o).unwrap();
-    assert_all_finite(&r, "tiny_gap");
+    assert_all_finite(&tiny_gap, &r, "tiny_gap");
     assert_eq!(r.lines[0].word_spacing, f64::MAX);
 }
 
