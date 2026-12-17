@@ -236,7 +236,7 @@ impl CpuCanvas {
     }
 
     /// Paints the runtime's last frame at `size` physical pixels (or capped by `cap`: `<= 1.25x`
-    /// / `<= 2.0M` px for `Boot`, `<= 2.0x` / `<= 6.0M` soft / `<= 8.3M` hard px for `Permanent`, keeping CSS
+    /// / `<= 2.0M` px for `Boot`, `<= 2.0x` / `<= 8.3M` soft / `<= 8.3M` hard px for `Permanent`, keeping CSS
     /// dimensions at `100% x 100%`) and puts what changed on the canvas. Degradable GPU-only features (`LayerBlur`,
     /// `TurnedLayer`, nested `BackdropBlur`, `Effect`, `NativeSurface`, `LinearBlend`) paint live
     /// via `Scene::degraded(true)` instead of freezing frames; non-degradable reasons (`SlugText`,

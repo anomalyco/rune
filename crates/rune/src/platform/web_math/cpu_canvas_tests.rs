@@ -279,7 +279,7 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
     assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
     assert_eq!(CPU_PERMANENT_MAX_DPR, 2.0);
-    assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 6_000_000);
+    assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 8_300_000);
     assert_eq!(CPU_PERMANENT_HARD_MAX_PIXELS, 8_300_000);
 
     assert_eq!(CpuBackingCap::for_reason(CpuReason::PendingGpu), CpuBackingCap::Boot);
@@ -322,13 +322,23 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert_eq!(phone_perm, (880, 1912));
     assert_eq!(cpu_backing_size(phone, 3.0, cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Native)), phone);
 
-    // 2x MBP 14" (3024 x 1964 = 5.94M <= 6M soft): stays full 2.0x in Permanent.
-    assert_eq!(cpu_backing_scale_for_size((3024, 1964), 2.0, CpuBackingCap::Permanent), 2.0);
-    assert_eq!(cpu_backing_size((3024, 1964), 2.0, 2.0), (3024, 1964));
-
-    // 4K @ 1x (3840 x 2160 = 8.29M): floored at 1.0x and <= 8.3M hard ceiling -> stays crisp 1.0x.
-    assert_eq!(cpu_backing_scale_for_size((3840, 2160), 1.0, CpuBackingCap::Permanent), 1.0);
-    assert_eq!(cpu_backing_size((3840, 2160), 1.0, 1.0), (3840, 2160));
+    // 14"/16" MBP and 4K (1x-2x, <= 8.3M) stay native 1:1 in Permanent (no paint_at_scale blur).
+    for (sz, dpr) in [
+        ((3024, 1964), 2.0f32),
+        ((3456, 2234), 2.0),
+        ((3840, 2010), 1.25),
+        ((3840, 2160), 1.0),
+        ((3840, 2160), 1.25),
+        ((3840, 2160), 1.5),
+        ((3840, 2160), 2.0),
+    ] {
+        assert_eq!(cpu_backing_scale_for_size(sz, dpr, CpuBackingCap::Permanent), dpr, "{sz:?}@{dpr}");
+        assert_eq!(cpu_backing_size(sz, dpr, dpr), sz, "{sz:?}@{dpr}");
+    }
+    // 5K @ 2x (14.75M) stays capped at <= 8.3M; 5K @ 3x caps to 2.0x DPR (3413x1920 = 6.55M).
+    assert!(cpu_backing_scale_for_size((5120, 2880), 2.0, CpuBackingCap::Permanent) < 2.0);
+    assert_eq!(cpu_backing_scale_for_size((5120, 2880), 3.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_size((5120, 2880), 3.0, 2.0), (3413, 1920));
 
     // Standard 1x desktop (1280 x 800): uncapped in both Boot and Permanent (no upgrade redraw).
     assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, CpuBackingCap::Boot), 1.0);
@@ -339,11 +349,14 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     for (label, native_size, native_dpr, perm_ceiling) in [
         ("1920x1200 1x", (1920, 1200), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("3024x1964 2x", (3024, 1964), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("16\" MBP 2x", (3456, 2234), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("3440x1440 1x", (3440, 1440), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("iPad Pro 13 2x", (2048, 2732), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K max 1.25x", (3840, 2010), 1.25f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("4K 1.25x", (3840, 2160), 1.25f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("4K Retina 2x", (3840, 2160), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("4K 1x", (3840, 2160), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
-        ("5K Retina 2x", (5120, 2880), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("5K Retina 2x", (5120, 2880), 2.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
         ("5K Retina 3x", (5120, 2880), 3.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("8K 1x", (7680, 4320), 1.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
         ("8K 2x", (7680, 4320), 2.0f32, CPU_PERMANENT_HARD_MAX_PIXELS),
@@ -913,7 +926,7 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     // 1. Tall 440 x 5000 CSS island at DPR 3 whose host size was clamped to 4096 px tall:
     // computing scale against clamped `(1320, 4096)` would pick 2.0x and let `paint_at_scale(2.0)`
     // allocate `880 x 10000 = 8.8M` px (> 8.3M hard cap). Using `cpu_effective_native_size` keeps
-    // the actual painted buffer strictly within soft (6M) and hard (8.3M) limits.
+    // the actual painted buffer strictly within the 8.3M soft and hard limits.
     let clamped_host = (1320u32, 4096u32);
     let tall_vp = (440.0f32, 5000.0f32);
     let paint_native = cpu_effective_native_size(clamped_host, tall_vp, 3.0);
@@ -922,7 +935,7 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     assert!(tall_scale < 2.0, "440x5000@3x must scale below 2.0x, got {tall_scale}");
     let tall_size = cpu_backing_size(paint_native, 3.0, tall_scale);
     let tall_px = u64::from(tall_size.0) * u64::from(tall_size.1);
-    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 6M");
+    assert!(tall_px <= CPU_PERMANENT_SOFT_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
     assert!(tall_px <= CPU_PERMANENT_HARD_MAX_PIXELS, "tall island {tall_size:?} ({tall_px} px) > 8.3M");
 
     let mut tall_rt = Runtime::new(
