@@ -333,6 +333,9 @@ fn is_embedded_inter_first_char(c: char) -> bool {
 ))]
 #[inline]
 fn run_needs_full_inter(text: &str, range: Range<usize>) -> bool {
+    if range == (usize::MAX..0) {
+        return false;
+    }
     let Some(slice) = text.get(range) else {
         return true;
     };
@@ -393,6 +396,7 @@ mod tests {
         let covered = "Hello\n\r\tcafé Ω Привет € → ⌘ \u{FFFD}";
         assert!(!run_needs_full_inter(covered, 0..covered.len()));
         assert!(!run_needs_full_inter(covered, 0..0));
+        assert!(!run_needs_full_inter(covered, usize::MAX..0));
         assert!(!run_needs_full_inter("abc", 0..0));
         assert!(run_needs_full_inter("é", 1..1));
         assert!(run_needs_full_inter("abc", 99..99));
