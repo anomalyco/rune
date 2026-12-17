@@ -290,6 +290,25 @@ impl MetalPass {
             return Self::invalid(rec);
         };
         drop(d);
+        if desc
+            .color_attachments
+            .iter()
+            .flatten()
+            .any(|a| a.resolve_target.is_some_and(|r| r.raw.texture.is_some()))
+        {
+            let mut rec_guard = rec.lock();
+            for attachment in desc.color_attachments.iter().flatten() {
+                if let Some(resolve) = attachment.resolve_target
+                    && let Some(tex) = &resolve.raw.texture
+                {
+                    let range = SubresourceRange::single(
+                        resolve.raw.range.base_mip,
+                        resolve.raw.range.base_layer,
+                    );
+                    rec_guard.record_pending_init(tex, range);
+                }
+            }
+        }
         let context = PassContext::new(
             &color_formats[..desc.color_attachments.len().min(MAX_COLOR_ATTACHMENTS)],
             ds_format,
@@ -306,3 +325,7 @@ impl MetalPass {
         Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
+
+#[cfg(test)]
+#[path = "begin_tests.rs"]
+mod tests;
