@@ -324,7 +324,7 @@ impl<S: 'static> App<S> {
 
     #[cfg(target_os = "ios")]
     pub fn try_run(self) -> Result<(), String> {
-        crate::platform::ios::run(self)
+        ios_try_run(self)
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))]
@@ -471,4 +471,9 @@ fn android_try_run<S: 'static>(mut app: App<S>) -> Result<(), String> {
         Box::new(move |_| vec![crate::WindowSpec::from_app(key, app).into()]),
         inspect,
     )
+}
+
+#[cfg(target_os = "ios")]
+fn ios_try_run<S: 'static>(app: App<S>) -> Result<(), String> {
+    crate::platform::target_hooks::ios_run(crate::platform::target_hooks::ErasedIosApp::from_app(app))
 }

@@ -9,11 +9,11 @@ use crate::platform::ios::drag_drop::DropSessionKind;
 
 use super::BoxedApp;
 
-impl<S: 'static> BoxedApp<S> {
+impl BoxedApp {
     pub(super) fn has_drop_targets_impl(&self) -> bool {
-        self.host
-            .as_ref()
-            .is_some_and(|host| host.runtime().has_drop_targets())
+        self.state
+            .core()
+            .is_some_and(|core| core.has_drop_targets())
     }
 
     pub(super) fn drop_hover_enter_impl(
@@ -22,9 +22,8 @@ impl<S: 'static> BoxedApp<S> {
         at: (f32, f32),
         allowed: DragOperations,
     ) -> Option<DragOperation> {
-        let host = self.host.as_mut()?;
-        let rt = host.runtime_mut();
-        let mapped = rt.map_window_point(at.0, at.1);
+        let mapped = self.state.map_window_point(at.0, at.1);
+        let rt = self.state.core_mut()?;
         let _input = crate::input::time::arrived_now();
         match kind {
             DropSessionKind::Unsupported => return None,
@@ -35,7 +34,7 @@ impl<S: 'static> BoxedApp<S> {
                 rt.drag_text_with(mapped, Mods::default(), allowed);
             }
             DropSessionKind::FilesAndText(paths) => {
-                rt.core_mut().drag_files_and_text_with_selected(
+                rt.drag_files_and_text_with_selected(
                     paths.clone(),
                     mapped,
                     Mods::default(),
@@ -44,7 +43,7 @@ impl<S: 'static> BoxedApp<S> {
                 );
             }
         }
-        rt.evaluate_drop_operation()
+        self.state.evaluate_drop_operation()
     }
 
     pub(super) fn drop_hover_move_impl(
@@ -52,20 +51,22 @@ impl<S: 'static> BoxedApp<S> {
         at: (f32, f32),
         allowed: DragOperations,
     ) -> (bool, Option<DragOperation>) {
-        let Some(host) = self.host.as_mut() else {
+        if self.host.is_none() {
+            return (false, None);
+        }
+        let mapped = self.state.map_window_point(at.0, at.1);
+        let Some(rt) = self.state.core_mut() else {
             return (false, None);
         };
-        let rt = host.runtime_mut();
-        let mapped = rt.map_window_point(at.0, at.1);
         let _input = crate::input::time::arrived_now();
         let queued = rt.drag_files_to_with(mapped, Mods::default(), allowed);
-        (queued, rt.evaluate_drop_operation())
+        (queued, self.state.evaluate_drop_operation())
     }
 
     pub(super) fn drop_hover_leave_impl(&mut self) {
-        if let Some(host) = self.host.as_mut() {
+        if let Some(rt) = self.state.core_mut() {
             let _input = crate::input::time::arrived_now();
-            host.runtime_mut().drag_files_leave();
+            rt.drag_files_leave();
         }
     }
 
@@ -77,16 +78,18 @@ impl<S: 'static> BoxedApp<S> {
         allowed: DragOperations,
         operation: Option<DragOperation>,
     ) {
-        let Some(host) = self.host.as_mut() else {
+        if self.host.is_none() {
+            return;
+        }
+        let mapped = self.state.map_window_point(at.0, at.1);
+        let Some(rt) = self.state.core_mut() else {
             return;
         };
-        let rt = host.runtime_mut();
-        let mapped = rt.map_window_point(at.0, at.1);
         let _input = crate::input::time::arrived_now();
         match (paths.is_empty(), text) {
             (false, Some(text)) => {
                 crate::marks::first_input("drop");
-                rt.core_mut().drop_files_and_text_with(
+                rt.drop_files_and_text_with(
                     paths,
                     text,
                     mapped,
@@ -110,14 +113,16 @@ impl<S: 'static> BoxedApp<S> {
     }
 
     pub(super) fn begin_drag_out_at_impl(&mut self, x: f32, y: f32) -> Option<DragOutStart> {
-        let host = self.host.as_mut()?;
+        if self.host.is_none() {
+            return None;
+        }
         let _input = crate::input::time::arrived_now();
-        host.runtime_mut().begin_drag_out_at_window(x, y)
+        self.state.begin_drag_out_at_window(x, y)
     }
 
     pub(super) fn finish_drag_out_impl(&mut self, path: String, outcome: DragOutcome) {
-        if let Some(host) = self.host.as_mut() {
-            host.runtime_mut().finish_drag_out(path, outcome);
+        if let Some(rt) = self.state.core_mut() {
+            rt.finish_drag_out(path, outcome);
         }
     }
 }

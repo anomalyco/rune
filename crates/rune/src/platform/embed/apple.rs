@@ -95,7 +95,7 @@ impl LayerHostCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn from_core_animation_layer_with(
+    pub(super) unsafe fn from_core_animation_layer_with(
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
@@ -117,7 +117,7 @@ impl LayerHostCore {
         )
     }
 
-    unsafe fn attach_core_animation_layer(
+    pub(super) unsafe fn attach_core_animation_layer(
         &mut self,
         rt: &mut RuntimeCore,
         layer: *mut c_void,
@@ -356,7 +356,7 @@ impl<S: 'static> LayerHost<S> {
         .map_err(String::from)
     }
 
-    #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+    #[cfg(all(test, target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn from_core_animation_layer_configured_with(
         layer: *mut c_void,
@@ -535,31 +535,9 @@ impl<S: 'static> LayerHost<S> {
         now: Instant,
     ) -> Self {
         let host_wake = wake.clone();
-        #[cfg(target_os = "ios")]
-        let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake.clone());
         let mut rt = runtime_for_configured(spec, state, size, Env::new(dark, scale), wake, config);
         #[cfg(target_os = "ios")]
-        {
-            rt.set_touch_controls(true);
-            rt.core_mut().host.open_urls_natively = true;
-            rt.core_mut().host.text_menus = true;
-            let text_scale = crate::platform::text_scale::current();
-            core.last_system_text_scale = text_scale;
-            rt.set_system_text_scale(text_scale);
-            let hc = crate::platform::hour_cycle::current();
-            core.last_system_hour_cycle = hc;
-            rt.core_mut().sync_os_hour_cycle(hc);
-            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
-            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
-            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
-            rt.set_bold_text(crate::platform::preferences::bold_text());
-            rt.set_button_shapes(crate::platform::preferences::button_shapes());
-            rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
-            rt.set_invert_colors(crate::platform::preferences::invert_colors());
-            rt.set_system_accent(crate::system_accent());
-            crate::platform::text_scale::follow_waker(text_scale_wake);
-            crate::platform::hour_cycle::follow_waker(hour_cycle_wake);
-        }
+        configure_ios_runtime(&mut core, rt.core_mut(), host_wake.clone());
         rt.set_wide_color_depth(wide_color_depth);
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
@@ -592,73 +570,30 @@ impl<S: 'static> LayerHost<S> {
         }
     }
 
-    /// Flushes clipboard work while reading interactive pastes synchronously on the UIKit main
-    /// thread so iOS 16+ honors active user-initiated paste authorization (`paste:` / Cmd+V) and
-    /// suppresses the system "Allow Paste" alert. Routes through normal `flush_clipboard` when a
-    /// `MemoryClipboard` is installed so headless tests never touch `UIPasteboard`.
-    #[cfg(target_os = "ios")]
-    pub(crate) fn flush_clipboard_with_sync_paste(
-        &mut self,
-        reply_sender: &std::sync::mpsc::Sender<crate::clipboard::Reply>,
-    ) {
-        if self.rt.core().has_memory_clipboard() {
-            self.flush_clipboard();
-            return;
-        }
-        if self.clipboard.is_none() {
-            return;
-        }
-        let pastes = self.rt.core_mut().take_paste_requests();
-        // Flush any copy/clear/read work first so same-turn writes bump `in_flight_writes` and
-        // preserve strict FIFO `Write -> Read` ordering.
-        self.flush_clipboard();
-        if pastes.is_empty() {
-            return;
-        }
-        let mut delivered_immediate = false;
-        for paste in pastes {
-            let forms = self.rt.core().paste_forms(paste.target.as_deref());
-            let purpose = crate::clipboard::Purpose::PasteQueued { id: paste.id, forms };
-            match rune_transfer::clipboard::try_read_ios_paste_sync(
-                purpose,
-                reply_sender.clone(),
-                self.wake.clone(),
-            ) {
-                rune_transfer::clipboard::IosSyncPaste::Immediate(content) => {
-                    delivered_immediate |= self.rt.core_mut().complete_paste(paste.id, content);
-                }
-                rune_transfer::clipboard::IosSyncPaste::Queued => {}
-            }
-        }
-        if delivered_immediate {
-            (self.wake)();
-        }
-    }
+}
 
-    /// Drains asynchronous replies queued by [`Self::flush_clipboard_with_sync_paste`] when the
-    /// clipboard worker was running (for `own_pills` reconciliation or FIFO `Write -> Read`).
-    #[cfg(target_os = "ios")]
-    pub(crate) fn receive_ios_sync_paste(
-        &mut self,
-        replies: &std::sync::mpsc::Receiver<crate::clipboard::Reply>,
-    ) -> bool {
-        let mut received = false;
-        for reply in replies.try_iter() {
-            match reply {
-                crate::clipboard::Reply::Content {
-                    purpose: crate::clipboard::Purpose::PasteQueued { id, .. },
-                    content,
-                } => {
-                    received |= self.rt.core_mut().paste_result_queued(id, Some(content));
-                }
-                crate::clipboard::Reply::PasteEmpty { id } => {
-                    received |= self.rt.core_mut().paste_result_queued(id, None);
-                }
-                _ => {}
-            }
-        }
-        received
-    }
+#[cfg(target_os = "ios")]
+pub(super) fn configure_ios_runtime(core: &mut LayerHostCore, rt: &mut RuntimeCore, wake: Waker) {
+    let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake);
+    rt.set_touch_controls(true);
+    rt.host.open_urls_natively = true;
+    rt.host.text_menus = true;
+    let text_scale = crate::platform::text_scale::current();
+    core.last_system_text_scale = text_scale;
+    rt.set_system_text_scale(text_scale);
+    let hc = crate::platform::hour_cycle::current();
+    core.last_system_hour_cycle = hc;
+    rt.sync_os_hour_cycle(hc);
+    rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+    rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
+    rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+    rt.set_bold_text(crate::platform::preferences::bold_text());
+    rt.set_button_shapes(crate::platform::preferences::button_shapes());
+    rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+    rt.set_invert_colors(crate::platform::preferences::invert_colors());
+    rt.set_system_accent(crate::system_accent());
+    crate::platform::text_scale::follow_waker(text_scale_wake);
+    crate::platform::hour_cycle::follow_waker(hour_cycle_wake);
 }
 
 pub(super) fn sync_embed_copy_src(

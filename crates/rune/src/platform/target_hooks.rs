@@ -30,8 +30,23 @@ use crate::app::IslandMemory;
 #[cfg(target_os = "android")]
 use crate::window::spec::{AnyWindowSpec, Display};
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod android;
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) mod incoming;
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod web;
+
+#[cfg(target_os = "android")]
+pub(crate) use android::AndroidDrawTarget;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use android::{AndroidPageState, ErasedAndroidPage};
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) use incoming::MobileIncomingSinks;
+#[cfg(target_os = "ios")]
+pub(crate) use ios::{ErasedIosApp, IosAppState, IosRuntimeTarget, PreparedIosApp};
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web::app::{ErasedWebApp, ErasedWebIsland};
@@ -364,6 +379,28 @@ pub(crate) fn android_run_windows(
 pub(crate) fn android_notify_opened() {
     if let Some(hooks) = get() {
         (hooks.android_notify_opened)();
+    }
+}
+
+#[cfg(target_os = "ios")]
+static IOS_RUN: OnceLock<fn(ErasedIosApp) -> Result<(), String>> = OnceLock::new();
+
+/// Registers the iOS standalone `App::try_run` hook. The first registration wins.
+#[cfg(target_os = "ios")]
+pub(crate) fn register_ios_run(run: fn(ErasedIosApp) -> Result<(), String>) {
+    IOS_RUN.get_or_init(|| run);
+}
+
+#[cfg(target_os = "ios")]
+#[inline]
+pub(crate) fn ios_run(app: ErasedIosApp) -> Result<(), String> {
+    if let Some(run) = IOS_RUN.get() {
+        return run(app);
+    }
+    rune_runtime::runtime::host_hooks::ensure_el_hooks();
+    match IOS_RUN.get() {
+        Some(run) => run(app),
+        None => Err("iOS host is not registered".into()),
     }
 }
 

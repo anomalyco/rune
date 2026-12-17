@@ -82,6 +82,7 @@ pub(super) struct IosSurfaceConfig {
 }
 
 impl IosSurfaceConfig {
+    #[cfg(test)]
     pub(super) fn from_app<S: 'static>(app: &crate::App<S>) -> Self {
         Self {
             wide_color: app.wide_color,
@@ -128,7 +129,6 @@ mod native {
         from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, objc_bool, sel,
     };
 
-    use crate::app::App;
     use crate::platform::ios::chrome;
     use crate::platform::ios::driver::{BoxedApp, IosApp};
     use crate::platform::ios::links;
@@ -635,7 +635,7 @@ mod native {
     ///
     /// Starts `embed::prewarm()` before `BoxedApp::new` (`init`) and `UIApplicationMain` unless
     /// opted out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
-    pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+    pub(crate) fn run(app: crate::platform::target_hooks::ErasedIosApp) -> Result<(), String> {
         if !NSThread::is_main_thread() {
             return Err("rune: iOS apps must call rune::run / App::run on the main thread".into());
         }
@@ -643,13 +643,18 @@ mod native {
         if super::should_auto_prewarm(
             app.cpu_first,
             env_cpu_first.as_deref(),
-            app.gpu.is_some(),
+            app.has_gpu,
         ) {
             crate::platform::embed::prewarm();
         }
         crate::open_url::incoming::prepare();
         crate::app::remote_notification::prepare();
-        *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(MainThreadApp(BoxedApp::new(app)));
+        let mut incoming = None;
+        let prepared = app.prepare(&mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        let boxed = MainThreadApp(BoxedApp::new(prepared, incoming.unwrap_or_default()));
+        *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(boxed);
         // Force class + protocol registration before UIKit looks up delegate classes by name.
         let _app_cls = app_delegate_objc_class();
         let _scene_cls = rune_scene_delegate_class();

@@ -5,14 +5,17 @@ use crate::platform::ios::trackpad::{TrackpadOutput, apply_trackpad_output};
 
 use super::BoxedApp;
 
-impl<S: 'static> BoxedApp<S> {
+impl BoxedApp {
     pub(super) fn trackpad_impl(&mut self, output: TrackpadOutput, mods: Mods) {
-        let Some(host) = self.host.as_mut() else {
+        if self.host.is_none() {
             return;
-        };
+        }
         let dispatch = &mut self.trackpad_dispatch;
-        host.runtime_mut().with_scoped_driver(|core, app| {
-            apply_trackpad_output(core, &*app, output, mods, dispatch);
+        let mut output = Some(output);
+        self.state.with_scoped_driver(&mut |core, app| {
+            if let Some(output) = output.take() {
+                apply_trackpad_output(core, app, output, mods, dispatch);
+            }
         });
     }
 }
