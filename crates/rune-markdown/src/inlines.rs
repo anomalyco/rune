@@ -12,7 +12,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use crate::blocks::SpanLine;
+use crate::blocks::{SpanLine, split_lines};
 use crate::blocks::table::TableCellSlice;
 use crate::entities::decode_entity;
 use crate::event::{Event, LinkType, ReferenceDefinitions, Tag, TagEnd};
@@ -21,7 +21,8 @@ use crate::util::{is_space_or_tab, normalize_label};
 
 use delim::{DelimStack, DelimTag, flanking_flags};
 use emit::emit_tokens;
-use links::{extract_footnote_label, is_valid_raw_label, parse_inline_link, parse_link_label};
+pub(crate) use links::is_valid_raw_label;
+use links::{extract_footnote_label, parse_inline_link, parse_link_label};
 use scan::{BacktickIndex, FailCache, scan_autolink, scan_inline_html, scan_math};
 use segmap::SegMap;
 
@@ -93,6 +94,39 @@ struct BracketEntry {
     buf_start: usize,
     buf_end: usize,
     is_image: bool,
+}
+
+/// Default byte budget for cloning owned (escaped/multi-line) reference-link destinations and
+/// titles during inline parsing.
+pub(crate) fn default_ref_budget(len: usize) -> usize {
+    len.saturating_mul(16).max(65_536)
+}
+
+/// Parses `src` purely as inline content (no block parsing, no reference-definition extraction,
+/// and no footnote definitions), splitting lines per CommonMark §2.1 so `\n`, `\r\n`, and `\r`
+/// preserve exact UTF-8 byte offsets in `src`.
+pub(crate) fn parse_inline<'a>(
+    src: &'a str,
+    options: Options,
+    refdefs: &ReferenceDefinitions<'a>,
+) -> Vec<(Event<'a>, Range<usize>)> {
+    let lines: Vec<SpanLine> = split_lines(src)
+        .map(|raw| SpanLine {
+            start: raw.start,
+            end: raw.content_end,
+            nl_end: raw.end,
+        })
+        .collect();
+    let footnotes = BTreeSet::new();
+    let mut ctx = InlineCtx {
+        options,
+        refdefs,
+        footnotes: &footnotes,
+        ref_budget: default_ref_budget(src.len()),
+    };
+    let mut out = Vec::new();
+    parse_lines(src, &lines, &mut ctx, &mut out);
+    out
 }
 
 /// Parses inline content across one or more stripped source lines.
@@ -305,6 +339,7 @@ fn parse_segmap<'a>(
                     toks.push(Tok::Start(tag, full.clone(), i..in_s));
                     toks.push(Tok::RawText(in_s..in_e));
                     toks.push(Tok::End(TagEnd::Link, full, in_e..total_e));
+                    min_valid_link_id = next_bracket_id;
                     i = total_e;
                     text_start = i;
                 } else if let Some(total_e) = scan_inline_html(&buf[..end], i, &mut cache) {

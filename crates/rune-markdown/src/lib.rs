@@ -90,6 +90,38 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Creates an inline-only parser for `text` with the requested extension [`Options`] and no
+    /// link reference definitions.
+    ///
+    /// Block-level syntax (headings, lists, thematic breaks, indented code, fenced code, HTML
+    /// blocks, and link reference definitions) is not parsed; line endings (`\n`, `\r\n`, `\r`)
+    /// are split per CommonMark §2.1 with exact UTF-8 byte offsets.
+    #[must_use]
+    pub fn new_inline(text: &'a str, options: Options) -> Self {
+        let empty = ReferenceDefinitions::new();
+        Self::new_inline_with_refs(text, options, &empty)
+    }
+
+    /// Creates an inline-only parser for `text` resolving reference links against `refdefs`
+    /// without parsing block structure or cloning `refdefs`.
+    ///
+    /// No link reference definitions are extracted from `text`, so
+    /// [`Self::reference_definitions`] is always empty. Because inline-only input has no
+    /// footnote definitions, `[^label]` remains literal text even when
+    /// [`Options::ENABLE_FOOTNOTES`] is set.
+    #[must_use]
+    pub fn new_inline_with_refs(
+        text: &'a str,
+        options: Options,
+        refdefs: &ReferenceDefinitions<'a>,
+    ) -> Self {
+        let events = inlines::parse_inline(text, options, refdefs);
+        Self {
+            events: events.into_iter(),
+            refdefs: ReferenceDefinitions::new(),
+        }
+    }
+
     /// Returns all CommonMark §4.7 link reference definitions parsed from the input.
     ///
     /// Available immediately after construction, before consuming any events.
