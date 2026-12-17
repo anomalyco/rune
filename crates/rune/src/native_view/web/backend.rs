@@ -28,7 +28,7 @@ fn create_dom_pair(id: NativeViewId, raw_handle_id: u32) -> Option<(web_sys::Htm
     let clip_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
     clip_el.set_attribute("data-rune-native-view-id", &id.get().to_string()).ok()?;
     clip_el.style().set_css_text(
-        "position:absolute;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;",
+        "position:absolute;left:0;top:0;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;",
     );
 
     let container_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;

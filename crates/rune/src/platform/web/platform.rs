@@ -113,7 +113,13 @@ extern "C" {
         container_el: &JsValue,
     );
     #[wasm_bindgen(js_name = syncNativeViews)]
-    pub(super) fn sync_native_views(handle: &JsValue, json: &str);
+    pub(super) fn sync_native_views(
+        handle: &JsValue,
+        scale: f64,
+        prune: bool,
+        updates: &[f64],
+        clip_paths: &str,
+    );
     #[wasm_bindgen(js_name = focusNativeView)]
     pub(super) fn focus_native_view(handle: &JsValue, json: &str);
     #[wasm_bindgen(js_name = hasNativeViewFocus)]

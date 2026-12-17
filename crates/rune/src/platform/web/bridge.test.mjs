@@ -9380,11 +9380,50 @@ test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch
     }
 });
 
+function packNvUpdates(items) {
+    const nums = new Float64Array(items.length * 14);
+    const clips = [];
+    for (let k = 0; k < items.length; k += 1) {
+        const it = items[k];
+        const off = k * 14;
+        const big = BigInt(it.id);
+        nums[off] = Number(big & 0xffffffffn);
+        nums[off + 1] = Number((big >> 32n) & 0xffffffffn);
+        if (it.hide) {
+            nums[off + 12] = 16;
+            continue;
+        }
+        const [cx, cy, cw, ch] = it.c;
+        const [ix, iy, iw, ih] = it.i;
+        nums[off + 2] = cx; nums[off + 3] = cy; nums[off + 4] = cw; nums[off + 5] = ch;
+        nums[off + 6] = ix; nums[off + 7] = iy; nums[off + 8] = iw; nums[off + 9] = ih;
+        nums[off + 10] = it.r ?? 0;
+        nums[off + 11] = it.o ?? 1;
+        let flags = 0;
+        if (it.in) flags |= 1;
+        if (it.occ) flags |= 2;
+        const cpChanged = it.cpChanged ?? (it.cp !== undefined);
+        if (cpChanged) flags |= 8;
+        if (it.cp) {
+            flags |= 4;
+            if (cpChanged) clips.push(it.cp);
+        }
+        nums[off + 12] = flags;
+        nums[off + 13] = it.z ?? 1;
+    }
+    return [nums, clips.join('\0')];
+}
+
+function syncNv(h, items, { scale = 1, prune = false } = {}) {
+    const [nums, clips] = packNvUpdates(items);
+    bridge.syncNativeViews(h, scale, prune, nums, clips);
+}
+
 test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
     const { h, doc } = setup();
     try {
         // Lazy layer creation: empty sync creates no DOM layer.
-        bridge.syncNativeViews(h, '[]');
+        syncNv(h, []);
         assert.equal(h.nativeViews, null);
 
         const makeSlot = id => {
@@ -9407,40 +9446,53 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         assert.equal(h.nativeViews.getAttribute('data-rune-native-views'), '');
         assert.ok(h.nativeViews.style.cssText.includes('pointer-events:none'));
         assert.ok(h.nativeViews.style.cssText.includes('z-index:2'));
+        assert.ok(slotA.clipEl.style.cssText.includes('left:0;top:0'));
+        assert.ok(slotA.containerEl.style.cssText.includes('left:0;top:0'));
         assert.ok(h.nativeViewStyle, 'container auto-sizing style rule must be installed');
         const bodyKids = doc.body.children;
         assert.ok(bodyKids.indexOf(h.nativeViews) > bodyKids.indexOf(h.a11y), 'nativeViews must follow a11y in DOM order');
 
         const cp = "path(evenodd, 'M0 0H200V95H0Z M20 10H80V40H20Z')";
-        bridge.syncNativeViews(h, JSON.stringify([
+        syncNv(h, [
             { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, o: 0.85, cp, z: 1 },
             { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], in: true, z: 2 },
-        ]));
+        ]);
 
-        assert.ok(slotA.clipEl.style.cssText.includes('left:10px;top:0px;width:200px;height:95px'));
-        assert.ok(slotA.clipEl.style.cssText.includes('display:block;visibility:visible;pointer-events:auto;z-index:1'));
-        assert.ok(slotA.clipEl.style.cssText.includes('opacity:0.85'));
-        assert.ok(slotA.clipEl.style.cssText.includes(`clip-path:${cp}`));
+        assert.equal(slotA.clipEl.style.transform, 'translate3d(10px,0px,0)');
+        assert.equal(slotA.clipEl.style.width, '200px');
+        assert.equal(slotA.clipEl.style.height, '95px');
+        assert.equal(slotA.clipEl.style.display, 'block');
+        assert.equal(slotA.clipEl.style.visibility, 'visible');
+        assert.equal(slotA.clipEl.style.pointerEvents, 'auto');
+        assert.equal(slotA.clipEl.style.zIndex, '1');
+        assert.equal(slotA.clipEl.style.opacity, '0.85');
+        assert.equal(slotA.clipEl.style.clipPath, cp);
         assert.equal(slotA.clipEl.inert, false);
-        assert.ok(slotA.containerEl.style.cssText.includes('left:0px;top:-25px;width:200px;height:120px'));
-        assert.ok(slotA.containerEl.style.cssText.includes('border-radius:12px'));
+        assert.equal(slotA.containerEl.style.transform, 'translate3d(0px,-25px,0)');
+        assert.equal(slotA.containerEl.style.width, '200px');
+        assert.equal(slotA.containerEl.style.height, '120px');
+        assert.equal(slotA.containerEl.style.borderRadius, '12px');
 
-        assert.ok(slotB.clipEl.style.cssText.includes('pointer-events:none;z-index:2'));
+        assert.equal(slotB.clipEl.style.pointerEvents, 'none');
+        assert.equal(slotB.clipEl.style.zIndex, '2');
         assert.equal(slotB.clipEl.inert, true);
-        assert.ok(slotB.containerEl.style.cssText.includes('pointer-events:none'));
+        assert.equal(slotB.containerEl.style.pointerEvents, 'none');
 
         // Reordering z-index flips stacking via CSS z-index WITHOUT moving iframe wrappers in DOM.
         let moves = 0;
         const origInsert = h.nativeViews.insertBefore.bind(h.nativeViews);
         h.nativeViews.insertBefore = (node, ref) => { moves += 1; return origInsert(node, ref); };
-        bridge.syncNativeViews(h, JSON.stringify([
+        syncNv(h, [
             { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], occ: true, cp: 'inset(50%)', z: 1 },
-            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, z: 2 },
-        ]));
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, cp: '', z: 2 },
+        ]);
         assert.equal(moves, 0, 'z-order changes must never reparent live iframe wrappers');
-        assert.ok(slotA.clipEl.style.cssText.includes('z-index:2'));
-        assert.ok(slotB.clipEl.style.cssText.includes('visibility:hidden;pointer-events:none;z-index:1'));
-        assert.ok(slotB.clipEl.style.cssText.includes('clip-path:inset(50%)'));
+        assert.equal(slotA.clipEl.style.zIndex, '2');
+        assert.equal(slotA.clipEl.style.clipPath, '');
+        assert.equal(slotB.clipEl.style.visibility, 'hidden');
+        assert.equal(slotB.clipEl.style.pointerEvents, 'none');
+        assert.equal(slotB.clipEl.style.zIndex, '1');
+        assert.equal(slotB.clipEl.style.clipPath, 'inset(50%)');
         assert.equal(slotB.clipEl.inert, true);
 
         // Keyboard shift translates nativeViews alongside canvas, a11y, and webImages.
@@ -9449,9 +9501,10 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         bridge.syncVisualViewport(h, 0, 300, 600);
         assert.ok(h.nativeViews.style.transform.includes('translate3d(0, -'), 'keyboard shift must translate nativeViews');
 
-        // Empty sync hides slots (preserving parent attachment for in_window() and iframe state).
-        bridge.syncNativeViews(h, '[]');
-        assert.ok(slotA.clipEl.style.cssText.includes('display:none'));
+        // Hide record hides slot without reparenting (preserving in_window() and iframe state).
+        syncNv(h, [{ id: '1', hide: true }, { id: '2', hide: true }]);
+        assert.equal(slotA.clipEl.style.display, 'none');
+        assert.equal(slotA.clipEl.style.pointerEvents, 'none');
         assert.equal(slotA.clipEl.parentElement, h.nativeViews);
         assert.equal(slotA.clipEl.inert, true);
 
@@ -9463,6 +9516,201 @@ test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z
         assert.equal(slotA.iframe.parentElement, slotA.containerEl);
     } finally {
         bridge.destroy(h);
+    }
+});
+
+test('syncNativeViews diffs styles without cssText rewrites, snaps DPR, handles occlusion/clear/u64 IDs, and prunes on request', () => {
+    const { h, doc } = setup();
+    try {
+        const trackStyle = el => {
+            const writes = [];
+            const raw = el.style;
+            el.style = new Proxy(raw, {
+                set(target, prop, value) {
+                    writes.push([String(prop), value]);
+                    target[prop] = value;
+                    return true;
+                },
+            });
+            return writes;
+        };
+        const makeSlot = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            bridge.attachNativeView(h, id, clipEl, containerEl);
+            return { clipEl, containerEl, clipWrites: trackStyle(clipEl), innerWrites: trackStyle(containerEl) };
+        };
+
+        const bigId = '9007199254740999'; // (1n << 53n) + 7n, exceeds f64 safe integer precision
+        const a = makeSlot('1');
+        const b = makeSlot(bigId);
+        const cp = "path(evenodd, 'M0 0H100V80H0Z M10 10H30V30H10Z')";
+
+        syncNv(h, [
+            { id: '1', c: [10.3, 20.1, 100, 80], i: [0, -12.6, 100, 92], r: 8, o: 0.5, cp, z: 1 },
+            { id: bigId, c: [5, 5, 60, 40], i: [0, 0, 60, 40], z: 2 },
+        ], { scale: 2 });
+
+        // DPR = 2 snapping: 10.3 -> 10.5, 20.1 -> 20, -12.6 -> -12.5.
+        assert.equal(a.clipEl.style.transform, 'translate3d(10.5px,20px,0)');
+        assert.equal(a.containerEl.style.transform, 'translate3d(0px,-12.5px,0)');
+        assert.equal(b.clipEl.style.transform, 'translate3d(5px,5px,0)');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false, 'sync must never rewrite clipEl.style.cssText');
+        assert.equal(a.innerWrites.some(([p]) => p === 'cssText'), false, 'sync must never rewrite containerEl.style.cssText');
+
+        // (a) Move-only update on `a` writes ONLY `clipEl.style.transform`; `b` is untouched.
+        a.clipWrites.length = 0; a.innerWrites.length = 0;
+        b.clipWrites.length = 0; b.innerWrites.length = 0;
+        syncNv(h, [
+            { id: '1', c: [14.7, 20.1, 100, 80], i: [0, -12.6, 100, 92], r: 8, o: 0.5, cp, cpChanged: false, z: 1 },
+        ], { scale: 2 });
+        assert.deepEqual(a.clipWrites, [['transform', 'translate3d(14.5px,20px,0)']]);
+        assert.deepEqual(a.innerWrites, []);
+        assert.deepEqual(b.clipWrites, []);
+        assert.deepEqual(b.innerWrites, []);
+
+        // (b) DPR = 1.5 snapping (10.4 * 1.5 = 15.6 -> 16 / 1.5; 20.1 * 1.5 = 30.15 -> 30 / 1.5 = 20).
+        a.clipWrites.length = 0;
+        syncNv(h, [
+            { id: '1', c: [10.4, 20.1, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, cp, cpChanged: false, z: 1 },
+        ], { scale: 1.5 });
+        assert.equal(a.clipEl.style.transform, `translate3d(${16 / 1.5}px,20px,0)`);
+
+        // (c) Occlusion toggle hides and restores clipPath; opacity/borderRadius/clipPath clear to ''.
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, occ: true, cp: 'inset(50%)', z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.visibility, 'hidden');
+        assert.equal(a.clipEl.style.clipPath, 'inset(50%)');
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 8, o: 0.5, occ: false, cp, z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.visibility, 'visible');
+        assert.equal(a.clipEl.style.clipPath, cp);
+        syncNv(h, [
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], r: 0, o: 1, cp: '', z: 1 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.opacity, '');
+        assert.equal(a.clipEl.style.clipPath, '');
+        assert.equal(a.containerEl.style.borderRadius, '');
+
+        // Missing slot with a clip-path still advances the clip cursor for subsequent slots.
+        syncNv(h, [
+            { id: '999', c: [0, 0, 10, 10], i: [0, 0, 10, 10], cp: 'inset(10%)', z: 1 },
+            { id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], cp: 'inset(25%)', z: 2 },
+        ], { scale: 1 });
+        assert.equal(a.clipEl.style.clipPath, 'inset(25%)');
+
+        // (e) Hide/show preserves parent attachment without rewriting cssText.
+        a.clipWrites.length = 0;
+        syncNv(h, [{ id: '1', hide: true }]);
+        assert.equal(a.clipEl.parentElement, h.nativeViews);
+        assert.equal(a.clipEl.style.display, 'none');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false);
+        a.clipWrites.length = 0;
+        syncNv(h, [{ id: '1', c: [10, 20, 100, 80], i: [0, 0, 100, 80], cp: 'inset(25%)', cpChanged: false, z: 2 }]);
+        assert.equal(a.clipEl.style.display, 'block');
+        assert.equal(a.clipWrites.some(([p]) => p === 'cssText'), false);
+
+        // (f) prune = true removes detached slots and clears nativeViewFocusedId; prune = false skips scan.
+        h.nativeViewFocusedId = bigId;
+        b.clipEl.remove();
+        syncNv(h, [], { prune: false });
+        assert.equal(h.nativeViewSlots.has(bigId), true);
+        syncNv(h, [], { prune: true });
+        assert.equal(h.nativeViewSlots.has(bigId), false);
+        assert.equal(h.nativeViewFocusedId, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncNativeViews skips stale re-parented slots without mutating new owner or desyncing clipPaths, and avoids 1px clipped content jitter', () => {
+    const { h: hA, doc } = setup();
+    const canvasB = doc.createElement('canvas');
+    doc.body.append(canvasB);
+    const hB = bridge.mount(canvasB, () => {}, false, false, false, 'data-testid');
+    try {
+        const makeEl = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            return { clipEl, containerEl };
+        };
+
+        // (a1) Canvas B adopts slot 1 before canvas A emits HIDE: B's wrapper stays untouched.
+        const s1 = makeEl('1');
+        bridge.attachNativeView(hA, '1', s1.clipEl, s1.containerEl);
+        syncNv(hA, [{ id: '1', c: [0, 0, 100, 50], i: [0, 0, 100, 50], z: 1 }]);
+        hA.nativeViewFocusedId = '1';
+
+        bridge.attachNativeView(hB, '1', s1.clipEl, s1.containerEl);
+        syncNv(hB, [{ id: '1', c: [30, 40, 200, 90], i: [0, 0, 200, 90], z: 3 }]);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+
+        syncNv(hA, [{ id: '1', hide: true }]);
+        assert.equal(hA.nativeViewSlots.has('1'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s1.clipEl.parentElement, hB.nativeViews);
+        assert.equal(s1.clipEl.style.display, 'block');
+        assert.equal(s1.clipEl.style.pointerEvents, 'auto');
+        assert.equal(s1.clipEl.inert, false);
+        assert.equal(s1.clipEl.style.transform, 'translate3d(30px,40px,0)');
+
+        // (a2) Canvas B adopts slot 2 before canvas A emits a clip-path update followed by valid slot 3:
+        // slot 2 is untouched by A, A drops slot 2 + focus, and slot 3 still gets its exact clipPath.
+        const s2 = makeEl('2');
+        const s3 = makeEl('3');
+        bridge.attachNativeView(hA, '2', s2.clipEl, s2.containerEl);
+        bridge.attachNativeView(hA, '3', s3.clipEl, s3.containerEl);
+        syncNv(hA, [
+            { id: '2', c: [0, 0, 80, 40], i: [0, 0, 80, 40], z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], z: 2 },
+        ]);
+        hA.nativeViewFocusedId = '2';
+
+        bridge.attachNativeView(hB, '2', s2.clipEl, s2.containerEl);
+        syncNv(hB, [{ id: '2', c: [12, 16, 150, 70], i: [0, 0, 150, 70], cp: 'inset(5%)', z: 4 }]);
+
+        syncNv(hA, [
+            { id: '2', c: [99, 99, 10, 10], i: [0, 0, 10, 10], cp: 'inset(40%)', z: 1 },
+            { id: '3', c: [0, 50, 80, 40], i: [0, 0, 80, 40], cp: 'inset(15%)', z: 2 },
+        ]);
+        assert.equal(hA.nativeViewSlots.has('2'), false);
+        assert.equal(hA.nativeViewFocusedId, null);
+        assert.equal(s2.clipEl.style.transform, 'translate3d(12px,16px,0)');
+        assert.equal(s2.clipEl.style.clipPath, 'inset(5%)');
+        assert.equal(s3.clipEl.style.clipPath, 'inset(15%)');
+
+        // (b) Fractional clip move with constant content origin (cx + ix, cy + iy) preserves scx + six and scy + siy.
+        const parseT = el => {
+            const m = /^translate3d\((-?[\d.]+)px,(-?[\d.]+)px,0\)$/.exec(el.style.transform);
+            assert.ok(m, `unexpected transform: ${el.style.transform}`);
+            assert.ok(!el.style.transform.includes('-0px'), `must not emit -0px: ${el.style.transform}`);
+            return [Number(m[1]), Number(m[2])];
+        };
+        for (const [scale, contentX, contentY, clips] of [
+            [2, 10.2, 20.2, [[10.0, 20.0], [10.3, 20.3], [10.4, 20.1], [10.6, 20.6]]],
+            [1.5, 10.2, 15.2, [[10.0, 15.0], [10.4, 15.4], [10.5, 15.1], [10.7, 15.6]]],
+        ]) {
+            const expectedX = Math.round(contentX * scale) / scale;
+            const expectedY = Math.round(contentY * scale) / scale;
+            for (const [cx, cy] of clips) {
+                syncNv(hA, [{ id: '3', c: [cx, cy, 80, 40], i: [contentX - cx, contentY - cy, 80, 40], cpChanged: false, z: 2 }], { scale });
+                const [scx, scy] = parseT(s3.clipEl);
+                const [six, siy] = parseT(s3.containerEl);
+                assert.ok(Math.abs((scx + six) - expectedX) < 1e-12, `scale=${scale} cx=${cx}: ${scx}+${six} != ${expectedX}`);
+                assert.ok(Math.abs((scy + siy) - expectedY) < 1e-12, `scale=${scale} cy=${cy}: ${scy}+${siy} != ${expectedY}`);
+            }
+        }
+    } finally {
+        bridge.destroy(hA);
+        bridge.destroy(hB);
     }
 });
 
@@ -9481,9 +9729,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         clipEl.insertBefore(containerEl, null);
 
         bridge.attachNativeView(h, '7', clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
 
         // 1. Forward Enter focuses first focusable child and emits `entered`.
         events.length = 0;
@@ -9569,9 +9815,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         );
 
         // 7. Going inert while focused reclaims focus back to canvas even if inert drops focus to body.
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 }]);
         await Promise.resolve();
         assert.equal(doc.activeElement, canvas);
 
@@ -9585,9 +9829,7 @@ test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, 
         );
 
         // 9. Focus leaving hosted DOM to an external host element emits `blurred` and Reclaim does NOT steal host focus.
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
         const hostInput = doc.createElement('input');
         doc.body.append(hostInput);
         firstInput.focus();
@@ -9625,9 +9867,7 @@ test('nativeViews large form (>256 focusable inputs) does not exit Tab early and
         clipEl.insertBefore(containerEl, null);
 
         bridge.attachNativeView(h, '9', clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([
-            { id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
-        ]));
+        syncNv(h, [{ id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 }]);
 
         // Tab on the 256th input (index 255) stays inside the form.
         events.length = 0;
@@ -11386,7 +11626,7 @@ test('preserveHostFocus retains pendingHostTabDir past microtasks, skips mirror 
         const nvInput = doc.createElement('input');
         containerEl.append(nvInput);
         bridge.attachNativeView(h, 7, clipEl, containerEl);
-        bridge.syncNativeViews(h, JSON.stringify([{ id: 7, c: [0, 0, 200, 40], i: [0, 0, 200, 40] }]));
+        syncNv(h, [{ id: 7, c: [0, 0, 200, 40], i: [0, 0, 200, 40] }]);
         assert.equal(h.a11y.inert, false);
         assert.equal(h.nativeViews.inert, false);
 

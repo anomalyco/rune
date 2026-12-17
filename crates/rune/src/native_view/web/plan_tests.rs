@@ -10,8 +10,9 @@ use super::super::cutout::{ClipCutout, MaskPlan};
 use super::super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
 use super::super::NativeViewId;
 use super::plan::{
-    WebFocusSignal, WebSlotPlan, build_frame_plan, css_clip_path, parse_focus_event,
-    responder_command_json, to_json,
+    SLOT_FLAG_CLIP_PATH_CHANGED, SLOT_FLAG_HAS_CLIP_PATH, SLOT_FLAG_HIDE, SLOT_FLAG_INERT,
+    SLOT_FLAG_OCCLUDED, SLOT_UPDATE_STRIDE, WebFocusSignal, WebSlotPlan, build_frame_plan,
+    css_clip_path, encode_slot_updates, parse_focus_event, responder_command_json,
 };
 
 fn make_draw(
@@ -182,27 +183,96 @@ fn build_frame_plan_deduplicates_last_winner_and_assigns_stacking_order_and_json
     assert_eq!(plans[1].clip_frame, [30.0, 20.0, 80.0, 40.0]);
     assert_eq!(plans[1].z_index, 2);
 
-    let parsed = rune_json::parse_owned(&to_json(&plans)).expect("valid json");
-    let arr = parsed.as_array().expect("json array");
-    assert_eq!(arr.len(), 2);
-    assert_eq!(arr[0]["id"], b.id().get().to_string());
-    assert_eq!(arr[0]["c"], json!([10.0, 10.0, 60.0, 40.0]));
-    assert_eq!(arr[0]["i"], json!([0.0, 0.0, 60.0, 40.0]));
-    assert_eq!(arr[0]["r"], json!(6.0));
-    assert_eq!(arr[0]["o"], json!(0.5));
-    assert_eq!(arr[0]["in"], json!(true));
-    assert_eq!(arr[0]["z"], json!(1));
+    let decode_id = |rec: &[f64]| (rec[0] as u32 as u64) | ((rec[1] as u32 as u64) << 32);
 
-    // Default fields are omitted on plain slot `a`.
-    assert_eq!(arr[1]["id"], a.id().get().to_string());
-    assert!(arr[1].get("r").is_none());
-    assert!(arr[1].get("o").is_none());
-    assert!(arr[1].get("in").is_none());
-    assert!(arr[1].get("occ").is_none());
-    assert!(arr[1].get("cp").is_none());
-    assert_eq!(arr[1]["z"], json!(2));
+    // Initial emit: both slots emitted with CLIP_PATH_CHANGED and exact numeric lanes.
+    let mut nums = Vec::new();
+    let mut clips = String::new();
+    encode_slot_updates(&[], &plans, &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), 2 * SLOT_UPDATE_STRIDE);
+    assert!(clips.is_empty());
+    let r0 = &nums[0..SLOT_UPDATE_STRIDE];
+    let r1 = &nums[SLOT_UPDATE_STRIDE..2 * SLOT_UPDATE_STRIDE];
+    assert_eq!(decode_id(r0), b.id().get());
+    assert_eq!(&r0[2..6], &[10.0, 10.0, 60.0, 40.0]);
+    assert_eq!(&r0[6..10], &[0.0, 0.0, 60.0, 40.0]);
+    assert_eq!(r0[10], 6.0);
+    assert_eq!(r0[11], 0.5);
+    assert_eq!(r0[12] as u32, SLOT_FLAG_INERT | SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(r0[13], 1.0);
+    assert_eq!(decode_id(r1), a.id().get());
+    assert_eq!(r1[10], 0.0);
+    assert_eq!(r1[11], 1.0);
+    assert_eq!(r1[12] as u32, SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(r1[13], 2.0);
 
-    assert_eq!(to_json(&[]), "[]");
+    // Identical frame emits nothing (and reuses cleared buffers).
+    encode_slot_updates(&plans, &plans, &[], false, &mut nums, &mut clips);
+    assert!(nums.is_empty() && clips.is_empty());
+
+    // Moving only `a` emits only `a` with no CLIP_PATH_CHANGED flag; `b` is skipped.
+    let mut moved = plans.clone();
+    moved[1].clip_frame[0] = 44.0;
+    encode_slot_updates(&plans, &moved, &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    assert_eq!(decode_id(&nums), a.id().get());
+    assert_eq!(nums[2], 44.0);
+    assert_eq!(nums[12] as u32, 0);
+    assert!(clips.is_empty());
+
+    // `newly_attached` and `force_all` (e.g. scale change) re-emit unchanged slots with CLIP_PATH_CHANGED.
+    encode_slot_updates(&moved, &moved, &[b.id()], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    assert_eq!(decode_id(&nums), b.id().get());
+    assert_eq!(nums[12] as u32, SLOT_FLAG_INERT | SLOT_FLAG_CLIP_PATH_CHANGED);
+
+    encode_slot_updates(&moved, &moved, &[], true, &mut nums, &mut clips);
+    assert_eq!(nums.len(), 2 * SLOT_UPDATE_STRIDE);
+    assert_eq!(nums[12] as u32 & SLOT_FLAG_CLIP_PATH_CHANGED, SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(nums[SLOT_UPDATE_STRIDE + 12] as u32 & SLOT_FLAG_CLIP_PATH_CHANGED, SLOT_FLAG_CLIP_PATH_CHANGED);
+
+    // Clip-path set (NUL-delimited across 2 slots), unchanged on move, toggled on occlusion, and cleared.
+    let mut with_cp = moved.clone();
+    with_cp[0].clip_path = Some("path(evenodd, 'M0 0H1V1H0Z')".into());
+    with_cp[1].clip_path = Some("inset(50%)".into());
+    with_cp[1].fully_occluded = true;
+    encode_slot_updates(&moved, &with_cp, &[], false, &mut nums, &mut clips);
+    assert_eq!(clips, "path(evenodd, 'M0 0H1V1H0Z')\0inset(50%)");
+    assert_eq!(nums[12] as u32, SLOT_FLAG_INERT | SLOT_FLAG_HAS_CLIP_PATH | SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(nums[SLOT_UPDATE_STRIDE + 12] as u32, SLOT_FLAG_OCCLUDED | SLOT_FLAG_HAS_CLIP_PATH | SLOT_FLAG_CLIP_PATH_CHANGED);
+
+    let mut cp_moved = with_cp.clone();
+    cp_moved[0].clip_frame[1] = 18.0;
+    encode_slot_updates(&with_cp, &cp_moved, &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    assert_eq!(nums[12] as u32, SLOT_FLAG_INERT | SLOT_FLAG_HAS_CLIP_PATH);
+    assert!(clips.is_empty(), "unchanged clip-path must not re-send string");
+
+    let mut cleared = cp_moved.clone();
+    cleared[0].clip_path = None;
+    cleared[1].fully_occluded = false;
+    cleared[1].clip_path = Some("path(evenodd, 'M0 0H2V2H0Z')".into());
+    encode_slot_updates(&cp_moved, &cleared, &[], false, &mut nums, &mut clips);
+    assert_eq!(nums[12] as u32, SLOT_FLAG_INERT | SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(nums[SLOT_UPDATE_STRIDE + 12] as u32, SLOT_FLAG_HAS_CLIP_PATH | SLOT_FLAG_CLIP_PATH_CHANGED);
+    assert_eq!(clips, "path(evenodd, 'M0 0H2V2H0Z')", "cleared slot must not consume a NUL segment");
+
+    // Removing `a` emits HIDE for `a` only; empty-to-empty emits nothing.
+    encode_slot_updates(&cleared, &cleared[..1], &[], false, &mut nums, &mut clips);
+    assert_eq!(nums.len(), SLOT_UPDATE_STRIDE);
+    assert_eq!(decode_id(&nums), a.id().get());
+    assert_eq!(nums[12] as u32, SLOT_FLAG_HIDE);
+    assert!(clips.is_empty());
+
+    encode_slot_updates(&[], &[], &[], false, &mut nums, &mut clips);
+    assert!(nums.is_empty() && clips.is_empty());
+
+    // 64-bit IDs above IEEE 754 f64 safe-integer precision (2^53 - 1) round-trip cleanly.
+    let big_id = NativeViewId::from_raw((1u64 << 53) + 0x1234_5679).expect("non-zero");
+    let mut big = cleared[0].clone();
+    big.view_id = big_id;
+    encode_slot_updates(&[], &[big], &[], false, &mut nums, &mut clips);
+    assert_eq!(decode_id(&nums), big_id.get());
 }
 
 #[test]

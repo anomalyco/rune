@@ -6001,8 +6001,15 @@ export function syncWebImages(h, json) {
     }
 }
 const NATIVE_VIEW_STYLE_CSS = '[data-rune-native-view-container]>*{position:absolute;inset:0;width:100%;height:100%;box-sizing:border-box}';
-const NATIVE_VIEW_HIDE_CSS = 'position:absolute;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;';
+const NATIVE_VIEW_CLIP_BASE_CSS = 'position:absolute;left:0;top:0;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;';
+const NATIVE_VIEW_INNER_BASE_CSS = 'position:absolute;left:0;top:0;width:0;height:0;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:auto;';
 const NATIVE_VIEW_SENTINEL_CSS = 'position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;pointer-events:none;clip-path:inset(50%);';
+const NV_UPDATE_STRIDE = 14;
+const NV_FLAG_INERT = 1;
+const NV_FLAG_OCCLUDED = 2;
+const NV_FLAG_HAS_CLIP_PATH = 4;
+const NV_FLAG_CLIP_PATH_CHANGED = 8;
+const NV_FLAG_HIDE = 16;
 const NATIVE_VIEW_FOCUSABLE_TAGS = new Set(['IFRAME', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
 
 function isNativeViewTarget(h, target) {
@@ -6331,6 +6338,10 @@ export function attachNativeView(h, id, clipEl, containerEl) {
     endSentinel.tabIndex = -1;
     endSentinel.style.cssText = NATIVE_VIEW_SENTINEL_CSS;
 
+    clipEl.style.cssText = NATIVE_VIEW_CLIP_BASE_CSS;
+    clipEl.inert = true;
+    containerEl.style.cssText = NATIVE_VIEW_INNER_BASE_CSS;
+
     if (containerEl.parentElement !== clipEl) clipEl.insertBefore(containerEl, null);
     clipEl.insertBefore(startSentinel, containerEl);
     clipEl.insertBefore(endSentinel, null);
@@ -6344,67 +6355,149 @@ export function attachNativeView(h, id, clipEl, containerEl) {
         visible: false,
         inert: true,
         fullyOccluded: false,
+        cur: {
+            display: 'none',
+            vis: '',
+            pe: '',
+            z: '',
+            o: '',
+            cp: '',
+            ct: '',
+            cw: '',
+            ch: '',
+            inert: true,
+            it: '',
+            iw: '',
+            ih: '',
+            ipe: '',
+            r: '',
+        },
     });
 }
 
-// Synchronizes visible hosted `El::native_view` DOM wrappers without reparenting live iframes
-// (stacking order is applied via CSS `z-index` on each clip wrapper).
-export function syncNativeViews(h, json) {
+// Synchronizes changed and hidden `El::native_view` DOM wrappers from a flat stride-14 `f64`
+// buffer (plus NUL-delimited changed `clip-path` strings) without reparenting live iframes or
+// rewriting `style.cssText`.
+export function syncNativeViews(h, scale, prune, updates, clipPaths) {
     if (h.disposed) return;
-    const items = json ? JSON.parse(json) : [];
-    for (const [id, slot] of h.nativeViewSlots) {
+    if (prune) {
+        for (const [id, slot] of h.nativeViewSlots) {
+            if (!h.nativeViews || slot.clipEl.parentElement !== h.nativeViews) {
+                if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
+                h.nativeViewSlots.delete(id);
+            }
+        }
+    }
+    const len = updates ? updates.length : 0;
+    if ((!h.nativeViews && len === 0) || len < NV_UPDATE_STRIDE) return;
+    const s = (scale > 0 && Number.isFinite(scale))
+        ? scale
+        : (globalThis.devicePixelRatio > 0 ? globalThis.devicePixelRatio : 1);
+    const snap = v => (Math.round(v * s) / s) || 0;
+    const cpStr = clipPaths || '';
+    let clipCursor = 0;
+    let needsReclaim = false;
+
+    for (let off = 0; off + NV_UPDATE_STRIDE <= len; off += NV_UPDATE_STRIDE) {
+        const idLo = updates[off];
+        const idHi = updates[off + 1];
+        const flags = updates[off + 12];
+        const id = idHi === 0 ? String(idLo) : (BigInt(idLo >>> 0) | (BigInt(idHi >>> 0) << 32n)).toString();
+        const isHide = (flags & NV_FLAG_HIDE) !== 0;
+        const cpChanged = !isHide && (flags & NV_FLAG_CLIP_PATH_CHANGED) !== 0;
+        const hasCp = !isHide && (flags & NV_FLAG_HAS_CLIP_PATH) !== 0;
+        let nextCp = '';
+        if (cpChanged && hasCp) {
+            const end = cpStr.indexOf('\0', clipCursor);
+            if (end === -1) {
+                nextCp = cpStr.slice(clipCursor);
+                clipCursor = cpStr.length;
+            } else {
+                nextCp = cpStr.slice(clipCursor, end);
+                clipCursor = end + 1;
+            }
+        }
+        const slot = h.nativeViewSlots.get(id);
+        if (!slot) continue;
         if (!h.nativeViews || slot.clipEl.parentElement !== h.nativeViews) {
             if (h.nativeViewFocusedId === id) h.nativeViewFocusedId = null;
             h.nativeViewSlots.delete(id);
+            continue;
         }
-    }
-    if (!h.nativeViews && !items.length) return;
-    const seen = new Set();
-    let needsReclaim = false;
-    for (const item of items) {
-        const id = String(item.id);
-        seen.add(id);
-        const slot = h.nativeViewSlots.get(id);
-        if (!slot) continue;
-        const [cx, cy, cw, ch] = item.c;
-        const [ix, iy, iw, ih] = item.i;
-        const rad = item.r ?? 0;
-        const inert = !!item.in;
-        const occ = !!item.occ;
-        const z = item.z ?? 1;
-        const cp = item.cp ?? '';
+        const cur = slot.cur;
+        const cs = slot.clipEl.style;
+
+        if (isHide) {
+            if (slot.visible) {
+                if (slotHoldsFocus(h, slot)) needsReclaim = true;
+                disarmNativeViewSentinels(h, id);
+                if (cur.display !== 'none') { cur.display = 'none'; cs.display = 'none'; }
+                if (cur.pe !== 'none') { cur.pe = 'none'; cs.pointerEvents = 'none'; }
+                if (!cur.inert) { cur.inert = true; slot.clipEl.inert = true; }
+                slot.visible = false;
+                slot.inert = true;
+                slot.fullyOccluded = false;
+            }
+            continue;
+        }
+
+        const cx = updates[off + 2];
+        const cy = updates[off + 3];
+        const cw = updates[off + 4];
+        const ch = updates[off + 5];
+        const ix = updates[off + 6];
+        const iy = updates[off + 7];
+        const iw = updates[off + 8];
+        const ih = updates[off + 9];
+        const rad = updates[off + 10];
+        const opacity = updates[off + 11];
+        const z = updates[off + 13];
+        const inert = (flags & NV_FLAG_INERT) !== 0;
+        const occ = (flags & NV_FLAG_OCCLUDED) !== 0;
         const interactive = !inert && !occ;
 
         if ((inert || occ) && slotHoldsFocus(h, slot)) {
             disarmNativeViewSentinels(h, id);
             needsReclaim = true;
         }
-        let clipCss = `position:absolute;left:${cx}px;top:${cy}px;width:${cw}px;height:${ch}px;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;display:block;visibility:${occ ? 'hidden' : 'visible'};pointer-events:${interactive ? 'auto' : 'none'};z-index:${z};`;
-        if (item.o !== undefined) clipCss += `opacity:${item.o};`;
-        if (cp) clipCss += `clip-path:${cp};`;
-        if (slot.clipEl.style.cssText !== clipCss) slot.clipEl.style.cssText = clipCss;
-        slot.clipEl.inert = !interactive;
 
-        let innerCss = `position:absolute;left:${ix}px;top:${iy}px;width:${iw}px;height:${ih}px;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:${interactive ? 'auto' : 'none'};`;
-        if (rad > 0) innerCss += `border-radius:${rad}px;`;
-        if (slot.containerEl.style.cssText !== innerCss) slot.containerEl.style.cssText = innerCss;
+        const scx = snap(cx);
+        const scy = snap(cy);
+        const ct = `translate3d(${scx}px,${scy}px,0)`;
+        const cwStr = `${cw}px`;
+        const chStr = `${ch}px`;
+        const vis = occ ? 'hidden' : 'visible';
+        const pe = interactive ? 'auto' : 'none';
+        const zStr = String(z);
+        const oStr = opacity < 0.999 ? String(opacity) : '';
+        if (cur.ct !== ct) { cur.ct = ct; cs.transform = ct; }
+        if (cur.cw !== cwStr) { cur.cw = cwStr; cs.width = cwStr; }
+        if (cur.ch !== chStr) { cur.ch = chStr; cs.height = chStr; }
+        if (cur.display !== 'block') { cur.display = 'block'; cs.display = 'block'; }
+        if (cur.vis !== vis) { cur.vis = vis; cs.visibility = vis; }
+        if (cur.pe !== pe) { cur.pe = pe; cs.pointerEvents = pe; }
+        if (cur.z !== zStr) { cur.z = zStr; cs.zIndex = zStr; }
+        if (cur.o !== oStr) { cur.o = oStr; cs.opacity = oStr; }
+        if (cpChanged && cur.cp !== nextCp) { cur.cp = nextCp; cs.clipPath = nextCp; }
+        const nextInert = !interactive;
+        if (cur.inert !== nextInert) { cur.inert = nextInert; slot.clipEl.inert = nextInert; }
+
+        const is = slot.containerEl.style;
+        const six = (snap(cx + ix) - scx) || 0;
+        const siy = (snap(cy + iy) - scy) || 0;
+        const it = `translate3d(${six}px,${siy}px,0)`;
+        const iwStr = `${iw}px`;
+        const ihStr = `${ih}px`;
+        const rStr = rad >= 0.05 ? `${rad}px` : '';
+        if (cur.it !== it) { cur.it = it; is.transform = it; }
+        if (cur.iw !== iwStr) { cur.iw = iwStr; is.width = iwStr; }
+        if (cur.ih !== ihStr) { cur.ih = ihStr; is.height = ihStr; }
+        if (cur.ipe !== pe) { cur.ipe = pe; is.pointerEvents = pe; }
+        if (cur.r !== rStr) { cur.r = rStr; is.borderRadius = rStr; }
 
         slot.visible = true;
         slot.inert = inert;
         slot.fullyOccluded = occ;
-    }
-    for (const [id, slot] of h.nativeViewSlots) {
-        if (!seen.has(id) && slot.visible) {
-            if (slotHoldsFocus(h, slot)) needsReclaim = true;
-            disarmNativeViewSentinels(h, id);
-            if (slot.clipEl.style.cssText !== NATIVE_VIEW_HIDE_CSS) {
-                slot.clipEl.style.cssText = NATIVE_VIEW_HIDE_CSS;
-            }
-            slot.clipEl.inert = true;
-            slot.visible = false;
-            slot.inert = true;
-            slot.fullyOccluded = false;
-        }
     }
     if (needsReclaim) scheduleNativeViewReclaim(h, null, true);
 }
