@@ -1,0 +1,1 @@
+- Harden `VirtualList::needs_mounted_window` when `pinned` is `true` in `rune-el` to also return `true` on stale `self.passed`, empty mounted ranges (`cur.start >= cur.end`, e.g. `rows..rows`), or uncovered viewports (`viewport_uncovered(0.0, true)`), as defense-in-depth alongside `#9140`.
