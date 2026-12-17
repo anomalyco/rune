@@ -29,7 +29,7 @@ const VIRTUAL_LINE_COUNT: usize = 2_000;
 
 pub(super) fn text_caret_browsing(s: &G, k: &Kit, _: &mut Vec<El>) -> El {
     let status = s.pick.get("cb-status").map_or(
-        "Click or Tab into either preview. Arrows, Ctrl/Option+arrows, Home/End, Ctrl/Cmd+Home/End, PageUp/PageDown, Shift+selection, and Cmd/Ctrl+C work across mounted and unmounted virtual_rows.",
+        "Tab into either preview (or click, then press an arrow key) to show the caret. Arrows, Ctrl/Option+arrows, Home/End, Ctrl/Cmd+Home/End, PageUp/PageDown, Shift+selection, and Cmd/Ctrl+C work across mounted and unmounted virtual_rows.",
         String::as_str,
     );
 

@@ -230,6 +230,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn can_select_all_text(&self) -> bool = false;
         #[doc(hidden)] pub fn caret_blink_alpha(&mut self, _t: CaretFingerprint, _a: bool, _p: Option<std::time::Duration>) -> f32 = 1.0;
         #[doc(hidden)] pub fn caret_blink_eligible(&self) -> bool = false;
+        #[doc(hidden)] pub fn caret_browse_caret_visible(&self, _host: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, _i: usize) -> Option<(usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in(&self, _nodes: &[Node]) -> Option<(usize, usize, Affinity)> = None;

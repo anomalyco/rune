@@ -158,6 +158,8 @@ impl RuntimeCore {
     ) -> bool {
         if self.kbd.focus.path() != Some(host_path) {
             self.set_focus(app, Some(host_path.to_owned()), true);
+        } else {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
         }
         let (Some(ai), Some(fi)) = (self.live(&anchor_path), self.live(&focus_path)) else {
             return false;
@@ -248,9 +250,22 @@ impl RuntimeCore {
         Some((focus_i, byte, self.edit.selectable.affinity))
     }
 
+    /// Whether the painted collapsed caret is visible for caret-browsing host `host`: `true`
+    /// under keyboard focus modality or when the host opted into [`crate::El::caret_on_pointer_focus`].
+    #[inline]
+    #[doc(hidden)] pub fn caret_browse_caret_visible(&self, host: usize) -> bool {
+        self.kbd.focus.keyboard()
+            || self.tree.nodes.get(host).is_some_and(|n| n.focus.caret_on_pointer_focus)
+    }
+
     /// The collapsed caret `(byte, affinity)` to paint on selectable text node `i`, if node `i`
-    /// holds a collapsed caret inside the currently focused caret-browsing host.
+    /// holds a collapsed caret inside the currently focused caret-browsing host and its painted
+    /// caret is visible under the current focus modality (or [`crate::El::caret_on_pointer_focus`]).
     #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, i: usize) -> Option<(usize, crate::text::Affinity)> {
+        let host = self.caret_browsing_focused_host()?;
+        if !self.caret_browse_caret_visible(host) {
+            return None;
+        }
         let sel = self.edit.selectable.phase.selection()?;
         if sel.far.is_some() || sel.anchor != sel.focus {
             return None;
@@ -435,6 +450,10 @@ impl RuntimeCore {
         let Some((mov, shift)) = crate::edit::classify_caret_key_on(ev, key_platform, false) else {
             return false;
         };
+        if !self.kbd.focus.keyboard() {
+            self.kbd.focus.step(crate::runtime::focus_machine::FocusEvent::Navigated);
+            self.edit.caret_blink.activity();
+        }
         self.move_selection_in_host(app, host, mov, shift, pending::Scope::FocusedCaretHost, one)
     }
 

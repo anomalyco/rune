@@ -49,13 +49,18 @@ use crate::runtime::paint::PaintSlotExt;
             }
             // `focus_ring_visible` walks up to the nearest `takes_focus` ancestor, so non-focusable
             // descendants with `focus_fill`, `focus_border`, or `focus_ring` also depend on `f`.
+            // `caret_browsing` `selection_group` hosts also hide/show the descendant collapsed
+            // caret when keyboard focus modality flips without moving the caret byte.
+            let caret_host = tree.nodes[f].focus.get().is_some_and(|fc| fc.caret_browsing);
             for j in f + 1..n {
                 if tree.nodes[j].parent().is_none_or(|p| p < f) {
                     break;
                 }
-                if tree.nodes[j].focus.get().is_some_and(|fc| {
-                    fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
-                }) {
+                if (caret_host && tree.nodes[j].text().is_some_and(|t| t.selectable))
+                    || tree.nodes[j].focus.get().is_some_and(|fc| {
+                        fc.fill.is_some() || fc.border.is_some() || fc.ring.is_some()
+                    })
+                {
                     scan_flags[j] |= SCAN_MOVED;
                 }
             }
