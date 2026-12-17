@@ -286,6 +286,7 @@ fn tri_inst(
 #[test]
 fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
     let Some(gpu) = super::Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (160u32, 128u32);
 
