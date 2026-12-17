@@ -13,6 +13,8 @@ use crate::a11y::{node as a11y_node, roles};
 use crate::runtime::NodeKey;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use crate::runtime::memo_reuse::A11yReusedSpan;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 use crate::runtime::{HashMap, HashSet, Node, RuntimeCore};
 
 enum KeySlot {
@@ -408,15 +410,40 @@ impl IdKeyCounts {
     }
 }
 
-impl RuntimeCore {
-    fn mirror_in_secure_subtree(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .any(|j| self.tree.nodes[j].is_secure())
-    }
+#[allow(dead_code)]
+pub(crate) trait WebA11yTreeMirrorCoreExt {
+    fn mirror_name(&self, i: usize) -> Option<String>;
+    fn mirror_name_with_help(
+        &self, i: usize, content_name: Option<String>,
+    ) -> (Option<String>, bool);
+    fn mirror_description(
+        &self, i: usize, name: Option<&str>, help_as_name: bool,
+    ) -> String;
+    fn stamp_mirror_item(
+        &self,
+        item: &mut A11yItem,
+        i: usize,
+        label: String,
+        help_as_name: bool,
+        disabled: bool,
+        busy: bool,
+        test_id: Option<String>,
+        aria: Option<MirrorAria>,
+        id_counts: Option<&IdKeyCounts>,
+    );
+    fn mirror_value(&self, i: usize) -> Option<&str>;
+    fn node_prunes_a11y_subtree(&self, k: usize, n: &Node) -> bool;
+    fn node_mirror_id_key<'a>(&self, k: usize, n: &'a Node) -> Option<&'a str>;
+    fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String>;
+    fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)>;
+    fn mirror_aria(&self, i: usize) -> MirrorAria;
+    fn mirror_aria_with(&self, i: usize, id_counts: Option<&IdKeyCounts>) -> MirrorAria;
+}
 
+impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     /// Node `i`'s name in the mirror, as the native tree names it: its label, else the words of
     /// the element `El::labelled_by` names.
-    #[doc(hidden)] pub fn mirror_name(&self, i: usize) -> Option<String> {
+    fn mirror_name(&self, i: usize) -> Option<String> {
         a11y_node::acc_author_name(&self.tree.nodes[i], |k| {
             self.a11y_keyed(i, k).map(|j| self.a11y_words(j))
         })
@@ -425,7 +452,7 @@ impl RuntimeCore {
 
     /// Node `i`'s name in the mirror (explicit `mirror_name`, else `content_name`, else
     /// non-blank non-truncation tooltip `El::help`), paired with whether `El::help` supplied it.
-    #[doc(hidden)] pub fn mirror_name_with_help(
+    fn mirror_name_with_help(
         &self, i: usize, content_name: Option<String>,
     ) -> (Option<String>, bool) {
         let (name, help_as_name) = a11y_node::resolve_acc_name(
@@ -437,7 +464,7 @@ impl RuntimeCore {
     /// Node `i`'s description in the mirror: `El::description`, else the words of the element
     /// `El::described_by` names, else its tooltip (`El::help`) unless it already supplied the
     /// name, repeats that name, or is truncation-only while not cut.
-    #[doc(hidden)] pub fn mirror_description(
+    fn mirror_description(
         &self, i: usize, name: Option<&str>, help_as_name: bool,
     ) -> String {
         a11y_node::resolve_acc_description(
@@ -455,7 +482,7 @@ impl RuntimeCore {
     /// Stamps common accessible metadata (`description`, `text`, `disabled`, `busy`, `aria`,
     /// `test_id`) onto `item`. Pass `Some(aria)` when already computed to avoid recomputing.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn stamp_mirror_item(
+    fn stamp_mirror_item(
         &self,
         item: &mut A11yItem,
         i: usize,
@@ -477,60 +504,25 @@ impl RuntimeCore {
 
     /// Node `i`'s explicit value (`El::a11y_value`) for the web mirror and focus proxy, omitted
     /// for secure nodes (or descendants of secure containers) and empty values.
-    #[doc(hidden)] pub fn mirror_value(&self, i: usize) -> Option<&str> {
+    fn mirror_value(&self, i: usize) -> Option<&str> {
         if self.mirror_in_secure_subtree(i) { return None; }
         self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
-    }
-
-    #[inline]
-    fn node_prunes_a11y_own(&self, k: usize, n: &Node) -> bool {
-        n.inert() || n.hidden() || n.vis.opacity <= 0.01 || n.a11y.hidden || n.role() == "list-marker"
-            || (n.is_secure() && n.input.is_none())
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, k)
     }
 
     /// Whether `emit_web_a11y_node` prunes node `k` and its entire subtree from the web mirror.
     /// Non-input secure text and containers are pruned; secure inputs stay as password fields.
     #[inline]
-    #[doc(hidden)] pub fn node_prunes_a11y_subtree(&self, k: usize, n: &Node) -> bool {
+    fn node_prunes_a11y_subtree(&self, k: usize, n: &Node) -> bool {
         self.node_prunes_a11y_own(k, n) || self.subtree_exiting(k)
     }
 
     #[inline]
-    fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool {
-        let nodes = &self.tree.nodes;
-        let mut cur = n.parent();
-        for _ in 0..nodes.len() {
-            let Some(p) = cur else { return false; };
-            let Some(pn) = nodes.get(p) else { return false; };
-            if self.node_prunes_a11y_own(p, pn) || self.is_exiting(pn.id) { return true; }
-            cur = pn.parent();
-        }
-        false
-    }
-
-    #[inline]
-    fn node_mirror_id_key_unpruned<'a>(&self, n: &'a Node) -> Option<&'a str> {
-        let key = n.key.as_deref()?;
-        (!n.is_moved_stub() && is_anchor_id(key) && self.scene.contains(n.id)).then_some(key)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn node_mirror_id_key<'a>(&self, k: usize, n: &'a Node) -> Option<&'a str> {
+    fn node_mirror_id_key<'a>(&self, k: usize, n: &'a Node) -> Option<&'a str> {
         let key = self.node_mirror_id_key_unpruned(n)?;
         (!self.node_prunes_a11y_subtree(k, n) && !self.has_pruned_a11y_ancestor(n)).then_some(key)
     }
 
-    fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {
-        let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
-        if let Some(ix) = self.key_index_for(&self.tree.nodes) {
-            ix.keyed(&self.tree.nodes, key).any(hit)
-        } else {
-            (0..self.tree.nodes.len()).any(hit)
-        }
-    }
-
-    #[doc(hidden)] pub fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String> {
+    fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String> {
         let n = self.tree.nodes.get(j)?;
         let key = n.key.as_deref()?;
         if !is_anchor_id(key) { return None; }
@@ -546,14 +538,10 @@ impl RuntimeCore {
         Some(cand)
     }
 
-    fn mirror_related_id(&self, i: usize, key: Option<&str>, id_counts: Option<&IdKeyCounts>) -> Option<String> {
-        self.mirror_node_id_with(self.a11y_related_target(i, key?)?, id_counts)
-    }
-
     /// 1-based `(position, optional_size)` for a mirrored ordered-set item or focus proxy:
     /// explicit `El::position_in_set` wins over the enclosing virtual list's position.
     /// `None` size maps to `aria-setsize="-1"` in `bridge.js`.
-    #[doc(hidden)] pub fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
+    fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
         let n = &self.tree.nodes[i];
         let role = self.a11y_role(i)?;
         let parent_role = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
@@ -569,11 +557,11 @@ impl RuntimeCore {
     }
 
     #[allow(dead_code)]
-    #[doc(hidden)] pub fn mirror_aria(&self, i: usize) -> MirrorAria {
+    fn mirror_aria(&self, i: usize) -> MirrorAria {
         self.mirror_aria_with(i, None)
     }
 
-    #[doc(hidden)] pub fn mirror_aria_with(&self, i: usize, id_counts: Option<&IdKeyCounts>) -> MirrorAria {
+    fn mirror_aria_with(&self, i: usize, id_counts: Option<&IdKeyCounts>) -> MirrorAria {
         let n = &self.tree.nodes[i];
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
@@ -624,6 +612,61 @@ impl RuntimeCore {
             if !inp.placeholder.is_empty() { aria.placeholder = Some(inp.placeholder.clone()); }
         }
         aria
+    }
+}
+
+trait WebA11yTreeMirrorHelpers {
+    fn mirror_in_secure_subtree(&self, i: usize) -> bool;
+    fn node_prunes_a11y_own(&self, k: usize, n: &Node) -> bool;
+    fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool;
+    fn node_mirror_id_key_unpruned<'a>(&self, n: &'a Node) -> Option<&'a str>;
+    fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool;
+    fn mirror_related_id(&self, i: usize, key: Option<&str>, id_counts: Option<&IdKeyCounts>) -> Option<String>;
+}
+
+impl WebA11yTreeMirrorHelpers for RuntimeCore {
+    fn mirror_in_secure_subtree(&self, i: usize) -> bool {
+        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
+            .any(|j| self.tree.nodes[j].is_secure())
+    }
+
+    #[inline]
+    fn node_prunes_a11y_own(&self, k: usize, n: &Node) -> bool {
+        n.inert() || n.hidden() || n.vis.opacity <= 0.01 || n.a11y.hidden || n.role() == "list-marker"
+            || (n.is_secure() && n.input.is_none())
+            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, k)
+    }
+
+    #[inline]
+    fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool {
+        let nodes = &self.tree.nodes;
+        let mut cur = n.parent();
+        for _ in 0..nodes.len() {
+            let Some(p) = cur else { return false; };
+            let Some(pn) = nodes.get(p) else { return false; };
+            if self.node_prunes_a11y_own(p, pn) || self.is_exiting(pn.id) { return true; }
+            cur = pn.parent();
+        }
+        false
+    }
+
+    #[inline]
+    fn node_mirror_id_key_unpruned<'a>(&self, n: &'a Node) -> Option<&'a str> {
+        let key = n.key.as_deref()?;
+        (!n.is_moved_stub() && is_anchor_id(key) && self.scene.contains(n.id)).then_some(key)
+    }
+
+    fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {
+        let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
+        if let Some(ix) = self.key_index_for(&self.tree.nodes) {
+            ix.keyed(&self.tree.nodes, key).any(hit)
+        } else {
+            (0..self.tree.nodes.len()).any(hit)
+        }
+    }
+
+    fn mirror_related_id(&self, i: usize, key: Option<&str>, id_counts: Option<&IdKeyCounts>) -> Option<String> {
+        self.mirror_node_id_with(self.a11y_related_target(i, key?)?, id_counts)
     }
 }
 

@@ -129,8 +129,22 @@ const FONT_FAMILY_SAFE_ASCII: [bool; 256] = {
         || roles::takes_pointer(n.role())
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn subtree_end(&self, root: usize) -> usize {
+#[allow(dead_code)]
+pub(crate) trait WebA11yHelpersCoreExt {
+    fn subtree_end(&self, root: usize) -> usize;
+    fn page_text_selects(&self) -> Vec<bool>;
+    fn fill_page_text_selects(&self, out: &mut Vec<bool>);
+    fn descendant_label(&self, root: usize, end: usize) -> String;
+    fn descendant_label_with_mask(
+        &self,
+        root: usize,
+        end: usize,
+        mask: Option<&crate::a11y::node::A11yModalMask>,
+    ) -> String;
+}
+
+impl WebA11yHelpersCoreExt for RuntimeCore {
+    fn subtree_end(&self, root: usize) -> usize {
         let mut j = root + 1;
         while j < self.tree.nodes.len() {
             if std::iter::successors(self.tree.nodes[j].parent(), |&p| {
@@ -152,14 +166,14 @@ impl RuntimeCore {
     /// `El::unselectable` or an `El::selection_enabled(false)` subtree (where only
     /// `El::selectable` text a descendant's `true` reopens selects). Empty outside a page. A
     /// parent always comes before its children.
-    #[doc(hidden)] pub fn page_text_selects(&self) -> Vec<bool> {
+    fn page_text_selects(&self) -> Vec<bool> {
         let mut out = Vec::new();
         self.fill_page_text_selects(&mut out);
         out
     }
 
     /// Reuses `out` to compute [`Self::page_text_selects`] without reallocating across syncs.
-    #[doc(hidden)] pub fn fill_page_text_selects(&self, out: &mut Vec<bool>) {
+    fn fill_page_text_selects(&self, out: &mut Vec<bool>) {
         out.clear();
         if self.host.page.is_none() {
             return;
@@ -171,11 +185,11 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn descendant_label(&self, root: usize, end: usize) -> String {
+    fn descendant_label(&self, root: usize, end: usize) -> String {
         self.descendant_label_with_mask(root, end, None)
     }
 
-    #[doc(hidden)] pub fn descendant_label_with_mask(
+    fn descendant_label_with_mask(
         &self,
         root: usize,
         end: usize,

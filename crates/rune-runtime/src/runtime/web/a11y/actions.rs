@@ -2,12 +2,29 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::{A11yItem, RuntimeCore};
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
 use crate::runtime::Action;
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yActionsCoreExt {
+    fn push_web_custom_actions(
+        &self,
+        i: usize,
+        rect: [f32; 4],
+        host: Option<usize>,
+        dir: Option<&'static str>,
+        lang: Option<Option<crate::text::Language>>,
+        push: impl FnMut(A11yItem),
+    );
+    #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
+    fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool;
+}
+
+impl WebA11yActionsCoreExt for RuntimeCore {
     /// Appends hidden custom-action mirror buttons for node `i` under `host` when enabled and allowed.
-    #[doc(hidden)] pub fn push_web_custom_actions(
+    fn push_web_custom_actions(
         &self,
         i: usize,
         rect: [f32; 4],
@@ -36,7 +53,7 @@ impl RuntimeCore {
 
     /// Dispatches assistive-tech activation of a mirrored button, inline link, or custom action.
     #[cfg(any(any(test, feature = "test-helpers"), target_arch = "wasm32"))]
-    #[doc(hidden)] pub fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool {
+    fn web_a11y_action(&mut self, event: &serde_json::Value) -> bool {
         let Some(path) = event["path"].as_str() else { return false };
         match event["kind"].as_str() {
             Some("a11y_press") => {

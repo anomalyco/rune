@@ -10,15 +10,16 @@
 
 use std::sync::Arc;
 
-use rune_motion::{NodeId, Vec2};
+use rune_motion::{NodeId, Scene, Vec2};
 
 use super::super::round1;
 use crate::LiveRegion;
 use crate::a11y::node::A11yModalMask;
 use crate::el::ScrollAxes;
 use crate::present::{HitQuery, LayerSample, PresentBridge, PresentedFrame};
-use crate::runtime::paint::build::pose as paint_pose;
-use crate::runtime::{P_PRESS_OX, P_PRESS_OY, RuntimeCore};
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
+use crate::runtime::{Node, P_H_FRAC, P_PRESS_OX, P_PRESS_OY, P_W_FRAC, RuntimeCore, types};
 
 /// Inherited pose propagated top-down when computing web mirror boxes in `f64`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +43,49 @@ impl Default for MirrorPose {
             force_drawn: false,
         }
     }
+}
+
+/// Reads active or retired `[w_frac, h_frac]` bindings directly from `Scene` so `web::a11y`
+/// does not depend on `paint::build::pose` (until `motion::tracks::size_frac` lands).
+#[inline(always)]
+pub(crate) fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
+    let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) else { return [None, None] };
+    if rare.live.is_empty() && rare.retired_size_frac == 0 {
+        return [None, None];
+    }
+    let mut mask = rare.retired_size_frac;
+    for b in &rare.live {
+        match b.property {
+            crate::live::Property::WidthFrac => mask |= types::NodeRare::RETIRED_W_FRAC,
+            crate::live::Property::HeightFrac => mask |= types::NodeRare::RETIRED_H_FRAC,
+            _ => {}
+        }
+    }
+    if mask == 0 {
+        return [None, None];
+    }
+    [
+        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0)
+            .then(|| scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0)
+            .then(|| scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
+    ]
+}
+
+/// Matches `paint::retained::latch::present_event_time_s` using core `RuntimeCore` fields so
+/// `web::a11y` has no edge into `paint::retained`.
+#[inline]
+fn present_event_time_s(rt: &RuntimeCore) -> f64 {
+    if !rune_core::render_used::retained_layer_used() || rt.wall_start.is_none() {
+        return rt.clock;
+    }
+    let Some(bridge) = rt.paint.present.as_deref() else {
+        return rt.clock;
+    };
+    if let Some(at) = crate::input::time::current() {
+        return bridge.secs_for_instant(at);
+    }
+    bridge.wall_now_s()
 }
 
 #[inline]
@@ -74,9 +118,41 @@ fn apply_frac_axis(start: f64, span: f64, origin: f32, frac: Option<f32>) -> (f6
     (next_start, next)
 }
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yTreePoseCoreExt {
+    fn root_mirror_pose(&self, is_page: bool) -> MirrorPose;
+    fn is_mirrored_scroller(
+        &self,
+        i: usize,
+        is_page: bool,
+        in_control: bool,
+        modal_mask: Option<&A11yModalMask>,
+    ) -> bool;
+    fn retained_selected_frame(
+        &self,
+        bridge: &PresentBridge,
+    ) -> Option<Arc<PresentedFrame>>;
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+    fn has_retained_scroll_root(&self, id: NodeId) -> bool;
+    #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+    fn has_retained_root_sample(&self, id: NodeId) -> bool;
+    fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2];
+    fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4];
+    fn step_mirror_pose(
+        &self,
+        i: usize,
+        up: MirrorPose,
+        contiguous: bool,
+        shift: [f64; 2],
+        pushed_scroller: bool,
+        zoom: f32,
+        is_scroll_x: bool,
+    ) -> ([f32; 4], MirrorPose);
+}
+
+impl WebA11yTreePoseCoreExt for RuntimeCore {
     /// Initial mirror pose at the root of the committed tree.
-    #[doc(hidden)] pub fn root_mirror_pose(&self, is_page: bool) -> MirrorPose {
+    fn root_mirror_pose(&self, is_page: bool) -> MirrorPose {
         let extra = [0.0, if is_page { 0.0 } else { f64::from(self.fit_anchor_offset()) }];
         let force_drawn = !self.tree.built
             || self.paint.drawn.len() != self.tree.nodes.len()
@@ -98,7 +174,7 @@ impl RuntimeCore {
     ///
     /// Shared across `tree.rs` and `tree/cache.rs` so Pass 1 `rect_bits` and `web_a11y_items()`
     /// agree on which scrollers cancel in scroll-content coordinates.
-    #[doc(hidden)] pub fn is_mirrored_scroller(
+    fn is_mirrored_scroller(
         &self,
         i: usize,
         is_page: bool,
@@ -131,7 +207,7 @@ impl RuntimeCore {
     /// Selects the active `PresentedFrame` for `bridge` using the same frame-selection rules as
     /// `PresentBridge::presented_content_pose`.
     #[inline]
-    #[doc(hidden)] pub fn retained_selected_frame(
+    fn retained_selected_frame(
         &self,
         bridge: &PresentBridge,
     ) -> Option<Arc<PresentedFrame>> {
@@ -139,7 +215,7 @@ impl RuntimeCore {
             return None;
         }
         let confirmed_only = bridge.uses_confirmed_only_hits();
-        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, self.present_event_time_s()));
+        let query = bridge.effective_hit_query(&HitQuery::hover(Vec2::ZERO, present_event_time_s(self)));
         bridge
             .select_frame_for_query(&query)
             .map(|(f, _, _)| f)
@@ -147,34 +223,22 @@ impl RuntimeCore {
             .or_else(|| (!confirmed_only).then(|| bridge.latest_frame()).flatten())
     }
 
-    #[inline]
-    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)> {
-        let bridge = self.paint.present.as_deref()?;
-        if !bridge.has_active_layers() {
-            return None;
-        }
-        let content = bridge.contents.iter().find(|c| c.root_node == id)?;
-        let frame = self.retained_selected_frame(bridge)?;
-        let sample = *frame.layer(content.layer_id)?;
-        Some((sample, content.base_scroll_offset, content.painted_coverage.fixed_viewport_box))
-    }
-
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[inline]
-    #[doc(hidden)] pub fn has_retained_scroll_root(&self, id: NodeId) -> bool {
+    fn has_retained_scroll_root(&self, id: NodeId) -> bool {
         self.retained_root_sample(id).is_some_and(|(s, _, _)| s.populated_scroll.is_some())
     }
 
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
     #[inline]
-    #[doc(hidden)] pub fn has_retained_root_sample(&self, id: NodeId) -> bool {
+    fn has_retained_root_sample(&self, id: NodeId) -> bool {
         self.retained_root_sample(id).is_some()
     }
 
     /// Active scroll shift `[sx, sy]` in view points for node `i`, reading the presented retained
     /// scroll layer's `snapped_scroll_offset` when one is rooted at `i` and falling back to
     /// `st.drawn`.
-    #[doc(hidden)] pub fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
+    fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
         let id = self.tree.nodes[i].id;
         if let Some((sample, _, _)) = self.retained_root_sample(id)
             && sample.populated_scroll.is_some()
@@ -198,7 +262,7 @@ impl RuntimeCore {
     /// Fallback mirror box reading `paint.drawn[i]` `[x, y, w, h]` directly (preserving zero-sized
     /// and suppressed unresolved-anchor `[0.0; 4]` boxes and avoiding an `f32` `[x + w, y + h]`
     /// edge round-trip) plus any active retained-layer presentation offset.
-    #[doc(hidden)] pub fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4] {
+    fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4] {
         let r = if self.tree.built && self.paint.drawn.len() == self.tree.nodes.len() {
             self.offset_xywh_for_presented(i, self.paint.drawn[i])
         } else {
@@ -215,7 +279,7 @@ impl RuntimeCore {
 
     /// Computes node `i`'s quantized CSS-pixel mirror rect `[x, y, w, h]` and the `MirrorPose`
     /// inherited by its contiguous children.
-    #[doc(hidden)] pub fn step_mirror_pose(
+    fn step_mirror_pose(
         &self,
         i: usize,
         up: MirrorPose,
@@ -308,7 +372,7 @@ impl RuntimeCore {
         let base_h = (if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) }).max(0.0);
         let (mut rx0, mut rw) = (x0_raw + extra[0], base_w);
         let (mut ry0, mut rh) = (y0_raw + extra[1], base_h);
-        let frac = paint_pose::size_frac(&self.scene, n);
+        let frac = size_frac(&self.scene, n);
         if frac[0].is_some() || frac[1].is_some() {
             let [ox, oy] = n.vis.origin.unwrap_or([0.5, 0.5]);
             (rx0, rw) = apply_frac_axis(rx0, rw, ox, frac[0]);
@@ -374,5 +438,23 @@ impl RuntimeCore {
                 force_drawn: false,
             },
         )
+    }
+}
+
+trait WebA11yTreePoseHelpers {
+    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)>;
+}
+
+impl WebA11yTreePoseHelpers for RuntimeCore {
+    #[inline]
+    fn retained_root_sample(&self, id: NodeId) -> Option<(LayerSample, Vec2, bool)> {
+        let bridge = self.paint.present.as_deref()?;
+        if !bridge.has_active_layers() {
+            return None;
+        }
+        let content = bridge.contents.iter().find(|c| c.root_node == id)?;
+        let frame = self.retained_selected_frame(bridge)?;
+        let sample = *frame.layer(content.layer_id)?;
+        Some((sample, content.base_scroll_offset, content.painted_coverage.fixed_viewport_box))
     }
 }
