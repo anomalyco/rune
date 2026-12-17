@@ -232,12 +232,37 @@ impl Measurement<'_> {
                 layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, i, false, false, scale);
             }
         }
+        let mut span_idx = 0usize;
         for &new_idx in &scan.relayout_text {
-            let reflow_relaid = self
+            while span_idx < reused.len() && reused[span_idx].new_start + reused[span_idx].len <= new_idx {
+                span_idx += 1;
+            }
+            let reflow = self
                 .reflow_widths
                 .filter(|m| !m.is_empty())
-                .is_some_and(|m| m.contains_key(&nodes[new_idx].id));
-            layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow_relaid, scale);
+                .and_then(|m| m.get(&nodes[new_idx].id).copied());
+            let reused_old = reused
+                .get(span_idx)
+                .filter(|s| s.same_path && new_idx >= s.new_start && new_idx < s.new_start + s.len)
+                .and_then(|s| self.nodes.get(s.old_start + (new_idx - s.new_start)));
+            let keep = reused_old.and_then(|old| {
+                let spec = nodes[new_idx].text_spec()?;
+                if nodes[new_idx].input.is_none() || spec.cold.live.is_some() { return None; }
+                let ins = self.tables.node_inset(&nodes[new_idx]);
+                let w = (taffy.box_layout(nodes[new_idx].taffy).w - ins[0] - ins[2]).max(0.0);
+                let epoch_stale = nodes[new_idx].text_epoch() != text.text_epoch();
+                text_layout::can_keep_reused_text_layout(
+                    &nodes[new_idx], spec, old, self.tables, w, scale, epoch_stale, reflow,
+                )
+                .then(|| text_layout::needs_inline_placement(spec))
+            });
+            if let Some(has_inline) = keep {
+                if has_inline {
+                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, new_idx, scale, self.departing_glides);
+                }
+                continue;
+            }
+            layout_spliced_node_text(taffy, text, nodes, self.tables, self.departing_glides, new_idx, true, reflow.is_some(), scale);
         }
         if let Some(rw) = self.reflow_widths.filter(|m| !m.is_empty()) {
             for (&id, r) in rw {
@@ -380,6 +405,8 @@ impl UntouchedScan {
                     n.text_layout().is_some()
                 } else {
                     n.text_layout().is_some()
+                        // Inputs defer to `can_keep_reused_text_layout` in `try_solve_retained_subtrees`
+                        // once `tables`, box width, and `reflow_widths` are available.
                         && n.input.is_none()
                         && !spec.redacted
                         && !n.is_secure()

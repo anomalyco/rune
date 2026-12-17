@@ -739,6 +739,11 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
         )
 }
 
+fn editor_layout_addr<S>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+        .and_then(|n| n.text_layout()).expect("editor layout present").address()
+}
+
 fn drain_text_fill<S: 'static>(rt: &mut Runtime<S>) {
     while (rt.core().anim_sources() & crate::runtime::AnimSource::TEXT_FILL) != 0 {
         rt.frame(1.0 / 60.0);
@@ -779,10 +784,18 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     assert_eq!(InputSpec::pool_stats(), (0, 0));
 
     drain_text_fill(&mut rt_memo);
+    let memo_layout = editor_layout_addr(&rt_memo, "big-memo-doc");
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
+        drop(crate::runtime::commit::relayout::take_lay_out_text_calls());
         let (_, peak) = peak_delta(|| rt_memo.frame(1.0 / 60.0));
+        assert_eq!(
+            crate::runtime::commit::relayout::take_lay_out_text_calls(),
+            0,
+            "memo step {step}: unchanged memo editor must skip lay_out_text",
+        );
+        assert_eq!(editor_layout_addr(&rt_memo, "big-memo-doc"), memo_layout);
         assert!(
             peak < 64 * 1024,
             "memo step {step}: settled unchanged memo sibling commit must not CoW-clone 1 MiB InputSpec (peak={peak})",
@@ -820,6 +833,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     assert_eq!((InputSpec::pool_len(), InputSpec::pool_leased_bytes()), (0, 0));
 
     drain_text_fill(&mut rt_ret);
+    let ret_layout = editor_layout_addr(&rt_ret, "retained-editor");
     InputSpec::reset_pool_stats();
     for step in 1u64..=3 {
         rt_ret.update_retained(|s, tx| {
@@ -827,7 +841,14 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
+        drop(crate::runtime::commit::relayout::take_lay_out_text_calls());
         let (_, peak) = peak_delta(|| rt_ret.frame(1.0 / 60.0));
+        assert_eq!(
+            crate::runtime::commit::relayout::take_lay_out_text_calls(),
+            1,
+            "retained step {step}: only the 1 spliced sibling label should run lay_out_text",
+        );
+        assert_eq!(editor_layout_addr(&rt_ret, "retained-editor"), ret_layout);
         assert!(
             peak < 64 * 1024,
             "retained step {step}: settled sibling RetainedRegion splice must not CoW-clone 1 MiB InputSpec (peak={peak})",

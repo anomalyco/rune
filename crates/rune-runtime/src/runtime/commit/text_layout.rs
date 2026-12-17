@@ -568,7 +568,10 @@ fn can_carry_single_line_across_rebuild(
 ) -> bool {
     let Some(layout) = node.text_layout() else { return false };
     if node.input.is_some() {
-        // Cloned same-path inputs share `NodeCold` (`InputSpec`), `TextSpec`, and `Rc<ParagraphLayout>`.
+        // Cloned same-path inputs share `NodeCold` (`InputSpec`) and `TextSpec`. `release_kept_layouts`
+        // intentionally clears `old.text_layout()` before `solve()` so in-place `TakePrev::Rebreak` keeps
+        // sole `Rc` ownership on resize (`orig_para` in `relayout::measure` guards mid-solve replacement);
+        // when `old.text_layout()` is still present (remount/retained/non-committing), require `Rc::ptr_eq`.
         // Permit `waiting()` here because viewport-bounded inputs already prepared caret/highlights on
         // `old` (pinned against eviction), and `fill_text` drives incremental shaping; non-inputs reject it.
         return !epoch_stale
@@ -583,7 +586,7 @@ fn can_carry_single_line_across_rebuild(
             && matches!(layout, TextLayout::Paragraphs(p)
                 if p.max_width() == spec.wrap.then_some(w * scale + FIT_SLACK)
                     && p.align() == line_alignment(spec)
-                    && matches!(old.text_layout(), Some(TextLayout::Paragraphs(op)) if std::rc::Rc::ptr_eq(op, p)));
+                    && old.text_layout().is_none_or(|ol| matches!(ol, TextLayout::Paragraphs(op) if std::rc::Rc::ptr_eq(op, p))));
     }
     if epoch_stale
         || matches!(
