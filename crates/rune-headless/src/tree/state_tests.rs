@@ -257,3 +257,75 @@ fn inline_edit_rejects_filtered_out_nodes_and_clears_when_hidden_by_filter_or_co
         "Space on filtered folder without matching children must not open it as a file",
     );
 }
+
+#[test]
+fn clear_preserves_rtl_and_collapse_all_collapses_deep_chain_in_one_pass() {
+    let mut st = TreeState::new();
+    st.set_key("custom".into());
+    st.set_multi(false);
+    st.set_right_to_left(true);
+    st.insert(None, "root".into(), true);
+    st.insert(Some("root"), "child".into(), false);
+    st.clear();
+
+    assert_eq!(st.key_str(), "custom");
+    assert!(!st.is_multi());
+    st.insert(None, "root".into(), true);
+    st.insert(Some("root"), "child".into(), false);
+    st.select("root");
+    assert!(!st.is_expanded("root"));
+
+    let mut tx = Tx::default();
+    let labels = ["root", "child"];
+    // In RTL mode, ArrowLeft expands a collapsed branch.
+    assert_eq!(
+        st.handle_key(&KeyEvent { key: Key::Left, mods: Mods::NONE }, &|i| labels[i], &mut tx),
+        TreeKey::Handled,
+    );
+    assert!(st.is_expanded("root"), "TreeState::clear must preserve rtl");
+
+    // Deep single-select chain: collapse_all moves selection/cursor/anchor to root and clears descendant edit.
+    let mut deep = TreeState::new();
+    let depth = 500;
+    let mut parent: Option<String> = None;
+    for i in 0..depth {
+        let id = format!("n{i}");
+        deep.insert(parent.as_deref(), id.clone(), i + 1 < depth);
+        if let Some(p) = &parent {
+            deep.set_expanded(p, true);
+        }
+        parent = Some(id);
+    }
+    let deepest = format!("n{}", depth - 1);
+    deep.select(&deepest);
+    assert!(deep.begin_edit(&deepest, &deepest));
+    deep.collapse_all();
+    assert_eq!(deep.visible_len(), 1);
+    assert_eq!(deep.cursor(), Some("n0"));
+    assert_eq!(deep.selected().collect::<Vec<_>>(), vec!["n0"]);
+    assert_eq!(deep.editing(), None);
+    for i in 0..depth {
+        assert!(!deep.is_expanded(&format!("n{i}")));
+    }
+
+    // Root edit survives collapse_all; multi-select preserves selection while lifting cursor & anchor to roots.
+    assert!(deep.begin_edit("n0", "n0"));
+    deep.collapse_all();
+    assert_eq!(deep.editing(), Some("n0"), "collapse_all keeps root edit intact");
+
+    let mut multi = TreeState::new();
+    multi.set_multi(true);
+    multi.insert(None, "a".into(), true);
+    multi.insert(Some("a"), "a/1".into(), false);
+    multi.insert(None, "b".into(), true);
+    multi.insert(Some("b"), "b/1".into(), false);
+    multi.expand_all();
+    multi.set_selected("a/1", true);
+    multi.click("b/1", Mods { cmd: true, ..Mods::NONE });
+    multi.collapse_all();
+    assert_eq!(multi.cursor(), Some("b"));
+    assert!(multi.is_selected("a/1"));
+    assert!(multi.is_selected("b/1"));
+    assert!(!multi.is_expanded("a"));
+    assert!(!multi.is_expanded("b"));
+}

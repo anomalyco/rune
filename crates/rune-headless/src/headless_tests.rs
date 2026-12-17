@@ -903,3 +903,84 @@ fn toggle_switch_checkbox_aria_disabled_keeps_focus_and_drops_handlers() {
     assert_ne!(focused_key(&rt).as_deref(), Some("cb-hard"), "hard disabled wins over aria_disabled");
     assert_eq!(rt.state.hits, 0, "aria_disabled drops toggle handlers");
 }
+
+#[test]
+fn roving_focus_type_ahead_handles_extreme_active_and_len() {
+    let labels = ["Alpha", "Beta", "Gamma"];
+    let mut nav = RovingFocus::vertical().active(Some(usize::MAX));
+    assert_eq!(nav.type_ahead("b", 0.0, labels.len(), |i| labels[i], |_| false), Some(1));
+
+    nav.set_active(Some(usize::MAX));
+    assert_eq!(nav.type_ahead("ga", 1.0, labels.len(), |i| labels[i], |_| false), Some(2));
+
+    nav.set_active(Some(usize::MAX));
+    assert_eq!(nav.type_ahead("a", 2.0, usize::MAX, |_| "Alpha", |_| false), Some(1));
+
+    nav.set_active(Some(usize::MAX - 1));
+    assert_eq!(nav.type_ahead("a", 3.0, usize::MAX, |_| "Alpha", |_| false), Some(0));
+
+    nav.set_active(Some(usize::MAX));
+    assert_eq!(nav.type_ahead("al", 4.0, usize::MAX, |_| "Alpha", |_| false), Some(0));
+}
+
+#[test]
+fn menu_wire_trigger_omits_controls_when_closed_and_matches_surface_when_open() {
+    #[derive(Default)]
+    struct App {
+        open: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let inline_menu = Menu::new("inline")
+            .open(s.open)
+            .item(MenuItem::new("cut", "Cut"));
+        let inline_trigger = inline_menu.wire_trigger(
+            Button::new(el().key("inline-btn").size(80.0, 24.0).child(text("Inline"))).build(),
+        );
+        // Keep the inline menu mounted so a spurious controls ref on the closed trigger would resolve.
+        let inline_surface = inline_menu.build();
+
+        let anc_raw = Button::new(el().key("anc-btn").size(80.0, 24.0).child(text("Anchored"))).build();
+        let anc_builder = Menu::new("anc").open(s.open).item(MenuItem::new("open", "Open"));
+        let anc_wired = anc_builder.wire_trigger(anc_raw);
+        let anc_trigger = anc_builder.trigger(anc_wired).build_anchored(&mut layer);
+
+        root(
+            col()
+                .child(inline_trigger)
+                .child(inline_surface)
+                .child(anc_trigger)
+                .child(el().key("anc-menu").role("menu")),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(App { open: false }, view, (320.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let closed_tree = rt.accessibility_json();
+    let inline_closed = find_a11y(&closed_tree, "inline-btn").unwrap();
+    assert!(has_state(inline_closed, "collapsed"));
+    assert!(
+        inline_closed.get("controls").is_none(),
+        "closed Menu::wire_trigger must omit aria-controls, got {:?}",
+        inline_closed.get("controls"),
+    );
+    let anc_closed = find_a11y(&closed_tree, "anc-btn").unwrap();
+    assert!(has_state(anc_closed, "collapsed"));
+    assert!(
+        anc_closed.get("controls").is_none(),
+        "closed anchored Menu trigger must omit dangling aria-controls, got {:?}",
+        anc_closed.get("controls"),
+    );
+
+    rt.update(|s, _| s.open = true);
+    settle(&mut rt);
+    let open_tree = rt.accessibility_json();
+    let inline_open = find_a11y(&open_tree, "inline-btn").unwrap();
+    assert!(has_state(inline_open, "expanded"));
+    assert_eq!(inline_open["controls"], rune::rune_json::json!(["inline-menu"]));
+    let anc_open = find_a11y(&open_tree, "anc-btn").unwrap();
+    assert!(has_state(anc_open, "expanded"));
+    assert_eq!(anc_open["controls"], rune::rune_json::json!(["anc-content"]));
+}

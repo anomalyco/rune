@@ -632,13 +632,21 @@ impl Menu {
         "Called when the anchored menu is dismissed via Escape or outside press."
     );
 
-    /// Wires `expanded`, `has_popup(Menu)`, and `controls` onto a menu trigger element.
+    /// Wires `expanded`, `has_popup(Menu)`, and (while open) `controls` onto a menu trigger
+    /// element paired with [`Menu::build`].
+    ///
+    /// [`Menu::build_anchored`] wires its `.trigger(...)` through [`Popover`] (targeting
+    /// `content_key(&key)` while open), so anchored menus do not need a separate `wire_trigger`
+    /// call.
     pub fn wire_trigger(&self, trigger: El) -> El {
-        trigger
+        let mut trigger = trigger
             .expanded(self.open)
             .has_popup(HasPopup::Menu)
-            .controls(self.listbox.key.clone())
-            .press_on_return()
+            .press_on_return();
+        if self.open {
+            trigger = trigger.controls(self.listbox.key.clone());
+        }
+        trigger
     }
 
     /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`

@@ -187,11 +187,11 @@ impl TreeState {
         true
     }
 
-    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, and viewport metrics.
+    /// Removes all nodes, selection, cursor, filter, and inline edit state while keeping key, multi, viewport metrics, and text direction.
     pub fn clear(&mut self) {
         *self = Self {
             key: std::mem::take(&mut self.key), multi: self.multi,
-            viewport: self.viewport, row_height: self.row_height, ..Self::new()
+            viewport: self.viewport, row_height: self.row_height, rtl: self.rtl, ..Self::new()
         };
     }
 
@@ -268,6 +268,13 @@ impl TreeState {
         false
     }
 
+    fn root_of(&self, mut node: usize) -> usize {
+        while let Some(p) = self.nodes[node].parent {
+            node = p;
+        }
+        node
+    }
+
     pub fn set_expanded(&mut self, id: &str, open: bool) { if let Some(&i) = self.index.get(id) { self.set_open(i, open); } }
     pub fn toggle(&mut self, id: &str) { if let Some(&i) = self.index.get(id) { self.set_open(i, !self.open(i)); } }
     pub fn expand_all(&mut self) {
@@ -276,7 +283,25 @@ impl TreeState {
         }
     }
     pub fn collapse_all(&mut self) {
-        for i in 0..self.nodes.len() { self.set_open(i, false); }
+        match &mut self.filter {
+            Some(f) => f.closed.fill(true),
+            None => self.nodes.iter_mut().for_each(|n| n.open = false),
+        }
+        if let Some(c) = self.cursor && self.nodes[c].parent.is_some() {
+            let root = self.root_of(c);
+            if !self.multi && self.nodes[c].selected {
+                self.select_only(root);
+            } else {
+                self.cursor = Some(root);
+            }
+        }
+        if let Some(a) = self.anchor && self.nodes[a].parent.is_some() {
+            self.anchor = Some(self.root_of(a));
+        }
+        if self.edit.as_ref().is_some_and(|e| self.index.get(&e.id).is_some_and(|&ei| self.nodes[ei].parent.is_some())) {
+            self.edit = None;
+        }
+        self.dirty();
     }
     pub fn expand_to(&mut self, id: &str) {
         let Some(&i) = self.index.get(id) else { return };

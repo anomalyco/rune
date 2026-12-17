@@ -477,9 +477,10 @@ impl Select {
             .focusable(!self.disabled);
         apply_opt!(trigger; current_label => a11y_value);
         if self.has_popup {
-            trigger = trigger
-                .has_popup(HasPopup::Listbox)
-                .controls(content_key(&self.key));
+            trigger = trigger.has_popup(HasPopup::Listbox);
+            if open {
+                trigger = trigger.controls(content_key(&self.key));
+            }
         }
         if !self.disabled {
             if self.press_on_return {

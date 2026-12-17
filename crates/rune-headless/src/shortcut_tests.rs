@@ -902,3 +902,38 @@ fn commit_without_validate_or_change_does_not_fire_on_cancel() {
     assert!(!rt.state.rec.is_recording());
     assert_eq!(rt.state.events, ["begin"]);
 }
+
+#[test]
+fn meta_and_hyper_keys_wait_as_modifiers_during_capture() {
+    let mut st = ShortcutRecorderState::new(None);
+    st.begin();
+
+    for key in [Code::Meta, Code::Hyper] {
+        assert_eq!(
+            st.step_physical(&key_input(key, Mods::default(), true, false), false, false),
+            ShortcutStep::Consumed,
+            "{key:?} must be treated as a held modifier during capture",
+        );
+        assert!(st.is_recording(), "{key:?} must keep capture active");
+        assert!(st.error().is_none(), "{key:?} must not set an error");
+        assert!(st.refused().is_none(), "{key:?} must not set a refused chord");
+    }
+
+    let mods = Mods { ctrl: true, ..Mods::default() };
+    let step = st.step_physical(&key_input(Code::KeyK, mods, true, false), false, false);
+    assert!(matches!(step, ShortcutStep::Propose(Some(_))));
+
+    let plain_a: Shortcut = "a".parse().unwrap();
+    let inv = ShortcutError::InvalidAccelerator("needs modifier".into());
+    assert_eq!(shortcut_error_message_for_platform(&inv, Some(&plain_a), true), "Add ⌘, ⌃ or ⌥.");
+    assert_eq!(shortcut_error_message_for_platform(&inv, Some(&plain_a), false), "Add Ctrl, Alt or Super.");
+    let ctrl_k: Shortcut = "ctrl+k".parse().unwrap();
+    assert_eq!(
+        shortcut_error_message_for_platform(&ShortcutError::Conflict, Some(&ctrl_k), true),
+        format!("{} is already in use.", ctrl_k.keycaps().join("")),
+    );
+    assert_eq!(
+        shortcut_error_message_for_platform(&ShortcutError::Conflict, Some(&ctrl_k), false),
+        format!("{} is already in use.", ctrl_k.keycaps().join("+")),
+    );
+}
