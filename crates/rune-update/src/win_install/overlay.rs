@@ -28,7 +28,6 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rune_sha::Sha256;
-use serde::{Deserialize, Serialize};
 
 use super::product::{ProductSpec, WinFileAssoc};
 
@@ -298,52 +297,44 @@ impl OverlayFooter {
 
 /// JSON metadata embedded inside an `RNWINSETUP_V1` PE overlay carrying product identity,
 /// URL protocol schemes, and file-type associations.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetupMeta {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcut_basename: Option<String>,
-    #[serde(default)]
     pub folder: String,
     pub app_id: String,
-    #[serde(default)]
     pub family_prefix: String,
-    #[serde(default)]
     pub family_ids: Vec<String>,
-    #[serde(default)]
     pub scheme: String,
-    #[serde(default)]
     pub extra_schemes: Vec<String>,
-    #[serde(default)]
     pub file_types: Vec<WinFileAssoc>,
     pub version: String,
     pub exe: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_dll: Option<String>,
-    #[serde(default)]
     pub app: String,
-    #[serde(default)]
     pub artifact: String,
-    #[serde(default)]
     pub feed_channel: String,
-    #[serde(default)]
     pub build_channel: String,
-    #[serde(default)]
     pub publisher: String,
-    #[serde(default)]
     pub homepage: String,
-    #[serde(default)]
     pub notification_icon: String,
-    #[serde(default)]
     pub accepted_artifacts: Vec<String>,
-    #[serde(default)]
     pub allowed_existing_exes: Vec<String>,
     /// Optional payload archive format hint (`"zip"` or `"tar.zst"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_format: Option<String>,
 }
 
 impl SetupMeta {
+    /// Serializes this metadata record to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
+
+    /// Parses a [`SetupMeta`] record from a UTF-8 JSON string.
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        crate::json::from_str(json)
+    }
+
     /// Captures all serializable fields from a [`ProductSpec`].
     pub fn from_product(spec: &ProductSpec) -> Self {
         Self {
@@ -488,7 +479,7 @@ pub fn append_overlay(
     }
     strip_pe_cert_table(pe_bytes)?;
     let meta_bytes =
-        serde_json::to_vec(meta).map_err(|e| format!("serializing SetupMeta JSON: {e}"))?;
+        crate::json::to_vec(meta).map_err(|e| format!("serializing SetupMeta JSON: {e}"))?;
     if meta_bytes.is_empty() || meta_bytes.len() as u64 > MAX_SETUP_META_BYTES {
         return Err(format!(
             "SetupMeta JSON length {} out of bounds (1..={MAX_SETUP_META_BYTES})",
@@ -573,7 +564,7 @@ pub fn read_overlay<R: Read + Seek>(reader: &mut R) -> Result<Option<OverlayInfo
         .read_exact(&mut meta_buf)
         .map_err(|e| format!("reading SetupMeta: {e}"))?;
     let meta: SetupMeta =
-        serde_json::from_slice(&meta_buf).map_err(|e| format!("invalid SetupMeta JSON: {e}"))?;
+        crate::json::from_slice(&meta_buf).map_err(|e| format!("invalid SetupMeta JSON: {e}"))?;
 
     let actual_sha = hash_range(reader, footer.payload_offset, footer.payload_len)?;
     if actual_sha != footer.payload_sha256 {

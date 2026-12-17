@@ -92,7 +92,7 @@ fn linux_plat() -> TargetPlatform {
 }
 
 fn release_v1_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> String {
-    serde_json::json!({
+    rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "acme",
         "artifact": "desktop",
@@ -109,12 +109,12 @@ fn release_v1_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -
                 }
             }
         }
-    })
-    .to_string()
+    }))
+    .unwrap()
 }
 
 fn unified_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> String {
-    serde_json::json!({
+    rune_json::to_string(&rune_json::json!({
         "channel": channel,
         "name": "desktop",
         "distribution": "acme",
@@ -130,8 +130,8 @@ fn unified_manifest(channel: &str, version: &str, sequence: u64, sha: &str) -> S
                 }
             }
         }
-    })
-    .to_string()
+    }))
+    .unwrap()
 }
 
 fn poll_until(svc: &mut UpdaterService, pred: impl Fn(&UpdaterService) -> bool) {

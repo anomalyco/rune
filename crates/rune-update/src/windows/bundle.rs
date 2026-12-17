@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use rune_sha::Sha256;
-use serde::{Deserialize, Serialize};
 use rune_win32::Win32::{
     Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
     Storage::FileSystem::{
@@ -30,18 +29,25 @@ pub const FAULT_WIN_DISABLE_FILE_ID_INFO: &str = "win_disable_file_id_info";
 /// Identifies a verified Windows bundle across same-volume renames on NTFS, ReFS (128-bit
 /// `FileIdInfo`), and filesystems without stable file IDs (`exe_len` + `exe_sha256`, plus
 /// optional companion `dll_len` + `dll_sha256` for packaged thin-launcher builds).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleId {
-    #[serde(default)]
     pub file_id: Option<String>,
-    #[serde(default)]
     pub exe_len: u64,
-    #[serde(default)]
     pub exe_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dll_len: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dll_sha256: Option<String>,
+}
+
+impl BundleId {
+    /// Serializes this bundle identity to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
+
+    /// Parses a [`BundleId`] from a UTF-8 JSON string (accepting legacy 3-field `v1` records).
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        crate::json::from_str(json)
+    }
 }
 
 /// Computes the full [`BundleId`] of `dir` for `exe_name` and optional `companion_dll`.

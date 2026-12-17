@@ -62,7 +62,7 @@ fn rune_update_sign_from_bundle_feeds_external_artifact_url_with_alias() {
     let zip_bytes = b"PK-zip-archive-bytes";
     let setup_bytes = b"MZ-setup-exe-bytes";
     let receipt_path = sb.join("acme-2.1.0-windows-x86_64.bundle.json");
-    let receipt_json = serde_json::json!({
+    let receipt_json = rune_json::json!({
         "schema": 1,
         "app_id": "com.acme.studio",
         "name": "Acme Studio",
@@ -96,7 +96,7 @@ fn rune_update_sign_from_bundle_feeds_external_artifact_url_with_alias() {
             }
         ]
     });
-    std::fs::write(&receipt_path, receipt_json.to_string()).unwrap();
+    std::fs::write(&receipt_path, rune_json::to_vec(&receipt_json).unwrap()).unwrap();
 
     let out_manifest = sb.join("latest.json");
     let output = Command::new(sign_bin())
@@ -177,7 +177,7 @@ fn rune_update_sign_from_bundle_linux_appimage_selects_x64_appimage() {
     let appimage_bytes = b"ELF-linux-appimage-bytes";
     let deb_bytes = b"debian-package-bytes";
     let receipt_path = sb.join("acme-2.2.0-linux-x86_64.bundle.json");
-    let receipt_json = serde_json::json!({
+    let receipt_json = rune_json::json!({
         "schema": 1,
         "app_id": "com.acme.studio",
         "name": "Acme Studio",
@@ -211,7 +211,7 @@ fn rune_update_sign_from_bundle_linux_appimage_selects_x64_appimage() {
             }
         ]
     });
-    std::fs::write(&receipt_path, receipt_json.to_string()).unwrap();
+    std::fs::write(&receipt_path, rune_json::to_vec(&receipt_json).unwrap()).unwrap();
 
     let out_manifest = sb.join("latest.json");
     let output = Command::new(sign_bin())

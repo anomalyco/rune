@@ -125,12 +125,12 @@ fn spawn_exe_sleeper(exe: &Path, ms: u64) -> Child {
     c.spawn().unwrap()
 }
 
-fn wait_timing(updates: &Path, timeout: Duration) -> serde_json::Value {
+fn wait_timing(updates: &Path, timeout: Duration) -> rune_json::Value {
     let p = updates.join("apply-timing.json");
     let start = now();
     while now().saturating_duration_since(start) < timeout {
         if let Ok(t) = fs::read_to_string(&p)
-            && let Ok(v) = serde_json::from_str(&t)
+            && let Ok(v) = rune_json::parse_owned(&t)
         {
             return v;
         }
@@ -268,9 +268,9 @@ fn linux_overlapped_mgr_unpacked_swap_zero_leaks() {
     assert!(r.res.is_ok(), "handoff failed: {:?}", r.res);
 
     let timing = wait_timing(&r.updates, Duration::from_secs(4));
-    assert_eq!(timing["ok"], true, "{timing}");
-    assert_eq!(timing["swapped_via"], "dir_rename_exchange");
-    assert_eq!(timing["launched_via"], "direct_overlapped");
+    assert_eq!(timing["ok"].as_bool(), Some(true), "{timing:?}");
+    assert_eq!(timing["swapped_via"].as_str(), Some("dir_rename_exchange"));
+    assert_eq!(timing["launched_via"].as_str(), Some("direct_overlapped"));
     assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 2.0.0 (dev)");
     assert!(!r.ready_dir.exists() && receipt::read_staged_receipt(&r.updates).is_none());
     assert_eq!(
@@ -332,8 +332,8 @@ fn linux_overlapped_mgr_appimage_swap_and_three_fallbacks() {
     kill_and_reap(&mut r.old_parent);
     assert!(r.res.is_ok(), "{:?}", r.res);
     let timing = wait_timing(&r.updates, Duration::from_secs(4));
-    assert_eq!(timing["ok"], true);
-    assert!(timing["marks_delta_us"]["helper.spawned_extract_retry"].is_u64());
+    assert_eq!(timing["ok"].as_bool(), Some(true));
+    assert!(timing["marks_delta_us"]["helper.spawned_extract_retry"].as_u64().is_some());
     assert_eq!(ver_of(&r.dest), "rune-app 2.0.0 (dev)");
     fs::remove_dir_all(&sb).ok();
 }
@@ -348,8 +348,8 @@ fn linux_unpacked_three_step_fallback_and_place_new_restore() {
     kill_and_reap(&mut r.old_parent);
     assert!(r.res.is_ok(), "3-step fallback failed: {:?}", r.res);
     let timing = wait_timing(&r.updates, Duration::from_secs(4));
-    assert_eq!(timing["ok"], true);
-    assert_eq!(timing["swapped_via"], "dir_three_step_renameat");
+    assert_eq!(timing["ok"].as_bool(), Some(true));
+    assert_eq!(timing["swapped_via"].as_str(), Some("dir_three_step_renameat"));
     assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 2.0.0 (dev)");
 
     let sub_fail = sb.join("fail");
@@ -377,8 +377,8 @@ fn linux_pre_m_crash_corrupt_wrong_arch_and_hang_zero_blackout() {
         kill_and_reap(&mut r.old_parent);
         assert!(r.res.is_err(), "{name} must fail before M");
         let timing = wait_timing(&r.updates, Duration::from_secs(3));
-        assert_eq!(timing["ok"], false);
-        assert!(timing["marks_delta_us"]["helper.rolled_back"].is_u64());
+        assert_eq!(timing["ok"].as_bool(), Some(false));
+        assert!(timing["marks_delta_us"]["helper.rolled_back"].as_u64().is_some());
         assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
         assert!(!r.ready_dir.exists() && receipt::take_apply_failure(&r.updates).is_some());
     }
@@ -458,7 +458,7 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
         .unwrap();
     assert!(!sup_st.success());
     let tm = wait_timing(&updates, Duration::from_secs(2));
-    assert!(tm["marks_delta_us"]["helper.rolled_back"].is_u64());
+    assert!(tm["marks_delta_us"]["helper.rolled_back"].as_u64().is_some());
     assert_eq!(ver_of(&dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
     fs::remove_dir_all(&sb).ok();
 }
@@ -480,8 +480,8 @@ fn linux_post_g_pre_r_crash_hang_and_fd_cloexec_grandchild_reap() {
             r.res
         );
         let timing = wait_timing(&r.updates, Duration::from_secs(4));
-        assert_eq!(timing["ok"], false, "{name}: {timing}");
-        assert!(timing["marks_delta_us"]["helper.rolled_back"].is_u64());
+        assert_eq!(timing["ok"].as_bool(), Some(false), "{name}: {timing:?}");
+        assert!(timing["marks_delta_us"]["helper.rolled_back"].as_u64().is_some());
         assert_eq!(ver_of(&r.dest.join("bin/rune-app")), "rune-app 1.0.0 (dev)");
         assert!(receipt::take_apply_failure(&r.updates).is_some());
         assert_logged_child_esrch(&r.updates);
@@ -493,7 +493,7 @@ fn linux_post_g_pre_r_crash_hang_and_fd_cloexec_grandchild_reap() {
     let mut rg = run_unpacked(&gdir, "leak_fd_grandchild", fast_plan(), true, 5000);
     kill_and_reap(&mut rg.old_parent);
     assert!(rg.res.is_ok());
-    assert_eq!(wait_timing(&rg.updates, Duration::from_secs(4))["ok"], true);
+    assert_eq!(wait_timing(&rg.updates, Duration::from_secs(4))["ok"].as_bool(), Some(true));
     assert!(now().saturating_duration_since(t0) < Duration::from_millis(350));
     assert_eq!(
         ver_of(&rg.dest.join("bin/rune-app")),
@@ -511,7 +511,7 @@ fn linux_rollback_rename_failure_retains_stage_and_records_error() {
     let mut r = run_unpacked(&sb, "crash_before_m", plan, true, 100);
     kill_and_reap(&mut r.old_parent);
     assert!(r.res.is_err());
-    assert_eq!(wait_timing(&r.updates, Duration::from_secs(3))["ok"], false);
+    assert_eq!(wait_timing(&r.updates, Duration::from_secs(3))["ok"].as_bool(), Some(false));
     assert!(r.ready_dir.exists());
     assert!(
         receipt::take_apply_failure(&r.updates)
@@ -545,8 +545,8 @@ fn linux_install_on_quit_receipt_promotion_and_external_invalidation() {
     assert!(r.res.is_ok());
     wait_child_timeout(&mut r.old_parent, Duration::from_secs(2)).ok();
     let timing = wait_timing(&r.updates, Duration::from_secs(4));
-    assert_eq!(timing["ok"], true);
-    assert_eq!(timing["relaunch"], false);
+    assert_eq!(timing["ok"].as_bool(), Some(true));
+    assert_eq!(timing["relaunch"].as_bool(), Some(false));
     assert!(!r.ready_dir.exists());
 
     let bin = r.dest.join("bin/rune-app");

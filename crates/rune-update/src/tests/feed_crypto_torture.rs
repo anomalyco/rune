@@ -70,7 +70,7 @@ fn loopback_etag_304_keepalive_cold_304_and_control_byte_strip() {
     let srv = LoopbackFaultServer::start();
     let payload_bytes = b"verified-payload-contents";
     let payload_sha = sha256_of(payload_bytes).to_hex();
-    let manifest = serde_json::json!({
+    let manifest = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "demo",
         "artifact": "desktop",
@@ -83,12 +83,12 @@ fn loopback_etag_304_keepalive_cold_304_and_control_byte_strip() {
                 "linux-x86_64": {
                     "url": "app.tar.zst",
                     "size": payload_bytes.len(),
-                    "sha256": payload_sha
+                    "sha256": payload_sha.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     // Note: sanitize_etag strips control chars (\x07, \x1f, \0, \r, \n) before caching & If-None-Match.
     assert_eq!(sanitize_etag("\"v1\x00\x07\r\n\x1f\""), "\"v1\"");
@@ -683,18 +683,18 @@ fn electron_yaml_end_to_end_sha512_and_adversarial_bombs() {
 fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
     let srv = LoopbackFaultServer::start();
     let cs = sha256_of(b"tauri-payload").to_hex();
-    let tauri_json = serde_json::json!({
+    let tauri_json = rune_json::to_string(&rune_json::json!({
         "version": "1.5.0",
         "notes": "Bug fixes",
         "platforms": {
             "linux-x86_64": {
                 "url": srv.url("/assets/app.tar.zst"),
                 "size": 13,
-                "sha256": cs
+                "sha256": cs.as_str()
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/acme/app/releases/latest/download/latest.json",
         FaultBehavior::Normal {
@@ -704,7 +704,7 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
         },
     );
 
-    let anomaly_json = serde_json::json!({
+    let anomaly_json = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app": "opencode",
         "artifact": "desktop-rune",
@@ -717,12 +717,12 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
                 "linux-x64-zst": {
                     "url": "/release/opencode/files/app.tar.zst",
                     "size": 13,
-                    "sha256": cs
+                    "sha256": cs.as_str()
                 }
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     srv.route(
         "/release/opencode/desktop-rune/dev.json",
         FaultBehavior::Normal {

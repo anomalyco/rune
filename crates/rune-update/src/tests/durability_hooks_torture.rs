@@ -143,11 +143,11 @@ fn assert_two_strike_policy(plat: &dyn Platform, store: &MemoryUpdateStore, expe
 }
 
 #[test]
-fn store_data_failed_apply_serde_compat_and_policy() {
-    let v1: StoreData = serde_json::from_str(r#"{"ready_version":"1.2.3"}"#).unwrap();
+fn store_data_failed_apply_json_compat_and_policy() {
+    let v1: StoreData = crate::json::from_str(r#"{"ready_version":"1.2.3"}"#).unwrap();
     assert_eq!(v1.failed_apply, None);
 
-    let legacy: FailedApply = serde_json::from_str(r#"{"version":"2.0.0","count":2}"#).unwrap();
+    let legacy: FailedApply = crate::json::from_str(r#"{"version":"2.0.0","count":2}"#).unwrap();
     assert_eq!(legacy.kind, ApplyFailureKind::MechanismBlocked);
     assert_eq!(legacy.digest, None);
     assert!(legacy.is_mechanism_blocked("2.0.0"));

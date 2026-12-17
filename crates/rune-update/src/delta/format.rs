@@ -17,7 +17,6 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use rune_sha::Sha256;
-use serde::{Deserialize, Serialize};
 
 use crate::model::{PatchFormat, encode_hex};
 
@@ -43,37 +42,28 @@ pub const MAX_WINDOW_LOG: u32 = 25;
 pub const DIFF_WINDOW_LOG: u32 = 23;
 pub const DEFAULT_FILE_MODE: u32 = 0o644;
 
-fn default_mode() -> u32 {
-    DEFAULT_FILE_MODE
-}
-
 /// Masks a file mode from a patch manifest to portable non-world-writable permissions:
 /// strictly `0o755` when any execute bit is set (`mode & 0o111 != 0`), else `0o644`.
 pub fn safe_file_mode(mode: u32) -> u32 {
     if mode & 0o111 != 0 { 0o755 } else { 0o644 }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PatchManifest {
     pub format: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
     pub entries: Vec<Entry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[derive(Clone, Debug)]
 pub enum Entry {
     Copy {
         path: String,
         source: String,
         size: u64,
         sha256: String,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Patch {
@@ -86,14 +76,12 @@ pub enum Entry {
         size: u64,
         sha256: String,
         payload_size: u64,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Replace {
         path: String,
         size: u64,
         sha256: String,
-        #[serde(default = "default_mode")]
         mode: u32,
     },
     Symlink {
@@ -467,7 +455,7 @@ pub fn read_header_with_format(
     reader
         .read_exact(&mut json_buf)
         .map_err(|e| fail(format_args!("could not read patch manifest: {e}")))?;
-    let manifest: PatchManifest = serde_json::from_slice(&json_buf)
+    let manifest: PatchManifest = crate::json::from_slice(&json_buf)
         .map_err(|e| fail(format_args!("malformed patch manifest: {e}")))?;
     validate_manifest_for(&manifest, wire_format)?;
     Ok((wire_format, manifest))

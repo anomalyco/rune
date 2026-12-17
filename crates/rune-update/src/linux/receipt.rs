@@ -11,8 +11,6 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use crate::store::{InstalledRelease, UpdateStore};
 
 use super::LinuxUpdateConfig;
@@ -32,17 +30,15 @@ pub struct StagedMeta {
     pub ctime_nsec: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StagedKind {
     #[default]
     AppImage,
     Unpacked,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedLinux {
-    #[serde(default)]
     pub kind: StagedKind,
     pub version: String,
     pub sha256: String,
@@ -50,15 +46,12 @@ pub struct StagedLinux {
     pub payload: String,
     /// Optional target-volume staging root (e.g. `<dest_parent>/.<stage_root_prefix>.updates-<uid>`)
     /// when `updates` is on a different volume or mounted `noexec`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub ctime_nsec: i64,
-    #[serde(default)]
     pub needs_extract_and_run: bool,
 }
 
@@ -94,7 +87,7 @@ impl StagedLinux {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledLinux {
     pub version: String,
     pub sha256: String,
@@ -103,12 +96,10 @@ pub struct InstalledLinux {
 }
 
 /// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyFailure {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default)]
     pub kind: crate::store::ApplyFailureKind,
     pub message: String,
 }
@@ -434,7 +425,7 @@ fn write_json_atomic(
 
 pub fn read_staged_receipt(updates: &Path) -> Option<StagedLinux> {
     let text = fs::read_to_string(updates.join(STAGED_RECEIPT)).ok()?;
-    let r: StagedLinux = serde_json::from_str(&text).ok()?;
+    let r: StagedLinux = crate::json::from_str(&text).ok()?;
     let valid_payload = !r.payload.is_empty()
         && !r.payload.contains(['/', '\\', '\0'])
         && r.payload != "."
@@ -444,7 +435,7 @@ pub fn read_staged_receipt(updates: &Path) -> Option<StagedLinux> {
 }
 
 pub fn write_staged_receipt(updates: &Path, receipt: &StagedLinux) -> Result<(), String> {
-    let json = serde_json::to_vec(receipt)
+    let json = crate::json::to_vec(receipt)
         .map_err(|e| format!("could not encode {STAGED_RECEIPT}: {e}"))?;
     write_json_atomic(updates, STAGED_RECEIPT, "staged-linux.tmp", &json)
 }
@@ -458,7 +449,7 @@ pub fn read_installed_receipt(updates: &Path) -> Option<InstalledLinux> {
         let Ok(text) = fs::read_to_string(updates.join(name)) else {
             continue;
         };
-        if let Ok(r) = serde_json::from_str::<InstalledLinux>(&text)
+        if let Ok(r) = crate::json::from_str::<InstalledLinux>(&text)
             && r.sha256.len() == 64
         {
             return Some(r);
@@ -471,7 +462,7 @@ pub fn write_installed_receipt(updates: &Path, placed: &Path, version: &str, sha
     let Some((dev, ino)) = file_id(placed) else {
         return;
     };
-    let Ok(json) = serde_json::to_vec(&InstalledLinux {
+    let Ok(json) = crate::json::to_vec(&InstalledLinux {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dev,
@@ -562,7 +553,7 @@ pub fn record_apply_failure_classified(
     kind: crate::store::ApplyFailureKind,
     message: &str,
 ) {
-    let Ok(json) = serde_json::to_vec(&ApplyFailure {
+    let Ok(json) = crate::json::to_vec(&ApplyFailure {
         version: version.to_owned(),
         digest: digest
             .map(str::trim)
@@ -582,7 +573,7 @@ pub fn clear_apply_failure(updates: &Path) {
 
 pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let text = fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
-    let r: ApplyFailure = serde_json::from_str(&text).ok()?;
+    let r: ApplyFailure = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,
@@ -595,7 +586,7 @@ pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastAp
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = fs::read_to_string(&path).ok()?;
     fs::remove_file(&path).ok();
-    let r: ApplyFailure = serde_json::from_str(&text).ok()?;
+    let r: ApplyFailure = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,

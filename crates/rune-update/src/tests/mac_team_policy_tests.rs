@@ -1,4 +1,4 @@
-//! Cross-platform unit tests for [`MacCertificate`] and [`MacTeamPolicy`] (serde compatibility,
+//! Cross-platform unit tests for [`MacCertificate`] and [`MacTeamPolicy`] (wire JSON compatibility,
 //! validation, designated requirement generation, `-R=` argument assembly, `team_of` membership,
 //! and Gatekeeper default resolution), plus macOS real-`codesign` verification checks.
 
@@ -23,34 +23,34 @@ fn crate_root_reexports_match_trust_types() {
 }
 
 #[test]
-fn serde_preserves_legacy_wire_format_and_roundtrips_new_variants() {
+fn json_preserves_legacy_wire_format_and_roundtrips_new_variants() {
     // Legacy variants must preserve their exact wire JSON shapes.
     assert_eq!(
-        serde_json::to_string(&MacTeamPolicy::Disabled).unwrap(),
+        crate::json::to_string(&MacTeamPolicy::Disabled).unwrap(),
         "\"Disabled\""
     );
     assert_eq!(
-        serde_json::from_str::<MacTeamPolicy>("\"Disabled\"").unwrap(),
+        crate::json::from_str::<MacTeamPolicy>("\"Disabled\"").unwrap(),
         MacTeamPolicy::Disabled
     );
 
     let team_id = MacTeamPolicy::TeamId("5NZ4Q7NXJ4".to_owned());
     assert_eq!(
-        serde_json::to_string(&team_id).unwrap(),
+        crate::json::to_string(&team_id).unwrap(),
         "{\"TeamId\":\"5NZ4Q7NXJ4\"}"
     );
     assert_eq!(
-        serde_json::from_str::<MacTeamPolicy>("{\"TeamId\":\"5NZ4Q7NXJ4\"}").unwrap(),
+        crate::json::from_str::<MacTeamPolicy>("{\"TeamId\":\"5NZ4Q7NXJ4\"}").unwrap(),
         team_id
     );
 
     let any_of = MacTeamPolicy::AnyOf(vec!["5NZ4Q7NXJ4".to_owned(), "9BNSXJN65R".to_owned()]);
     assert_eq!(
-        serde_json::to_string(&any_of).unwrap(),
+        crate::json::to_string(&any_of).unwrap(),
         "{\"AnyOf\":[\"5NZ4Q7NXJ4\",\"9BNSXJN65R\"]}"
     );
     assert_eq!(
-        serde_json::from_str::<MacTeamPolicy>("{\"AnyOf\":[\"5NZ4Q7NXJ4\",\"9BNSXJN65R\"]}")
+        crate::json::from_str::<MacTeamPolicy>("{\"AnyOf\":[\"5NZ4Q7NXJ4\",\"9BNSXJN65R\"]}")
             .unwrap(),
         any_of
     );
@@ -62,27 +62,27 @@ fn serde_preserves_legacy_wire_format_and_roundtrips_new_variants() {
         (MacCertificate::AppleDevelopment, "\"apple-development\""),
         (MacCertificate::AnyApple, "\"any-apple\""),
     ] {
-        assert_eq!(serde_json::to_string(&variant).unwrap(), expected);
+        assert_eq!(crate::json::to_string(&variant).unwrap(), expected);
         assert_eq!(
-            serde_json::from_str::<MacCertificate>(expected).unwrap(),
+            crate::json::from_str::<MacCertificate>(expected).unwrap(),
             variant
         );
     }
 
     // WithCertificate round-trip and default certificate fallback.
     let dev = MacTeamPolicy::apple_development("5NZ4Q7NXJ4");
-    let dev_json = serde_json::to_string(&dev).unwrap();
+    let dev_json = crate::json::to_string(&dev).unwrap();
     assert_eq!(
         dev_json,
         "{\"WithCertificate\":{\"teams\":[\"5NZ4Q7NXJ4\"],\"certificate\":\"apple-development\"}}"
     );
     assert_eq!(
-        serde_json::from_str::<MacTeamPolicy>(&dev_json).unwrap(),
+        crate::json::from_str::<MacTeamPolicy>(&dev_json).unwrap(),
         dev
     );
 
     let defaulted: MacTeamPolicy =
-        serde_json::from_str("{\"WithCertificate\":{\"teams\":[\"5NZ4Q7NXJ4\"]}}").unwrap();
+        crate::json::from_str("{\"WithCertificate\":{\"teams\":[\"5NZ4Q7NXJ4\"]}}").unwrap();
     assert_eq!(
         defaulted,
         MacTeamPolicy::with_certificate(["5NZ4Q7NXJ4"], MacCertificate::DeveloperId)
@@ -97,9 +97,9 @@ fn serde_preserves_legacy_wire_format_and_roundtrips_new_variants() {
         ),
         ..TrustPolicy::default()
     };
-    let trust_json = serde_json::to_string(&trust).unwrap();
+    let trust_json = crate::json::to_string(&trust).unwrap();
     assert_eq!(
-        serde_json::from_str::<TrustPolicy>(&trust_json).unwrap(),
+        crate::json::from_str::<TrustPolicy>(&trust_json).unwrap(),
         trust
     );
 }

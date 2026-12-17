@@ -19,25 +19,17 @@ pub struct ProductIdentity {
 
 /// Windows file-type / document association registered under `HKCU\Software\Classes`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    any(feature = "runtime", feature = "win-install"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
 pub struct WinFileAssoc {
     /// File extension without leading dot (e.g. `"md"` or `"rune"`).
     pub ext: String,
     /// Optional MIME content type (e.g. `"text/markdown"`).
-    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
     pub mime: String,
     /// Optional ProgID written under `HKCU\Software\Classes\<prog_id>`.
     /// Defaults to `<app_id>.<ext>` when empty.
-    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
     pub prog_id: String,
     /// Optional human-readable file type description shown in Explorer.
-    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
     pub description: String,
     /// Optional document role (e.g. `"Editor"`, `"Viewer"`).
-    #[cfg_attr(any(feature = "runtime", feature = "win-install"), serde(default))]
     pub role: String,
 }
 

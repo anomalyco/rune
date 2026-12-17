@@ -11,7 +11,7 @@ default = ["runtime", "in-app", "net", "tar-zst", "delta", "ed25519"]
 # Core updater models, feeds, trust verification, persistence, streaming checksums, and state
 # machines. Disable (`default-features = false, features = ["win-resources"]`) in build scripts so
 # host `build.rs` compiles only `winresource`.
-runtime = ["dep:serde", "dep:serde_json", "dep:rune-sha"]
+runtime = ["dep:rune-json", "dep:rune-sha"]
 in-app = ["runtime", "dep:rune-core", "local-tx"]
 net = ["runtime", "dep:rune-http", "dep:libc", "dep:schannel"]
 tar-zst = ["runtime", "dep:rune-zstd"]
@@ -30,7 +30,7 @@ packaging = ["local-tx", "tar-zst", "diff", "manifest-sign"]
 electron-yaml = ["runtime", "dep:rune-base64"]
 native-dialog = ["dep:rune-win32"]
 authenticode = ["runtime", "dep:rune-win32"]
-win-install = ["dep:serde", "dep:serde_json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
+win-install = ["dep:rune-json", "dep:rune-sha", "dep:rune-deflate", "dep:rune-core", "dep:rune-win32"]
 win-resources = ["dep:winresource"]
 test-hooks = ["in-app"]
 
@@ -51,8 +51,7 @@ required-features = ["manifest-sign"]
 
 [dependencies]
 rune-core = { workspace = true, optional = true }
-serde = { workspace = true, features = ["derive"], optional = true }
-serde_json = { workspace = true, optional = true }
+rune-json = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 rune-base64 = { workspace = true, optional = true }

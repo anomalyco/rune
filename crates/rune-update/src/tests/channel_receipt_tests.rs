@@ -91,7 +91,7 @@ fn macos_cross_channel_staged_receipt_rejected() {
     assert!(!parsed.matches_channel("stable"));
 
     // Legacy v1 receipt without `channel` deserializes with `channel: None` and remains accepted.
-    let legacy: StagedBundle = serde_json::from_str(&format!(
+    let legacy: StagedBundle = crate::json::from_str(&format!(
         r#"{{"version":"2.0.0","sha256":"{sha}","dir":"{ready_name}","exe_dev":1,"exe_ino":2}}"#
     ))
     .unwrap();
@@ -211,7 +211,7 @@ fn linux_cross_channel_staged_receipt_rejected() {
     assert!(!parsed.matches_channel("stable"));
 
     // Legacy receipt without `channel` deserializes with `channel: None` and remains accepted.
-    let legacy: StagedLinux = serde_json::from_str(&format!(
+    let legacy: StagedLinux = crate::json::from_str(&format!(
         r#"{{"kind":"unpacked","version":"2.0.0","sha256":"{sha}","dir":"{ready_name}","payload":"unpacked","dev":1,"ino":2,"size":10,"ctime_nsec":3}}"#
     ))
     .unwrap();
@@ -311,7 +311,7 @@ fn windows_cross_channel_staged_receipt_rejected() {
     }
 
     // Legacy Release JSON without `channel` deserializes cleanly and matches any channel.
-    let legacy: receipt::Release = serde_json::from_str(&format!(
+    let legacy: receipt::Release = crate::json::from_str(&format!(
         r#"{{"version":"2.0.0","sha256":"{sha}","bundle":{{"exe_len":5,"exe_sha256":"{sha}"}}}}"#
     ))
     .unwrap();

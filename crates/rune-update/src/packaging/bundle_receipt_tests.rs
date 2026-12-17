@@ -69,7 +69,7 @@ fn bundle_receipt_ingests_win_setup_and_resolves_external_artifact_url_with_alia
     let zip_sha = sha256_checksum(zip_bytes).to_hex();
     let setup_sha = sha256_checksum(setup_bytes).to_hex();
 
-    let receipt_json = serde_json::json!({
+    let receipt_json = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app_id": "com.acme.studio",
         "name": "Acme Studio",
@@ -91,19 +91,19 @@ fn bundle_receipt_ingests_win_setup_and_resolves_external_artifact_url_with_alia
                 "format": "win-zip",
                 "path": "dist/acme-2.0.0-windows-x86_64.zip",
                 "bytes": zip_bytes.len(),
-                "sha256": zip_sha,
+                "sha256": zip_sha.as_str(),
                 "blake3": null
             },
             {
                 "format": "win-setup",
                 "path": "dist/acme-2.0.0-windows-x86_64-setup.exe",
                 "bytes": setup_bytes.len(),
-                "sha256": setup_sha,
+                "sha256": setup_sha.as_str(),
                 "blake3": null
             }
         ]
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let ingested = parse_bundle_receipt_str(&receipt_json, None, None).expect("parse receipt");
     assert_eq!(ingested.targets.len(), 2);
@@ -155,7 +155,7 @@ fn bundle_receipt_ingests_win_setup_and_resolves_external_artifact_url_with_alia
 
 #[test]
 fn arm64_alias_flat_manifest_and_github_feed_delegation() {
-    let flat_manifest = serde_json::json!({
+    let flat_manifest = rune_json::to_string(&rune_json::json!({
         "version": "3.1.0",
         "platforms": {
             "windows-arm64-setup": {
@@ -164,12 +164,12 @@ fn arm64_alias_flat_manifest_and_github_feed_delegation() {
                 "sha256": sha256_checksum(b"arm64").to_hex()
             }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let gh_latest_url = "https://github.com/acme/studio/releases/latest/download/latest.json";
     let gh_api_url = "https://api.github.com/repos/acme/studio/releases/latest";
-    let gh_api_body = serde_json::json!({
+    let gh_api_body = rune_json::to_string(&rune_json::json!({
         "tag_name": "v3.1.0",
         "html_url": "https://github.com/acme/studio/releases/tag/v3.1.0",
         "assets": [
@@ -178,8 +178,8 @@ fn arm64_alias_flat_manifest_and_github_feed_delegation() {
                 "browser_download_url": gh_latest_url
             }
         ]
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let mut routes = HashMap::new();
     routes.insert(gh_latest_url.to_owned(), flat_manifest);
@@ -213,7 +213,7 @@ fn load_bundle_receipt_hashes_from_disk_and_parses_url_base() {
     let setup_file = sb.join("acme-1.5.0-windows-aarch64-setup.exe");
     std::fs::write(&setup_file, b"MZ-arm64-setup-bytes").unwrap();
     let receipt_path = sb.join("acme-1.5.0.bundle.json");
-    let receipt_json = serde_json::json!({
+    let receipt_json = rune_json::json!({
         "schema": 1,
         "target": "windows-aarch64",
         "version": "1.5.0",
@@ -226,7 +226,7 @@ fn load_bundle_receipt_hashes_from_disk_and_parses_url_base() {
             }
         ]
     });
-    std::fs::write(&receipt_path, receipt_json.to_string()).unwrap();
+    std::fs::write(&receipt_path, rune_json::to_vec(&receipt_json).unwrap()).unwrap();
 
     let spec = parse_from_bundle_spec(&format!(
         "{}@https://cdn.acme.test/v1.5.0",
@@ -276,24 +276,24 @@ fn ingest_bundle_specs_rejects_conflicting_release_versions() {
     let r2 = sb.join("mac.bundle.json");
     std::fs::write(
         &r1,
-        serde_json::json!({
+        rune_json::to_string(&rune_json::json!({
             "schema": 1,
             "target": "windows-x86_64",
             "version": "1.5.0",
-            "artifacts": [{ "format": "win-setup", "path": "a-setup.exe", "bytes": 5, "sha256": sha_a }]
-        })
-        .to_string(),
+            "artifacts": [{ "format": "win-setup", "path": "a-setup.exe", "bytes": 5, "sha256": sha_a.as_str() }]
+        }))
+        .unwrap(),
     )
     .unwrap();
     std::fs::write(
         &r2,
-        serde_json::json!({
+        rune_json::to_string(&rune_json::json!({
             "schema": 1,
             "target": "aarch64-apple-darwin",
             "version": "2.0.0",
-            "artifacts": [{ "format": "app-zip", "path": "b.app.zip", "bytes": 5, "sha256": sha_b }]
-        })
-        .to_string(),
+            "artifacts": [{ "format": "app-zip", "path": "b.app.zip", "bytes": 5, "sha256": sha_b.as_str() }]
+        }))
+        .unwrap(),
     )
     .unwrap();
 
@@ -339,7 +339,7 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
     let arm64_app = b"ELF-arm64-appimage";
     let arm64_deb = b"deb-arm64-payload";
 
-    let x64_receipt = serde_json::json!({
+    let x64_receipt = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app_id": "com.acme.studio",
         "name": "Acme Studio",
@@ -372,10 +372,10 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
                 "blake3": null
             }
         ]
-    })
-    .to_string();
+    }))
+    .unwrap();
 
-    let arm64_receipt = serde_json::json!({
+    let arm64_receipt = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "app_id": "com.acme.studio",
         "name": "Acme Studio",
@@ -408,8 +408,8 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
                 "blake3": null
             }
         ]
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let mut targets = parse_bundle_receipt_str(&x64_receipt, None, None)
         .expect("parse x64 linux receipt")
@@ -535,7 +535,7 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
     );
 
     // Explicit `target_key` overrides stay verbatim and exercise the reverse alias directions.
-    let override_x64 = serde_json::json!({
+    let override_x64 = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "target": "x86_64-unknown-linux-gnu",
         "version": "2.0.0",
@@ -555,9 +555,9 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
                 "target_key": "linux-x64-deb"
             }
         ]
-    })
-    .to_string();
-    let override_arm64 = serde_json::json!({
+    }))
+    .unwrap();
+    let override_arm64 = rune_json::to_string(&rune_json::json!({
         "schema": 1,
         "target": "aarch64-unknown-linux-gnu",
         "version": "2.0.0",
@@ -577,8 +577,8 @@ fn linux_bundle_receipts_map_appimage_keys_preserve_overrides_and_resolve_aliase
                 "target_key": "linux-arm64-deb"
             }
         ]
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let mut override_targets = parse_bundle_receipt_str(&override_x64, None, None)
         .expect("parse x64 override receipt")
@@ -647,18 +647,18 @@ fn static_json_feed_default_linux_targets_resolve_appimage_before_bare_key() {
     let feed = StaticJsonFeed::new(manifest_url);
 
     let build_v1 = |keys: &[(&str, &str)]| -> String {
-        let mut targets = serde_json::Map::new();
+        let mut targets = Vec::new();
         for &(key, file) in keys {
-            targets.insert(
+            targets.push((
                 key.to_owned(),
-                serde_json::json!({
+                rune_json::json!({
                     "url": file,
                     "size": 13,
                     "sha256": sha_str,
                 }),
-            );
+            ));
         }
-        serde_json::json!({
+        rune_json::to_string(&rune_json::json!({
             "schema": 1,
             "app": "acme",
             "artifact": "desktop",
@@ -669,8 +669,8 @@ fn static_json_feed_default_linux_targets_resolve_appimage_before_bare_key() {
                 "rollout_percent": 100,
                 "targets": targets,
             }
-        })
-        .to_string()
+        }))
+        .unwrap()
     };
 
     let check_key = |body: &str,
@@ -800,24 +800,24 @@ fn static_json_feed_default_linux_targets_resolve_appimage_before_bare_key() {
     );
 
     // Flat (Tauri-style) JSON manifests share the same empty `preferred_targets` fallback.
-    let flat_short = serde_json::json!({
+    let flat_short = rune_json::to_string(&rune_json::json!({
         "version": "2.0.0",
         "platforms": {
             "linux-x64-appimage": { "url": "acme.AppImage", "size": 13, "sha256": sha_str }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     assert_eq!(
         check_key(&flat_short, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
         Some("linux-x64-appimage")
     );
-    let flat_bare = serde_json::json!({
+    let flat_bare = rune_json::to_string(&rune_json::json!({
         "version": "2.0.0",
         "platforms": {
             "linux-x86_64": { "url": "acme.AppImage", "size": 13, "sha256": sha_str }
         }
-    })
-    .to_string();
+    }))
+    .unwrap();
     assert_eq!(
         check_key(&flat_bare, TargetArch::X86_64, LinuxPkgKind::AppImage, &[]).as_deref(),
         Some("linux-x86_64")

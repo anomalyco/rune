@@ -564,9 +564,9 @@ pub fn verify_ready_receipt(
 
     loop {
         if let Ok(text) = fs::read_to_string(&receipt_path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim())
-            && val.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid))
-            && val.get("bundle_id").and_then(|v| v.as_str()) == Some(bundle_id)
+            && let Ok(doc) = rune_json::parse(text.trim())
+            && doc.root().get("pid").and_then(rune_json::Node::as_u64) == Some(u64::from(pid))
+            && doc.root().get("bundle_id").and_then(rune_json::Node::as_str) == Some(bundle_id)
         {
             return Ok(text.trim().to_owned());
         }

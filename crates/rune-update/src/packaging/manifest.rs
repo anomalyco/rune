@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rune_base64::STANDARD;
+use rune_json::JsonWriter;
 use rune_sha::Sha256;
-use serde::Serialize;
 
 use crate::model::{Checksum, PatchFormat, UpdateError, encode_hex};
 use crate::trust::{
@@ -153,7 +153,6 @@ pub struct ManifestBuildInput {
     pub targets: Vec<TargetArtifactInput>,
 }
 
-#[derive(Serialize)]
 struct ManifestDoc<'a> {
     schema: u64,
     app: &'a str,
@@ -163,47 +162,97 @@ struct ManifestDoc<'a> {
     release: ReleaseDoc<'a>,
 }
 
-#[derive(Serialize)]
 struct ReleaseDoc<'a> {
     version: &'a str,
     rollout_percent: u8,
-    #[serde(skip_serializing_if = "is_false")]
     required: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<&'a str>,
     targets: BTreeMap<String, TargetDoc>,
 }
 
-#[derive(Serialize)]
 struct TargetDoc {
     url: String,
     size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sha512: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     patches: Vec<PatchDoc>,
 }
 
-#[derive(Serialize)]
 struct PatchDoc {
     format: &'static str,
     url: String,
     size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     sha512: Option<String>,
     from_sha256: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     signature: Option<String>,
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
+fn write_manifest_json_pretty(doc: &ManifestDoc<'_>) -> Result<String, rune_json::JsonError> {
+    let mut out = String::with_capacity(512);
+    let mut w = JsonWriter::pretty(&mut out);
+    w.begin_object()?;
+    w.field_u64("schema", doc.schema)?;
+    w.field_str("app", doc.app)?;
+    w.field_str("artifact", doc.artifact)?;
+    w.field_str("channel", doc.channel)?;
+    w.field_u64("sequence", doc.sequence)?;
+    w.key("release")?;
+    w.begin_object()?;
+    w.field_str("version", doc.release.version)?;
+    w.field_u64("rollout_percent", u64::from(doc.release.rollout_percent))?;
+    if doc.release.required {
+        w.field_bool("required", true)?;
+    }
+    if let Some(notes) = doc.release.notes {
+        w.field_str("notes", notes)?;
+    }
+    w.key("targets")?;
+    w.begin_object()?;
+    for (key, target) in &doc.release.targets {
+        w.key(key)?;
+        w.begin_object()?;
+        w.field_str("url", &target.url)?;
+        w.field_u64("size", target.size)?;
+        if let Some(sha256) = &target.sha256 {
+            w.field_str("sha256", sha256)?;
+        }
+        if let Some(sha512) = &target.sha512 {
+            w.field_str("sha512", sha512)?;
+        }
+        if let Some(signature) = &target.signature {
+            w.field_str("signature", signature)?;
+        }
+        if !target.patches.is_empty() {
+            w.key("patches")?;
+            w.begin_array()?;
+            for patch in &target.patches {
+                w.begin_object()?;
+                w.field_str("format", patch.format)?;
+                w.field_str("url", &patch.url)?;
+                w.field_u64("size", patch.size)?;
+                if let Some(sha256) = &patch.sha256 {
+                    w.field_str("sha256", sha256)?;
+                }
+                if let Some(sha512) = &patch.sha512 {
+                    w.field_str("sha512", sha512)?;
+                }
+                w.field_str("from_sha256", &patch.from_sha256)?;
+                if let Some(signature) = &patch.signature {
+                    w.field_str("signature", signature)?;
+                }
+                w.end_object()?;
+            }
+            w.end_array()?;
+        }
+        w.end_object()?;
+    }
+    w.end_object()?;
+    w.end_object()?;
+    w.end_object()?;
+    w.finish()?;
+    Ok(out)
 }
 
 /// Builds and optionally Ed25519-signs a deterministic canonical `schema: 1` `latest.json`
@@ -384,7 +433,7 @@ pub fn build_and_sign_manifest(
         },
     };
 
-    let mut json = serde_json::to_string_pretty(&doc)
+    let mut json = write_manifest_json_pretty(&doc)
         .map_err(|e| UpdateError::format(format!("serializing manifest JSON: {e}")))?;
     json.push('\n');
     Ok(json)

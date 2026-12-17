@@ -14,8 +14,6 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
-
 use crate::store::{InstalledRelease, UpdateStore};
 
 pub const INSTALLED_RECEIPT: &str = "installed-bundle.json";
@@ -221,7 +219,7 @@ pub fn sweep_swap_leftovers(app: &Path) {
 }
 
 /// Persisted `installed-bundle.json` receipt (`v1`-compatible schema).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledBundle {
     pub version: String,
     pub sha256: String,
@@ -241,26 +239,20 @@ pub struct StagedMeta {
 }
 
 /// Persisted `staged-bundle.json` receipt (`v1`-compatible schema).
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedBundle {
     pub version: String,
     pub sha256: String,
     pub dir: String,
     /// Optional target-volume staging root (e.g. `.{bundle_slug}.updates-<uid>` or legacy
     /// `.OpenCode-Rune.updates-<uid>`) when the bundle lives on a different volume than `updates`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     pub exe_dev: u64,
     pub exe_ino: u64,
-    #[serde(default)]
     pub exe_size: u64,
-    #[serde(default)]
     pub exe_ctime_nsec: i64,
-    #[serde(default)]
     pub app_dev: u64,
-    #[serde(default)]
     pub app_ino: u64,
 }
 
@@ -302,14 +294,19 @@ impl StagedBundle {
 }
 
 /// Persisted `apply-error.json` receipt (`v1 <-> v2` backward-compatible).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyError {
     pub version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
-    #[serde(default)]
     pub kind: crate::store::ApplyFailureKind,
     pub message: String,
+}
+
+impl ApplyError {
+    /// Serializes this apply-error receipt to compact UTF-8 JSON.
+    pub fn to_json_string(&self) -> Result<String, String> {
+        crate::json::to_string(self)
+    }
 }
 
 /// Alias matching the cross-platform `ApplyFailure` receipt name.
@@ -374,7 +371,7 @@ fn write_json_atomic(
 
 pub fn read_staged_receipt(updates: &Path) -> Option<StagedBundle> {
     let text = std::fs::read_to_string(updates.join(STAGED_RECEIPT)).ok()?;
-    let r: StagedBundle = serde_json::from_str(&text).ok()?;
+    let r: StagedBundle = crate::json::from_str(&text).ok()?;
     (r.sha256.len() == 64 && is_valid_ready_dir_name(&r.dir, &r.sha256)).then_some(r)
 }
 
@@ -405,7 +402,7 @@ pub fn write_staged_receipt_with_channel(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let json = serde_json::to_vec(&StagedBundle {
+    let json = crate::json::to_vec(&StagedBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dir: dir_name.to_owned(),
@@ -428,7 +425,7 @@ pub fn clear_staged_receipt(updates: &Path) {
 
 pub fn read_installed_receipt(updates: &Path) -> Option<InstalledBundle> {
     let text = std::fs::read_to_string(updates.join(INSTALLED_RECEIPT)).ok()?;
-    let r: InstalledBundle = serde_json::from_str(&text).ok()?;
+    let r: InstalledBundle = crate::json::from_str(&text).ok()?;
     (r.sha256.len() == 64).then_some(r)
 }
 
@@ -488,7 +485,7 @@ pub fn write_installed_receipt(updates: &Path, placed_exe: &Path, version: &str,
     let Some((dev, ino)) = file_id(placed_exe) else {
         return;
     };
-    let Ok(json) = serde_json::to_vec(&InstalledBundle {
+    let Ok(json) = crate::json::to_vec(&InstalledBundle {
         version: version.to_owned(),
         sha256: sha256.to_owned(),
         dev,
@@ -518,7 +515,7 @@ pub fn record_apply_failure_classified(
     kind: crate::store::ApplyFailureKind,
     message: &str,
 ) {
-    let Ok(json) = serde_json::to_vec(&ApplyError {
+    let Ok(json) = crate::json::to_vec(&ApplyError {
         version: version.to_owned(),
         digest: digest
             .map(str::trim)
@@ -538,7 +535,7 @@ pub fn clear_apply_failure(updates: &Path) {
 
 pub fn peek_apply_failure_info(updates: &Path) -> Option<crate::platform::LastApplyFailure> {
     let text = std::fs::read_to_string(updates.join(APPLY_ERROR_RECEIPT)).ok()?;
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
+    let r: ApplyError = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,
@@ -551,7 +548,7 @@ pub fn take_apply_failure_info(updates: &Path) -> Option<crate::platform::LastAp
     let path = updates.join(APPLY_ERROR_RECEIPT);
     let text = std::fs::read_to_string(&path).ok()?;
     std::fs::remove_file(&path).ok();
-    let r: ApplyError = serde_json::from_str(&text).ok()?;
+    let r: ApplyError = crate::json::from_str(&text).ok()?;
     Some(crate::platform::LastApplyFailure {
         message: format!("Could not install {}: {}", r.version, r.message),
         version: r.version,

@@ -68,9 +68,9 @@ fn wait_timing_ok(updates: &std::path::Path) {
     let t0 = rune_core::time::now();
     while rune_core::time::now().saturating_duration_since(t0) < Duration::from_secs(4) {
         if let Ok(txt) = fs::read_to_string(updates.join("apply-timing.json"))
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+            && let Ok(v) = rune_json::parse_owned(&txt)
         {
-            assert_eq!(v["ok"], true, "timing: {v}");
+            assert_eq!(v["ok"].as_bool(), Some(true), "timing: {v:?}");
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -350,15 +350,15 @@ fn frozen_v1_receipts_desktop_and_stage_root_adoption() {
     fs::write(ready_dir.join("update.AppImage"), b"frozen-v1-appimage").unwrap();
     let st = stat_staged_payload(&ready_dir, "update.AppImage").unwrap();
 
-    let frozen_staged_json = serde_json::json!({
-        "kind": "appimage", "version": "1.6.0", "sha256": sha, "dir": ready_name,
+    let frozen_staged_json = rune_json::json!({
+        "kind": "appimage", "version": "1.6.0", "sha256": sha.as_str(), "dir": ready_name.as_str(),
         "payload": "update.AppImage", "root": legacy_root.to_str().unwrap(),
         "dev": st.dev, "ino": st.ino, "size": st.size, "ctime_nsec": st.ctime_nsec,
         "needs_extract_and_run": false
     });
     fs::write(
         updates.join(receipt::STAGED_RECEIPT),
-        serde_json::to_vec(&frozen_staged_json).unwrap(),
+        rune_json::to_vec(&frozen_staged_json).unwrap(),
     )
     .unwrap();
     let parsed = read_staged_receipt(&updates).unwrap();
@@ -379,10 +379,10 @@ fn frozen_v1_receipts_desktop_and_stage_root_adoption() {
     let bin = dest_parent.join("OpenCode.AppImage");
     fs::write(&bin, b"running-appimage").unwrap();
     let meta = fs::symlink_metadata(&bin).unwrap();
-    let leg = serde_json::json!({ "version": "1.5.0", "sha256": "1".repeat(64), "dev": meta.dev(), "ino": meta.ino() });
+    let leg = rune_json::json!({ "version": "1.5.0", "sha256": "1".repeat(64), "dev": meta.dev(), "ino": meta.ino() });
     fs::write(
         updates.join(LEGACY_INSTALLED_RECEIPT),
-        serde_json::to_vec(&leg).unwrap(),
+        rune_json::to_vec(&leg).unwrap(),
     )
     .unwrap();
     assert_eq!(read_installed_receipt(&updates).unwrap().version, "1.5.0");
@@ -502,12 +502,12 @@ fn make_u(ch: BuildChannel, ver: &str, updates: &std::path::Path) -> UpdaterConf
         .with_trust(trust)
 }
 
-fn anomaly_manifest(ver: &str, seq: u64, targets: serde_json::Value) -> Vec<u8> {
-    let j = serde_json::json!({
+fn anomaly_manifest(ver: &str, seq: u64, targets: rune_json::Value) -> Vec<u8> {
+    let j = rune_json::json!({
         "schema": 1, "app": "acme", "artifact": "desktop", "channel": "dev", "sequence": seq,
         "release": { "version": ver, "rollout_percent": 100, "targets": targets },
     });
-    serde_json::to_vec(&j).unwrap()
+    rune_json::to_vec(&j).unwrap()
 }
 
 /// Proves `linux-{x64,arm64}-zst`, `NoTarget => Err`, `BuildChannel::Local`, authoritative
@@ -561,7 +561,7 @@ fn linux_target_resolution_no_target_error_local_gate_and_external_url() {
         format!("{}-appimage", host_prefix()),
     );
     let m_url = "https://release.example.test/acme/desktop/dev.json";
-    let t_ok = serde_json::json!({
+    let t_ok = rune_json::json!({
         zk.clone(): { "url": "https://cdn.example.test/a.tar.zst", "size": 1024, "sha256": "1".repeat(64) },
         ak.clone(): { "url": "https://cdn.example.test/a.AppImage", "size": 2048, "sha256": "2".repeat(64) },
     });
@@ -580,7 +580,7 @@ fn linux_target_resolution_no_target_error_local_gate_and_external_url() {
         Some(fb.as_str())
     );
 
-    let t_mac = serde_json::json!({ "macos-arm64-zst": { "url": "https://cdn.example.test/m.tar.zst", "size": 1024, "sha256": "3".repeat(64) } });
+    let t_mac = rune_json::json!({ "macos-arm64-zst": { "url": "https://cdn.example.test/m.tar.zst", "size": 1024, "sha256": "3".repeat(64) } });
     tx.insert(m_url, anomaly_manifest("2.1.0", 3, t_mac));
     let err = backend.check().unwrap_err();
     assert!(err.contains("no target") && err.contains(&zk), "got: {err}");
@@ -920,7 +920,7 @@ fn linux_unpacked_tar_zst_relative_symlinks_delta_progress_and_overlapped_swap()
         steps
     };
 
-    let t2 = serde_json::json!({ zk.clone(): { "url": "https://cdn.example.test/v2.tar.zst", "size": v2_b.len(), "sha256": v2_sha } });
+    let t2 = rune_json::json!({ zk.clone(): { "url": "https://cdn.example.test/v2.tar.zst", "size": v2_b.len(), "sha256": v2_sha.as_str() } });
     tx.insert(m_url, anomaly_manifest("2.0.0", 2, t2));
     assert!(backend.check().unwrap().is_some());
     let sf = stage_steps();
@@ -938,12 +938,12 @@ fn linux_unpacked_tar_zst_relative_symlinks_delta_progress_and_overlapped_swap()
         PathBuf::from("libfoo.so.1.2.3")
     );
 
-    let t3 = serde_json::json!({
-        zk: {
-            "url": "https://cdn.example.test/v3.tar.zst", "size": v3_b.len(), "sha256": v3_sha,
+    let t3 = rune_json::json!({
+        zk.as_str(): {
+            "url": "https://cdn.example.test/v3.tar.zst", "size": v3_b.len(), "sha256": v3_sha.as_str(),
             "patches": [{ "format": "rnpatch-v1", "url": "https://cdn.example.test/v1-v3.rnpatch",
-                "size": patch_b.len(), "sha256": diff.patch_sha256, "from_sha256": "0".repeat(64),
-                "to_sha256": v3_sha, "from_version": "1.0.0" }]
+                "size": patch_b.len(), "sha256": diff.patch_sha256.as_str(), "from_sha256": "0".repeat(64),
+                "to_sha256": v3_sha.as_str(), "from_version": "1.0.0" }]
         }
     });
     tx.insert(m_url, anomaly_manifest("3.0.0", 3, t3));

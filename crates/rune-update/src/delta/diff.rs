@@ -141,7 +141,7 @@ pub fn reheader_patch(
 fn encode_manifest(manifest: &PatchManifest, wire_format: PatchFormat) -> Result<Vec<u8>, String> {
     format::validate_manifest_for(manifest, wire_format)?;
     let bytes =
-        serde_json::to_vec(manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
+        crate::json::to_vec(manifest).map_err(|e| format!("manifest serialize failed: {e}"))?;
     if bytes.len() > format::MAX_MANIFEST_BYTES {
         return Err(format!(
             "manifest exceeds {} bytes",

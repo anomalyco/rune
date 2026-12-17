@@ -142,7 +142,7 @@ fn main() {
                     std::env::var_os("RUNE_UPDATE_TEST_PRODUCT_JSON")
                     .and_then(|v| v.into_string().ok())
                     .and_then(|raw| {
-                        serde_json::from_str::<rune_update::win_install::SetupMeta>(&raw).ok()
+                        rune_update::win_install::SetupMeta::from_json_str(&raw).ok()
                     })
                     .map(|meta| meta.to_product())
                     .or_else(|| {

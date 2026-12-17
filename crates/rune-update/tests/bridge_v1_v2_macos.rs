@@ -291,11 +291,12 @@ fn frozen_v1_staged_installed_and_apply_error_receipt_roundtrips() {
     );
 
     // 5. Frozen v1 apply-error.json roundtrip + one-shot consumption.
-    let err_json = serde_json::to_string(&ApplyError {
+    let err_json = ApplyError {
         version: "1.2.6".to_owned(),
         message: "Gatekeeper rejected update".to_owned(),
         ..Default::default()
-    })
+    }
+    .to_json_string()
     .unwrap();
     std::fs::write(updates.join(APPLY_ERROR_RECEIPT), err_json).unwrap();
     assert_eq!(
@@ -950,12 +951,10 @@ fn macos_dogfood_parity_streaming_delta_chain_zip_fallback_locks_and_policies() 
     assert!(zst_pos < zip_pos);
 
     // 5. Cached fallback adoption MUST reject an unsigned fallback (in-memory AND persisted).
-    let mut unsigned_doc: serde_json::Value = serde_json::from_slice(&v4_manifest).unwrap();
-    unsigned_doc["release"]["targets"][zip_key]
-        .as_object_mut()
-        .unwrap()
-        .remove("signature");
-    transport.insert(&manifest_url, serde_json::to_vec(&unsigned_doc).unwrap());
+    let mut unsigned_doc: rune_json::Value =
+        rune_json::parse_owned(std::str::from_utf8(&v4_manifest).unwrap()).unwrap();
+    unsigned_doc["release"]["targets"][zip_key].remove("signature");
+    transport.insert(&manifest_url, rune_json::to_vec(&unsigned_doc).unwrap());
     assert_eq!(
         plat_v3.check().unwrap(),
         Some(Target::Restart("4.0.0".into()))

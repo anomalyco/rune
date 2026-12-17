@@ -4,7 +4,7 @@
 //! Proves:
 //! 1. Verbatim strict `v1` `apply.rs` argv parser + `desktop-thin` `link_staged` simulator accept
 //!    `v2`'s emitted Windows `--apply-update` argv with zero extra flags before `--`.
-//! 2. 3-field `v1` <-> 5-field `v2` `BundleId` serde wire compatibility.
+//! 2. 3-field `v1` <-> 5-field `v2` `BundleId` wire JSON compatibility.
 //! 3. Version-verified legacy `v1` `rune.stagedBundle` promotion -> full 5-field DLL
 //!    `rune.installedBundle` (rejecting mismatched DLL versions despite identical frozen `.exe`).
 //! 4. Dual-read consumption of legacy `v1` `apply-failed.json` and `v2` `apply-error.json`.
@@ -154,13 +154,13 @@ fn v1_strict_apply_argv_parser_and_desktop_thin_link_staged_on_v2_emitted_argv()
 }
 
 #[test]
-fn bundle_id_3_field_v1_and_5_field_v2_serde_roundtrip() {
+fn bundle_id_3_field_v1_and_5_field_v2_json_roundtrip() {
     // 3-field v1 JSON without `dll_len` / `dll_sha256`.
     let v1_json = r#"{"file_id":"0000000000001234:abcd/0000000000001234:ef01","exe_len":65536,"exe_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
-    let id: BundleId = serde_json::from_str(v1_json).expect("deserialize 3-field v1 BundleId");
+    let id = BundleId::from_json_str(v1_json).expect("deserialize 3-field v1 BundleId");
     assert_eq!(id.dll_len, None);
     assert_eq!(id.dll_sha256, None);
-    let re_ser = serde_json::to_string(&id).unwrap();
+    let re_ser = id.to_json_string().unwrap();
     assert!(
         !re_ser.contains("dll_len") && !re_ser.contains("dll_sha256"),
         "absent DLL fields must be omitted on serialization: {re_ser}"
@@ -173,17 +173,16 @@ fn bundle_id_3_field_v1_and_5_field_v2_serde_roundtrip() {
         dll_len: Some(150_000_000),
         dll_sha256: Some("b".repeat(64)),
     };
-    let v2_json = serde_json::to_string(&v2_id).unwrap();
-    assert_eq!(serde_json::from_str::<BundleId>(&v2_json).unwrap(), v2_id);
-    #[derive(serde::Deserialize)]
-    struct LegacyV1BundleId {
-        file_id: Option<String>,
-        exe_len: u64,
-        exe_sha256: String,
-    }
-    let v1_view: LegacyV1BundleId = serde_json::from_str(&v2_json).unwrap();
+    let v2_json = v2_id.to_json_string().unwrap();
+    assert_eq!(BundleId::from_json_str(&v2_json).unwrap(), v2_id);
+    let v1_doc = rune_json::parse(&v2_json).unwrap();
+    let v1_root = v1_doc.root();
     assert_eq!(
-        (v1_view.file_id, v1_view.exe_len, v1_view.exe_sha256),
+        (
+            v1_root.get("file_id").and_then(rune_json::Node::as_str).map(str::to_owned),
+            v1_root.get("exe_len").and_then(rune_json::Node::as_u64).unwrap(),
+            v1_root.get("exe_sha256").and_then(rune_json::Node::as_str).unwrap().to_owned(),
+        ),
         (v2_id.file_id, v2_id.exe_len, v2_id.exe_sha256)
     );
 }
@@ -224,13 +223,13 @@ fn legacy_v1_staged_bundle_promotion_upgrades_to_full_dll_installed_bundle() {
         channel: None,
     };
     let store = MemoryUpdateStore::new(StoreData {
-        staged_bundle: Some(serde_json::to_value(mk_v1_rel("1.0.0", "1")).unwrap()),
+        staged_bundle: Some(mk_v1_rel("1.0.0", "1").to_json_value().unwrap()),
         ..StoreData::default()
     });
     assert!(receipt::at(&root, exe_name, Some(dll_name), &store).is_none());
     let right_rel = mk_v1_rel("2.3.0", "2");
     let store2 = MemoryUpdateStore::new(StoreData {
-        staged_bundle: Some(serde_json::to_value(&right_rel).unwrap()),
+        staged_bundle: Some(right_rel.to_json_value().unwrap()),
         ..StoreData::default()
     });
     let promoted = receipt::at(&root, exe_name, Some(dll_name), &store2)
@@ -338,11 +337,11 @@ fn beta_build_channel_version_banner_and_install_json_dual_channel_proof() {
         );
 
         for (ch, want) in [("beta", true), ("stable", false)] {
-            let j = serde_json::json!({
+            let j = rune_json::json!({
                 "app": "opencode", "artifact": "desktop-rune", "channel": ch,
-                "method": "direct", "root": root.to_string_lossy(),
+                "method": "direct", "root": root.to_string_lossy().into_owned(),
             });
-            std::fs::write(root.join(RECEIPT), j.to_string()).unwrap();
+            std::fs::write(root.join(RECEIPT), rune_json::to_vec(&j).unwrap()).unwrap();
             assert_eq!(has_receipt(&spec, &root), want, "channel={ch}");
         }
     }
@@ -517,19 +516,19 @@ fn windows_platform_relaunches_false_external_setup_url_no_target_and_streaming_
     let sha = rune_update::packaging::manifest::sha256_checksum(&bytes).to_hex();
     let p_url = "https://updates.example/demo/desktop/files/v2.tar.zst";
     let m_url = "https://updates.example/demo/desktop/dev.json";
-    let manifest = serde_json::json!({
+    let manifest = rune_json::to_string(&rune_json::json!({
         "schema": 1, "app": "demo", "artifact": "desktop", "channel": "dev", "sequence": 2,
         "release": {
             "version": "2.0.0", "rollout_percent": 100,
-            "targets": { arch_key: { "url": p_url, "size": bytes.len(), "sha256": sha } }
+            "targets": { arch_key: { "url": p_url, "size": bytes.len(), "sha256": sha.as_str() } }
         }
-    })
-    .to_string();
-    let empty_m = serde_json::json!({
+    }))
+    .unwrap();
+    let empty_m = rune_json::to_string(&rune_json::json!({
         "schema": 1, "app": "demo", "artifact": "desktop", "channel": "dev", "sequence": 2,
         "release": { "version": "2.0.0", "rollout_percent": 100, "targets": {} }
-    })
-    .to_string();
+    }))
+    .unwrap();
 
     let tr = Arc::new(MapTransport {
         routes: HashMap::from([

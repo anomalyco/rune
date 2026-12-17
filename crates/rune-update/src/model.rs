@@ -4,11 +4,8 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
 /// Desktop operating system targeted by an update payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetOs {
     Linux,
     Macos,
@@ -46,8 +43,7 @@ impl TargetOs {
 }
 
 /// CPU architecture targeted by an update payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetArch {
     X86_64,
     Aarch64,
@@ -79,8 +75,7 @@ impl TargetArch {
 }
 
 /// Linux packaging flavor governing whether in-app atomic self-update or external download applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LinuxPkgKind {
     AppImage,
     Unpacked,
@@ -91,8 +86,7 @@ pub enum LinuxPkgKind {
 }
 
 /// Detected installation layout of the running application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InstallKind {
     MacosApp,
     WindowsBundle,
@@ -101,7 +95,7 @@ pub enum InstallKind {
 }
 
 /// Full target descriptor combining OS, CPU architecture, and installation layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetPlatform {
     pub os: TargetOs,
     pub arch: TargetArch,
@@ -195,19 +189,6 @@ impl fmt::Display for Checksum {
     }
 }
 
-impl Serialize for Checksum {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_tagged_string())
-    }
-}
-
-impl<'de> Deserialize<'de> for Checksum {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Self::parse_tagged(&s).map_err(serde::de::Error::custom)
-    }
-}
-
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -248,8 +229,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
 }
 
 /// Container format of a full update payload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PayloadFormat {
     TarZst,
     Zip,
@@ -262,12 +242,10 @@ pub enum PayloadFormat {
 ///
 /// Both `rnpatch-v1` (`RNPATCH1`) and legacy `ocpatch-v1` (`OCPTCH01`) share the exact wire
 /// framing, differing only in their 8-byte magic and manifest `format` tag (which must match).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PatchFormat {
     #[default]
-    #[serde(rename = "rnpatch-v1")]
     RunePatchV1,
-    #[serde(rename = "ocpatch-v1")]
     OcPatchV1,
 }
 
@@ -309,7 +287,7 @@ impl PatchFormat {
 }
 
 /// Metadata describing an available binary delta patch from an installed build to a target release.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeltaPatch {
     pub format: PatchFormat,
     pub url: String,
@@ -317,22 +295,18 @@ pub struct DeltaPatch {
     pub checksum: Checksum,
     pub from_sha256: String,
     pub to_sha256: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
 
 /// Downloadable release payload plus any optional binary delta patches targeting it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payload {
     pub format: PayloadFormat,
     pub url: String,
     pub size: u64,
     pub checksum: Checksum,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deltas: Vec<DeltaPatch>,
 }
 
@@ -370,8 +344,7 @@ impl Payload {
 }
 
 /// How an offered update will be delivered to the user.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeliveryMode {
     /// Download and stage in place, then restart into the new bundle.
     InAppRestart,
@@ -385,8 +358,7 @@ pub enum DeliveryMode {
 ///
 /// Distinct from feed channel routing: only `Dev` uses the 6-hour background ready-refresh
 /// cooldown, while `Beta`, `Stable`, `Local`, and `Other` keep the 1-hour refresh cadence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BuildChannel {
     Dev,
     Beta,
@@ -428,22 +400,18 @@ impl BuildChannel {
 }
 
 /// A parsed, candidate update release returned by a feed adapter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateOffer {
     pub version: String,
     pub channel: BuildChannel,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     pub delivery: DeliveryMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Payload>,
 }
 
 /// Fine-grained staging progress reported off the UI thread.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StagePhase {
     #[default]
     Idle,

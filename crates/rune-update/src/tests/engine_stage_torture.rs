@@ -236,15 +236,15 @@ fn engine_stage_candidate_chaining_from_version_streaming_and_verified_fallback(
     .unwrap();
 
     // Inject `from_version: "1.0.0"` on the second patch to test from_version fallback matching.
-    let mut doc: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
+    let mut doc: rune_json::Value = rune_json::parse_owned(&manifest_json).unwrap();
     doc["release"]["targets"]["linux-x64-zst"]["patches"][1]["from_version"] =
-        serde_json::json!("1.0.0");
+        rune_json::Value::from("1.0.0");
     srv.route(
         "/release/acme/desktop/stable.json",
         FaultBehavior::Normal {
             status: 200,
             headers: Vec::new(),
-            body: doc.to_string().into_bytes(),
+            body: rune_json::to_vec(&doc).unwrap(),
         },
     );
 
@@ -632,26 +632,26 @@ fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
     assert!(checked_path_for(&spec, &clean_install).is_ok());
 
     // 3. has_receipt accepts legacy artifact listed in `spec.accepted_artifacts` and rejects unknown.
-    let receipt_v1 = serde_json::json!({
+    let receipt_v1 = rune_json::json!({
         "app": "acme",
         "artifact": "desktop-v1",
         "channel": "beta",
         "method": "direct",
-        "root": clean_install.to_string_lossy(),
+        "root": clean_install.to_string_lossy().into_owned(),
     });
-    std::fs::write(clean_install.join("install.json"), receipt_v1.to_string()).unwrap();
+    std::fs::write(clean_install.join("install.json"), rune_json::to_vec(&receipt_v1).unwrap()).unwrap();
     assert!(
         has_receipt(&spec, &clean_install),
         "accepted_artifacts entry must validate"
     );
-    let receipt_bad = serde_json::json!({
+    let receipt_bad = rune_json::json!({
         "app": "acme",
         "artifact": "other-artifact",
         "channel": "beta",
         "method": "direct",
-        "root": clean_install.to_string_lossy(),
+        "root": clean_install.to_string_lossy().into_owned(),
     });
-    std::fs::write(clean_install.join("install.json"), receipt_bad.to_string()).unwrap();
+    std::fs::write(clean_install.join("install.json"), rune_json::to_vec(&receipt_bad).unwrap()).unwrap();
     assert!(!has_receipt(&spec, &clean_install));
 
     // 4. check_install_contents allows non-empty directory containing an `allowed_existing_exes` entry.
