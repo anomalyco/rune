@@ -785,8 +785,9 @@ fn fdo_hints_attaches_image_data_for_rgba_and_image_path_for_encoded() {
     assert_eq!(data.value_signature().unwrap().as_str(), "(iiibiiay)");
     assert!(!hints.contains_key("image-path"));
 
-    let png_note = Notification::new("n-png", "Avatar")
-        .image(NotificationImage::png(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let valid_png = crate::image::encode_rgba_as_png(1, 1, &[255, 0, 0, 255])
+        .expect("1x1 RGBA encodes to PNG");
+    let png_note = Notification::new("n-png", "Avatar").image(NotificationImage::png(valid_png));
     let hints = fdo_hints(&png_note, None);
     let path = hints
         .get("image-path")
@@ -824,4 +825,112 @@ fn initial_auto_activation_owner_change_does_not_wipe_shown_notifications() {
     // When no backend is connected yet (owner None), any non-ignored transition applies.
     assert!(should_apply_owner_change(None, "", ":1.42", OwnerChange::Acquired));
     assert!(should_apply_owner_change(None, ":1.42", "", OwnerChange::Lost));
+}
+
+#[test]
+fn portal_action_wire_round_trips_and_avoids_prefix_collisions() {
+    use std::collections::HashSet;
+
+    let ids = [
+        "default",
+        "reply",
+        "app.open",
+        "rune.action.",
+        "rune.action.foo",
+        "rune.action.default",
+        "rune.action.app.open",
+        "rune.action.rune.action.foo",
+    ];
+    let mut seen = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let wire = portal_action_wire(id);
+        assert!(!wire.starts_with("app."), "wire action must not start with app.: {wire}");
+        assert_eq!(portal_action_unwire(&wire), id);
+        assert!(seen.insert(wire.into_owned()), "wire action collided for {id}");
+    }
+    assert_eq!(portal_action_wire("rune.action.foo").as_ref(), "rune.action.rune.action.foo");
+    assert_eq!(
+        portal_action_wire("rune.action.default").as_ref(),
+        "rune.action.rune.action.default"
+    );
+    let default_button_wire = portal_action_wire("rune.action.default");
+    assert_ne!(default_button_wire.as_ref(), DEFAULT_ACTION);
+    assert_eq!(
+        click_for("n", &[], portal_action_unwire(&default_button_wire), None).action(),
+        Some("rune.action.default")
+    );
+    assert_eq!(click_for("n", &[], portal_action_unwire(DEFAULT_ACTION), None).action(), None);
+}
+
+#[test]
+fn fdo_and_portal_shown_treat_empty_id_as_untagged() {
+    let mut fdo = FdoShown::with_cap(8);
+    fdo.record_with_meta(
+        String::new(),
+        10,
+        Some("g".into()),
+        "First".into(),
+        vec![("k".into(), "1".into())],
+    );
+    assert_eq!(fdo.replaces_id(""), 0);
+    fdo.record_with_meta(
+        String::new(),
+        20,
+        Some("g".into()),
+        "Second".into(),
+        vec![("k".into(), "2".into())],
+    );
+    assert_eq!(fdo.len(), 2);
+    assert_eq!(fdo.replaces_id(""), 0);
+    assert_eq!(fdo.take_click(10, "default").expect("first").get("k"), Some("1"));
+    assert_eq!(fdo.take_click(20, "open").expect("second").get("k"), Some("2"));
+    assert_eq!(fdo.remove_by_id(""), None);
+    assert_eq!(fdo.len(), 2);
+    assert_eq!(fdo.group_members("g"), vec![(String::new(), 10), (String::new(), 20)]);
+    fdo.remove_entry("", 10);
+    assert_eq!(fdo.len(), 1);
+    assert_eq!(fdo.take_click(10, "default"), None);
+    assert_eq!(fdo.take_click(20, "default").expect("second remains").get("k"), Some("2"));
+    fdo.remove_by_server(20);
+    assert!(fdo.is_empty());
+
+    // Recycled non-zero server ids still deduplicate untagged entries.
+    fdo.record(String::new(), 30, vec![("k".into(), "old".into())]);
+    fdo.record(String::new(), 30, vec![("k".into(), "new".into())]);
+    assert_eq!(fdo.len(), 1);
+    assert_eq!(fdo.take_click(30, "default").expect("recycled").get("k"), Some("new"));
+
+    let mut portal = PortalShown::with_cap(8);
+    portal.record_with_meta(
+        String::new(),
+        Some("g".into()),
+        "First".into(),
+        vec![("k".into(), "1".into())],
+    );
+    portal.record_with_meta(
+        String::new(),
+        Some("g".into()),
+        "Second".into(),
+        vec![("k".into(), "2".into())],
+    );
+    portal.record_with_meta(
+        "p-1".into(),
+        Some("g".into()),
+        "Tagged".into(),
+        vec![("k".into(), "3".into())],
+    );
+    assert_eq!(
+        portal.delivered(),
+        vec![
+            DeliveredNotification { id: String::new(), group: Some("g".into()), title: "First".into() },
+            DeliveredNotification { id: String::new(), group: Some("g".into()), title: "Second".into() },
+            DeliveredNotification { id: "p-1".into(), group: Some("g".into()), title: "Tagged".into() },
+        ]
+    );
+    assert!(portal.info("").is_empty());
+    assert_eq!(portal.group_ids("g"), vec!["p-1".to_owned()]);
+    portal.remove("");
+    assert_eq!(portal.delivered().len(), 3);
+    portal.remove("p-1");
+    assert_eq!(portal.delivered().len(), 2);
 }

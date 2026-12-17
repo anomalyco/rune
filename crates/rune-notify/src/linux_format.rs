@@ -26,9 +26,9 @@ pub(crate) const PORTAL_KEEP: usize = 256;
 /// Maximum FDO notifications kept in memory to pair signals and `replaces_id` lookups with user
 /// info when a daemon omits `NotificationClosed`.
 pub(crate) const FDO_KEEP: usize = 256;
-/// Prefix applied to button ids that start with `app.` on the portal, because actions starting
-/// with `app.` are routed to `org.freedesktop.Application.ActivateAction` instead of
-/// `ActionInvoked`.
+/// Prefix applied to portal button ids starting with `app.` (which the portal routes to
+/// `org.freedesktop.Application.ActivateAction` instead of `ActionInvoked`) or with this prefix
+/// itself so [`portal_action_wire`] and [`portal_action_unwire`] stay strictly injective.
 const PORTAL_ACTION_PREFIX: &str = "rune.action.";
 /// Maximum byte length accepted for a freedesktop themed icon name (POSIX filename cap).
 const MAX_ICON_NAME_LEN: usize = 255;
@@ -465,11 +465,11 @@ pub(crate) fn portal_category(version: u32, group: Option<&str>) -> Option<&str>
     group.filter(|g| !g.is_empty())
 }
 
-/// Wire action name for a portal button: keeps ids that do not start with `app.` verbatim, and
-/// prefixes `app.*` ids so the portal emits `ActionInvoked` instead of D-Bus activating
-/// `org.freedesktop.Application`.
+/// Wire action name for a portal button: prefixes `app.*` ids (so the portal emits
+/// `ActionInvoked` instead of D-Bus activating `org.freedesktop.Application`) and ids already
+/// starting with `rune.action.` so [`portal_action_unwire`] round-trips every id losslessly.
 pub(crate) fn portal_action_wire(id: &str) -> Cow<'_, str> {
-    if id.starts_with("app.") {
+    if id.starts_with("app.") || id.starts_with(PORTAL_ACTION_PREFIX) {
         Cow::Owned([PORTAL_ACTION_PREFIX, id].concat())
     } else {
         Cow::Borrowed(id)
@@ -618,7 +618,7 @@ impl PortalShown {
         if self.cap == 0 {
             return;
         }
-        self.entries.retain(|e| e.id != id);
+        if !id.is_empty() { self.entries.retain(|e| e.id != id); }
         if self.entries.len() >= self.cap {
             self.entries.pop_front();
         }
@@ -626,15 +626,15 @@ impl PortalShown {
     }
 
     pub(crate) fn remove(&mut self, id: &str) {
-        self.entries.retain(|e| e.id != id);
+        if !id.is_empty() { self.entries.retain(|e| e.id != id); }
     }
 
-    /// Returns the ids of all tracked notifications belonging to `group` without removing them
-    /// (callers remove each id via [`Self::remove`] only after the portal confirms removal).
+    /// Returns the ids of all tracked tagged notifications belonging to `group` without removing
+    /// them (callers remove each id via [`Self::remove`] only after the portal confirms removal).
     pub(crate) fn group_ids(&self, group: &str) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|e| e.group.as_deref() == Some(group))
+            .filter(|e| !e.id.is_empty() && e.group.as_deref() == Some(group))
             .map(|e| e.id.clone())
             .collect()
     }
@@ -652,11 +652,10 @@ impl PortalShown {
     }
 
     pub(crate) fn info(&self, id: &str) -> &[(String, String)] {
-        self.entries
-            .iter()
-            .rev()
-            .find(|e| e.id == id)
-            .map_or(&[], |e| e.info.as_slice())
+        if id.is_empty() {
+            return &[];
+        }
+        self.entries.iter().rev().find(|e| e.id == id).map_or(&[], |e| e.info.as_slice())
     }
 }
 
@@ -689,17 +688,16 @@ impl FdoShown {
         Self { entries: VecDeque::new(), cap }
     }
 
-    /// Server id to pass as `replaces_id` for `id`, or `0` when not currently tracked.
+    /// Server id to pass as `replaces_id` for `id`, or `0` when untagged (`""`) or not tracked.
     pub(crate) fn replaces_id(&self, id: &str) -> u32 {
-        self.entries
-            .iter()
-            .rev()
-            .find(|e| e.id == id)
-            .map_or(0, |e| e.server)
+        if id.is_empty() {
+            return 0;
+        }
+        self.entries.iter().rev().find(|e| e.id == id).map_or(0, |e| e.server)
     }
 
-    /// Records a posted notification, refreshing recency on `id` replacement, deduplicating any
-    /// recycled non-zero `server` id, and evicting the oldest entry if already at capacity.
+    /// Records a posted notification, replacing matching non-empty `id`s and deduplicating any
+    /// recycled non-zero `server` id, evicting the oldest entry if already at capacity.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn record(&mut self, id: String, server: u32, info: Vec<(String, String)>) {
         self.record_with_meta(id, server, None, String::new(), info);
@@ -718,15 +716,16 @@ impl FdoShown {
             return;
         }
         self.entries
-            .retain(|e| e.id != id && (server == 0 || e.server != server));
+            .retain(|e| (id.is_empty() || e.id != id) && (server == 0 || e.server != server));
         while self.entries.len() >= self.cap {
             self.entries.pop_front();
         }
         self.entries.push_back(FdoShownEntry { id, server, group, title, info, token: None });
     }
 
-    /// Removes `id` (for `CloseNotification`), returning its server id if tracked.
+    /// Removes `id` (for `CloseNotification`), returning its server id if tagged and tracked.
     pub(crate) fn remove_by_id(&mut self, id: &str) -> Option<u32> {
+        if id.is_empty() { return None; }
         let pos = self.entries.iter().rposition(|e| e.id == id)?;
         self.entries.remove(pos).map(|e| e.server)
     }
