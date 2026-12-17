@@ -1,7 +1,7 @@
 //! Per-frame reconciliation of material views and the host view's layer order for
 //! [`super::Materials`].
 
-use super::views::{make_view_with_params, rect};
+use super::views::{MacosMaterialModeExt as _, make_view_with_params, rect};
 use super::{Materials, Slot, host_class};
 #[cfg(feature = "macos-backdrop")]
 use crate::system_material::{BackdropConfig, backdrop_mask_digest, compute_backdrop_mask};

@@ -25,6 +25,7 @@ use super::{
     SystemMaterial, cpu_material_update, material_sync_flag, materials_require_quiet_sync,
     materials_require_sync, slots_match_draws_by,
 };
+use crate::system_material::MaterialModeExt as _;
 use live::Transaction;
 pub(super) use live::{unwatch_live_end, watch_live_end};
 #[cfg(test)]
@@ -37,6 +38,8 @@ use rune_objc::{
 use std::ffi::CStr;
 use std::sync::OnceLock;
 use std::{cell::Cell, mem, ptr, rc::Rc};
+#[cfg(test)]
+pub(super) use views::MacosMaterialModeExt;
 use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
 
 #[cfg(target_arch = "aarch64")]

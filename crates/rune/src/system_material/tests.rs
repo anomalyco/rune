@@ -418,6 +418,7 @@ fn sidebar_follows_continuous_corners_and_draws_fallback_when_non_native() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_make_view_configures_sidebar_and_popover_effect_views() {
+    use crate::system_material::macos::MacosMaterialModeExt as _;
     use rune_objc::{AnyObject, BOOL, CGPoint, CGRect, CGSize, Retained, from_objc_bool, lookup_class, msg_send};
     let ns_view = lookup_class(c"NSView").expect("AppKit NSView");
     // SAFETY: creates an off-window NSView in memory without any NSWindow.

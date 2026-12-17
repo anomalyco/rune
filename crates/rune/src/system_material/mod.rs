@@ -477,14 +477,43 @@ impl DeferredTxFlush {
 /// native views outside the drawable's transaction (to compare); `off` draws the fallback.
 pub(crate) use crate::app::shell_hooks::MaterialMode as Mode;
 
-impl Mode {
+/// Resolution helpers for [`Mode`], exposed as an extension trait so `system_material` can live
+/// outside `app::shell_hooks`'s defining crate without an inherent `impl Mode` (`E0116`).
+#[cfg_attr(
+    not(any(
+        all(target_os = "macos", feature = "desktop-shell"),
+        all(test, not(target_os = "macos")),
+    )),
+    allow(dead_code)
+)]
+pub(crate) trait MaterialModeExt {
     /// Resolves which native material backs `material` given whether `NSGlassEffectView` and
     /// opt-in `SystemMaterial::Backdrop` (`macos-backdrop`) are available: `Glass` falls back
     /// to `Popover` before macOS 26 and in legacy mode; `Backdrop` falls back to `Popover` when
     /// unavailable (feature off, `RUNE_MACOS_BACKDROP=off`, or missing runtime classes) and in
     /// legacy mode; `Popover` and `Sidebar` stay as requested.
-    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-    pub(crate) fn resolve_with(
+    fn resolve_with(
+        self,
+        material: SystemMaterial,
+        has_glass: bool,
+        has_backdrop: bool,
+    ) -> SystemMaterial;
+
+    /// Resolves the native material for a specific draw `(material, params)`, falling back from
+    /// `Backdrop` to `Popover` if `params` requires tone roll-off filters (`highlights` /
+    /// `shadows`) and `has_backdrop_tone` is false.
+    fn resolve_draw_with(
+        self,
+        material: SystemMaterial,
+        params: MaterialParams,
+        has_glass: bool,
+        has_backdrop: bool,
+        has_backdrop_tone: bool,
+    ) -> SystemMaterial;
+}
+
+impl MaterialModeExt for Mode {
+    fn resolve_with(
         self,
         material: SystemMaterial,
         has_glass: bool,
@@ -499,11 +528,7 @@ impl Mode {
         }
     }
 
-    /// Resolves the native material for a specific draw `(material, params)`, falling back from
-    /// `Backdrop` to `Popover` if `params` requires tone roll-off filters (`highlights` /
-    /// `shadows`) and `has_backdrop_tone` is false.
-    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-    pub(crate) fn resolve_draw_with(
+    fn resolve_draw_with(
         self,
         material: SystemMaterial,
         params: MaterialParams,
