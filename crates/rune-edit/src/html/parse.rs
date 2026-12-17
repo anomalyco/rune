@@ -1,6 +1,8 @@
 //! Safe HTML fragment parser into [`TextEdit`].
 
 mod marks;
+#[cfg(test)]
+mod tests;
 
 use super::{HtmlPill, ListKind, decode_entities, extract_attr};
 use crate::{Block, MAX_LIST_LEVEL, TextEdit};
@@ -45,6 +47,62 @@ fn find_tag_end(rest: &str) -> Option<usize> {
         }
     }
     fallback_gt
+}
+
+/// Reports whether a trailing `/` in `raw_tail` (the part of an opening tag after the tag name) is
+/// a self-closing marker rather than part of an unquoted attribute value.
+///
+/// Matches `/` immediately after the tag name (`<b/>`), after ASCII whitespace (`<a href=x />`),
+/// after a valueless attribute name (`<b class/>`, `<ul hidden/>`), or immediately after a closing
+/// attribute quote (`<a href="x"/>`). Returns `false` when the `/` belongs to an unquoted or
+/// unclosed-quote attribute value (`<a href=https://example.com/>`).
+fn has_self_closing_slash(raw_tail: &str) -> bool {
+    enum AttrState {
+        ReadyOrName,
+        BeforeVal,
+        Quoted(u8),
+        UnquotedVal,
+    }
+
+    let Some(before) = raw_tail.strip_suffix('/') else {
+        return false;
+    };
+    let mut state = AttrState::ReadyOrName;
+    for &b in before.as_bytes() {
+        state = match state {
+            AttrState::ReadyOrName => {
+                if b == b'=' {
+                    AttrState::BeforeVal
+                } else {
+                    AttrState::ReadyOrName
+                }
+            }
+            AttrState::BeforeVal => {
+                if b.is_ascii_whitespace() {
+                    AttrState::BeforeVal
+                } else if b == b'"' || b == b'\'' {
+                    AttrState::Quoted(b)
+                } else {
+                    AttrState::UnquotedVal
+                }
+            }
+            AttrState::Quoted(q) => {
+                if b == q {
+                    AttrState::ReadyOrName
+                } else {
+                    AttrState::Quoted(q)
+                }
+            }
+            AttrState::UnquotedVal => {
+                if b.is_ascii_whitespace() {
+                    AttrState::ReadyOrName
+                } else {
+                    AttrState::UnquotedVal
+                }
+            }
+        };
+    }
+    matches!(state, AttrState::ReadyOrName)
 }
 
 pub(crate) fn parse_html_with(
@@ -164,11 +222,11 @@ pub(crate) fn parse_html_with(
                 continue;
             }
             let is_closing = raw_tag.starts_with('/');
-            let body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
-            let tag_end = body
+            let open_body = raw_tag.trim_start_matches('/').trim_start();
+            let tag_end = open_body
                 .find(|c: char| c.is_whitespace() || c == '/')
-                .unwrap_or(body.len());
-            let raw_name = &body[..tag_end];
+                .unwrap_or(open_body.len());
+            let raw_name = &open_body[..tag_end];
             let mut tag_buf = [0u8; 32];
             let tag_owned: String;
             let tag: &str = if !raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -182,12 +240,30 @@ pub(crate) fn parse_html_with(
                 tag_owned = raw_name.to_ascii_lowercase();
                 &tag_owned
             };
-            let attrs = &body[tag_end..];
-            let self_closing = raw_tag.ends_with('/')
-                || matches!(
-                    tag,
-                    "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
-                );
+            let raw_tail = &open_body[tag_end..];
+            let is_void = matches!(
+                tag,
+                "area"
+                    | "base"
+                    | "br"
+                    | "col"
+                    | "embed"
+                    | "hr"
+                    | "img"
+                    | "input"
+                    | "link"
+                    | "meta"
+                    | "source"
+                    | "track"
+                    | "wbr"
+            );
+            let trailing_self_close = !is_closing && has_self_closing_slash(raw_tail);
+            let self_closing = is_void || trailing_self_close;
+            let attrs = if trailing_self_close || is_void {
+                raw_tail.strip_suffix('/').unwrap_or(raw_tail).trim()
+            } else {
+                raw_tail.trim()
+            };
 
             if !is_closing
                 && let Some(pat) = match tag {
@@ -287,9 +363,55 @@ pub(crate) fn parse_html_with(
                 continue;
             }
 
+            if !is_closing && tag == "hr" {
+                if in_pre == 0 {
+                    deferred_br = None;
+                    start_new_paragraph(
+                        &mut text,
+                        &mut blocks,
+                        &mut marks,
+                        &mut line_has_block,
+                        &mut line_open,
+                        &mut line_has_content,
+                        Block::Rule,
+                        in_pre,
+                    );
+                    line_has_block = true;
+                    line_open = false;
+                    line_has_content = true;
+                }
+                continue;
+            }
+
+            // Self-closing and remaining void tags carry no children and never push onto `stack`,
+            // so skip mutating nesting or inline mark state. A self-closing block tag still ends
+            // the current line so following text starts a fresh paragraph (e.g. `a<p/>b`).
+            if !is_closing && self_closing {
+                if line_has_content
+                    && matches!(
+                        tag,
+                        "ul" | "ol"
+                            | "li"
+                            | "blockquote"
+                            | "pre"
+                            | "p"
+                            | "div"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                    )
+                {
+                    line_open = false;
+                }
+                continue;
+            }
+
             // Deeper nesting than any real document keeps its text but not its tags, so a flood of
             // opening tags can't grow the stack without bound.
-            if !is_closing && !self_closing && stack.len() >= MAX_DEPTH {
+            if !is_closing && stack.len() >= MAX_DEPTH {
                 continue;
             }
 
@@ -325,10 +447,6 @@ pub(crate) fn parse_html_with(
                         let level = tag.as_bytes()[1] - b'0';
                         Some(if in_pre > 0 { Block::Code } else { Block::Heading(level) })
                     }
-                    "hr" if in_pre == 0 => {
-                        deferred_br = None;
-                        Some(Block::Rule)
-                    }
                     _ => None,
                 };
                 if let Some(block) = block {
@@ -342,25 +460,18 @@ pub(crate) fn parse_html_with(
                         block,
                         in_pre,
                     );
-                    if block == Block::Rule {
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = true;
-                    }
                 }
 
                 let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
-                if !self_closing {
-                    if let Some(count) = open_tags.get_mut(tag) {
-                        *count += 1;
-                    } else {
-                        open_tags.insert(tag.to_owned(), 1);
-                    }
-                    stack.push(TagFrame {
-                        tag: tag.to_owned(),
-                        marks: tag_marks,
-                    });
+                if let Some(count) = open_tags.get_mut(tag) {
+                    *count += 1;
+                } else {
+                    open_tags.insert(tag.to_owned(), 1);
                 }
+                stack.push(TagFrame {
+                    tag: tag.to_owned(),
+                    marks: tag_marks,
+                });
             } else {
                 // Closing tag
                 let pos = text.len();
