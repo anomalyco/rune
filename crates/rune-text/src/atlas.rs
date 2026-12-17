@@ -1,12 +1,14 @@
 //! The glyph atlas: shelf-packed greyscale pages of glyph and icon masks, aged and evicted by
 //! use, and the quads that sample them.
 
+pub(crate) mod cache_gauge;
 pub(crate) mod fill;
 #[doc(hidden)]
 pub mod fill_bench;
 pub(crate) mod glyph_emit;
-pub(crate) mod path_emit;
 pub mod mask_cache;
+pub(crate) mod path_emit;
+pub(crate) mod place;
 mod shelf;
 mod sparse;
 #[cfg(test)]

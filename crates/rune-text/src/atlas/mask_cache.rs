@@ -111,7 +111,7 @@ pub struct MaskCache {
     data: Vec<u8>,
     /// It holds colour glyphs, so a colour font's lookups are worth naming it.
     color: bool,
-    _gauge: crate::layout::cache::CacheLease,
+    _gauge: super::cache_gauge::CacheLease,
 }
 
 impl MaskCache {

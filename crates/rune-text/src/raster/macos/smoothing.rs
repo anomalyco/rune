@@ -194,7 +194,7 @@ impl Smoothing {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.inks
             .capacity()
-            .saturating_add(crate::layout::cache::hashbrown_map_bytes(
+            .saturating_add(crate::atlas::cache_gauge::hashbrown_map_bytes(
                 self.metrics.capacity(),
                 std::mem::size_of::<((u64, u32, u64), Option<HintMetrics>)>(),
             ))

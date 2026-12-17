@@ -8,7 +8,8 @@
 use std::cell::Cell;
 use std::ops::Range;
 
-use super::{Face, Placed, atlas_quad, first_line_in_band, place};
+use super::first_line_in_band;
+use crate::atlas::place::{Face, Placed, atlas_quad, place};
 use crate::engine::breaker::{
     MASK_COLOR, MASK_EMPTY, MASK_PLACED, MaskEpochStamp, PackedMask,
 };

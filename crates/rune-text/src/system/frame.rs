@@ -142,6 +142,7 @@ impl TextSystem {
         self.feature_cache.clear();
         self.paths = Default::default();
         crate::outline::trim_thread_scratch(true);
+        crate::measure::ink::clear_cache();
         self.apple.release();
         self.windows.release();
         self.trim_masks(true);

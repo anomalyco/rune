@@ -1,16 +1,16 @@
 //! Per-glyph outline strokes and drop-shadow masks, rasterized into the alpha atlas via
-//! `path_stroke`'s stroker and `icon::aaa`'s analytic scan converter, with separable 1D
+//! `path_stroke`'s stroker and `rune_svg::aaa`'s analytic scan converter, with separable 1D
 //! Gaussian blur for soft shadows.
 
 use std::cell::{RefCell, RefMut};
 
 use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
+use rune_svg::aaa::{self, Rule};
 use rune_svg::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
-use crate::atlas::glyph_emit::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
-use crate::icon::aaa::{self, Rule};
+use crate::atlas::place::{Face, GLIDE_PHASES, Placed, atlas_quad, place};
 use crate::path_stroke::{PathBuf, PathBuilder, PathStroker, Stroke};
 use crate::raster::coretext_match;
 use crate::{ATLAS_SIZE, GlyphKey, GlyphQuad, Rasterized, TextSystem};

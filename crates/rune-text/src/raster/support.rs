@@ -6,17 +6,26 @@ pub use rune_text_types::raster::SmoothingSupport;
 
 use crate::outline::Support as Outlines;
 
+/// Installs the dual-source blending query callback that `rune_text_types::raster` reads inside
+/// [`FontSmoothing::support`](crate::FontSmoothing::support). Safe and idempotent.
+pub(crate) fn install_raster_type_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        rune_text_types::raster::register_dual_source_hook(dual_source_state);
+    });
+}
+
 #[doc(hidden)]
 #[inline]
 pub fn note_dual_source(yes: bool) {
-    crate::install_text_type_hooks();
+    install_raster_type_hooks();
     rune_paint::atlas::note_dual_source(yes);
 }
 
 #[doc(hidden)]
 #[inline]
 pub fn with_dual_source_for_test<R>(yes: bool, f: impl FnOnce() -> R) -> R {
-    crate::install_text_type_hooks();
+    install_raster_type_hooks();
     rune_paint::atlas::with_dual_source_for_test(yes, f)
 }
 
@@ -30,7 +39,7 @@ pub(crate) fn lcd_ok(outlines: Outlines) -> bool {
 /// Records what a GPU renderer can do with outlines, for `FontSmoothing::support`.
 /// `MasksOnly` comes from the CPU painter and leaves GPU shader status untouched.
 pub(crate) fn note_outlines(support: Outlines) {
-    crate::install_text_type_hooks();
+    install_raster_type_hooks();
     let value = match support {
         Outlines::Untried => 0,
         Outlines::Drawn => 1,

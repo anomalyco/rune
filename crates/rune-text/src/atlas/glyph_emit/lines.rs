@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use rune_font::{FontRef, tags};
 
-use super::{Face, line_glyph_bytes};
+use super::line_glyph_bytes;
+use crate::atlas::place::Face;
 use crate::*;
 
 pub(in crate::atlas) fn first_line_in_band(layout: &BrokenParagraph, band_start: f32) -> usize {
