@@ -243,7 +243,7 @@ fn multi_span_ltr_and_rtl_ligatures_emit_matching_quad_positions_direct_and_cach
             .families("SynthLigRender", "SynthLigRender")
             .system_fonts(false),
     );
-    let fam = ts.fonts.family_id("SynthLigRender").expect("SynthLigRender registered");
+    let fam = ts.font_state.fonts.family_id("SynthLigRender").expect("SynthLigRender registered");
     let mut scratch = EngineScratch::new();
     let base = SpanInput::plain(FamilyStack::from_slice(&[fam]), 10.0);
 
@@ -256,7 +256,7 @@ fn multi_span_ltr_and_rtl_ligatures_emit_matching_quad_positions_direct_and_cach
         });
         let shaped = scratch.shape_paragraph(
             text, &base, &overrides, &[], &[], dir, AnalysisMode::default(),
-            LineBreakConfig::default(), false, &ts.fonts,
+            LineBreakConfig::default(), false, &ts.font_state.fonts,
         );
         let bp = scratch.break_paragraph(shaped, &BreakParams::default());
         let mut direct = Vec::new();

@@ -430,8 +430,8 @@ fn mixed_ltr_rtl_trak_retry_analyzes_once_and_matches_direct_shape_paragraph() {
 
     // Reconstruct the exact Pass-2 SpanInputs and run direct `EngineScratch::shape_paragraph`
     // to verify 0-ULP bit-identical lines, runs, clusters, glyphs, and emitted GlyphQuads.
-    let trak_id = ts.fonts.family_id("TrakPrimary7847").unwrap();
-    let rtl_id = ts.fonts.family_id("RtlNoTrak7847").unwrap();
+    let trak_id = ts.font_state.fonts.family_id("TrakPrimary7847").unwrap();
+    let rtl_id = ts.font_state.fonts.family_id("RtlNoTrak7847").unwrap();
     let default_feats = [Feature::new(*b"liga", 1), Feature::new(*b"clig", 1)];
     let mut default_span = SpanInput::plain(FamilyStack::from_slice(&[trak_id, rtl_id]), 14.0 * 2.0);
     default_span.weight = FontWeight::new(400.0);
@@ -478,7 +478,7 @@ fn mixed_ltr_rtl_trak_retry_analyzes_once_and_matches_direct_shape_paragraph() {
             is_cj: false,
         },
         true,
-        &ts.fonts,
+        &ts.font_state.fonts,
     );
     let ref_params = BreakParams {
         max_width: Some(260.0),

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::fonts::css::FontFamilyName;
 
 use super::web_fallback::PLATFORM_FAMILY_NAME;
-use crate::TextSystem;
+use super::FontState;
 use rune_text_types::span::map::SpanMap;
 
 /// Returns `true` when `ch` is a Unicode Private Use Area codepoint (`U+E000..=U+F8FF` BMP PUA,
@@ -482,7 +482,7 @@ pub(crate) fn build_pua_stacks<'a>(
     (stacks, routed)
 }
 
-impl TextSystem {
+impl FontState {
     /// Whether a new global lazy PUA font batch was registered since this `TextSystem` last
     /// synchronized its registration epoch.
     #[inline]

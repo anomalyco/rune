@@ -171,9 +171,7 @@ fn element_shape(el: &str) -> Option<area::Shape<'static>> {
 /// rest.
 ///
 /// Wraps `area::shrink_idle_scratch` at the `icon` module root so callers outside `icon/` (such as
-/// `layout/cache/maintenance.rs`, repointed once `icon/` is extracted and feature-gated) do not
-/// reach into the `icon::area` rasterizer submodule directly.
-#[allow(dead_code)]
+/// `layout/cache/maintenance.rs`) do not reach into the `icon::area` rasterizer submodule directly.
 #[inline]
 pub(crate) fn shrink_idle_scratch() {
     area::shrink_idle_scratch();

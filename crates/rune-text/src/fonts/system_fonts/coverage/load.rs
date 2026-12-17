@@ -3,7 +3,7 @@
 use crate::fonts::collection::{FamilyId, FontCollection};
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth};
 
-use crate::{TextSystem, fonts::fallback};
+use crate::fonts::{FontState, fallback};
 
 #[cfg(not(windows))]
 use super::super::SYMBOL_FAMILIES;
@@ -57,7 +57,7 @@ fn drain_uncovered(
     }
 }
 
-impl TextSystem {
+impl FontState {
 
     /// Loads the system fonts `text` needs and the active fonts lack, each the first time:
     /// a script's fallback (`fallback::SCRIPT_FONTS`), CJK fonts, math fonts, the colour emoji

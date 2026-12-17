@@ -309,7 +309,7 @@ fn family_named_stack_and_active_family_ids_cache_with_caches_gauge() {
     let ids1 = ts.active_family_ids(Family::Named("Menlo"), false);
     let ids2 = ts.active_family_ids(Family::Named("Menlo"), false);
     assert!(Rc::ptr_eq(&ids1, &ids2));
-    assert_eq!(ts.family_stacks.named_ids_len(), 1);
+    assert_eq!(ts.font_state.active_ids.named_ids_len(), 1);
 
     if procwatch::gauges_enabled() {
         assert_eq!(ts.family_stacks.gauge_bytes(), ts.family_stacks.heap_bytes());
@@ -330,13 +330,13 @@ fn family_named_stack_and_active_family_ids_cache_with_caches_gauge() {
     ];
     for &name in &TEST_FAMILIES {
         let _ = ts.active_family_ids(Family::Named(name), false);
-        assert!(ts.family_stacks.named_ids_len() <= 32);
+        assert!(ts.font_state.active_ids.named_ids_len() <= 32);
     }
 
     // rest() drops all cached stacks and FamilyId slices back to 0 B.
     ts.rest();
     assert_eq!(ts.family_stacks.named_len(), 0);
-    assert_eq!(ts.family_stacks.named_ids_len(), 0);
+    assert_eq!(ts.font_state.active_ids.named_ids_len(), 0);
     assert_eq!(ts.family_stacks.heap_bytes(), 0);
     assert_eq!(ts.family_stacks.gauge_bytes(), 0);
 }

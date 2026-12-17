@@ -280,10 +280,10 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
         &WEIGHTS,
     );
     overridden.drop_shaped();
-    let inter_id = overridden.fonts.family_id("Inter").expect("Inter registered");
+    let inter_id = overridden.font_state.fonts.family_id("Inter").expect("Inter registered");
     assert_eq!(swapped, vec![inter_id]);
     assert!(
-        overridden.fallbacks.own_families.contains(&inter_id),
+        overridden.font_state.fallbacks.own_families.contains(&inter_id),
         "swap_faces must populate fallbacks.own_families",
     );
     assert!(
@@ -298,7 +298,7 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
     // Re-swapping the overridden Regular face replaces it in place with zero duplicate faces.
     overridden.swap_faces_with(&[Blob::from_static(INTER_REG)], &WEIGHTS);
     assert_eq!(
-        overridden.fonts.family(inter_id).unwrap().fonts().len(),
+        overridden.font_state.fonts.family(inter_id).unwrap().fonts().len(),
         2,
         "re-swapping an overridden face must replace only its effective weight",
     );
@@ -312,12 +312,12 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
             .families("Inter", "Inter")
             .system_fonts(false),
     );
-    let cid = collision.fonts.family_id("Inter").expect("Inter at native 400");
-    assert_eq!(collision.fonts.family(cid).unwrap().fonts().len(), 1);
+    let cid = collision.font_state.fonts.family_id("Inter").expect("Inter at native 400");
+    assert_eq!(collision.font_state.fonts.family(cid).unwrap().fonts().len(), 1);
     assert!(collision.swap_faces_with(&[Blob::from_static(&b"invalid"[..])], &WEIGHTS).is_empty());
     collision.swap_faces_with(&[Blob::from_static(INTER_REG)], &WEIGHTS);
     assert_eq!(
-        collision.fonts.family(cid).unwrap().fonts().len(),
+        collision.font_state.fonts.family(cid).unwrap().fonts().len(),
         2,
         "overridden effective weight (599) must not unregister an existing face at native weight (400)",
     );
@@ -341,26 +341,28 @@ fn web_like_text_system_with(
             .system_fonts(false),
     );
     let app_supplied_inter = ts
-        .family_aliases
-        .resolve_id(&ts.fonts, "Inter")
+        .font_state.family_aliases
+        .resolve_id(&ts.font_state.fonts, "Inter")
         .is_some();
     if !app_supplied_inter {
         for i in 0..crate::fonts::default_fonts::EMBEDDED_INTER_COUNT {
             crate::fonts::face_weights::register_blob_normalized(
-                &mut ts.fonts,
-                &mut ts.family_aliases,
+                &mut ts.font_state.fonts,
+                &mut ts.font_state.family_aliases,
                 crate::fonts::default_fonts::embedded_inter_blob(i).clone(),
             );
         }
-        ts.has_embedded_inter = true;
+        ts.font_state.has_embedded_inter = true;
     }
     let (sans, mono) =
         crate::fonts::web_fallback::web_slot_families(families.0, families.1, true, embed_mono);
+    ts.font_state.sans = sans.clone();
+    ts.font_state.mono = mono.clone();
     ts.sans = sans;
     ts.mono = mono;
     ts.drop_shaped();
     let demand = Arc::new(super::EmbeddedInterDemand::new());
-    ts.local_embedded_inter = Some(Arc::clone(&demand));
+    ts.font_state.local_embedded_inter = Some(Arc::clone(&demand));
     (ts, demand)
 }
 
@@ -374,7 +376,7 @@ fn web_like_text_system(
 #[test]
 fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_cjk() {
     let (mut ts, demand) = web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
-    assert!(ts.has_embedded_inter);
+    assert!(ts.font_state.has_embedded_inter);
     assert!(!demand.is_requested());
 
     let sans = TextStyle::new(14.0, 400.0).family(Family::Sans);
@@ -414,7 +416,7 @@ fn embedded_inter_demand_stays_idle_for_custom_primary_with_ascii_and_uncovered_
 #[test]
 fn embedded_inter_demand_latches_when_missing_primary_falls_back_to_cut_inter() {
     let (mut ts, demand) = web_like_text_system(&[PLEX], ("MissingSans", "IBM Plex Mono"));
-    assert!(ts.has_embedded_inter);
+    assert!(ts.font_state.has_embedded_inter);
     assert!(!demand.is_requested());
 
     let layout = ts.layout_rich("Hello fallback", &[], TextStyle::new(14.0, 400.0), 2.0, None);
@@ -535,17 +537,17 @@ fn embedded_inter_demand_never_latches_for_app_supplied_inter_or_after_runtime_r
     // App supplied its own Inter faces at boot: cut-Inter is never registered and demand stays idle.
     let (mut own, own_demand) =
         web_like_text_system(&[FULL[0], FULL[1], FULL[2], PLEX], ("Inter", "IBM Plex Mono"));
-    assert!(!own.has_embedded_inter);
+    assert!(!own.font_state.has_embedded_inter);
     let _ = own.layout_rich("Hello \u{1EBF} 你好", &[], TextStyle::new(14.0, 400.0), 2.0, None);
     assert!(!own_demand.is_requested(), "app-supplied Inter must never latch embedded-Inter demand");
 
     // App replaces Inter at runtime before cut-Inter is ever demanded: `has_embedded_inter` clears.
     let (mut replaced, replaced_demand) =
         web_like_text_system(&[GEIST, PLEX], ("Geist", "IBM Plex Mono"));
-    assert!(replaced.has_embedded_inter);
+    assert!(replaced.font_state.has_embedded_inter);
     replaced.swap_faces(&FULL.map(Blob::from_static));
     assert!(
-        !replaced.has_embedded_inter,
+        !replaced.font_state.has_embedded_inter,
         "replacing Inter via runtime faces must clear has_embedded_inter",
     );
     replaced.drop_shaped();
@@ -652,11 +654,11 @@ fn decode_owned_face_to_blob_matches_decoded_woff2_fixture() {
 #[test]
 fn embedded_sans_only_with_custom_mono_omits_plex_and_latches_inter_demand() {
     let (mut ts, demand) = web_like_text_system_with(&[GEIST], ("Inter", "Geist"), false);
-    assert!(ts.has_embedded_inter);
+    assert!(ts.font_state.has_embedded_inter);
     assert!(!demand.is_requested());
     assert!(
-        ts.family_aliases
-            .resolve_id(&ts.fonts, "IBM Plex Mono")
+        ts.font_state.family_aliases
+            .resolve_id(&ts.font_state.fonts, "IBM Plex Mono")
             .is_none(),
         "embedded-sans-only build must not register bundled IBM Plex Mono",
     );

@@ -177,12 +177,12 @@ fn with_text_does_not_tag_measurer_with_newer_fonts_generation() {
             done.wait();
             let snapshot = MEASURER.with_borrow_mut(|m| {
                 let m = m.as_mut().expect("measurer set");
-                (m.generation, m.fonts_generation, m.text.fonts.family_id("IBM Plex Mono").is_some())
+                (m.generation, m.fonts_generation, m.text.font_state.fonts.family_id("IBM Plex Mono").is_some())
             });
             let _guard = with_families("Inter", "IBM Plex Mono");
             let override_has_plex = with_state(|f| f.as_ref().is_some_and(|f| f.fonts == with_plex));
             let adv = advance("iiiiiiiiii", mono_style);
-            let after_has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
+            let after_has_plex = with_text(|t| t.font_state.fonts.family_id("IBM Plex Mono").is_some());
             (snapshot, override_has_plex, adv, after_has_plex)
         });
 
@@ -215,13 +215,13 @@ fn scoped_fonts_generations_do_not_collide_across_guards() {
     {
         let _g1 = with_families("Inter", "Inter");
         note_fonts(&with_plex, ("Inter", "IBM Plex Mono"));
-        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.font_state.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex);
     }
     {
         let _g2 = with_families("Inter", "Inter");
         note_fonts(&[base[0]], ("Inter", "Inter"));
-        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.font_state.fonts.family_id("IBM Plex Mono").is_some());
         assert!(!has_plex, "second guard loaded different fonts and must not reuse the first guard's measurer");
     }
 }
@@ -300,7 +300,7 @@ fn thread_fonts_preserve_scope_and_seed_with_families() {
 
         // with_families seeds from this thread's THREAD_FONTS (still containing PLEX), not global FONTS.
         let _fam = with_families("Inter", "IBM Plex Mono");
-        let has_plex = with_text(|t| t.fonts.family_id("IBM Plex Mono").is_some());
+        let has_plex = with_text(|t| t.font_state.fonts.family_id("IBM Plex Mono").is_some());
         assert!(has_plex, "with_families must preserve this thread's fonts");
         assert_eq!(measure("iiiiiiiiii", &[], mono_style, None).0, plex_w);
     })
@@ -419,9 +419,9 @@ fn default_measure_and_with_fonts_load_no_system_fonts() {
         let _ = measure("Hello world 0123", &[], sans, None);
         MEASURER.with_borrow(|m| {
             let m = m.as_ref().expect("measurer built");
-            assert!(m.text.system_mono.is_none(), "sans-only measure must not load system monospace fonts");
-            assert!(m.text.font_files.is_empty(), "sans-only measure must not open system font files");
-            assert!(m.text.installed.is_empty(), "sans-only measure must not query installed fonts");
+            assert!(m.text.font_state.system_mono.is_none(), "sans-only measure must not load system monospace fonts");
+            assert!(m.text.font_state.font_files.is_empty(), "sans-only measure must not open system font files");
+            assert!(m.text.font_state.installed.is_empty(), "sans-only measure must not query installed fonts");
         });
     })
     .join()
@@ -433,9 +433,9 @@ fn default_measure_and_with_fonts_load_no_system_fonts() {
         let _ = measure("Hello world 0123", &[], sans, None);
         MEASURER.with_borrow(|m| {
             let m = m.as_ref().expect("measurer built");
-            assert!(m.text.system_mono.is_none(), "with_fonts default mono must stay lazy on sans-only measure");
-            assert!(m.text.font_files.is_empty(), "with_fonts default mono must not open system font files");
-            assert!(m.text.installed.is_empty(), "with_fonts default mono must not query installed fonts");
+            assert!(m.text.font_state.system_mono.is_none(), "with_fonts default mono must stay lazy on sans-only measure");
+            assert!(m.text.font_state.font_files.is_empty(), "with_fonts default mono must not open system font files");
+            assert!(m.text.font_state.installed.is_empty(), "with_fonts default mono must not query installed fonts");
         });
     })
     .join()

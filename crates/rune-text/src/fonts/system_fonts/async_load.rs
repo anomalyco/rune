@@ -19,7 +19,7 @@ use std::sync::Weak;
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::FamilyId;
 
-use crate::TextSystem;
+use crate::fonts::FontState;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::fonts::fallback;
 
@@ -27,7 +27,7 @@ use crate::fonts::fallback;
 use super::system_fonts_enabled;
 use super::{FontSource, shared_primary_family_ids};
 
-impl TextSystem {
+impl FontState {
     pub(crate) fn add_symbol_entries(&mut self, entries: Vec<PreloadedFont>) {
         let added = self.load_preloaded_fonts(entries);
         self.register_symbol_family_ids(added);
@@ -618,27 +618,27 @@ fn run_job(job: FallbackJob) -> FallbackResult {
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Installs or clears the wake callback used for off-thread system fallback loading.
     ///
     /// Live windows and overlays install their wake lane here so uncached fallback families load
     /// off the UI thread and trigger a relayout when ready. Headless runtimes, snapshot captures,
     /// and `rune_text::measure` keep this `None` so layout stays synchronous and deterministic.
     #[doc(hidden)]
-    pub fn set_async_fallback_waker(&mut self, waker: Option<AsyncWaker>) {
+    pub(crate) fn set_async_fallback_waker(&mut self, waker: Option<AsyncWaker>) {
         self.fallbacks.async_load.set_waker(waker);
     }
 
     /// Whether this text system dispatches uncached system fallback lookups off the UI thread.
     #[doc(hidden)]
-    pub fn async_fallbacks_enabled(&self) -> bool {
+    pub(crate) fn async_fallbacks_enabled(&self) -> bool {
         self.fallbacks.async_load.is_enabled()
     }
 
     /// Lock-free check for whether any background-loaded system fallback fonts have arrived and
     /// are waiting to be registered on the next frame.
     #[doc(hidden)]
-    pub fn async_fallbacks_ready(&self) -> bool {
+    pub(crate) fn async_fallbacks_ready(&self) -> bool {
         self.fallbacks.async_load.is_ready()
     }
 
@@ -651,7 +651,7 @@ impl TextSystem {
     }
 
     #[doc(hidden)]
-    pub fn follow_async_fallbacks(&mut self) -> bool {
+    pub(crate) fn follow_async_fallbacks(&mut self) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
         if results.is_empty() {
             return false;

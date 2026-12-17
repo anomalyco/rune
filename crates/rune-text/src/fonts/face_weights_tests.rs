@@ -254,9 +254,9 @@ fn probe_faces_falls_back_to_head_without_os2_and_rejects_unusable_blobs() {
 fn warm_fonts_caches_custom_font_slice_for_reuse() {
     static CUSTOM_WARM_SLICE: [&[u8]; 1] = [PLEX];
     super::warm_fonts(&CUSTOM_WARM_SLICE);
-    let first = super::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
+    let first = crate::fonts::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
         .expect("custom font slice cached after warm_fonts");
-    let second = super::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
+    let second = crate::fonts::shared_fonts::SharedDefaultFonts::for_custom(&CUSTOM_WARM_SLICE)
         .expect("subsequent lookup hits same cached store");
     assert!(Arc::ptr_eq(&first, &second), "warm_fonts must populate the shared OnceLock store");
 }
@@ -268,7 +268,7 @@ fn warm_fonts_caches_custom_font_slice_for_reuse() {
 #[test]
 fn warm_default_fonts_initializes_regular_only_without_eager_heavy_weights() {
     use crate::fonts::default_fonts::BundledInterMask;
-    let fresh = super::shared_fonts::SharedDefaultFonts::new();
+    let fresh = crate::fonts::shared_fonts::SharedDefaultFonts::new();
     super::warm_default_fonts_store(&fresh);
     let mask = fresh.bundled_inter_mask();
     assert_eq!(
@@ -308,7 +308,7 @@ fn lazy_bundled_inter_honors_weight_overrides_below_400_on_cold_query() {
         weight: 500.0,
         range: (300.0, 300.0),
     }];
-    let shared = super::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
+    let shared = crate::fonts::shared_fonts::SharedDefaultFonts::with_fonts_and_weights(
         &[],
         &OVERRIDE_MEDIUM_TO_300,
     );

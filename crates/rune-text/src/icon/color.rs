@@ -16,7 +16,8 @@ use rune_image::pixels::Pixels;
 
 use super::anim;
 use super::dynamic::{IconCacheKey, IconData, IconSource, OwnedIcon};
-use crate::{Icon, TextSystem};
+use crate::raster::RasterState;
+use crate::Icon;
 
 /// CPU bytes of colour icon images kept before images unused last frame are dropped.
 const BUDGET: usize = 2 * 1024 * 1024;
@@ -224,7 +225,7 @@ impl ColorIcons {
     }
 }
 
-impl TextSystem {
+impl RasterState {
     fn kind_cached(&mut self, icon: &'static Icon) -> (&'static Icon, IconCacheKey, Kind) {
         let icon = super::swapped(icon);
         let at = std::ptr::from_ref(icon).addr();
@@ -280,14 +281,14 @@ impl TextSystem {
     /// AST. Multi-colour icons stay static even if they contain SMIL tags (logged once in debug
     /// builds).
     #[doc(hidden)]
-    pub fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
+    pub(crate) fn icon_kind(&mut self, icon: &'static Icon) -> IconKind {
         self.kind_cached(icon).2.to_public()
     }
 
     /// Classifies either a static or dynamic [`IconSource`]. Static icons stay on the fast
     /// zero-alloc static map; dynamic icons use the bounded generation-keyed map.
     #[doc(hidden)]
-    pub fn icon_kind_source(&mut self, icon: &IconSource) -> IconKind {
+    pub(crate) fn icon_kind_source(&mut self, icon: &IconSource) -> IconKind {
         match icon {
             IconSource::Static(ic) => self.icon_kind(ic),
             IconSource::Dynamic(owned) => self.kind_cached_dynamic(owned).1.to_public(),
@@ -302,18 +303,18 @@ impl TextSystem {
     ///
     /// With `one` (`El::icon_one_color`) the image is the icon's silhouette in `color`: its own
     /// colours drawn as their coverage only, as an SVG mask filled with `currentColor` draws it.
-    pub fn color_icon(&mut self, icon: &'static Icon, px: u32, color: Color, one: bool) -> Option<&Pixels> {
+    pub(crate) fn color_icon(&mut self, icon: &'static Icon, px: u32, color: Color, one: bool) -> Option<&Pixels> {
         self.color_icon_scaled(icon, px, color, one, 1.0)
     }
 
     /// Like [`Self::color_icon`], accepting either a static or dynamic [`IconSource`].
-    pub fn color_icon_source(&mut self, icon: &IconSource, px: u32, color: Color, one: bool) -> Option<&Pixels> {
+    pub(crate) fn color_icon_source(&mut self, icon: &IconSource, px: u32, color: Color, one: bool) -> Option<&Pixels> {
         self.color_icon_scaled_source(icon, px, color, one, 1.0)
     }
 
     /// Like [`Self::color_icon`], multiplying every stroked element's `stroke-width` by
     /// `stroke_scale` (sanitized and quantized into the cache key).
-    pub fn color_icon_scaled(
+    pub(crate) fn color_icon_scaled(
         &mut self,
         icon: &'static Icon,
         px: u32,
@@ -326,7 +327,7 @@ impl TextSystem {
     }
 
     /// Like [`Self::color_icon_scaled`], accepting either a static or dynamic [`IconSource`].
-    pub fn color_icon_scaled_source(
+    pub(crate) fn color_icon_scaled_source(
         &mut self,
         icon: &IconSource,
         px: u32,

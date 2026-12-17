@@ -105,7 +105,7 @@ fn needs_system_mono_checks_named_lists() {
 #[test]
 fn named_list_ui_monospace_shapes_resolves_and_matches_system_mono_extents() {
     let mut ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "Inter"));
-    ts.system_mono = Some(vec!["IBM Plex Mono".to_owned()]);
+    ts.font_state.system_mono = Some(vec!["IBM Plex Mono".to_owned()]);
     let style = TextStyle::new(14.0, 400.0);
 
     let missing_then_mono = Family::Named("MissingFont, ui-monospace");
@@ -158,7 +158,7 @@ fn named_list_ui_monospace_shapes_resolves_and_matches_system_mono_extents() {
 
     // Empty `system_mono` falls back to `sans` (`Inter`).
     let mut empty_ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "Inter"));
-    empty_ts.system_mono = Some(Vec::new());
+    empty_ts.font_state.system_mono = Some(Vec::new());
     assert_eq!(empty_ts.resolved_family(missing_then_mono).as_deref(), Some("Inter"));
     assert_eq!(
         empty_ts.primary_extents(missing_then_mono, 400.0, false),
@@ -182,10 +182,10 @@ fn named_list_ui_monospace_shapes_resolves_and_matches_system_mono_extents() {
 fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     const PUA: char = '\u{E123}';
     let mut ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    let inter_id = ts.family_aliases.resolve_id(&ts.fonts, "Inter").expect("Inter id");
+    let inter_id = ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, "Inter").expect("Inter id");
     let mono_id = register_test_font(&mut ts, make_test_font("MockSysMono", &[' ', 'a', PUA], false));
     let color_id = register_test_font(&mut ts, make_test_font("MockColorMono", &['\u{1F680}'], true));
-    ts.system_mono = Some(vec!["MockSysMono".to_owned(), "MockColorMono".to_owned()]);
+    ts.font_state.system_mono = Some(vec!["MockSysMono".to_owned(), "MockColorMono".to_owned()]);
 
     let active = ts.active_family_ids(Family::Named("MissingFont, ui-monospace"), false);
     assert_eq!(active[..3], [mono_id, color_id, inter_id]);
@@ -197,7 +197,7 @@ fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     assert_eq!(quoted.first().copied(), Some(inter_id));
     assert!(!quoted.contains(&mono_id));
 
-    let span_ids = ts.span_family_ids(&SpanFamily::Named("MissingFont, ui-monospace".to_owned()));
+    let span_ids = ts.font_state.span_family_ids(&SpanFamily::Named("MissingFont, ui-monospace".to_owned()));
     assert_eq!(span_ids[..3], [mono_id, color_id, inter_id]);
 
     assert_eq!(
@@ -210,7 +210,7 @@ fn named_list_ui_monospace_updates_coverage_and_color_selection() {
     let style = TextStyle::new(14.0, 400.0);
     let base_layout = ts.layout_rich(&text, &[], style.family(Family::Named("MissingFont, ui-monospace")), 1.0, None);
     assert_eq!(resolved_family_of(&crate::TextLayout::Single(base_layout)).as_deref(), Some("MockSysMono"));
-    assert!(!ts.fallbacks.asked.contains(&PUA), "base Family::Named ui-monospace glyph must be covered: {:?}", ts.fallbacks.asked);
+    assert!(!ts.font_state.fallbacks.asked.contains(&PUA), "base Family::Named ui-monospace glyph must be covered: {:?}", ts.font_state.fallbacks.asked);
 
     let span_layout = ts.layout_rich_styled(
         &text,
@@ -222,7 +222,7 @@ fn named_list_ui_monospace_updates_coverage_and_color_selection() {
         RichLayoutOptions::default(),
     );
     assert_eq!(families_covering(&span_layout, 0..text.len()), ["MockSysMono"]);
-    assert!(!ts.fallbacks.asked.contains(&PUA), "SpanFamily::Named ui-monospace glyph must be covered: {:?}", ts.fallbacks.asked);
+    assert!(!ts.font_state.fallbacks.asked.contains(&PUA), "SpanFamily::Named ui-monospace glyph must be covered: {:?}", ts.font_state.fallbacks.asked);
 }
 
 #[test]
@@ -232,15 +232,15 @@ fn cold_lookup_order_matches_system_mono_and_keeps_quoted_lazy() {
 
     // Quoted `"ui-monospace"` must not trigger lazy `system_mono` loading.
     let mut quoted_ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    assert!(quoted_ts.system_mono.is_none());
+    assert!(quoted_ts.font_state.system_mono.is_none());
     let _ = quoted_ts.layout_rich("code", &[], style.family(Family::Named(r#""ui-monospace", Inter"#)), 1.0, None);
-    assert!(quoted_ts.system_mono.is_none(), "quoted ui-monospace must stay literal and lazy");
+    assert!(quoted_ts.font_state.system_mono.is_none(), "quoted ui-monospace must stay literal and lazy");
 
     // Cold `Family::Named` before `Family::SystemMono`.
     let mut named_first = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    assert!(named_first.system_mono.is_none());
+    assert!(named_first.font_state.system_mono.is_none());
     let nf_layout = named_first.layout_rich("code", &[], style.family(named), 1.0, None);
-    assert!(named_first.system_mono.is_some(), "unquoted ui-monospace in Family::Named must load system_mono lazily");
+    assert!(named_first.font_state.system_mono.is_some(), "unquoted ui-monospace in Family::Named must load system_mono lazily");
     let nf_shaped = resolved_family_of(&crate::TextLayout::Single(nf_layout));
     let nf_resolved = named_first.resolved_family(named);
     let nf_extents = named_first.primary_extents(named, 400.0, false);
@@ -263,7 +263,7 @@ fn cold_lookup_order_matches_system_mono_and_keeps_quoted_lazy() {
 
     // Cold inline `SpanStyle` with `ui-monospace`.
     let mut span_ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    assert!(span_ts.system_mono.is_none());
+    assert!(span_ts.font_state.system_mono.is_none());
     let span_layout = span_ts.layout_rich_styled(
         "hi code",
         &[],
@@ -273,7 +273,7 @@ fn cold_lookup_order_matches_system_mono_and_keeps_quoted_lazy() {
         None,
         RichLayoutOptions::default(),
     );
-    assert!(span_ts.system_mono.is_some(), "unquoted ui-monospace in SpanStyle must load system_mono lazily");
+    assert!(span_ts.font_state.system_mono.is_some(), "unquoted ui-monospace in SpanStyle must load system_mono lazily");
     let sys_span_layout = span_ts.layout_rich_styled(
         "hi code",
         &[],
@@ -287,8 +287,8 @@ fn cold_lookup_order_matches_system_mono_and_keeps_quoted_lazy() {
 
     // Cold `primary_extents` call loads `system_mono` lazily.
     let mut ext_ts = TextSystem::new_local(&[INTER], ("Inter", "Inter"));
-    assert!(ext_ts.system_mono.is_none());
+    assert!(ext_ts.font_state.system_mono.is_none());
     let cold_ext = ext_ts.primary_extents(named, 400.0, false);
-    assert!(ext_ts.system_mono.is_some(), "primary_extents must load system_mono lazily for ui-monospace");
+    assert!(ext_ts.font_state.system_mono.is_some(), "primary_extents must load system_mono lazily for ui-monospace");
     assert_eq!(cold_ext, sf_extents);
 }

@@ -11,8 +11,8 @@ fn idle_rest_preserves_warm_faces_up_to_soft_cap_and_retires_above_cap() {
     text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
     assert!(!quads.is_empty());
 
-    let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
-    let initial_files = text.windows.direct_write_loader_file_count();
+    let (initial_faces, initial_sources) = text.raster.windows.direct_write_cached_counts();
+    let initial_files = text.raster.windows.direct_write_loader_file_count();
     assert!(initial_faces > 0 && initial_faces <= SOFT_TRIM_MAX_FACES);
     assert!(initial_sources > 0 && initial_sources <= SOFT_TRIM_MAX_FACES);
     assert!(initial_files > 0);
@@ -20,27 +20,27 @@ fn idle_rest_preserves_warm_faces_up_to_soft_cap_and_retires_above_cap() {
     // Both active soft trim (`trim_unused`) and idle `rest()` preserve warm COM faces/sources
     // and the registered loader while within `SOFT_TRIM_MAX_FACES` (64).
     text.trim_unused();
-    assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
-    assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), initial_files);
 
     text.rest();
     assert_eq!(
-        text.windows.direct_write_cached_counts(),
+        text.raster.windows.direct_write_cached_counts(),
         (initial_faces, initial_sources),
         "idle rest must preserve warm DirectWrite faces/sources within SOFT_TRIM_MAX_FACES",
     );
     assert_eq!(
-        text.windows.direct_write_loader_file_count(),
+        text.raster.windows.direct_write_loader_file_count(),
         initial_files,
         "idle rest must keep the DirectWrite in-memory loader warm within SOFT_TRIM_MAX_FACES",
     );
 
     // Exceeding `SOFT_TRIM_MAX_FACES` (64) retires faces, sources, and loader on idle rest too.
-    text.windows.direct_write_insert_dummy_faces_for_test(SOFT_TRIM_MAX_FACES + 1);
-    assert!(text.windows.direct_write_cached_counts().0 > SOFT_TRIM_MAX_FACES);
+    text.raster.windows.direct_write_insert_dummy_faces_for_test(SOFT_TRIM_MAX_FACES + 1);
+    assert!(text.raster.windows.direct_write_cached_counts().0 > SOFT_TRIM_MAX_FACES);
     text.rest();
-    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
-    assert_eq!(text.windows.direct_write_loader_file_count(), 0);
+    assert_eq!(text.raster.windows.direct_write_cached_counts(), (0, 0));
+    assert_eq!(text.raster.windows.direct_write_loader_file_count(), 0);
 }
 
 #[test]

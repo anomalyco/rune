@@ -10,20 +10,20 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 
 use rune_core::tok::Family;
 use rune_font::{FontRef, name_id};
 use rune_text_types::engine_types::Feature as FontFeature;
-use rune_text_types::is_hidden_size;
 use rune_text_types::span::map::SpanMap;
 use rune_text_types::span::{SpanStyle, parse_css_features};
 
 use super::blob::BlobBytes;
 use super::collection::FontCollection as Collection;
-use super::families::measure_scope;
-use crate::TextSystem;
+use super::FontState;
+use super::measure_scope;
+use super::shaped_runs::ShapedLayoutRuns;
 use crate::fonts::aliases::{FamilyAliases, to_lowercase_owned};
 
 pub use rune_text_types::font_types::{
@@ -328,7 +328,7 @@ fn push_override(
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Sets (or clears when `css` parses to no features) the default OpenType features for
     /// `family` on this text system.
     ///
@@ -338,7 +338,7 @@ impl TextSystem {
     /// defaults changed (dropping shaped caches and updating [`crate::measure`] /
     /// [`crate::font_epoch`] when non-isolated).
     #[inline]
-    pub fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> bool {
+    pub(crate) fn set_family_features(&mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> bool {
         let feats = parse_css_features(css.as_ref());
         self.set_family_feature_list_inner(family.as_ref(), feats)
     }
@@ -346,7 +346,7 @@ impl TextSystem {
     /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
     /// `family` on this text system. Returns `true` iff the registered defaults changed.
     #[inline]
-    pub fn set_family_feature_list(
+    pub(crate) fn set_family_feature_list(
         &mut self,
         family: impl AsRef<str>,
         features: impl IntoIterator<Item = ([u8; 4], u16)>,
@@ -380,13 +380,13 @@ impl TextSystem {
     /// Removes any registered default OpenType features for `family` on this text system.
     /// Returns `true` iff an entry was removed.
     #[inline]
-    pub fn clear_family_features(&mut self, family: impl AsRef<str>) -> bool {
+    pub(crate) fn clear_family_features(&mut self, family: impl AsRef<str>) -> bool {
         self.set_family_feature_list_inner(family.as_ref(), Vec::new())
     }
 
     /// Clears all per-family default OpenType features on this text system. Returns `true` iff
     /// the map was previously non-empty.
-    pub fn clear_all_family_features(&mut self) -> bool {
+    pub(crate) fn clear_all_family_features(&mut self) -> bool {
         if self.family_features.is_empty() {
             return false;
         }
@@ -401,7 +401,7 @@ impl TextSystem {
 
     /// Replaces this text system's entire per-family default OpenType feature map with `entries`.
     /// Returns `true` iff the map changed.
-    pub fn set_all_family_features<F, C>(&mut self, entries: impl IntoIterator<Item = (F, C)>) -> bool
+    pub(crate) fn set_all_family_features<F, C>(&mut self, entries: impl IntoIterator<Item = (F, C)>) -> bool
     where
         F: AsRef<str>,
         C: AsRef<str>,
@@ -421,7 +421,7 @@ impl TextSystem {
 
     /// Registered default OpenType `(tag, value)` features for `family` on this text system
     /// (empty slice when none).
-    pub fn family_features(&self, family: impl AsRef<str>) -> &[([u8; 4], u16)] {
+    pub(crate) fn family_features(&self, family: impl AsRef<str>) -> &[([u8; 4], u16)] {
         let Some(key) = normalize_family_feature_key(family.as_ref()) else {
             return &[];
         };
@@ -430,7 +430,7 @@ impl TextSystem {
 
     /// All registered per-family default OpenType feature mappings on this text system.
     #[doc(hidden)]
-    pub fn family_features_map(&self) -> &FamilyFeatureMap {
+    pub(crate) fn family_features_map(&self) -> &FamilyFeatureMap {
         &self.family_features
     }
 
@@ -553,7 +553,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn family_feature_overrides(
         &mut self,
-        layout: &crate::BrokenParagraph,
+        layout: &impl ShapedLayoutRuns,
         text: &str,
         mono_style: bool,
         mono_spans: &SpanMap<()>,
@@ -571,27 +571,24 @@ impl TextSystem {
         let simple = flat_styles.is_empty() && mono_spans.is_empty() && resolved_features.is_empty();
         let mut out: Vec<FamilyFeatureOverride> = Vec::new();
         let mut cuts: Vec<usize> = Vec::new();
-        for line in layout.lines() {
-            for run in line.runs() {
-                let range = run.text_range();
-                if range.is_empty() || is_hidden_size(run.font_size()) {
-                    continue;
+        layout.for_each_visible_run(|range, _, blob, face_index| {
+            if range.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            let actual_rc = self.face_family_features(blob, face_index);
+            let actual: &[([u8; 4], u16)] = actual_rc.as_deref().unwrap_or(&[]);
+            if simple {
+                if actual == pred {
+                    return ControlFlow::Continue(());
                 }
-                let font = run.font();
-                let actual_rc = self.face_family_features(&font.blob, font.index);
-                let actual: &[([u8; 4], u16)] = actual_rc.as_deref().unwrap_or(&[]);
-                if simple {
-                    if actual == pred {
-                        continue;
-                    }
-                    let merged = if mono_style {
-                        merge_family_features(actual, base_features, explicit_trak, Some(&LIGATURES_OFF), &[])
-                    } else {
-                        merge_family_features(actual, base_features, explicit_trak, None, &[])
-                    };
-                    push_override(&mut out, range, merged, mono_style);
-                    continue;
-                }
+                let merged = if mono_style {
+                    merge_family_features(actual, base_features, explicit_trak, Some(&LIGATURES_OFF), &[])
+                } else {
+                    merge_family_features(actual, base_features, explicit_trak, None, &[])
+                };
+                push_override(&mut out, range, merged, mono_style);
+                return ControlFlow::Continue(());
+            }
                 cuts.clear();
                 cuts.push(range.start);
                 for s in flat_styles {
@@ -650,8 +647,8 @@ impl TextSystem {
                     };
                     push_override(&mut out, sub, merged, is_mono);
                 }
-            }
-        }
+            ControlFlow::Continue(())
+        });
         out
     }
 }

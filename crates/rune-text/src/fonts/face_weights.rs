@@ -14,8 +14,8 @@ use super::blob::FontBlob;
 use super::collection::{FaceInfo, FamilyId, FontCollection, FontInfoOverride, scan};
 use super::locale::FontWeight;
 
-#[path = "shared_fonts.rs"]
-pub(crate) mod shared_fonts;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use super::shared_fonts;
 
 /// One face's declared weights: the face of `family` whose own weight (its `OS/2` weight class)
 /// is `weight` answers every weight in `range`, of either style.

@@ -31,7 +31,7 @@ pub(super) struct PrimaryFace {
 
 /// Resolves `PrimaryFace` before shaping a plain-block paragraph layout.
 pub(super) fn resolve_layout_primary_face(ts: &mut TextSystem, no_pills_or_blocks: bool, style: TextStyle) -> Option<PrimaryFace> {
-    if !no_pills_or_blocks || !ts.script_fallbacks.is_empty() || ts.has_measurer() {
+    if !no_pills_or_blocks || !ts.font_state.script_fallbacks.is_empty() || ts.has_measurer() {
         return None;
     }
     if ts.needs_system_mono(style.family, false) { ts.system_mono(); }
@@ -77,7 +77,7 @@ pub(super) fn resolve_stable_primary_face(
     weight: f32,
     italic: bool,
 ) -> Option<PrimaryFace> {
-    let system = ts.system_mono.as_deref().unwrap_or_default();
+    let system = ts.font_state.system_mono.as_deref().unwrap_or_default();
     let candidates: Vec<FontFamilyName<'_>> = match family {
         Family::Sans => family_list(&ts.sans, system, &ts.sans),
         Family::Mono => family_list(&ts.mono, system, &ts.sans),
@@ -89,8 +89,8 @@ pub(super) fn resolve_stable_primary_face(
         match cand {
             FontFamilyName::Generic(_) => return None,
             FontFamilyName::Named(name) => {
-                if let Some(id) = ts.family_aliases.resolve_id(&ts.fonts, &name)
-                    && ts.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
+                if let Some(id) = ts.font_state.family_aliases.resolve_id(&ts.font_state.fonts, &name)
+                    && ts.font_state.fonts.family(id).is_some_and(|fam| !fam.fonts().is_empty())
                 {
                     first_id = Some(id);
                     break;
@@ -101,8 +101,8 @@ pub(super) fn resolve_stable_primary_face(
     let id = first_id?;
     let mut query_weight = weight;
     if cfg!(target_os = "windows")
-        && ts.font_files.family_ids().contains(&id)
-        && let Some(fam) = ts.fonts.family(id)
+        && ts.font_state.font_files.family_ids().contains(&id)
+        && let Some(fam) = ts.font_state.fonts.family(id)
         && !fam.fonts().iter().any(|f| f.has_weight_axis())
     {
         use crate::fonts::locale::{FontStyle as RuneStyle, FontWidth as RuneWidth};
@@ -131,7 +131,7 @@ pub(super) fn resolve_stable_primary_face(
         if italic { RuneStyle::Italic } else { RuneStyle::Normal },
         RuneWeight::new(query_weight),
     );
-    match ts.fonts.for_each_matching_face(id, attrs, |face| {
+    match ts.font_state.fonts.for_each_matching_face(id, attrs, |face| {
         let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
             return std::ops::ControlFlow::Continue(());
         };
@@ -261,7 +261,7 @@ impl TextSystem {
     /// parity at the current `shaped_epoch`.
     fn verify_doc_invariants(&mut self, p: &ParagraphLayout, spec: &TextInput<'_>, scale: f32, expected: PrimaryFace) -> bool {
         if self.has_measurer()
-            || !self.script_fallbacks.is_empty()
+            || !self.font_state.script_fallbacks.is_empty()
             || resolve_stable_primary_face(self, spec.style.family, spec.style.weight, spec.style.italic) != Some(expected)
         {
             return false;
@@ -622,7 +622,7 @@ impl TextSystem {
                 if crate::is_hidden_size(gr.run().font_size()) { continue; }
                 saw_run = true;
                 let bid = gr.run().font().blob.id();
-                let boot = self.fallbacks.own_families.iter().any(|&id| !sys_fams.contains(&id) && self.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == bid)));
+                let boot = self.font_state.fallbacks.own_families.iter().any(|&id| !sys_fams.contains(&id) && self.font_state.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == bid)));
                 if !boot || gr.glyphs().any(|g| g.id == 0) { return false; }
             }
         }
@@ -646,7 +646,7 @@ impl TextSystem {
         };
         let (mut dirty_indices, mut poison_indices) = (Vec::new(), Vec::new());
         if laid.keyed.as_ref().map_or(u32::MAX, |k| k.unclean_shaped) > 0 {
-            let (sys_fams, mut cur) = (self.font_files.family_ids(), laid.shift_cursor_at(0));
+            let (sys_fams, mut cur) = (self.font_state.font_files.family_ids(), laid.shift_cursor_at(0));
             for (i, p) in laid.paragraphs.iter().enumerate() {
                 if !p.is_shaped() || p.is_base_clean() { continue; }
                 let (a, b) = p.byte_range_shifted(cur.delta_at(i));

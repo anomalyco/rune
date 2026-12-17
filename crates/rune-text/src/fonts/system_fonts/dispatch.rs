@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
 use crate::fonts::locale::Attributes;
 
-use crate::TextSystem;
+use crate::fonts::FontState;
 use crate::fonts::fallback;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -178,7 +178,7 @@ fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> {
 #[cfg(target_arch = "wasm32")]
 fn try_cached_system_mono() -> Option<(Option<String>, Vec<PreloadedFont>)> { Some((None, Vec::new())) }
 
-impl TextSystem {
+impl FontState {
     pub(super) fn is_slot_pending(&mut self, slot: FallbackSlot) -> bool {
         let pending = self.fallbacks.async_load.is_pending(slot);
         if pending { self.has_unresolved_fallback = true; }

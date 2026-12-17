@@ -163,7 +163,7 @@ fn resolve_blob_scale(blob: &(impl BlobBytes + ?Sized), index: u32) -> Option<(f
     None
 }
 
-impl crate::TextSystem {
+impl super::FontState {
     /// Computes coalesced `(byte_range, scaled_pt_size)` overrides for shaped fallback runs
     /// resolved to a font with a recorded non-unit optical scale factor.
     #[inline]

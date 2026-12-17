@@ -71,7 +71,7 @@ fn apply_families_missing_family_falls_back_to_bundled_fonts_without_system_font
     // Strip any host system fonts loaded into `symbol_families` so this test exercises the
     // fontless-host path deterministically on Windows, macOS and Linux alike.
     let mut fresh = TextSystem::new_local(&[INTER, PLEX], ("Rune Missing Family", "Rune Missing Mono"));
-    fresh.symbol_families.clear();
+    fresh.font_state.symbol_families.clear();
 
     let mut switched = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let (launch_sans_w, _) = measure_and_draw(&mut switched, "Hamburgefonstiv 0123", sans);
@@ -79,7 +79,7 @@ fn apply_families_missing_family_falls_back_to_bundled_fonts_without_system_font
     assert!(launch_sans_w > 0.0 && launch_mono_w > 0.0);
 
     switched.apply_families("Rune Missing Family", "Rune Missing Mono");
-    switched.symbol_families.clear();
+    switched.font_state.symbol_families.clear();
 
     for (sample, style) in [("Hamburgefonstiv 0123", sans), ("let mono = 42;", mono)] {
         let (fw, fq) = measure_and_draw(&mut fresh, sample, style);
@@ -97,12 +97,12 @@ fn apply_families_missing_family_falls_back_to_bundled_fonts_without_system_font
     // A single missing slot when only one bundled font exists (the default Inter) also falls
     // back to that bundled font on a host with no system fonts, both at launch and after a switch.
     let mut fresh_one = TextSystem::new_local(&[], ("Inter", "Rune Missing Mono"));
-    fresh_one.symbol_families.clear();
+    fresh_one.font_state.symbol_families.clear();
     let mut switched_one = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
-    assert!(switched_one.system_mono.is_none(), "launch must not load system monospace fonts");
-    assert!(switched_one.font_files.is_empty(), "launch must not open system font files");
+    assert!(switched_one.font_state.system_mono.is_none(), "launch must not load system monospace fonts");
+    assert!(switched_one.font_state.font_files.is_empty(), "launch must not open system font files");
     switched_one.apply_families("Inter", "Rune Missing Mono");
-    switched_one.symbol_families.clear();
+    switched_one.font_state.symbol_families.clear();
     let (fw_one, fq_one) = measure_and_draw(&mut fresh_one, "let mono = 42;", mono);
     let (sw_one, sq_one) = measure_and_draw(&mut switched_one, "let mono = 42;", mono);
     assert!(fw_one > 0.0 && fq_one > 0, "fresh single-missing-slot launch must measure and draw");
@@ -326,7 +326,7 @@ fn installed_families_round_trip_through_text_system_set_families() {
     let (Some(prop), Some(mono)) = (prop, mono) else { return };
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
-    assert!(ts.font_files.is_empty(), "default launch must not load system font files");
+    assert!(ts.font_state.font_files.is_empty(), "default launch must not load system font files");
 
     let sans_arg = format!("\"{}\"", prop.name().replace('\\', "\\\\").replace('"', "\\\""));
     let mono_arg = format!("\"{}\"", mono.name().replace('\\', "\\\\").replace('"', "\\\""));
@@ -402,23 +402,23 @@ fn covered_punctuation_skips_fallback_and_math_for_bundled_and_collection_fonts(
     let (bundled_glyphs, bundled_color, bundled_w) = glyph_signature(&mut bundled, sample, &[], style);
     assert!(bundled_w > 0.0);
     assert_eq!(bundled_color, 0);
-    assert!(bundled.fallbacks.asked.is_empty(), "bundled Inter must not query fallback: {:?}", bundled.fallbacks.asked);
-    assert!(bundled.math.is_none(), "covered '≥' must not load math fallback: {:?}", bundled.math);
-    assert!(bundled.emoji.is_none(), "punctuation must not load emoji fallback: {:?}", bundled.emoji);
+    assert!(bundled.font_state.fallbacks.asked.is_empty(), "bundled Inter must not query fallback: {:?}", bundled.font_state.fallbacks.asked);
+    assert!(bundled.font_state.math.is_none(), "covered '≥' must not load math fallback: {:?}", bundled.font_state.math);
+    assert!(bundled.font_state.emoji.is_none(), "punctuation must not load emoji fallback: {:?}", bundled.font_state.emoji);
 
     // 2. Collection-loaded font with empty `own` (mirrors --no-default-features / installed / runtime fonts).
     let mut col_ts = TextSystem::empty();
     let inter_blob = super::blobs::load_blob(&bundled_font("Inter-Regular.ttf")).expect("bundled Inter");
-    col_ts.fonts.register_fonts(inter_blob, None);
+    col_ts.font_state.fonts.register_fonts(inter_blob, None);
     col_ts.apply_families("Inter", "ui-monospace");
-    assert!(col_ts.emoji.is_none(), "resolved collection font must not load emoji at setup");
+    assert!(col_ts.font_state.emoji.is_none(), "resolved collection font must not load emoji at setup");
     let (col_glyphs, col_color, col_w) = glyph_signature(&mut col_ts, sample, &[], style);
     assert_eq!(col_glyphs, bundled_glyphs, "collection-loaded Inter must emit identical glyphs");
     assert_eq!(col_color, 0);
     assert_eq!(col_w, bundled_w, "collection-loaded Inter must keep exact layout width");
-    assert!(col_ts.fallbacks.asked.is_empty(), "covered punctuation must not enter asked: {:?}", col_ts.fallbacks.asked);
-    assert!(col_ts.math.is_none(), "covered '≥' must not load math fallback: {:?}", col_ts.math);
-    assert!(col_ts.emoji.is_none(), "covered punctuation must not load emoji fallback: {:?}", col_ts.emoji);
+    assert!(col_ts.font_state.fallbacks.asked.is_empty(), "covered punctuation must not enter asked: {:?}", col_ts.font_state.fallbacks.asked);
+    assert!(col_ts.font_state.math.is_none(), "covered '≥' must not load math fallback: {:?}", col_ts.font_state.math);
+    assert!(col_ts.font_state.emoji.is_none(), "covered punctuation must not load emoji fallback: {:?}", col_ts.font_state.emoji);
 }
 
 /// Once the system's CJK fonts are loaded, a character they cover is drawn in them without asking
@@ -428,14 +428,14 @@ fn cjk_covered_by_a_loaded_system_font_is_not_looked_up_again() {
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let id = register_test_font(&mut ts, make_test_font("Loaded CJK", &['日', '本', '語'], false));
     let text = "日本語の中";
-    ts.fallbacks.system_cjk.push(id);
+    ts.font_state.fallbacks.system_cjk.push(id);
     // The text's language (Japanese, by its kana) has had its CJK fonts loaded.
-    ts.fallbacks.cjk.push(crate::fonts::language::of_text(text, ts.language).map(|l| l.to_string()));
+    ts.font_state.fallbacks.cjk.push(crate::fonts::language::of_text(text, ts.font_state.language).map(|l| l.to_string()));
     glyph_signature(&mut ts, text, &[], TextStyle::new(16.0, 400.0));
     for ch in ['日', '本', '語'] {
-        assert!(!ts.fallbacks.asked.contains(&ch), "{ch} is in a loaded CJK font: {:?}", ts.fallbacks.asked);
+        assert!(!ts.font_state.fallbacks.asked.contains(&ch), "{ch} is in a loaded CJK font: {:?}", ts.font_state.fallbacks.asked);
     }
-    assert!(ts.fallbacks.asked.contains(&'中'), "中 isn't: {:?}", ts.fallbacks.asked);
+    assert!(ts.font_state.fallbacks.asked.contains(&'中'), "中 isn't: {:?}", ts.font_state.fallbacks.asked);
 }
 
 /// On macOS, an unresolved font slot loads only the system UI text family at startup (deferring
@@ -448,41 +448,41 @@ fn macos_slot_fallback_defers_emoji_and_loads_on_demand() {
 
     // 1. Unresolved slot with empty `own`: system UI text loads, Apple Color Emoji does not.
     let mut ts = TextSystem::new_local(&[b""], ("Rune Missing Family", "ui-monospace"));
-    assert!(ts.emoji.is_none(), "unresolved slot must defer Apple Color Emoji at startup");
-    assert!(!ts.symbol_families.iter().any(|f| f.contains("Emoji")), "emoji family loaded eagerly: {:?}", ts.symbol_families);
-    assert!(!ts.symbol_families.is_empty(), "unresolved slot must load system UI text fallback");
+    assert!(ts.font_state.emoji.is_none(), "unresolved slot must defer Apple Color Emoji at startup");
+    assert!(!ts.font_state.symbol_families.iter().any(|f| f.contains("Emoji")), "emoji family loaded eagerly: {:?}", ts.font_state.symbol_families);
+    assert!(!ts.font_state.symbol_families.is_empty(), "unresolved slot must load system UI text fallback");
 
     // First layout of covered punctuation avoids CoreText fallback, math, and emoji.
     let sample = "Item · next… threshold ≥ 95%";
     let (glyphs, color, width) = glyph_signature(&mut ts, sample, &[], style);
     assert!(width > 0.0 && !glyphs.is_empty());
     assert_eq!(color, 0);
-    assert!(ts.fallbacks.asked.is_empty(), "system UI font covers '·', '…', '≥': {:?}", ts.fallbacks.asked);
-    assert!(ts.math.is_none(), "covered '≥' must not load STIX Two Math: {:?}", ts.math);
-    assert!(ts.emoji.is_none(), "punctuation must not load Apple Color Emoji");
+    assert!(ts.font_state.fallbacks.asked.is_empty(), "system UI font covers '·', '…', '≥': {:?}", ts.font_state.fallbacks.asked);
+    assert!(ts.font_state.math.is_none(), "covered '≥' must not load STIX Two Math: {:?}", ts.font_state.math);
+    assert!(ts.font_state.emoji.is_none(), "punctuation must not load Apple Color Emoji");
 
     // 2. Installed system font with empty `own`: Helvetica covers '·', '…', '≥'.
     let mut helv = TextSystem::new_local(&[b""], ("Helvetica", "ui-monospace"));
-    assert!(helv.emoji.is_none());
+    assert!(helv.font_state.emoji.is_none());
     let (h_glyphs, _, h_width) = glyph_signature(&mut helv, sample, &[], style);
     assert!(h_width > 0.0 && !h_glyphs.is_empty());
-    assert!(helv.fallbacks.asked.is_empty(), "Helvetica covers '·', '…', '≥': {:?}", helv.fallbacks.asked);
-    assert!(helv.math.is_none(), "Helvetica '≥' must not load STIX Two Math");
-    assert!(helv.emoji.is_none());
+    assert!(helv.font_state.fallbacks.asked.is_empty(), "Helvetica covers '·', '…', '≥': {:?}", helv.font_state.fallbacks.asked);
+    assert!(helv.font_state.math.is_none(), "Helvetica '≥' must not load STIX Two Math");
+    assert!(helv.font_state.emoji.is_none());
 
     // 3. Default emoji presentation ("Launch 🚀") loads Apple Color Emoji on demand and draws in colour.
     let mut rocket = TextSystem::new_local(&[b""], ("Rune Missing Family", "ui-monospace"));
-    assert!(rocket.emoji.is_none());
+    assert!(rocket.font_state.emoji.is_none());
     let (_, rocket_color, _) = glyph_signature(&mut rocket, "Launch 🚀", &[], style);
-    assert_eq!(rocket.emoji, Some("Apple Color Emoji"));
+    assert_eq!(rocket.font_state.emoji, Some("Apple Color Emoji"));
     assert_eq!(rocket_color, 1, "default emoji presentation must draw in colour");
 
     // 4. Explicit U+FE0F presentation ("Fly ✈️") loads Apple Color Emoji on demand without STIX Two Math.
     let mut plane = TextSystem::new_local(&[b""], ("Rune Missing Family", "ui-monospace"));
-    assert!(plane.emoji.is_none());
+    assert!(plane.font_state.emoji.is_none());
     let (_, plane_color, _) = glyph_signature(&mut plane, "Fly ✈️", &[], style);
-    assert_eq!(plane.emoji, Some("Apple Color Emoji"));
-    assert!(plane.math.is_none(), "U+FE0F emoji must not load STIX Two Math");
+    assert_eq!(plane.font_state.emoji, Some("Apple Color Emoji"));
+    assert!(plane.font_state.math.is_none(), "U+FE0F emoji must not load STIX Two Math");
     assert_eq!(plane_color, 1, "U+FE0F emoji must draw in colour");
 }
 
@@ -567,15 +567,15 @@ fn mono_span_checks_mono_font_coverage_not_sans() {
     // Outside a mono span (sans = Inter): covered by Inter, no fallback asked.
     let mut sans_ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let _ = sans_ts.layout_rich(&text, &[], style, 2.0, None);
-    assert!(sans_ts.fallbacks.asked.is_empty(), "sans covers {ch:?}: {:?}", sans_ts.fallbacks.asked);
-    assert!(sans_ts.symbol_families.is_empty(), "sans must not load symbol families for {ch:?}");
+    assert!(sans_ts.font_state.fallbacks.asked.is_empty(), "sans covers {ch:?}: {:?}", sans_ts.font_state.fallbacks.asked);
+    assert!(sans_ts.font_state.symbol_families.is_empty(), "sans must not load symbol families for {ch:?}");
 
     // Inside a mono span (mono = IBM Plex Mono): mono lacks `ch`, so fallback runs and draws a real glyph.
     let mut mono_ts = TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let span = [Span::new(2, 2 + ch.len_utf8()).mono()];
     let _ = mono_ts.layout_rich(&text, &span, style, 2.0, None);
     assert!(
-        !mono_ts.fallbacks.asked.is_empty() || !mono_ts.symbol_families.is_empty(),
+        !mono_ts.font_state.fallbacks.asked.is_empty() || !mono_ts.font_state.symbol_families.is_empty(),
         "mono span lacking {ch:?} must trigger fallback even though sans covers it"
     );
 }
@@ -692,7 +692,7 @@ pub(crate) fn make_test_font(family: &str, codepoints: &[char], is_color: bool) 
 /// Registers synthetic font bytes into `ts.font_cx.collection`, returning its `FamilyId`.
 pub(crate) fn register_test_font(ts: &mut TextSystem, bytes: Vec<u8>) -> FamilyId {
     let blob = crate::fonts::blob::FontBlob::from_vec(bytes);
-    let added = super::register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
+    let added = super::register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, blob);
     assert_eq!(added.len(), 1, "synthetic font must register one family");
     added[0]
 }
@@ -720,9 +720,9 @@ fn selected_color_emoji_precedes_system_emoji_in_families_and_named() {
         register_test_font(&mut ts, app_emoji.clone());
         register_test_font(&mut ts, sys_emoji.clone());
         ts.apply_families(sans, mono);
-        ts.emoji = Some("Sys Emoji");
-        ts.push_symbol_family("Sys Emoji", true);
-        ts.fallbacks.asked.insert('\u{FE0F}');
+        ts.font_state.emoji = Some("Sys Emoji");
+        ts.font_state.push_symbol_family("Sys Emoji", true);
+        ts.font_state.fallbacks.asked.insert('\u{FE0F}');
         ts
     };
 
@@ -781,9 +781,9 @@ fn selected_color_emoji_precedes_system_emoji_in_families_and_named() {
     register_test_font(&mut rt_ts, mono_slot);
     register_test_font(&mut rt_ts, sys_emoji);
     rt_ts.apply_families("Inter, \"Swapped Emoji\"", "ui-monospace");
-    rt_ts.emoji = Some("Sys Emoji");
-    rt_ts.push_symbol_family("Sys Emoji", true);
-    rt_ts.fallbacks.asked.insert('\u{FE0F}');
+    rt_ts.font_state.emoji = Some("Sys Emoji");
+    rt_ts.font_state.push_symbol_family("Sys Emoji", true);
+    rt_ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     // Initially monochrome: Sys Emoji wins and caches false for Swapped Emoji.
     let (before_swap, _, _) = glyph_signature(&mut rt_ts, "Launch 🚀", &[], style);
     assert!(before_swap.iter().any(|(fam, gid)| fam == "Sys Emoji" && *gid != 0), "monochrome Swapped Emoji must not win before swap: {before_swap:?}");
@@ -807,12 +807,12 @@ fn unselected_registered_color_font_does_not_precede_system_emoji() {
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     let id = register_test_font(&mut ts, app_emoji);
-    ts.fallbacks.own_families.push(id);
+    ts.font_state.fallbacks.own_families.push(id);
     ts.sync_cjk_fallbacks();
     register_test_font(&mut ts, sys_emoji);
-    ts.emoji = Some("Sys Emoji");
-    ts.push_symbol_family("Sys Emoji", true);
-    ts.fallbacks.asked.insert('\u{FE0F}');
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     for sample in ["Launch 🚀", "Heart ❤️", "Brazil 🇧🇷"] {
         let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
@@ -831,18 +831,18 @@ fn selected_color_emoji_skips_loading_system_emoji_when_covered() {
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     register_test_font(&mut ts, app_emoji);
     ts.apply_families("Inter, \"App Emoji\"", "ui-monospace");
-    assert!(ts.emoji.is_none(), "system emoji must not load at setup");
+    assert!(ts.font_state.emoji.is_none(), "system emoji must not load at setup");
 
     for sample in ["Launch 🚀", "Heart ❤️", "Brazil 🇧🇷"] {
         let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
-        assert!(ts.emoji.is_none(), "covered {sample:?} must not load system emoji: {:?}", ts.emoji);
-        assert!(ts.fallbacks.asked.is_empty(), "covered {sample:?} must not query fallback: {:?}", ts.fallbacks.asked);
+        assert!(ts.font_state.emoji.is_none(), "covered {sample:?} must not load system emoji: {:?}", ts.font_state.emoji);
+        assert!(ts.font_state.fallbacks.asked.is_empty(), "covered {sample:?} must not query fallback: {:?}", ts.font_state.fallbacks.asked);
         assert!(glyphs.iter().any(|(fam, gid)| fam == "App Emoji" && *gid != 0), "{sample:?} must shape with App Emoji (not monochrome Inter): {glyphs:?}");
     }
 
     // An emoji App Emoji lacks still triggers system emoji loading on demand.
     let _ = glyph_signature(&mut ts, "Party 🎉", &[], style);
-    assert!(ts.fallbacks.asked.contains(&'\u{FE0F}'), "uncovered emoji must trigger system emoji lookup");
+    assert!(ts.font_state.fallbacks.asked.contains(&'\u{FE0F}'), "uncovered emoji must trigger system emoji lookup");
 }
 
 /// A monochrome font explicitly selected by name must never be promoted ahead of the emoji font
@@ -857,9 +857,9 @@ fn monochrome_selected_font_cannot_steal_emoji() {
     register_test_font(&mut ts, mono_extra);
     register_test_font(&mut ts, sys_emoji);
     ts.apply_families("Inter, \"Mono Extra\"", "ui-monospace");
-    ts.emoji = Some("Sys Emoji");
-    ts.push_symbol_family("Sys Emoji", true);
-    ts.fallbacks.asked.insert('\u{FE0F}');
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     for sample in ["Launch 🚀", "Heart ❤️"] {
         let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);

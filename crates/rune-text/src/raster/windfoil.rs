@@ -6,7 +6,7 @@
 
 use rune_font::{FontRef, tags};
 
-use super::synthetic_bold;
+use super::{RasterState, synthetic_bold};
 use crate::*;
 use crate::atlas::fill::{Fill, Residency};
 use crate::atlas::place::{GLIDE_PHASES, Placed};
@@ -39,19 +39,17 @@ enum Found {
     Elsewhere,
 }
 
-impl TextSystem {
+impl RasterState {
     /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
     /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
-    #[doc(hidden)]
-    pub fn draws_outlines(&self) -> bool {
-        self.smoothing.look().is_some() && self.atlas.outlines.support().draws_outlines()
+    pub(crate) fn draws_outlines(&self, atlas: &Atlas) -> bool {
+        self.smoothing.look().is_some() && atlas.outlines.support().draws_outlines()
     }
 
     /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
     /// outline-glyph instances without re-running [`Self::begin_text`].
-    #[doc(hidden)]
-    pub fn keep_outline_moving(&mut self, node: u64) {
-        if self.draws_outlines() {
+    pub(crate) fn keep_outline_moving(&mut self, atlas: &Atlas, node: u64) {
+        if self.draws_outlines(atlas) {
             self.paths.keep_moving(node);
         }
     }
@@ -69,34 +67,30 @@ impl TextSystem {
 
     /// Steps text `node`'s raster path for this frame (`moving`: its scale moves) and draws the
     /// glyphs placed next its way; what the step asks the painter to do.
-    #[doc(hidden)]
-    pub fn begin_text(&mut self, node: u64, moving: bool) -> rune_core::machine::Effects<outline::PathEffect> {
-        let frame = if moving && self.draws_outlines() { outline::Frame::Moving } else { outline::Frame::Resting };
+    pub(crate) fn begin_text(&mut self, atlas: &Atlas, node: u64, moving: bool) -> rune_core::machine::Effects<outline::PathEffect> {
+        let frame = if moving && self.draws_outlines(atlas) { outline::Frame::Moving } else { outline::Frame::Resting };
         let (path, effects) = self.paths.step(node, frame);
-        self.emit = if self.draws_outlines() { path.emit() } else { outline::Emit::Atlas };
+        self.emit = if self.draws_outlines(atlas) { path.emit() } else { outline::Emit::Atlas };
         effects
     }
 
     /// Draws the glyphs placed from here on `emit`'s way, until the next text.
-    #[doc(hidden)]
-    pub fn set_emit(&mut self, emit: outline::Emit) {
+    pub(crate) fn set_emit(&mut self, emit: outline::Emit) {
         self.emit = emit;
     }
 
-    #[doc(hidden)]
-    pub fn emit(&self) -> outline::Emit { self.emit }
+    pub(crate) fn emit(&self) -> outline::Emit { self.emit }
 
     /// How glyphs that move outside a text's own path draw (a text flight's).
-    #[doc(hidden)]
-    pub fn moving_emit(&self) -> outline::Emit {
-        if self.draws_outlines() { outline::Emit::Outline } else { outline::Emit::Atlas }
+    pub(crate) fn moving_emit(&self, atlas: &Atlas) -> outline::Emit {
+        if self.draws_outlines(atlas) { outline::Emit::Outline } else { outline::Emit::Atlas }
     }
 
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
     /// takes its TrueType-hinted outline, whose strokes sit on whole pixels as DirectWrite's do:
     /// dense ideographs blur without it. A mode that autohints takes the light-autohinted
     /// outline at `ppem` for every face.
-    fn find_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
+    fn find_outline(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
         let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
@@ -125,7 +119,7 @@ impl TextSystem {
         }
         let key = outline::Key { font: face_key.0, index: face_key.1, glyph, coords: face.coords_key, skew, hinted: hint.key() };
         let found = match outline::extract_into_store(
-            &mut self.atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
+            &mut atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
             || rune_core::marks::Timed::start("text.outline_ns", true),
         ) {
             outline::Found::Outline(g) => Found::Draws(g, matches!(hint, outline::Hinting::TrueType(_))),
@@ -138,7 +132,7 @@ impl TextSystem {
     /// The dilation radius (device px), hint record, and raw hint transform values a glyph of
     /// `face` at `ppem` draws with, widened for synthetic bold; a TrueType-hinted outline
     /// (`tt_hinted`) takes CoreGraphics' hint no further.
-    fn outline_look(&mut self, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool) -> (f32, u32, Option<[f64; 11]>) {
+    fn outline_look(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], ppem: f32, ink: u32, tt_hinted: bool) -> (f32, u32, Option<[f64; 11]>) {
         if self.direct_write() {
             return (0.0, 0, None);
         }
@@ -154,7 +148,7 @@ impl TextSystem {
         let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else { return (radius as f32, 0, None) };
         let hint = self.apple.hint(&font_ref, (font.data.id(), font.index, face.coords_key), coords, ppem as f64, radius);
         let values = hint.map(|t| t.values);
-        (radius as f32, values.map_or(0, |v| self.atlas.outlines.hint(v)), values)
+        (radius as f32, values.map_or(0, |v| atlas.outlines.hint(v)), values)
     }
 
     /// [`Self::push_glyph`] from the glyph's outline, on the pen its atlas mask would sit at.
@@ -164,16 +158,16 @@ impl TextSystem {
     /// stays translation-invariant across frames. None for a glyph outlines can't draw, which
     /// takes the atlas.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn push_outline(&mut self, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
+    pub(crate) fn push_outline(&mut self, atlas: &mut Atlas, face: &Face, coords: &[i16], glyph: u32, at: [f32; 2], k: f32, ink: u32, byte: u32, out: &mut Vec<GlyphQuad>) -> Option<Placed> {
         let ppem = face.size * k;
-        let (g, tt_hinted) = match self.find_outline(face, coords, glyph, ppem).0 {
+        let (g, tt_hinted) = match self.find_outline(atlas, face, coords, glyph, ppem).0 {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
             Found::Blank => return Some(Placed::Other),
             Found::Elsewhere => return None,
         };
         let quarters = self.quarter_pens();
         let (rx, r_subpx) = if quarters { windows::glyph_x(at[0]) } else { coretext_match::glyph_x(at[0], ppem) };
-        let (radius, hint, _) = self.outline_look(face, coords, ppem, ink, tt_hinted);
+        let (radius, hint, _) = self.outline_look(atlas, face, coords, ppem, ink, tt_hinted);
         let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), r_subpx);
         let mut o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
         // The quad of the atlas mask it lands on, shifted continuously by `self.glide` while
@@ -198,17 +192,17 @@ impl TextSystem {
     /// renderer's GPU fill when it draws outlines, filled here on the CPU otherwise, from the same
     /// coverage. Its box doesn't move with the y phase, which moves the ink down inside it. None
     /// for a glyph outlines can't draw.
-    pub(crate) fn windfoil_mask(&mut self, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
-        let (found, hinting) = self.find_outline(face, coords, key.glyph(), ppem);
+    pub(crate) fn windfoil_mask(&mut self, atlas: &mut Atlas, key: GlyphKey, face: &Face, coords: &[i16], ppem: f32, ink: u32, phase: [u8; 2]) -> Option<Rasterized> {
+        let (found, hinting) = self.find_outline(atlas, face, coords, key.glyph(), ppem);
         let (g, tt_hinted) = match found {
             Found::Draws(g, tt_hinted) => (g, tt_hinted),
             Found::Blank => {
-                self.atlas.map.insert(key, Residency::Blank);
+                atlas.map.insert(key, Residency::Blank);
                 return Some(Rasterized::Empty);
             }
             Found::Elsewhere => return None,
         };
-        let (radius, hint, hint_values) = self.outline_look(face, coords, ppem, ink, tt_hinted);
+        let (radius, hint, hint_values) = self.outline_look(atlas, face, coords, ppem, ink, tt_hinted);
         let (phase_x, nudge) = pen_phase(self.whole_pens(tt_hinted), phase[0]);
         let shift_y = phase[1] as f32 / GLIDE_PHASES as f32;
         let o = Outline { pen: [phase_x, 0.0], scale: ppem / g.upem, zoom: 1.0, record: g.record, hint, radius, coverage: self.coverage_fn() };
@@ -226,13 +220,13 @@ impl TextSystem {
         } else {
             (1, fill)
         };
-        let support = self.atlas.outlines.support();
+        let support = atlas.outlines.support();
         if support == outline::Support::MasksOnly || (support.queues_fills() && !bgr) {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3 RGB;
             // coverage 5 BGR under CPU `MasksOnly` so parallel `fill_masks` swaps R/B off-thread).
-            let reserved = self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill);
+            let reserved = atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill);
             if reserved.is_some() && gpu_mask_needs_cg_hint(key.apple()) {
-                self.atlas.note_cg_hint_pipeline(self.apple.pipeline());
+                atlas.note_cg_hint_pipeline(self.apple.pipeline());
             }
             return Some(match reserved {
                 Some(mask) => Rasterized::Placed(mask),
@@ -244,8 +238,8 @@ impl TextSystem {
         // `outline::fill_mask`) so the shared GPU/CPU `lcd_mask` shader stays unchanged.
         let raw_w = w as u32 * texels;
         let mut coverage = Vec::with_capacity((raw_w * h as u32) as usize);
-        if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
-            outline::fill_mask(&self.atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
+        if atlas.outlines.has_cpu_record(fill.record, fill.hint) {
+            outline::fill_mask(&atlas.outlines, &fill, [0, 0], raw_w, h as u32, &mut coverage);
         } else if let Some((local_store, local_fill)) =
             rebuild_outline_for_face(face, coords, key.glyph(), hinting, hint_values, &fill)
         {
@@ -253,10 +247,10 @@ impl TextSystem {
         } else {
             return None;
         }
-        Some(match self.atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
+        Some(match atlas.put(raw_w, h as u32, &coverage, (left + nudge) as i32, -top as i32) {
             Some(mask) => {
                 let mask = AtlasGlyph { lcd, ..mask };
-                self.atlas.map.insert(key, Residency::Uploaded(mask));
+                atlas.map.insert(key, Residency::Uploaded(mask));
                 Rasterized::Placed(mask)
             }
             None => Rasterized::Unplaced,
@@ -265,9 +259,9 @@ impl TextSystem {
 
     /// Re-extracts a single outline record (plus optional hint transform) into a temporary
     /// [`outline::OutlineStore`] when [`outline::OutlineBacking::Gpu`] has dropped CPU texels.
-    pub(crate) fn rebuild_outline_fill(&self, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
-        let key = self.atlas.outlines.glyph_key_for_record(fill.record)?;
-        let blob = self.mask_font_blob(key.font)?;
+    pub(crate) fn rebuild_outline_fill(&self, atlas: &Atlas, fonts: &Collection, fill: &Fill) -> Option<(outline::OutlineStore, Fill)> {
+        let key = atlas.outlines.glyph_key_for_record(fill.record)?;
+        let blob = self.mask_font_blob(fonts, key.font)?;
         let font_ref = FontRef::from_index(blob.as_ref(), key.index).ok()?;
         let coords: &[i16] = self
             .outline_coords
@@ -280,7 +274,7 @@ impl TextSystem {
             _ => return None,
         };
         let hint = if fill.hint != 0 {
-            let bits = self.atlas.outlines.hint_bits_for_record(fill.hint)?;
+            let bits = atlas.outlines.hint_bits_for_record(fill.hint)?;
             store.push_hint_bits(bits)
         } else {
             0
@@ -291,17 +285,17 @@ impl TextSystem {
     /// Reconstructs raw `w × h` coverage bytes (`w` = 3× pixel width when `g.lcd`) on demand for
     /// a settled `Residency::GpuMask(g)` entry whose `OutlineStore` record was already released,
     /// using the retained font blob (`masks.fonts`) and variation coordinates (`outline_coords`).
-    pub(crate) fn reconstruct_gpu_mask(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
-        self.reconstruct_gpu_mask_at(key, g, [0, 0])
+    pub(crate) fn reconstruct_gpu_mask(&self, atlas: &Atlas, fonts: &Collection, key: &GlyphKey, g: crate::atlas::AtlasGlyph) -> Option<Vec<u8>> {
+        self.reconstruct_gpu_mask_at(atlas, fonts, key, g, [0, 0])
     }
 
-    pub(crate) fn reconstruct_gpu_mask_at(&self, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
+    pub(crate) fn reconstruct_gpu_mask_at(&self, atlas: &Atlas, fonts: &Collection, key: &GlyphKey, g: crate::atlas::AtlasGlyph, at: [u32; 2]) -> Option<Vec<u8>> {
         let cg_pipeline = if gpu_mask_needs_cg_hint(key.apple()) {
-            Some(self.atlas.cg_hint_pipeline()?)
+            Some(atlas.cg_hint_pipeline()?)
         } else {
             None
         };
-        let blob = self.mask_font_blob(key.font)?;
+        let blob = self.mask_font_blob(fonts, key.font)?;
         let coords: &[i16] = self
             .outline_coords
             .get(&(key.font, key.index(), key.coords))
@@ -316,13 +310,12 @@ impl TextSystem {
     /// Falls back to on-demand single-glyph outline re-extraction when
     /// [`outline::OutlineBacking::Gpu`] has already dropped CPU outline texels or a settled
     /// `Residency::GpuMask` entry has already released its `OutlineStore` record.
-    #[doc(hidden)]
-    pub fn copy_glyph_mask(&self, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
-        if let Some(dims) = self.atlas.copy_glyph_mask(quad, out) {
+    pub(crate) fn copy_glyph_mask(&self, atlas: &Atlas, fonts: &Collection, quad: &GlyphQuad, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if let Some(dims) = atlas.copy_glyph_mask(quad, out) {
             return Some(dims);
         }
-        if let Some((fill, at, raw_w, h, lcd, w, need)) = self.atlas.outline_fill_for_quad(quad) {
-            let (local_store, local_fill) = self.rebuild_outline_fill(&fill)?;
+        if let Some((fill, at, raw_w, h, lcd, w, need)) = atlas.outline_fill_for_quad(quad) {
+            let (local_store, local_fill) = self.rebuild_outline_fill(atlas, fonts, &fill)?;
             if lcd {
                 let mut raw = Vec::with_capacity((raw_w as usize).checked_mul(h as usize)?);
                 outline::fill_mask(&local_store, &local_fill, at, raw_w, h, &mut raw);
@@ -344,8 +337,8 @@ impl TextSystem {
             }
             return Some((w, h));
         }
-        let (key, g) = self.atlas.gpu_mask_for_quad(quad)?;
-        let raw = self.reconstruct_gpu_mask(&key, g)?;
+        let (key, g) = atlas.gpu_mask_for_quad(quad)?;
+        let raw = self.reconstruct_gpu_mask(atlas, fonts, &key, g)?;
         let h = u32::from(g.h);
         let w = if g.lcd { u32::from(g.w) / 3 } else { u32::from(g.w) };
         let need = (w as usize).checked_mul(h as usize)?;
@@ -371,7 +364,7 @@ impl TextSystem {
     }
 }
 
-impl TextSystem {
+impl RasterState {
     /// The coverage function the shader integrates for this mode's glyphs (`outline.wgsl`).
     fn coverage_fn(&self) -> u32 {
         let cov = self.smoothing.look().map_or(0, |l| l.coverage as u32);

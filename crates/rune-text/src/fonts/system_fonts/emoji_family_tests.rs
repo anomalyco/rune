@@ -95,7 +95,7 @@ fn default_emoji_family_none_preserves_glyphs_fonts_and_lazy_loading() {
 
     // Covered non-emoji text (ASCII, punctuation, monochrome heart) keeps system emoji unloaded.
     let _ = glyph_signature(&mut plain, "Hello world 0123 · … ≥ ❤", &[], style);
-    assert!(plain.emoji.is_none(), "covered non-emoji text must not load system emoji");
+    assert!(plain.font_state.emoji.is_none(), "covered non-emoji text must not load system emoji");
 
     let mut eager = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     eager.load_symbol_fonts();
@@ -129,10 +129,10 @@ fn set_emoji_family_precedes_system_emoji_across_slots_and_preserves_text_symbol
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     register_test_font(&mut ts, app_emoji);
     register_test_font(&mut ts, sys_emoji);
-    ts.emoji = Some("Sys Emoji");
-    ts.push_symbol_family("Sys Emoji", true);
-    ts.fallbacks.symbols = true;
-    ts.fallbacks.asked.insert('\u{FE0F}');
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.fallbacks.symbols = true;
+    ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     ts.apply_emoji_family(Some("App Emoji"));
     assert_eq!(ts.emoji_family(), Some("App Emoji"));
 
@@ -216,7 +216,7 @@ fn explicit_emoji_family_precedes_selected_active_stack_color_font() {
         let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
         assert!(glyphs.iter().any(|(fam, gid)| fam == "Explicit Emoji" && *gid != 0), "{sample:?}: {glyphs:?}");
         assert!(!glyphs.iter().any(|(fam, _)| fam == "Stack Color"), "{sample:?}: {glyphs:?}");
-        assert!(ts.emoji.is_none(), "covered {sample:?} must not load system emoji");
+        assert!(ts.font_state.emoji.is_none(), "covered {sample:?} must not load system emoji");
     }
 
     // Also wins when Stack Color is named via Family::Named.
@@ -227,12 +227,12 @@ fn explicit_emoji_family_precedes_selected_active_stack_color_font() {
     // 2. Absent from Explicit Emoji, present in Stack Color -> falls back to Stack Color, still no system emoji load.
     let (heart, _, _) = glyph_signature(&mut ts, "Heart ❤️", &[], style);
     assert!(heart.iter().any(|(fam, gid)| fam == "Stack Color" && *gid != 0), "fallback to Stack Color: {heart:?}");
-    assert!(ts.emoji.is_none(), "Stack Color fallback must still keep system emoji unloaded");
+    assert!(ts.font_state.emoji.is_none(), "Stack Color fallback must still keep system emoji unloaded");
 
     // 3. Absent from both -> falls back to system emoji.
-    ts.emoji = Some("Sys Emoji");
-    ts.push_symbol_family("Sys Emoji", true);
-    ts.fallbacks.asked.insert('\u{FE0F}');
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.fallbacks.asked.insert('\u{FE0F}');
     let (party, _, _) = glyph_signature(&mut ts, "Party 🎉", &[], style);
     assert!(party.iter().any(|(fam, gid)| fam == "Sys Emoji" && *gid != 0), "fallback to Sys Emoji: {party:?}");
 }
@@ -248,25 +248,25 @@ fn preferred_emoji_preserves_lazy_system_emoji_loading() {
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
     register_test_font(&mut ts, app_emoji);
     ts.apply_emoji_family(Some("App Emoji"));
-    assert!(ts.emoji.is_none(), "setting emoji_family must not load system emoji");
-    assert!(ts.font_files.is_empty(), "setting emoji_family must not open system font files");
+    assert!(ts.font_state.emoji.is_none(), "setting emoji_family must not load system emoji");
+    assert!(ts.font_state.font_files.is_empty(), "setting emoji_family must not open system font files");
 
     // ASCII and plain text symbols open no system font files and leave ts.emoji None.
     let _ = glyph_signature(&mut ts, "Hello 0123 ❤", &[], style);
-    assert!(ts.emoji.is_none());
-    assert!(ts.font_files.is_empty());
+    assert!(ts.font_state.emoji.is_none());
+    assert!(ts.font_state.font_files.is_empty());
 
     // Covered emoji shapes from App Emoji without loading system emoji.
     for sample in ["Launch 🚀", "Heart ❤️", "Brazil 🇧🇷"] {
         let (glyphs, _, _) = glyph_signature(&mut ts, sample, &[], style);
-        assert!(ts.emoji.is_none(), "covered {sample:?} must not load system emoji: {:?}", ts.emoji);
-        assert!(ts.fallbacks.asked.is_empty(), "covered {sample:?} must not ask fallback: {:?}", ts.fallbacks.asked);
+        assert!(ts.font_state.emoji.is_none(), "covered {sample:?} must not load system emoji: {:?}", ts.font_state.emoji);
+        assert!(ts.font_state.fallbacks.asked.is_empty(), "covered {sample:?} must not ask fallback: {:?}", ts.font_state.fallbacks.asked);
         assert!(glyphs.iter().any(|(fam, gid)| fam == "App Emoji" && *gid != 0), "{sample:?}: {glyphs:?}");
     }
 
     // Uncovered emoji triggers lazy system emoji lookup.
     let _ = glyph_signature(&mut ts, "Party 🎉", &[], style);
-    assert!(ts.fallbacks.asked.contains(&'\u{FE0F}'), "uncovered emoji must trigger system emoji lookup");
+    assert!(ts.font_state.fallbacks.asked.contains(&'\u{FE0F}'), "uncovered emoji must trigger system emoji lookup");
 }
 
 /// Names with digits, spaces, quotes, CSS fallback lists, and missing names all resolve cleanly.
@@ -281,9 +281,9 @@ fn emoji_family_parsing_digits_quotes_lists_and_missing_fallback() {
     register_test_font(&mut ts, digits);
     register_test_font(&mut ts, backup);
     register_test_font(&mut ts, sys);
-    ts.emoji = Some("Sys Emoji");
-    ts.push_symbol_family("Sys Emoji", true);
-    ts.fallbacks.asked.insert('\u{FE0F}');
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.push_symbol_family("Sys Emoji", true);
+    ts.font_state.fallbacks.asked.insert('\u{FE0F}');
 
     // Unquoted name with space and digits.
     ts.apply_emoji_family(Some("  Twemoji 17  "));

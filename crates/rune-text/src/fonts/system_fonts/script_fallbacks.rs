@@ -1,7 +1,8 @@
 //! Select and register CJK and script fallback families in the text system.
 
 use crate::fonts::{aliases::FamilyAliases, language};
-use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script, TextSystem};
+use crate::fonts::FontState;
+use crate::{Collection, FallbackKey, FamilyId, FontFamilyName, Script};
 
 use super::{css_or_named, slot_resolves};
 #[cfg(test)]
@@ -330,7 +331,7 @@ fn append_unique_fallbacks(collection: &mut Collection, key: FallbackKey, ids: &
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Registers CJK fallback families for all slots: the app's non-primary families, any
     /// CJK-capable `sans` family absent from `mono` (so `Family::Mono` and inline `Span::mono()`
     /// runs inherit it instead of drawing `.notdef`), and any loaded system CJK families not

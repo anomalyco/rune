@@ -544,8 +544,8 @@ fn oversize_cap_trim_release_and_drop_update_smoothing_gauge() {
     ts.set_glyph_inks(Color::WHITE, &[]);
     let mut quads = Vec::new();
     ts.glyphs("Hamburg@", rune_core::tok::TextStyle::new(16.0, 400.0), 1.0, [0.0, 0.0], &mut quads);
-    assert!(ts.apple.heap_bytes() > 0);
-    assert!(ts.private_cache_bytes() >= ts.apple.heap_bytes() as u64);
+    assert!(ts.raster.apple.heap_bytes() > 0);
+    assert!(ts.private_cache_bytes() >= ts.raster.apple.heap_bytes() as u64);
 
     // `Drop` returns the exact leased bytes to the gauge.
     static DROP_TEST_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("test.rune.text.smoothing.drop");

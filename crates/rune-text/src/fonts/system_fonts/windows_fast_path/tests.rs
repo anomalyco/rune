@@ -111,7 +111,7 @@ fn shaped_glyphs(ts: &mut TextSystem, text: &str, spans: &[Span], style: TextSty
 
 fn make_fast_path_ts(dir: &Path) -> TextSystem {
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
-    ts.fallbacks.windows_fast.test_fonts_dir = Some(dir.to_path_buf());
+    ts.font_state.fallbacks.windows_fast.test_fonts_dir = Some(dir.to_path_buf());
     ts
 }
 
@@ -222,17 +222,17 @@ fn layout_rich_cjk_fast_path_sync_registers_only_yahei_handles_second_locale_and
         "Han text must shape in Microsoft YaHei: {glyphs:?}"
     );
     assert!(ts.text_epoch() > epoch0, "sync fast-path registration must advance text_epoch");
-    assert!(ts.font_files.contains_key(&msyh_path));
-    assert!(!ts.font_files.contains_key(&msyhbd_path), "regular layout must not load msyhbd.ttc");
-    assert!(!ts.font_files.contains_key(&msyhl_path), "regular layout must not load msyhl.ttc");
-    assert_eq!(ts.font_files.len(), 1);
-    assert_eq!(ts.fallbacks.system_cjk.len(), 1);
-    assert_eq!(ts.fallbacks.cjk_families.len(), 1);
-    let yahei_id = ts.fallbacks.system_cjk[0];
-    assert_eq!(ts.fonts.family_name(yahei_id).as_deref(), Some("Microsoft YaHei"));
+    assert!(ts.font_state.font_files.contains_key(&msyh_path));
+    assert!(!ts.font_state.font_files.contains_key(&msyhbd_path), "regular layout must not load msyhbd.ttc");
+    assert!(!ts.font_state.font_files.contains_key(&msyhl_path), "regular layout must not load msyhl.ttc");
+    assert_eq!(ts.font_state.font_files.len(), 1);
+    assert_eq!(ts.font_state.fallbacks.system_cjk.len(), 1);
+    assert_eq!(ts.font_state.fallbacks.cjk_families.len(), 1);
+    let yahei_id = ts.font_state.fallbacks.system_cjk[0];
+    assert_eq!(ts.font_state.fonts.family_name(yahei_id).as_deref(), Some("Microsoft YaHei"));
     for script in [b"Hani", b"Hira", b"Kana", b"Hang", b"Bopo"] {
         let registered: Vec<FamilyId> = ts
-            .fonts
+            .font_state.fonts
             .fallback_families(FallbackKey::new(Script::from_bytes(*script), None));
         assert_eq!(registered, vec![yahei_id]);
     }
@@ -246,19 +246,19 @@ fn layout_rich_cjk_fast_path_sync_registers_only_yahei_handles_second_locale_and
     let sg_glyphs = shaped_glyphs(&mut ts, "中文", &[], regular);
     assert_eq!(sg_glyphs.len(), 2);
     assert!(sg_glyphs.iter().all(|(fam, gid)| fam == "Microsoft YaHei" && *gid != 0));
-    assert_eq!(ts.font_files.len(), 1, "zh-SG after zh-CN must not hit DirectWrite or load extra files");
+    assert_eq!(ts.font_state.font_files.len(), 1, "zh-SG after zh-CN must not hit DirectWrite or load extra files");
 
     // 3. Bold span on already-asked Han text triggers lazy `msyhbd.ttc` weight upgrade only.
     let epoch_before_bold = ts.text_epoch();
     let bold_span = [Span::new(0, "你好".len()).weight(700.0)];
     let bold_glyphs = shaped_glyphs(&mut ts, "你好", &bold_span, regular);
     assert_eq!(bold_glyphs.len(), 2);
-    assert!(ts.font_files.contains_key(&msyhbd_path), "bold CJK must load msyhbd.ttc on demand");
-    assert!(!ts.font_files.contains_key(&msyhl_path), "bold CJK must not load msyhl.ttc");
-    assert_eq!(ts.font_files.len(), 2);
+    assert!(ts.font_state.font_files.contains_key(&msyhbd_path), "bold CJK must load msyhbd.ttc on demand");
+    assert!(!ts.font_state.font_files.contains_key(&msyhl_path), "bold CJK must not load msyhl.ttc");
+    assert_eq!(ts.font_state.font_files.len(), 2);
     assert!(ts.text_epoch() > epoch_before_bold, "loading msyhbd.ttc must invalidate shaped caches");
     assert_eq!(
-        ts.fallbacks.windows_fast.msyh,
+        ts.font_state.fallbacks.windows_fast.msyh,
         MsyhState::Ready {
             loaded: MsyhWeights::REGULAR.union(MsyhWeights::BOLD),
             used: true,
@@ -282,19 +282,19 @@ fn layout_rich_async_cjk_two_layouts_before_arrival_holds_back_and_relayouts() {
 
     // Frame 0, Layout 1: cold miss dispatches `msyh.ttc` on the worker with zero UI-thread I/O.
     let _ = ts.layout_rich("你好", &[], regular, 1.0, None);
-    assert!(ts.font_files.is_empty(), "live window must not load font files synchronously on cold miss");
+    assert!(ts.font_state.font_files.is_empty(), "live window must not load font files synchronously on cold miss");
     assert!(matches!(
-        ts.fallbacks.windows_fast.msyh,
+        ts.font_state.fallbacks.windows_fast.msyh,
         MsyhState::Pending { pending, held_back: false, .. } if pending == MsyhWeights::REGULAR
     ));
 
     // Frame 0, Layout 2 (different Han chars before worker result arrives): must hold back
     // without marking `'世'`/`'界'` asked and without starting a DirectWrite CJK job.
     let _ = ts.layout_rich("世界", &[], regular, 1.0, None);
-    assert!(!ts.fallbacks.asked.contains(&'世'));
-    assert!(!ts.fallbacks.asked.contains(&'界'));
+    assert!(!ts.font_state.fallbacks.asked.contains(&'世'));
+    assert!(!ts.font_state.fallbacks.asked.contains(&'界'));
     assert!(matches!(
-        ts.fallbacks.windows_fast.msyh,
+        ts.font_state.fallbacks.windows_fast.msyh,
         MsyhState::Pending { held_back: true, .. }
     ));
 
@@ -309,19 +309,19 @@ fn layout_rich_async_cjk_two_layouts_before_arrival_holds_back_and_relayouts() {
     );
     assert!(ts.follow_async_fallbacks());
     assert_eq!(
-        ts.fallbacks.windows_fast.msyh,
+        ts.font_state.fallbacks.windows_fast.msyh,
         MsyhState::Ready { loaded: MsyhWeights::REGULAR, used: true }
     );
-    assert!(ts.font_files.contains_key(&msyh_path));
-    assert_eq!(ts.font_files.len(), 1);
-    assert_eq!(ts.fallbacks.system_cjk.len(), 1);
+    assert!(ts.font_state.font_files.contains_key(&msyh_path));
+    assert_eq!(ts.font_state.font_files.len(), 1);
+    assert_eq!(ts.font_state.fallbacks.system_cjk.len(), 1);
 
     // Relayout of Layout 2 shapes in `Microsoft YaHei` with zero extra wakes or files.
     let glyphs = shaped_glyphs(&mut ts, "世界", &[], regular);
     assert_eq!(glyphs.len(), 2);
     assert!(glyphs.iter().all(|(fam, gid)| fam == "Microsoft YaHei" && *gid != 0));
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert_eq!(ts.font_files.len(), 1);
+    assert_eq!(ts.font_state.font_files.len(), 1);
 }
 
 #[test]
@@ -333,8 +333,8 @@ fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_
 
     let mut ts = make_fast_path_ts(dir.path());
     // Seed colour emoji first to verify `Segoe UI` inserts ahead of emoji.
-    ts.emoji = Some("Sys Emoji");
-    ts.symbol_families.push("Sys Emoji");
+    ts.font_state.emoji = Some("Sys Emoji");
+    ts.font_state.symbol_families.push("Sys Emoji");
     let (tx, rx) = mpsc::channel();
     ts.set_async_fallback_waker(Some(Arc::new(move || {
         tx.send(()).ok();
@@ -343,10 +343,10 @@ fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_
 
     // Frame 0, Layout 1: cold miss dispatches `segoeui.ttf` on the worker with `text_symbols_pending`.
     let _ = ts.layout_rich("Open ▾", &[], regular, 1.0, None);
-    assert!(ts.font_files.is_empty());
-    assert!(!ts.fallbacks.text_symbols);
+    assert!(ts.font_state.font_files.is_empty());
+    assert!(!ts.font_state.fallbacks.text_symbols);
     assert!(matches!(
-        ts.fallbacks.windows_fast.segoe,
+        ts.font_state.fallbacks.windows_fast.segoe,
         SegoeState::Pending {
             pending,
             text_symbols_pending: true,
@@ -358,11 +358,11 @@ fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_
     // Frame 0, Layout 2 (different symbols including uncovered `☺` before worker result arrives):
     // must hold back without marking `'▸'`/`'☺'` asked or queueing a duplicate `WINDOWS_TEXT_SYMBOLS` job.
     let _ = ts.layout_rich("Arrow ▸ Smile ☺", &[], regular, 1.0, None);
-    assert!(!ts.fallbacks.asked.contains(&'▸'));
-    assert!(!ts.fallbacks.asked.contains(&'☺'));
-    assert!(!ts.fallbacks.text_symbols);
+    assert!(!ts.font_state.fallbacks.asked.contains(&'▸'));
+    assert!(!ts.font_state.fallbacks.asked.contains(&'☺'));
+    assert!(!ts.font_state.fallbacks.text_symbols);
     assert!(matches!(
-        ts.fallbacks.windows_fast.segoe,
+        ts.font_state.fallbacks.windows_fast.segoe,
         SegoeState::Pending { held_back: true, .. }
     ));
 
@@ -376,11 +376,11 @@ fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_
         "held-back second layout must not enqueue a second worker/DirectWrite job"
     );
     assert!(ts.follow_async_fallbacks());
-    assert_eq!(ts.fallbacks.windows_fast.segoe, SegoeState::Ready { loaded: SegoeStyles::REGULAR });
-    assert!(!ts.fallbacks.text_symbols, "covered segoeui.ttf must leave text_symbols=false");
-    assert_eq!(ts.symbol_families, vec!["Segoe UI", "Sys Emoji"]);
-    assert!(ts.font_files.contains_key(&reg_path));
-    assert!(!ts.font_files.contains_key(&bold_path));
+    assert_eq!(ts.font_state.fallbacks.windows_fast.segoe, SegoeState::Ready { loaded: SegoeStyles::REGULAR });
+    assert!(!ts.font_state.fallbacks.text_symbols, "covered segoeui.ttf must leave text_symbols=false");
+    assert_eq!(ts.font_state.symbol_families, vec!["Segoe UI", "Sys Emoji"]);
+    assert!(ts.font_state.font_files.contains_key(&reg_path));
+    assert!(!ts.font_state.font_files.contains_key(&bold_path));
 
     // Relayout of covered `"Arrow ▸"` shapes in `Segoe UI` with zero extra wakes.
     let arrow = shaped_glyphs(&mut ts, "▸", &[], regular);
@@ -393,10 +393,10 @@ fn layout_rich_async_segoe_two_layouts_before_arrival_holds_back_preserves_text_
     let _ = ts.layout_rich("Open ▾", &[], TextStyle::new(14.0, 700.0), 1.0, None);
     assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
     assert!(ts.follow_async_fallbacks());
-    assert!(ts.font_files.contains_key(&bold_path));
-    assert!(!ts.fallbacks.text_symbols);
+    assert!(ts.font_state.font_files.contains_key(&bold_path));
+    assert!(!ts.font_state.fallbacks.text_symbols);
     assert_eq!(
-        ts.fallbacks.windows_fast.segoe,
+        ts.font_state.fallbacks.windows_fast.segoe,
         SegoeState::Ready { loaded: SegoeStyles::REGULAR.union(SegoeStyles::BOLD) }
     );
 }

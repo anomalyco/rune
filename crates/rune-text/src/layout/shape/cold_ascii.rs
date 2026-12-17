@@ -267,13 +267,13 @@ impl TextSystem {
             Attributes as RuneAttrs, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight,
             FontWidth as RuneFontWidth,
         };
-        let stack = super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, families);
+        let stack = super::compose::resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, families);
         let attrs = RuneAttrs::new(
             RuneFontWidth::NORMAL,
             if italic { RuneFontStyle::Italic } else { RuneFontStyle::Normal },
             RuneFontWeight::new(weight),
         );
-        let matched = self.fonts.first_matching_face(stack.as_slice(), attrs)?;
+        let matched = self.font_state.fonts.first_matching_face(stack.as_slice(), attrs)?;
         let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
         if !printable_ascii_fully_covered_rune(matched.face.blob().id(), matched.face.index(), &cm) {
             return None;
@@ -296,8 +296,8 @@ impl TextSystem {
             shaped_epoch: self.shaped_epoch,
             shared_epoch: self.family_stacks.shared_epoch,
             collection_families: self.family_stacks.collection_families,
-            font_files_len: self.font_files.len(),
-            family_features_hash: self.family_features_hash,
+            font_files_len: self.font_state.font_files.len(),
+            family_features_hash: self.font_state.family_features_hash,
             family: style.family,
             weight_bits: style.weight.to_bits(),
             italic: style.italic,
@@ -315,7 +315,7 @@ impl TextSystem {
                 PlainAsciiPlan::Ready(plan) => Some(plan),
             };
         }
-        if (cfg!(target_os = "windows") && !self.font_files.is_empty())
+        if (cfg!(target_os = "windows") && !self.font_state.font_files.is_empty())
             || self
                 .primary_trak(style.family, style.weight, style.italic)
                 .is_some()
@@ -383,7 +383,7 @@ impl TextSystem {
             FamilyStack::Owned(v) => Rc::from(v),
         };
         let resolved_families =
-            super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, &sans);
+            super::compose::resolve_family_stack(&self.font_state.fonts, &self.font_state.family_aliases, &sans);
         let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
@@ -484,7 +484,7 @@ impl TextSystem {
             crate::engine::VerticalAlign::BASELINE
         };
         default_span.letter_spacing = style.tracking * scale;
-        default_span.locale = spec.language.or(self.language);
+        default_span.locale = spec.language.or(self.font_state.language);
         default_span.features = &plan.resolved_features;
         default_span.variations = default_vars.as_slice();
         default_span.overflow_wrap = spec.wrap_anywhere;
@@ -503,7 +503,7 @@ impl TextSystem {
                     AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis },
                     LINE_BREAK_CONFIG,
                     true,
-                    &self.fonts,
+                    &self.font_state.fonts,
                 )
             },
         );
@@ -531,22 +531,22 @@ impl TextSystem {
         let may_have_on_demand = {
             #[cfg(test)]
             {
-                self.local_on_demand.is_some()
-                    || (!self.isolated && crate::fonts::on_demand::has_idle())
+                self.font_state.local_on_demand.is_some()
+                    || (!self.font_state.isolated && crate::fonts::on_demand::has_idle())
             }
             #[cfg(not(test))]
             {
-                !self.isolated && crate::fonts::on_demand::has_idle()
+                !self.font_state.isolated && crate::fonts::on_demand::has_idle()
             }
         };
         if may_have_on_demand {
             self.request_on_demand_fonts(&layout_rc, text, style, &[], sans, &[], &[], &[], &[]);
         }
-        if self.has_embedded_inter {
+        if self.font_state.has_embedded_inter {
             self.check_embedded_inter_demand(&layout_rc, text, style, &[], &[]);
         }
-        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
-            self.has_unresolved_fallback = true;
+        if !self.font_state.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
+            self.font_state.has_unresolved_fallback = true;
         }
         let owned_span = (keep != Keep::Secret
             && !spec.redacted

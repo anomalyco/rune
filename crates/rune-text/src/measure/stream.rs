@@ -520,7 +520,7 @@ pub fn stream_line_metrics_with(
             && style.size > 0.0
         {
             t.follow_global_epochs();
-            if !t.script_fallbacks.contains_key(b"Latn") {
+            if !t.font_state.script_fallbacks.contains_key(b"Latn") {
                 t.ascii_line_with(style, 1.0, options.is_wrap_anywhere(), &[]).and_then(|ascii| {
                     if matches!(ascii.fast_break, AsciiFastBreak::Ineligible)
                         || !ascii.line_height.is_finite()

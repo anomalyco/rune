@@ -142,9 +142,9 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
     );
     let jp_blob = Blob::from_vec(jp_bytes);
     let tc_blob = Blob::from_vec(tc_bytes);
-    let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.fonts, &mut ts.family_aliases, jp_blob);
-    ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.fonts, &mut ts.family_aliases, tc_blob));
-    register(&mut ts.fonts, &ids);
+    let mut ids = crate::fonts::system_fonts::register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, jp_blob);
+    ids.extend(crate::fonts::system_fonts::register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, tc_blob));
+    register(&mut ts.font_state.fonts, &ids);
 
     let text = "日本語の\n直骨角";
     let layout = ts.layout_rich(text, &[], TextStyle::new(14.0, 400.0), 2.0, None);

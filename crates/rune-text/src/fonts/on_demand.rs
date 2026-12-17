@@ -21,7 +21,8 @@ mod matching;
 use crate::fonts::css::FontFamilyName;
 use rune_core::tok::TextStyle;
 
-use crate::{Span, TextSystem};
+use super::FontState;
+use crate::Span;
 
 use super::shaped_runs::ShapedLayoutRuns;
 use matching::collect_matching_urls;
@@ -434,7 +435,7 @@ pub(crate) struct LocalOnDemand {
     pub(crate) fetcher: Option<FetchHook>,
 }
 
-impl TextSystem {
+impl FontState {
     /// Whether global on-demand font registration or loaded fallback families advanced since
     /// this text system last observed them.
     #[inline]

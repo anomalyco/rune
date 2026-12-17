@@ -219,18 +219,15 @@ impl Atlas {
     }
 }
 
-impl crate::TextSystem {
-    /// Every mask the GPU filled, reconstructing CPU reference bytes even after
-    /// [`crate::outline::OutlineBacking::Gpu`] drops CPU outline texels or an idle epoch promotes
-    /// `Residency::Filled` entries to settled `Residency::GpuMask`.
-    ///
-    /// Returns `(masks, unavailable)`, incrementing `unavailable` only when font-blob lookup or
-    /// outline extraction fails for a GPU-filled entry.
-    #[doc(hidden)]
-    pub fn gpu_fills_reconstructed(&self) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) {
+impl crate::raster::RasterState {
+    pub(crate) fn gpu_fills_reconstructed(
+        &self,
+        atlas: &Atlas,
+        fonts: &crate::fonts::collection::FontCollection,
+    ) -> (Vec<(u16, [u32; 4], Vec<u8>)>, usize) {
         let mut fills = Vec::new();
         let mut unavailable = 0usize;
-        for (key, r) in &self.atlas.map {
+        for (key, r) in &atlas.map {
             match *r {
                 Residency::Filled(g, fill) => {
                     let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
@@ -242,9 +239,9 @@ impl crate::TextSystem {
                         continue;
                     };
                     let mut bytes = Vec::with_capacity(need);
-                    if self.atlas.outlines.has_cpu_record(fill.record, fill.hint) {
-                        crate::outline::fill_mask(&self.atlas.outlines, &fill, [x, y], w, h, &mut bytes);
-                    } else if let Some((local_store, local_fill)) = self.rebuild_outline_fill(&fill) {
+                    if atlas.outlines.has_cpu_record(fill.record, fill.hint) {
+                        crate::outline::fill_mask(&atlas.outlines, &fill, [x, y], w, h, &mut bytes);
+                    } else if let Some((local_store, local_fill)) = self.rebuild_outline_fill(atlas, fonts, &fill) {
                         crate::outline::fill_mask(&local_store, &local_fill, [x, y], w, h, &mut bytes);
                     } else {
                         unavailable += 1;
@@ -265,7 +262,7 @@ impl crate::TextSystem {
                         unavailable += 1;
                         continue;
                     };
-                    match self.reconstruct_gpu_mask_at(key, g, [x, y]) {
+                    match self.reconstruct_gpu_mask_at(atlas, fonts, key, g, [x, y]) {
                         Some(bytes) if bytes.len() == need => {
                             fills.push((u16::from(g.page), [x, y, w, h], bytes));
                         }

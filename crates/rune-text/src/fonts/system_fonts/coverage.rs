@@ -15,8 +15,9 @@ use crate::fonts::locale::Attributes;
 ))]
 use crate::fonts::locale::{FallbackKey, Language, Script};
 
-use crate::layout::shape_styles::ActiveFamilyIdCache;
-use crate::{TextSystem, family_list, named_list};
+use crate::fonts::FontState;
+use crate::fonts::state::ActiveFamilyIdCache;
+use crate::{family_list, named_list};
 
 use super::{emoji_family_list, reader_has_color_table};
 
@@ -147,7 +148,7 @@ fn set_active_family_ids(
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Whether family `id`'s default (or first) face carries a colour glyph table (`COLR`, `CBDT`
     /// or `sbix`), cached per `FamilyId` and read through `source_cache`.
     pub(super) fn is_color_family(&mut self, id: FamilyId) -> bool {
@@ -230,13 +231,12 @@ impl TextSystem {
     /// `symbol_families`, and already-loaded `math`. Cached in [`ActiveFamilyIdCache`] for O(1)
     /// hits.
     pub(crate) fn active_family_ids(&mut self, family: rune_core::tok::Family, mono_span: bool) -> Rc<[FamilyId]> {
-        if let Some(cached) = get_active_family_ids(self.synced_active_family_ids(), family, mono_span) {
+        self.sync_active_ids();
+        if let Some(cached) = get_active_family_ids(&self.active_ids, family, mono_span) {
             return cached;
         }
         let ids: Rc<[FamilyId]> = Rc::from(self.active_family_ids_inner(family, mono_span, true));
-        self.with_active_family_ids_mut(|cache| {
-            set_active_family_ids(cache, family, mono_span, Rc::clone(&ids));
-        });
+        set_active_family_ids(&mut self.active_ids, family, mono_span, Rc::clone(&ids));
         ids
     }
 

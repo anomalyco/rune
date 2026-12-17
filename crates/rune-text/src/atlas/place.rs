@@ -10,11 +10,12 @@ use crate::*;
 /// ([`TextSystem::set_glide`]): a glyph has at most this many masks for each x phase.
 pub const GLIDE_PHASES: u8 = 4;
 
-impl TextSystem {
+impl crate::raster::RasterState {
     /// Rasterizes (once) and appends one glyph at device position `at`, `k` times its size.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_glyph(
         &mut self,
+        atlas: &mut Atlas,
         face: &Face,
         coords: &[i16],
         glyph: u32,
@@ -27,15 +28,15 @@ impl TextSystem {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         if crate::fonts::platform_face::is(&face.font) {
             if let Some(effect) = self.glyph_effect {
-                return self.push_platform_effect_glyph(face, glyph, at, k, ink, byte, effect, out);
+                return self.push_platform_effect_glyph(atlas, face, glyph, at, k, ink, byte, effect, out);
             }
-            return self.push_platform_glyph(face, glyph, at, k, ink, byte, out);
+            return self.push_platform_glyph(atlas, face, glyph, at, k, ink, byte, out);
         }
         if let Some(effect) = self.glyph_effect {
-            return self.push_effect_glyph(face, coords, glyph, at, k, ink, byte, effect, out);
+            return self.push_effect_glyph(atlas, face, coords, glyph, at, k, ink, byte, effect, out);
         }
         if self.emit == outline::Emit::Outline
-            && let Some(placed) = self.push_outline(face, coords, glyph, at, k, ink, byte, out)
+            && let Some(placed) = self.push_outline(atlas, face, coords, glyph, at, k, ink, byte, out)
         {
             return placed;
         }
@@ -64,16 +65,16 @@ impl TextSystem {
             skew,
             face.bold,
         );
-        let miss = rune_core::marks::counting() && !self.atlas.map.contains_key(&key);
+        let miss = rune_core::marks::counting() && !atlas.map.contains_key(&key);
         if miss {
             rune_core::marks::add("text.glyphs", 1);
         }
         let _raster = rune_core::marks::Timed::start("text.raster_ns", miss);
-        let entry = match self.atlas.map.get(&key) {
+        let entry = match atlas.map.get(&key) {
             Some(e) => {
                 let mask = e.mask();
                 if let Some(a) = mask {
-                    self.atlas.touch_mask(a);
+                    atlas.touch_mask(a);
                 }
                 mask
             }
@@ -103,7 +104,7 @@ impl TextSystem {
                     }
                 };
                 // A mask an earlier launch saved: no colour check, outline or fill.
-                if windfoil && let Some(placed) = self.cached_mask(&key, face) {
+                if windfoil && let Some(placed) = self.cached_mask(atlas, &key, face) {
                     return landed(placed, out);
                 }
                 let Ok(font_ref) = FontRef::from_index(font.data.as_ref(), font.index) else {
@@ -149,7 +150,7 @@ impl TextSystem {
                 // Windfoil masks place their own entries (GPU-filled ones are queued, not uploaded).
                 if windfoil {
                     self.note_mask_font(face);
-                    if let Some(placed) = self.windfoil_mask(key, face, coords, font_size, ink, [subpx, subpy]) {
+                    if let Some(placed) = self.windfoil_mask(atlas, key, face, coords, font_size, ink, [subpx, subpy]) {
                         return landed(placed, out);
                     }
                 }
@@ -160,7 +161,7 @@ impl TextSystem {
                 let placed = (direct_write && !face.bold)
                     .then(|| {
                         self.windows.rasterize(
-                            &mut self.atlas,
+                            atlas,
                             &windows::Job {
                                 font: &font_ref,
                                 blob: &font.data,
@@ -192,7 +193,7 @@ impl TextSystem {
                                         let table = windows::skia_gamma::table(lum);
                                         data.iter_mut().for_each(|c| *c = table[*c as usize]);
                                     }
-                                    match self.atlas.put(at.width, at.height, data, at.left, at.top) {
+                                    match atlas.put(at.width, at.height, data, at.left, at.top) {
                                         Some(g) => Rasterized::Placed(g),
                                         None => Rasterized::Unplaced,
                                     }
@@ -202,7 +203,7 @@ impl TextSystem {
                         })
                     }
                     None => self.apple.rasterize(
-                        &mut self.atlas,
+                        atlas,
                         macos::smoothing::Job {
                             font: &font_ref,
                             key: (key.font, key.index(), key.coords),
@@ -218,11 +219,11 @@ impl TextSystem {
                 };
                 match placed {
                     Rasterized::Placed(g) => {
-                        self.atlas.map.insert(key, Residency::Uploaded(g));
+                        atlas.map.insert(key, Residency::Uploaded(g));
                         Some(g)
                     }
                     Rasterized::Empty => {
-                        self.atlas.map.insert(key, Residency::Blank);
+                        atlas.map.insert(key, Residency::Blank);
                         None
                     }
                     Rasterized::Unplaced => {
@@ -265,7 +266,7 @@ impl TextSystem {
     /// Pre-warms uncached browser fallback glyphs in a single batched canvas-strip readback
     /// (`platform_face::rasterize_batch`) so multi-glyph runs pay one `getImageData` instead of N.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-    pub(crate) fn prewarm_platform_glyphs(&mut self, face: &Face, k: f32, reqs: &[(u32, f32)]) {
+    pub(crate) fn prewarm_platform_glyphs(&mut self, atlas: &mut Atlas, face: &Face, k: f32, reqs: &[(u32, f32)]) {
         const MAX_BATCH_GLYPHS: usize = 128;
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         if reqs.len() < 2 {
@@ -285,21 +286,21 @@ impl TextSystem {
             let fx = (quarters / 4.0).floor();
             let phase = ((quarters - fx * 4.0) as u8).min(3);
             let key = GlyphKey::new(font_id, font_index, glyph & GlyphKey::MAX_GLYPH, size_bits, u64::from(glyph >> 24), phase, 0, 0, 0, 0, false);
-            if self.color_glyphs.contains_key(&key) || self.atlas.map.contains_key(&key) || !seen.insert(key) {
+            if self.color_glyphs.contains_key(&key) || atlas.map.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
             keys.push(key);
             batch.push((glyph, size, f32::from(phase) / 4.0));
             if batch.len() >= max_per_chunk {
                 for (k, img) in keys.drain(..).zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
-                    let _ = self.store_platform_image(k, img);
+                    let _ = self.store_platform_image(atlas, k, img);
                 }
                 batch.clear();
             }
         }
         if batch.len() >= 2 {
             for (k, img) in keys.into_iter().zip(crate::fonts::platform_face::rasterize_batch(&batch)) {
-                let _ = self.store_platform_image(k, img);
+                let _ = self.store_platform_image(atlas, k, img);
             }
         }
     }
@@ -307,11 +308,12 @@ impl TextSystem {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     fn store_platform_image(
         &mut self,
+        atlas: &mut Atlas,
         key: GlyphKey,
         img: Option<crate::fonts::platform_face::Image>,
     ) -> Option<Result<AtlasGlyph, ColorGlyph>> {
         let Some(image) = img else {
-            self.atlas.map.insert(key, Residency::Blank);
+            atlas.map.insert(key, Residency::Blank);
             return None;
         };
         if image.color {
@@ -333,9 +335,9 @@ impl TextSystem {
             self.color_glyphs.insert(key, c);
             return Some(Err(c));
         }
-        match self.atlas.put(image.w, image.h, &image.data, image.left, image.top) {
+        match atlas.put(image.w, image.h, &image.data, image.left, image.top) {
             Some(a) => {
-                self.atlas.map.insert(key, Residency::Uploaded(a));
+                atlas.map.insert(key, Residency::Uploaded(a));
                 Some(Ok(a))
             }
             None => {
@@ -352,6 +354,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn push_platform_glyph(
         &mut self,
+        atlas: &mut Atlas,
         face: &Face,
         glyph: u32,
         at: [f32; 2],
@@ -384,15 +387,15 @@ impl TextSystem {
             out.push(c.quad(fx, fy, self.glide, ink, byte));
             return Placed::Other;
         }
-        if let Some(entry) = self.atlas.map.get(&key) {
+        if let Some(entry) = atlas.map.get(&key) {
             if let Some(a) = entry.mask() {
-                self.atlas.touch_mask(a);
+                atlas.touch_mask(a);
                 out.push(atlas_quad(a, fx, fy, ink, byte));
             }
             return Placed::Other;
         }
         let img = crate::fonts::platform_face::image(glyph, size, f32::from(phase) / 4.0);
-        match self.store_platform_image(key, img) {
+        match self.store_platform_image(atlas, key, img) {
             Some(Ok(a)) => out.push(atlas_quad(a, fx, fy, ink, byte)),
             Some(Err(c)) => out.push(c.quad(fx, fy, self.glide, ink, byte)),
             None => {}
@@ -405,8 +408,7 @@ impl TextSystem {
     /// glides a moving box between pixels; its text lays out from the box's nearest whole pixel on
     /// `y` and passes the rest here, so the words move with the box instead of a pixel at a time.
     /// `[0.0; 2]`, the default, places glyphs as text at rest.
-    #[doc(hidden)]
-    pub fn set_glide(&mut self, glide: [f32; 2]) {
+    pub(crate) fn set_glide(&mut self, glide: [f32; 2]) {
         self.glide = glide;
     }
 }

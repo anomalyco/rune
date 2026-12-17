@@ -66,7 +66,7 @@ impl TextSystem {
         self.superseded
             .insert(super::super::hash::mix_family_features_hash(
                 shape,
-                self.family_features_hash,
+                self.font_state.family_features_hash,
             ));
     }
 
@@ -439,22 +439,22 @@ impl TextSystem {
             self.ascii.clear();
         }
         shrink_map(&mut self.ascii, 32);
-        if self.primary_traks.len() > 64 {
-            self.primary_traks.clear();
+        if self.font_state.primary_traks.len() > 64 {
+            self.font_state.primary_traks.clear();
         }
-        shrink_map(&mut self.primary_traks, 32);
-        if self.primary_axes.len() > 64 {
-            self.primary_axes.clear();
+        shrink_map(&mut self.font_state.primary_traks, 32);
+        if self.font_state.primary_axes.len() > 64 {
+            self.font_state.primary_axes.clear();
         }
-        shrink_map(&mut self.primary_axes, 32);
-        if self.primary_family_features.len() > 64 {
-            self.primary_family_features.clear();
+        shrink_map(&mut self.font_state.primary_axes, 32);
+        if self.font_state.primary_family_features.len() > 64 {
+            self.font_state.primary_family_features.clear();
         }
-        shrink_map(&mut self.primary_family_features, 32);
-        if self.family_feature_blobs.len() > 64 {
-            self.family_feature_blobs.clear();
+        shrink_map(&mut self.font_state.primary_family_features, 32);
+        if self.font_state.family_feature_blobs.len() > 64 {
+            self.font_state.family_feature_blobs.clear();
         }
-        shrink_map(&mut self.family_feature_blobs, 32);
+        shrink_map(&mut self.font_state.family_feature_blobs, 32);
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
@@ -467,10 +467,10 @@ impl TextSystem {
             self.engine_scratch.reset();
         }
         self.cluster_scratch.clear();
-        self.ink_spans.clear();
+        self.raster.ink_spans.clear();
         self.coords_scratch.clear();
         shrink_vec(&mut self.cluster_scratch, 64);
-        shrink_vec(&mut self.ink_spans, 64);
+        shrink_vec(&mut self.raster.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
         let reclaimed_atlas_pages = if matches!(
             mode,
@@ -481,35 +481,36 @@ impl TextSystem {
             false
         };
         self.atlas.trim_unused();
-        if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
+        if idle_rest && self.raster.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);
         }
-        shrink_map(&mut self.color_glyphs, 16);
-        shrink_vec(&mut self.color_pixels, 16);
-        shrink_vec(&mut self.color_used, 16);
+        shrink_map(&mut self.raster.color_glyphs, 16);
+        shrink_vec(&mut self.raster.color_pixels, 16);
+        shrink_vec(&mut self.raster.color_used, 16);
         self.trim_masks(idle_rest);
-        self.paths.trim();
+        self.raster.paths.trim();
         crate::outline::trim_thread_scratch(idle_rest);
         if idle_rest {
             crate::measure::ink::clear_cache();
-            crate::icon::area::shrink_idle_scratch();
+            crate::icon::shrink_idle_scratch();
             crate::raster::effects::shrink_idle_scratch();
             crate::raster::synthetic_bold::shrink_idle_scratch();
         }
-        self.windows.trim(idle_rest);
-        self.apple.trim();
+        self.raster.windows.trim(idle_rest);
+        self.raster.apple.trim();
         self.family_stacks.clear();
-        self.color_icons.trim_with_mode(keep_held);
-        self.animated_icons.trim(keep_held);
-        self.dynamic_icons.trim();
+        self.font_state.active_ids.clear();
+        self.raster.color_icons.trim_with_mode(keep_held);
+        self.raster.animated_icons.trim(keep_held);
+        self.raster.dynamic_icons.trim();
         if idle_rest {
             self.feature_cache.clear();
-            self.color_faces.clear();
-            if !self.isolated {
+            self.raster.color_faces.clear();
+            if !self.font_state.isolated {
                 crate::fonts::system_fonts::rest_platform();
             }
         }
-        if !self.isolated {
+        if !self.font_state.isolated {
             crate::fonts::system_fonts::blobs::trim_idle();
         }
         self.sync_fonts_gauge();

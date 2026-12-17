@@ -375,7 +375,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     //     "RuneTestArrivingSans7270" arrives via follow_async_fallbacks() -> must fully rebuild.
     let mut ts_prio = isolated_inter_ts(true);
     ts_prio.set_async_fallback_waker(Some(Arc::new(|| {})));
-    ts_prio.installed.insert("runetestarrivingsans7270".to_owned());
+    ts_prio.font_state.installed.insert("runetestarrivingsans7270".to_owned());
     let prio_style = TextStyle {
         family: Family::Named("RuneTestArrivingSans7270, Inter"),
         ..TextStyle::new(14.0, 400.0)

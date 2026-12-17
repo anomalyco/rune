@@ -17,6 +17,7 @@ mod apple_names;
 #[cfg(test)]
 mod apple_names_tests;
 mod async_load;
+pub(crate) use async_load::{AsyncWaker, PreloadedFont};
 pub(crate) mod blobs;
 #[cfg(any(target_vendor = "apple", test))]
 mod chinese;
@@ -272,7 +273,7 @@ fn intern(name: &str) -> &'static str {
 /// Font paths (sync) or pre-mapped blobs (cached/async) to register into `TextSystem`.
 pub(super) enum FontSource { Paths(Vec<std::path::PathBuf>), Preloaded(Vec<async_load::PreloadedFont>) }
 
-impl TextSystem {
+impl super::FontState {
     pub(super) fn load_font_files(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) -> Vec<FamilyId> {
         load_files(&mut self.fonts, &mut self.family_aliases, &mut self.font_files, paths)
     }
@@ -414,7 +415,7 @@ impl TextSystem {
         self.register_symbol_family_ids(added);
     }
 
-    pub(in crate::fonts) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
+    pub(crate) fn register_symbol_family_ids(&mut self, ids: Vec<FamilyId>) {
         for id in ids {
             let Some(name) = self.fonts.family_name(id).map(|s| intern(&s)) else { continue };
             // A family's tables are read only until the colour emoji family is known.

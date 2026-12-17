@@ -1,5 +1,6 @@
 //! Font registration, family slots, OS discovery, fallback routing, tracking and locale collation.
 
+pub(crate) mod active_ids;
 pub(crate) mod aliases;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
@@ -20,6 +21,7 @@ pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
 pub(crate) mod lazy_pua;
+pub(crate) mod measure_scope;
 #[doc(hidden)]
 pub use rune_text_types::locale;
 #[doc(hidden)]
@@ -37,8 +39,12 @@ pub mod platform_face {
 pub(crate) mod script_fonts;
 #[doc(hidden)]
 pub mod shaped_runs;
+pub(crate) mod shared_fonts;
+pub(crate) mod state;
 #[doc(hidden)]
 pub mod system_fonts;
+#[doc(hidden)]
+pub use state::FontState;
 pub(crate) use system_fonts::needs_no_font;
 pub(crate) mod system_weight;
 pub(crate) mod trak;

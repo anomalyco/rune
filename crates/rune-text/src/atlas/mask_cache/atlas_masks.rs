@@ -9,19 +9,22 @@ use super::{
 };
 use crate::atlas::fill::{QueuedFill, Residency};
 use crate::atlas::place::{DIRECT_WRITE_KEY, Face, WINDFOIL_KEY};
-use crate::{FxHashMap, FxHashSet, GlyphKey, Icon, IconKey, Rasterized, TextSystem, outline};
+use crate::atlas::Atlas;
+use crate::fonts::collection::FontCollection;
+use crate::raster::RasterState;
+use crate::{FxHashMap, FxHashSet, GlyphKey, Icon, IconKey, Rasterized, outline};
 
-impl TextSystem {
+impl RasterState {
     /// The cached mask for `key` (a Windfoil mask's), placed in the atlas as one the CPU drew;
     /// None when there's no cache or it lacks the mask.
-    pub(crate) fn cached_mask(&mut self, key: &GlyphKey, face: &Face) -> Option<Rasterized> {
+    pub(crate) fn cached_mask(&mut self, atlas: &mut Atlas, key: &GlyphKey, face: &Face) -> Option<Rasterized> {
         let cache = self.masks.offered.clone()?;
         if cache.is_empty() { return None; }
         let font = self.font_hash(face);
         let entry = *cache.entries.get(&StableKey::of(key, font))?;
         if entry.w == 0 || entry.h == 0 {
             if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-            self.atlas.map.insert(*key, Residency::Blank);
+            atlas.map.insert(*key, Residency::Blank);
             return Some(Rasterized::Empty);
         }
         let bytes = &cache.data[entry.range()];
@@ -29,16 +32,16 @@ impl TextSystem {
             return None;
         }
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
-        let mut mask = self.atlas.put(u32::from(entry.w), u32::from(entry.h), bytes, i32::from(entry.left), i32::from(entry.top))?;
+        let mut mask = atlas.put(u32::from(entry.w), u32::from(entry.h), bytes, i32::from(entry.left), i32::from(entry.top))?;
         mask.lcd = entry.lcd();
-        self.atlas.map.insert(*key, Residency::Uploaded(mask));
+        atlas.map.insert(*key, Residency::Uploaded(mask));
         Some(Rasterized::Placed(mask))
     }
 
     /// The mask an earlier launch saved for `icon` on a `px` canvas (`key` is the atlas's),
     /// placed as a fresh drawing is; None when there's no cache or it lacks the icon. Either way
     /// the icon is noted, so a write can name it.
-    pub(crate) fn cached_icon(&mut self, icon: &Icon, px: u32, key: IconKey) -> Option<Rasterized> {
+    pub(crate) fn cached_icon(&mut self, atlas: &mut Atlas, icon: &Icon, px: u32, key: IconKey) -> Option<Rasterized> {
         let stable = StableKey::icon(icon, key.size, key.stroke_scale);
         self.masks.icons.insert(key, stable);
         let cache = self.masks.offered.clone()?;
@@ -50,7 +53,7 @@ impl TextSystem {
         if u32::from(entry.w) != px || u32::from(entry.h) != px || entry.color() { return None; }
         let bytes = &cache.data[entry.range()];
         if is_poisoned_zero_mask(px, px, bytes) { return None; }
-        let (slot, _) = self.atlas.put_bordered(px, bytes)?;
+        let (slot, _) = atlas.put_bordered(px, bytes)?;
         if rune_core::marks::counting() { rune_core::marks::add("text.mask_cache_hits", 1); }
         Some(Rasterized::Placed(slot))
     }
@@ -80,20 +83,20 @@ impl TextSystem {
     }
 
     /// Resolves the registered (or retired-but-still-live) `FontBlob` for `font_id` from `self.fonts`.
-    pub(crate) fn mask_font_blob(&self, font_id: u64) -> Option<crate::fonts::blob::FontBlob> {
-        self.fonts.blob_by_id(font_id)
+    pub(crate) fn mask_font_blob(&self, fonts: &FontCollection, font_id: u64) -> Option<crate::fonts::blob::FontBlob> {
+        fonts.blob_by_id(font_id)
     }
 
     /// Trims boot-time mask snapshots, retires evicted icon keys from `masks.icons`, and retires
     /// unreferenced font blobs from `masks.fonts` while preserving every font referenced by live
     /// atlas masks, colour glyphs, or outline records.
-    pub(crate) fn trim_masks(&mut self, idle_rest: bool) {
+    pub(crate) fn trim_masks(&mut self, atlas: &mut Atlas, fonts: &mut FontCollection, idle_rest: bool) {
         if idle_rest {
-            self.atlas.rest_outlines();
+            atlas.rest_outlines();
         }
         self.masks.trim(idle_rest);
-        self.masks.retain_icons(&self.atlas.icons);
-        let has_retired = self.fonts.has_retired_blobs();
+        self.masks.retain_icons(&atlas.icons);
+        let has_retired = fonts.has_retired_blobs();
         if self.masks.font_hashes.is_empty() && !has_retired {
             if idle_rest && self.masks.live_fonts_scratch.capacity() > 0 {
                 self.masks.live_fonts_scratch = FxHashSet::default();
@@ -102,17 +105,17 @@ impl TextSystem {
         }
         let mut live = std::mem::take(&mut self.masks.live_fonts_scratch);
         live.clear();
-        for key in self.atlas.map.keys() {
+        for key in atlas.map.keys() {
             live.insert(key.font);
         }
         for key in self.color_glyphs.keys() {
             live.insert(key.font);
         }
-        self.atlas.outlines.live_font_ids(&mut live);
+        atlas.outlines.live_font_ids(&mut live);
         let observed = live.len();
         self.masks.retain_fonts(&live);
         if has_retired {
-            self.fonts.retain_retired_blobs(&live);
+            fonts.retain_retired_blobs(&live);
         }
         if idle_rest && self.masks.font_hashes.is_empty() {
             self.masks.live_fonts_scratch = FxHashSet::default();
@@ -137,13 +140,12 @@ impl TextSystem {
 
     /// Each frame (and each timer poll, `frame` false): takes the masks offered, and starts a
     /// write when it's due. Returns when the window should wake for the first write.
-    #[doc(hidden)]
-    pub fn mask_cache_frame(&mut self, frame: bool) -> Option<std::time::Duration> {
+    pub(crate) fn mask_cache_frame(&mut self, atlas: &Atlas, fonts: &FontCollection, frame: bool) -> Option<std::time::Duration> {
         if self.masks.offered.is_none() && !matches!(self.masks.saving, Saving::Written { .. }) {
             self.masks.offered = OFFERED.get();
         }
         let &sink = SINK.get()?;
-        let placed = self.atlas.rasterized + self.color_placed;
+        let placed = atlas.rasterized + self.color_placed;
         let now = rune_core::time::now();
         let event = if frame { SavingEvent::Frame { now, placed } } else { SavingEvent::Poll { now, placed } };
         let mut write = false;
@@ -161,7 +163,7 @@ impl TextSystem {
         }
         if !write { return wake; }
         let Some(stamp) = build_stamp() else { return wake };
-        let snapshot = self.mask_snapshot(stamp);
+        let snapshot = self.mask_snapshot(atlas, fonts, stamp);
         let done = Arc::new(AtomicBool::new(false));
         self.masks.saving.writing(done.clone(), placed);
         let spawned = std::thread::Builder::new().name("rune-mask-cache".into()).spawn(move || {
@@ -176,18 +178,18 @@ impl TextSystem {
     /// fills, or lightweight descriptors for settled `Residency::GpuMask` glyphs reconstructed off
     /// the UI thread), the outline records those fills read, the fonts, and the masks offered,
     /// kept after these.
-    pub(super) fn mask_snapshot(&self, stamp: u64) -> Snapshot {
+    pub(super) fn mask_snapshot(&self, atlas: &Atlas, fonts: &FontCollection, stamp: u64) -> Snapshot {
         let mut items = Vec::new();
         let mut fills = Vec::new();
         let mut gpu_coords: FxHashMap<(u64, u32, u64), Box<[i16]>> = FxHashMap::default();
         let mut apple_pipeline = None;
-        for (key, residency) in self.atlas.map.iter() {
+        for (key, residency) in atlas.map.iter() {
             if key.apple() & (WINDFOIL_KEY | DIRECT_WRITE_KEY) != WINDFOIL_KEY || !self.masks.font_hashes.contains_key(&key.font) { continue; }
             match *residency {
                 Residency::Blank => items.push((*key, Item::Blank)),
                 Residency::Uploaded(g) => {
                     let (x, y, w, h) = (u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h));
-                    let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
+                    let Some(bytes) = atlas.copy_mask_bytes(usize::from(g.page), x, y, w, h) else { continue };
                     if is_poisoned_zero_mask(w, h, &bytes) { continue; }
                     items.push((*key, Item::Bytes(Mask { w, h, left: i32::from(g.left), top: i32::from(g.top), lcd: g.lcd, color: false }, bytes)));
                 }
@@ -226,21 +228,21 @@ impl TextSystem {
         }
         // Icons, each its coverage inside its slot's one-texel border.
         let mut icons = Vec::new();
-        for (key, slot) in self.atlas.icons.iter() {
+        for (key, slot) in atlas.icons.iter() {
             let Some(&stable) = self.masks.icons.get(key) else { continue };
             let Some(g) = *slot else {
                 icons.push((stable, Item::Blank));
                 continue;
             };
             let px = u32::from(g.w).saturating_sub(2);
-            let Some(bytes) = self.atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
+            let Some(bytes) = atlas.copy_mask_bytes(usize::from(g.page), u32::from(g.x) + 1, u32::from(g.y) + 1, px, px) else { continue };
             if is_poisoned_zero_mask(px, px, &bytes) { continue; }
             icons.push((stable, Item::Bytes(Mask { w: px, h: px, left: 0, top: 0, lcd: false, color: false }, bytes)));
         }
         let (store, rebuild) = if fills.is_empty() {
             (None, None)
-        } else if self.atlas.outlines.has_full_cpu_texels() {
-            (Some(outline::OutlineStore::from_texels(self.atlas.outlines.used_texels().to_vec())), None)
+        } else if atlas.outlines.has_full_cpu_texels() {
+            (Some(outline::OutlineStore::from_texels(atlas.outlines.used_texels().to_vec())), None)
         } else {
             let mut wanted = rune_core::HashSet::default();
             let mut hints = FxHashMap::default();
@@ -248,12 +250,12 @@ impl TextSystem {
                 wanted.insert(q.fill.record);
                 if q.fill.hint != 0
                     && let std::collections::hash_map::Entry::Vacant(slot) = hints.entry(q.fill.hint)
-                    && let Some(bits) = self.atlas.outlines.hint_bits_for_record(q.fill.hint)
+                    && let Some(bits) = atlas.outlines.hint_bits_for_record(q.fill.hint)
                 {
                     slot.insert(bits);
                 }
             }
-            let records = self.atlas.outlines.collect_keys_for_records(&wanted);
+            let records = atlas.outlines.collect_keys_for_records(&wanted);
             let mut coords = FxHashMap::default();
             for key in records.values() {
                 let ck = (key.font, key.index, key.coords);
@@ -269,7 +271,7 @@ impl TextSystem {
             .masks
             .font_hashes
             .iter()
-            .filter_map(|(&id, &hash)| self.fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash)))))
+            .filter_map(|(&id, &hash)| fonts.blob_by_id(id).map(|blob| (id, (blob, Some(hash)))))
             .collect();
         Snapshot {
             stamp,

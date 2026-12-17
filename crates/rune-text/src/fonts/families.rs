@@ -1,18 +1,17 @@
 //! The families behind the sans and mono slots, and changing them while text is cached.
 
 use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::tok::Family;
 use rune_font::{FontRef, name_id};
-use rune_text_types::is_hidden_size;
 
-use crate::BrokenParagraph;
+use super::FontState;
+use super::measure_scope;
+use super::shaped_runs::ShapedLayoutRuns;
 use crate::fonts::css::FontFamilyName;
-use crate::{TextSystem, family_list, named_list, named_list_uses_system_mono, names_system_mono};
-
-#[path = "measure_scope.rs"]
-pub(crate) mod measure_scope;
+use crate::{family_list, named_list, named_list_uses_system_mono, names_system_mono};
 
 /// Cache-line-isolated counter packing the monotonic global font epoch (low 48 bits, starting at
 /// `1`) and active scoped thread-local override count (high 16 bits).
@@ -142,51 +141,57 @@ pub(crate) fn slots(sans: &str, mono: &str) -> (String, String) {
     }
 }
 
-impl TextSystem {
-    /// A window's or overlay's text system: in the families chosen for every window when the
-    /// app has chosen, else in `families`. Opening one after a switch then never sends
-    /// [`crate::measure`] back to the launch families.
-    #[doc(hidden)]
-    pub fn for_window(fonts: &[&'static [u8]], families: (&str, &str)) -> Self {
-        CHOSEN.with_borrow(|chosen| {
-            let families = chosen.families.as_ref().map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
-            let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
-            let (_, scripts) = super::script_fonts::chosen_snapshot();
-            let (_, family_feats) = super::family_features::chosen_snapshot();
-            measure_scope::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
-            let mut text = TextSystem::new_local(fonts, families);
-            text.apply_emoji_family(emoji);
-            text.chosen = chosen.epoch;
-            text
-        })
-    }
+/// Resolves the active chosen families and emoji override for a new window/overlay and notifies
+/// `measure_scope`, returning `((sans, mono), emoji, chosen_epoch)`.
+pub(crate) fn chosen_for_window(
+    fonts: &[&'static [u8]],
+    families: (&str, &str),
+) -> ((String, String), Option<String>, u64) {
+    CHOSEN.with_borrow(|chosen| {
+        let families = chosen
+            .families
+            .as_ref()
+            .map_or(families, |(sans, mono)| (sans.as_str(), mono.as_str()));
+        let emoji = chosen.emoji.as_ref().and_then(|e| e.as_deref());
+        let (_, scripts) = super::script_fonts::chosen_snapshot();
+        let (_, family_feats) = super::family_features::chosen_snapshot();
+        measure_scope::note_fonts_with_emoji(fonts, families, emoji, &scripts, &family_feats);
+        (
+            (families.0.to_owned(), families.1.to_owned()),
+            emoji.map(str::to_owned),
+            chosen.epoch,
+        )
+    })
+}
 
-    /// Builds a child-surface [`TextSystem`] (such as an anchored popup owned by a parent window)
-    /// inheriting the app's currently registered fonts, families, and emoji preference without
-    /// calling `measure_scope::note_fonts*`, so opening a child surface never overwrites custom
-    /// fonts or bumps [`crate::font_epoch`].
-    #[doc(hidden)]
-    pub fn for_child_surface() -> Self {
-        let (fonts, snap_families, snap_emoji) = measure_scope::active_fonts_snapshot();
-        CHOSEN.with_borrow(|chosen| {
-            let families = chosen.families.as_ref().map_or(
-                (snap_families.0.as_str(), snap_families.1.as_str()),
-                |(sans, mono)| (sans.as_str(), mono.as_str()),
-            );
-            let emoji = match chosen.emoji.as_ref() {
-                Some(explicit) => explicit.as_deref(),
-                None => snap_emoji.as_deref(),
-            };
-            let mut text = TextSystem::new_local(&fonts, families);
-            text.apply_emoji_family(emoji);
-            text.chosen = chosen.epoch;
-            text
-        })
-    }
+/// Resolves the active fonts, chosen families, and emoji override for a child surface without
+/// calling `measure_scope::note_fonts*`.
+pub(crate) fn chosen_for_child_surface(
+) -> (Vec<&'static [u8]>, (String, String), Option<String>, u64) {
+    let (fonts, snap_families, snap_emoji) = measure_scope::active_fonts_snapshot();
+    CHOSEN.with_borrow(|chosen| {
+        let families = chosen.families.as_ref().map_or(
+            (snap_families.0.as_str(), snap_families.1.as_str()),
+            |(sans, mono)| (sans.as_str(), mono.as_str()),
+        );
+        let emoji = match chosen.emoji.as_ref() {
+            Some(explicit) => explicit.as_deref(),
+            None => snap_emoji.as_deref(),
+        };
+        (
+            fonts,
+            (families.0.to_owned(), families.1.to_owned()),
+            emoji.map(str::to_owned),
+            chosen.epoch,
+        )
+    })
+}
+
+impl FontState {
 
     /// The sans and mono slots' families (CSS lists), as [`TextSystem::new`] or
     /// [`Self::set_families`] named them.
-    pub fn families(&self) -> (&str, &str) {
+    pub(crate) fn families(&self) -> (&str, &str) {
         (&self.families.0, &self.families.1)
     }
 
@@ -201,7 +206,7 @@ impl TextSystem {
     /// text.set_emoji_family(Some("Twemoji"));
     /// assert_eq!(text.emoji_family(), Some("Twemoji"));
     /// ```
-    pub fn emoji_family(&self) -> Option<&str> {
+    pub(crate) fn emoji_family(&self) -> Option<&str> {
         self.preferred_emoji.as_deref()
     }
 
@@ -229,7 +234,7 @@ impl TextSystem {
     /// assert!(text.set_emoji_family(None));
     /// assert_eq!(text.emoji_family(), None);
     /// ```
-    pub fn set_emoji_family(&mut self, family: Option<&str>) -> bool {
+    pub(crate) fn set_emoji_family(&mut self, family: Option<&str>) -> bool {
         let next = normalize_emoji_family(family);
         if self.preferred_emoji == next {
             return false;
@@ -258,7 +263,7 @@ impl TextSystem {
     /// too. Glyphs stay in the atlas under their own font's key until they age out. A family
     /// that isn't registered or installed falls back as it would at launch. Returns false,
     /// dropping nothing, when the slots already hold these families.
-    pub fn set_families(&mut self, sans: &str, mono: &str) -> bool {
+    pub(crate) fn set_families(&mut self, sans: &str, mono: &str) -> bool {
         if self.families.0 == sans && self.families.1 == mono {
             return false;
         }
@@ -280,6 +285,7 @@ impl TextSystem {
         self.load_installed(mono);
         self.families = (sans.to_owned(), mono.to_owned());
         (self.sans, self.mono) = slots(sans, mono);
+        self.mark_slots_dirty();
         self.slot_system_mono = [names_system_mono(sans), names_system_mono(mono)];
         self.sync_cjk_fallbacks();
         self.load_slot_fallbacks();
@@ -299,7 +305,7 @@ impl TextSystem {
     /// [`Self::text_epoch`], so commits that reuse every text node still observe updates made
     /// through [`crate::set_language`] or [`crate::set_script_fonts`].
     #[doc(hidden)]
-    pub fn sync_external_fonts(&mut self) {
+    pub(crate) fn sync_external_fonts(&mut self) {
         self.follow_language();
         self.follow_script_fonts();
         self.follow_family_features();
@@ -309,18 +315,16 @@ impl TextSystem {
     /// overrides, collapsing five per-call `follow_*` checks into one `Relaxed` load and
     /// predicted-not-taken branch on the warm layout path.
     #[inline(always)]
-    pub(crate) fn follow_global_epochs(&mut self) {
-        if self.isolated {
-            return;
+    pub(crate) fn follow_global_epochs(&mut self, last_global_epoch: u64) -> Option<u64> {
+        if self.isolated || last_global_epoch == global_font_epoch_relaxed() {
+            return None;
         }
-        if self.layouts.last_global_epoch() != global_font_epoch_relaxed() {
-            self.follow_global_epochs_cold();
-        }
+        Some(self.follow_global_epochs_cold())
     }
 
     #[cold]
     #[inline(never)]
-    fn follow_global_epochs_cold(&mut self) {
+    fn follow_global_epochs_cold(&mut self) -> u64 {
         // Acquire-load before syncing so any mutation whose Release bump preceded this load is
         // observed, while any concurrent bump after this load stays > `raw` for the next call.
         let raw = GLOBAL_FONT_EPOCH.0.load(Ordering::Acquire);
@@ -331,14 +335,13 @@ impl TextSystem {
         self.follow_on_demand();
         // Only cache `raw` when no scoped TLS override was active (high 16 bits == 0); otherwise
         // reset to `0` so the warm fast path stays bypassed until all overrides drop.
-        let next = if (raw >> TLS_OVERRIDE_SHIFT) == 0 { raw } else { 0 };
-        self.layouts.set_last_global_epoch(next);
+        if (raw >> TLS_OVERRIDE_SHIFT) == 0 { raw } else { 0 }
     }
 
     /// Whether families, the emoji family, or runtime faces changed since this text system last
     /// followed them.
     #[doc(hidden)]
-    pub fn families_behind(&self) -> bool {
+    pub(crate) fn families_behind(&self) -> bool {
         if self.isolated {
             return self.full_faces_behind() || self.async_fallbacks_ready();
         }
@@ -354,7 +357,7 @@ impl TextSystem {
     /// Takes up the families and emoji family chosen since it last looked; true when either
     /// changed.
     #[doc(hidden)]
-    pub fn follow_chosen(&mut self) -> bool {
+    pub(crate) fn follow_chosen(&mut self) -> bool {
         if self.isolated {
             return false;
         }
@@ -382,7 +385,7 @@ impl TextSystem {
     /// The first available family name in the collection that `family` resolves to, following the
     /// same `named_list` / `family_list` fallback stack shaping uses. Used when a text node has no
     /// shaped glyph runs (empty text) or is secure.
-    pub fn resolved_family(&self, family: Family) -> Option<String> {
+    pub(crate) fn resolved_family(&self, family: Family) -> Option<String> {
         let system = self.system_mono.as_deref().unwrap_or_default();
         let mut find = |f: FontFamilyName<'_>| -> Option<String> {
             let id = match f {
@@ -418,20 +421,17 @@ impl TextSystem {
 
 /// The OpenType family name of the first visible shaped run in `layout` (`TypographicFamily`,
 /// falling back to `Family`), or `None` when `layout` has no visible glyph runs.
-pub(crate) fn layout_resolved_family(layout: &BrokenParagraph) -> Option<String> {
-    for line in layout.lines() {
-        for item in line.items() {
-            let crate::PositionedItem::GlyphRun(gr) = item else { continue };
-            if is_hidden_size(gr.run().font_size()) {
-                continue;
-            }
-            let font = gr.run().font();
-            if let Some(name) = FontRef::from_index(font.blob.as_ref(), font.index).ok().and_then(|f| font_family_name(&f)) {
-                return Some(name);
-            }
+pub(crate) fn layout_resolved_family(layout: &impl ShapedLayoutRuns) -> Option<String> {
+    let mut resolved = None;
+    layout.for_each_visible_run(|_, _, blob, index| {
+        if let Some(name) = FontRef::from_index(blob.as_ref(), index).ok().and_then(|f| font_family_name(&f)) {
+            resolved = Some(name);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
         }
-    }
-    None
+    });
+    resolved
 }
 
 fn font_family_name(font: &FontRef<'_>) -> Option<String> {

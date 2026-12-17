@@ -1,5 +1,6 @@
 //! Shaped-layout epoch tracking, cache invalidation, and resolved family inspection.
 
+use crate::fonts::state::FontInvalidation;
 use crate::{TextLayout, TextSystem};
 
 impl TextSystem {
@@ -12,8 +13,7 @@ impl TextSystem {
         self.shaped_epoch
     }
 
-    fn clear_non_paragraph_shaped_caches(&mut self) {
-        self.has_unresolved_fallback = false;
+    fn clear_layout_shaped_caches(&mut self) {
         self.last_plain_hit = None;
         self.layouts.clear();
         self.grid_layouts.clear();
@@ -25,25 +25,16 @@ impl TextSystem {
         self.tabular.clear();
         self.incremental_edit.clear();
         self.last_paragraphs = None;
-        self.primary_traks.clear();
-        self.primary_axes.clear();
-        self.primary_family_features.clear();
-        self.family_feature_blobs.clear();
     }
 
-    /// Drops every layout, run and measurement shaped so far, for new families or a new
-    /// language. Glyphs stay in the atlas under their own font's key until they age out.
-    pub(crate) fn drop_shaped(&mut self) {
+    fn drop_shaped_caches(&mut self) {
         self.shaped_epoch = self.shaped_epoch.wrapping_add(1);
         self.fallback_chain = (self.shaped_epoch, self.shaped_epoch);
-        self.clear_non_paragraph_shaped_caches();
+        self.clear_layout_shaped_caches();
         self.paragraphs.clear();
     }
 
-    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
-    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
-    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
-    pub(crate) fn invalidate_for_system_fallback(&mut self) {
+    fn invalidate_for_system_fallback_caches(&mut self) {
         let prev = self.shaped_epoch;
         let next = prev.wrapping_add(1);
         self.shaped_epoch = next;
@@ -56,7 +47,51 @@ impl TextSystem {
         } else {
             self.fallback_chain = (next, next);
         }
-        self.clear_non_paragraph_shaped_caches();
+        self.clear_layout_shaped_caches();
+    }
+
+    /// Applies any deferred invalidation, `rune.text.fonts` gauge sync, or mirrored slot-string
+    /// updates recorded by [`crate::fonts::FontState`] mutators.
+    #[inline]
+    pub(crate) fn flush_font_effects(&mut self) {
+        let effects = self.font_state.take_effects();
+        if effects.is_empty() {
+            return;
+        }
+        if effects.sync_slots {
+            self.sans.clone_from(&self.font_state.sans);
+            self.mono.clone_from(&self.font_state.mono);
+        }
+        match effects.invalidation {
+            FontInvalidation::None => {}
+            FontInvalidation::SystemFallback => self.invalidate_for_system_fallback_caches(),
+            FontInvalidation::DropAll => self.drop_shaped_caches(),
+        }
+        if effects.sync_gauge {
+            self.sync_fonts_gauge();
+        }
+    }
+
+    /// Drops every layout, run and measurement shaped so far, for new families or a new
+    /// language. Glyphs stay in the atlas under their own font's key until they age out.
+    pub(crate) fn drop_shaped(&mut self) {
+        self.font_state.has_unresolved_fallback = false;
+        self.font_state.clear_primary_caches();
+        self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
+        self.font_state.clear_pending_invalidation();
+        self.drop_shaped_caches();
+    }
+
+    /// Advances `shaped_epoch` and clears non-paragraph shaped caches after an additive system
+    /// fallback font registration, retaining `self.paragraphs` and extending `fallback_chain` so
+    /// unaffected paragraphs can be promoted or partially refreshed instead of rebuilt.
+    #[cfg(test)]
+    pub(crate) fn invalidate_for_system_fallback(&mut self) {
+        self.font_state.has_unresolved_fallback = false;
+        self.font_state.clear_primary_caches();
+        self.font_state.invalidation_epoch = self.font_state.invalidation_epoch.wrapping_add(1);
+        self.font_state.clear_pending_invalidation();
+        self.invalidate_for_system_fallback_caches();
     }
 
     /// Whether `epoch` is strictly older than `self.shaped_epoch` and separated from it solely by
@@ -65,15 +100,6 @@ impl TextSystem {
     pub(crate) fn is_system_fallback_epoch(&self, epoch: u64) -> bool {
         let (base, head) = self.fallback_chain;
         head == self.shaped_epoch && base < head && epoch >= base && epoch < head
-    }
-
-    /// Drops shaped caches after synchronous fallback registration only when an earlier layout in
-    /// this epoch produced `.notdef` glyphs or deferred an async fallback lookup.
-    pub(crate) fn drop_shaped_if_unresolved(&mut self) {
-        if self.has_unresolved_fallback {
-            self.invalidate_for_system_fallback();
-        }
-        self.sync_fonts_gauge();
     }
 }
 

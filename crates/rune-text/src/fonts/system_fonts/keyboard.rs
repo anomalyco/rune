@@ -11,7 +11,8 @@ use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::collection::FamilyId;
 
-use crate::{TextSystem, family_list};
+use crate::family_list;
+use crate::fonts::FontState;
 
 #[cfg(target_vendor = "apple")]
 use super::SLOT_FALLBACK_FAMILIES;
@@ -25,7 +26,7 @@ pub(super) fn prefers_apple_ui_symbol(ch: char) -> bool {
 }
 use super::coverage::push_named_ids;
 
-impl TextSystem {
+impl FontState {
     /// Whether family `id`'s default (or first) face is marked fixed-pitch in its `post` or `OS/2`
     /// table, cached per `FamilyId` and read through `source_cache`.
     pub(super) fn is_monospace_family(&mut self, id: FamilyId) -> bool {
@@ -125,7 +126,7 @@ impl TextSystem {
     /// last-resort families such as `DejaVu Sans Mono` or `Menlo`) also count as covered because
     /// `Route::Keyboard` chains the run's base stack after `keyboard_families`, preventing a
     /// repeated `TextStage::SystemFallback` loop on every shape call.
-    pub(super) fn keyboard_coverage_ids(&mut self, prefer_apple_ui: bool) -> Vec<FamilyId> {
+    pub(crate) fn keyboard_coverage_ids(&mut self, prefer_apple_ui: bool) -> Vec<FamilyId> {
         #[cfg(target_vendor = "apple")]
         if prefer_apple_ui && !self.fallbacks.symbols {
             #[cfg(all(test, not(target_arch = "wasm32")))]

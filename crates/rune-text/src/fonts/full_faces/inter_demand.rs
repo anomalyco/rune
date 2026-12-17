@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 ))]
 use std::ops::ControlFlow;
 
-use crate::TextSystem;
+use crate::fonts::FontState;
 use crate::fonts::shaped_runs::ShapedLayoutRuns;
 
 /// Callback invoked when bundled cut-Inter demand latches after the web host is ready to fetch.
@@ -121,7 +121,7 @@ pub fn embedded_inter() -> bool {
     EMBEDDED_INTER.is_requested()
 }
 
-impl TextSystem {
+impl FontState {
     /// Inspects a freshly shaped `layout` and latches full-Inter demand if any visible run used a
     /// bundled cut-Inter face or fell through to any other face while the caller explicitly named
     /// `"Inter"`.

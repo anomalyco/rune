@@ -150,7 +150,7 @@ impl TextSystem {
                     .copied()
                     .unwrap_or((0, rel + 0.5 * g.advance));
                 gi += 1;
-                let ink = if self.ink_spans.is_empty() {
+                let ink = if self.raster.ink_spans.is_empty() {
                     0
                 } else {
                     self.ink_at(cluster_byte, &mut cursor)

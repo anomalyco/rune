@@ -36,7 +36,7 @@ fn recorded_map_characters_scale_resizes_fallback_runs_only() {
     assert_eq!(scale_for_font(&blob, 0), Some(1.5));
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-    let ids = register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
+    let ids = register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, blob);
     ts.register_symbol_family_ids(ids);
 
     let text = "Latin \u{0F40}\u{0F56}\u{0F7C}\u{0F51} end";
@@ -165,7 +165,7 @@ fn adjacent_fallback_and_explicit_span_sharing_a_run_never_scales_explicit_span(
     record_family_scale(family, 1.5);
 
     let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
-    let ids = register_blob(&mut ts.fonts, &mut ts.family_aliases, blob);
+    let ids = register_blob(&mut ts.font_state.fonts, &mut ts.font_state.family_aliases, blob);
     ts.register_symbol_family_ids(ids);
 
     // Adjacent Tibetan text with no separating space: initial shaping resolves both halves

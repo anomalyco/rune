@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use super::blob::FontBlob as Blob;
 use super::collection::{FamilyId, scan};
 
-use crate::TextSystem;
+use super::FontState;
 
 mod inter_demand;
 
@@ -441,20 +441,20 @@ impl TestFaceRegistry {
         add_font_into(&self.registry, &self.count, bytes.into(), RegisterMode::Replace).0
     }
 
-    pub(crate) fn behind(&self, ts: &TextSystem) -> bool {
+    pub(crate) fn behind(&self, ts: &FontState) -> bool {
         ts.registry_behind(&self.count)
     }
 
-    pub(crate) fn follow(&self, ts: &mut TextSystem) -> bool {
+    pub(crate) fn follow(&self, ts: &mut FontState) -> bool {
         ts.follow_from_registry(&self.registry, &self.count)
     }
 }
 
-impl TextSystem {
+impl FontState {
     /// Whether runtime-added faces (or browser `document.fonts` updates on `wasm32`) arrived
     /// since this text system last followed them.
     #[doc(hidden)]
-    pub fn full_faces_behind(&self) -> bool {
+    pub(crate) fn full_faces_behind(&self) -> bool {
         self.registry_behind(&COUNT)
     }
 
@@ -468,7 +468,7 @@ impl TextSystem {
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
-    pub fn follow_full_faces(&mut self) -> bool {
+    pub(crate) fn follow_full_faces(&mut self) -> bool {
         self.follow_from_registry(&ARRIVED, &COUNT)
     }
 
@@ -576,13 +576,13 @@ impl TextSystem {
     /// applying any declared [`crate::FaceWeights`] overrides and recording registered families in
     /// `fallbacks.own_families` to match boot-time registration.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn swap_faces(&mut self, faces: &[Blob]) -> Vec<FamilyId> {
+    pub(crate) fn swap_faces(&mut self, faces: &[Blob]) -> Vec<FamilyId> {
         let declared = super::face_weights::declared_snapshot();
         self.swap_faces_with(faces, declared)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn swap_faces_with(
+    pub(crate) fn swap_faces_with(
         &mut self,
         faces: &[Blob],
         declared: &[crate::FaceWeights],
