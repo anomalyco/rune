@@ -250,6 +250,131 @@ fn culled_vertical_probe_fail_closed_cases_and_auto_width_cache_isolation() {
 }
 
 #[test]
+fn vertical_probe_min_max_height_and_negative_margin_match_unculled_flex() {
+    const COUNT: u32 = 64;
+    let run_case = |arm_cull: bool,
+                    vp_h: f32,
+                    sib_spec: Option<(f32, f32, f32)>,
+                    list_mut: fn(&mut LayoutStyle),
+                    row0_mut: fn(&mut LayoutStyle)| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut rows = Vec::with_capacity(COUNT as usize);
+        for i in 0..COUNT {
+            let leaf = add_node(
+                &mut st,
+                10_000 + i as u64,
+                1_000 + i,
+                LayoutStyle::rune_base(FlexDirection::Row),
+                Some(1),
+                &[],
+            );
+            let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+            rs.set_height(length(20.0));
+            if i == 0 {
+                row0_mut(&mut rs);
+            }
+            rows.push(add_node(&mut st, 1_000 + i as u64, 10 + i, rs, None, &[leaf]));
+        }
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+        ls.set_align_self(Some(AlignSelf::START));
+        list_mut(&mut ls);
+        let list = add_node(&mut st, 2, 1, ls, None, &rows);
+
+        let mut vp_kids = vec![list];
+        let sib = sib_spec.map(|(h, grow, shrink)| {
+            let mut ss = LayoutStyle::rune_base(FlexDirection::Row);
+            ss.set_size(Size::new(length(100.0), length(h)));
+            ss.set_flex_grow(grow);
+            ss.set_flex_shrink(shrink);
+            let s = add_node(&mut st, 3, 2, ss, None, &[]);
+            vp_kids.push(s);
+            s
+        });
+        let mut vps = LayoutStyle::rune_base(FlexDirection::Column);
+        vps.set_size(Size::new(length(500.0), length(vp_h)));
+        vps.set_overflow(Overflow::Visible, Overflow::Scroll);
+        let vp = add_node(&mut st, 1, 0, vps, None, &vp_kids);
+        st.finish_flatten();
+
+        if arm_cull {
+            st.set_scroll_cull_targets(vec![ScrollCullTarget::new(list, vp, 0.0, 1.0, false, vec![])]);
+        }
+        st.compute_layout(vp, Size::MAX_CONTENT, |inp, ctx, s| {
+            let sz = if ctx.is_some_and(|c| (1_000..1_000 + COUNT as usize).contains(&c)) {
+                Size::new(137.0, 14.0)
+            } else {
+                Size::ZERO
+            };
+            compute_leaf_layout(inp, s, |_, _| sz)
+        });
+        let list_box = st.box_layout(list);
+        let sib_box = sib.map(|s| st.box_layout(s));
+        let row_boxes: Vec<BoxLayout> = rows.iter().map(|&r| st.box_layout(r)).collect();
+        let culled = arm_cull && st.scroll_cull_targets()[0].result.is_some();
+        (list_box, sib_box, row_boxes, culled)
+    };
+
+    // 1. Container `min-height: 2000px` with 64 x 20px rows (1280px) under `ContentSize` probe:
+    //    must fail closed and match general flex (`basis = 2000`, not `1280`).
+    let (cl, cs, cr, _) = run_case(true, 5000.0, Some((1000.0, 1.0, 0.0)), |ls| {
+        ls.set_min_height(length(2000.0));
+        ls.set_flex_grow(1.0);
+    }, |_| {});
+    let (pl, ps, pr, _) = run_case(false, 5000.0, Some((1000.0, 1.0, 0.0)), |ls| {
+        ls.set_min_height(length(2000.0));
+        ls.set_flex_grow(1.0);
+    }, |_| {});
+    assert_eq!(cl.h, 3000.0);
+    assert_box_eq(cl, pl, "min_height list");
+    assert_box_eq(cs.unwrap(), ps.unwrap(), "min_height sib");
+    for i in 0..COUNT as usize {
+        assert_box_eq(cr[i], pr[i], &format!("min_height row {i}"));
+    }
+
+    // 2. Container `max-height: 500px` with 64 x 20px rows (1280px) under `ContentSize` probe:
+    //    must fail closed and match general flex (`basis = 500`, not `1280`).
+    let (cl, cs, cr, _) = run_case(true, 600.0, Some((500.0, 0.0, 1.0)), |ls| {
+        ls.set_max_height(length(500.0));
+        ls.set_flex_shrink(1.0);
+        ls.set_overflow(Overflow::Visible, Overflow::Scroll);
+    }, |_| {});
+    let (pl, ps, pr, _) = run_case(false, 600.0, Some((500.0, 0.0, 1.0)), |ls| {
+        ls.set_max_height(length(500.0));
+        ls.set_flex_shrink(1.0);
+        ls.set_overflow(Overflow::Visible, Overflow::Scroll);
+    }, |_| {});
+    assert_box_eq(cl, pl, "max_height list");
+    assert_box_eq(cs.unwrap(), ps.unwrap(), "max_height sib");
+    for i in 0..COUNT as usize {
+        assert_box_eq(cr[i], pr[i], &format!("max_height row {i}"));
+    }
+
+    // 3. Negative vertical margin when `inner_flex_basis == 0` (20px row, 20px vertical padding,
+    //    `-5px` top/bottom margin): must fail closed and match general flex bit-for-bit.
+    for (name, mut_fn) in [
+        ("neg_margin_top", (|rs: &mut LayoutStyle| {
+            rs.set_pad_top(10.0);
+            rs.set_pad_bottom(10.0);
+            rs.set_margin_top(-5.0);
+        }) as fn(&mut LayoutStyle)),
+        ("neg_margin_bottom", (|rs: &mut LayoutStyle| {
+            rs.set_pad_top(10.0);
+            rs.set_pad_bottom(10.0);
+            rs.set_margin_bottom(-5.0);
+        }) as fn(&mut LayoutStyle)),
+    ] {
+        let (cl, _, cr, culled) = run_case(true, 5000.0, None, |_| {}, mut_fn);
+        let (pl, _, pr, _) = run_case(false, 5000.0, None, |_| {}, mut_fn);
+        assert!(!culled, "{name}: must fail closed");
+        assert_box_eq(cl, pl, &format!("{name} list"));
+        for i in 0..COUNT as usize {
+            assert_box_eq(cr[i], pr[i], &format!("{name} row {i}"));
+        }
+    }
+}
+
+#[test]
 fn hypcross_skip_matches_css_flexbox_and_skips_dead_stretched_probes() {
     // Definite-cross single-line column: stretched child's inner leaf receives zero Horizontal
     // ComputeSize probes (only the final PerformLayout pass).

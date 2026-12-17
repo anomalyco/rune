@@ -197,14 +197,20 @@ fn resolve_child_fixed_vertical(
         return None;
     }
     // CSS percentage vertical margins resolve against the containing block's width; fail closed
-    // when probing vertical size with no known width.
+    // when probing vertical size with no known width. Also reject negative vertical margins,
+    // which general flex handles differently when `inner_flex_basis == 0` (`flex/basis.rs`).
     if inner_w.is_none() && (!rm.top.into_raw().is_length() || !rm.bottom.into_raw().is_length()) {
         return None;
     }
     let margin = rm.resolve_or_zero(inner_w);
     let margin_h = margin.horizontal_axis_sum();
     let margin_v = margin.vertical_axis_sum();
-    if !is_finite_rect(margin) || !margin_h.is_finite() || !margin_v.is_finite() {
+    if !is_finite_rect(margin)
+        || !margin_h.is_finite()
+        || !margin_v.is_finite()
+        || margin.top < 0.0
+        || margin.bottom < 0.0
+    {
         return None;
     }
     let pad = fixed_rect_lp(cs.padding())?;
@@ -332,10 +338,16 @@ pub(super) fn try_enter_culled_column(
     if vertical_only {
         let raw_pad = st.padding();
         let raw_border = st.border();
+        // General flex applies container `min-height`/`max-height` under `ContentSize`
+        // (`flex/basis.rs::commit_outer_main`), whereas this fast path only clamps under
+        // `InherentSize`; fail closed when either bound is non-auto so width-unknown vertical
+        // probes match unculled flex without disturbing existing fixed-width cull behavior.
         if !raw_pad.top.into_raw().is_length()
             || !raw_pad.bottom.into_raw().is_length()
             || !raw_border.top.into_raw().is_length()
             || !raw_border.bottom.into_raw().is_length()
+            || !st.min_size().height.is_auto()
+            || !st.max_size().height.is_auto()
         {
             return None;
         }
@@ -720,5 +732,10 @@ mod tests {
         assert_eq!(probe(|_| {}, |rs| rs.set_display(Display::None), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
         assert_eq!(probe(|_| {}, |rs| rs.set_position(Position::Absolute), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
         assert_eq!(probe(|_| {}, |rs| rs.set_height(auto()), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_min_height(length(2000.0)), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_max_height(length(500.0)), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|ls| ls.set_gap(0.0, -4.0), |_| {}, RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin_top(-5.0), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
+        assert_eq!(probe(|_| {}, |rs| rs.set_margin_bottom(-5.0), RunMode::ComputeSize, RequestedAxis::Vertical, SizingMode::ContentSize).0, None);
     }
 }
