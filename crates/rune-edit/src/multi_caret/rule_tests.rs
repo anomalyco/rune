@@ -188,6 +188,56 @@ fn set_carets_and_add_caret_snap_collapsed_carets_off_rules_and_merge_collisions
     e.normalize_carets();
     assert_eq!(e.carets(), vec![Caret::caret(0), Caret::caret(7)]);
     assert_eq!(e.blocks(), blocks.as_slice());
+
+    // `set_blocks` promoting the primary caret's empty line snaps primary off `Block::Rule`.
+    let mut primary_single = TextEdit::new("above\n\nbelow").rich();
+    primary_single.set_caret(6);
+    primary_single.set_blocks(blocks.clone());
+    assert_eq!(primary_single.carets(), vec![Caret::caret(7)]);
+
+    let mut primary_multi = TextEdit::new("above\n\nbelow").rich();
+    primary_multi.set_caret(6);
+    assert!(primary_multi.add_caret(0));
+    primary_multi.set_blocks(blocks.clone());
+    assert_eq!(primary_multi.carets(), vec![Caret::caret(7), Caret::caret(0)]);
+
+    let mut primary_merge = TextEdit::new("above\n\nbelow").rich();
+    primary_merge.set_caret(6);
+    assert!(primary_merge.add_caret(7));
+    primary_merge.set_blocks(blocks);
+    assert_eq!(primary_merge.carets(), vec![Caret::caret(7)]);
+
+    let mut primary_trailing = TextEdit::new("top\n").rich();
+    primary_trailing.set_caret(4);
+    primary_trailing.set_blocks(vec![Block::Paragraph, Block::Rule]);
+    assert_eq!(primary_trailing.carets(), vec![Caret::caret(3)]);
+
+    // All-rule documents keep the primary caret, reject collapsed secondary adds, and drop
+    // collapsed secondary carets during normalization (while keeping non-empty selections).
+    let mut all_rules = doc_with_rules("\n\n", vec![Block::Rule; 3]);
+    assert_eq!(all_rules.carets(), vec![Caret::caret(2)]);
+    assert!(!all_rules.add_caret(0));
+    assert!(!all_rules.add_caret(1));
+    assert!(!all_rules.add_selection(0, 0));
+    assert_eq!(all_rules.carets(), vec![Caret::caret(2)]);
+    all_rules.set_carets(Caret::caret(0), [Caret::caret(1), Caret::caret(2)]);
+    assert_eq!(all_rules.carets(), vec![Caret::caret(0)]);
+    all_rules.secondary.push(SecondaryCaret::new(1, 1));
+    all_rules.normalize_carets();
+    assert_eq!(all_rules.carets(), vec![Caret::caret(0)]);
+    assert!(all_rules.add_selection(1, 2));
+    assert_eq!(all_rules.carets(), vec![Caret::caret(0), Caret::selection(1, 2)]);
+
+    let mut all_promoted = TextEdit::new("\n\n").rich();
+    all_promoted.set_caret(1);
+    assert!(all_promoted.add_caret(0));
+    assert!(all_promoted.add_caret(2));
+    all_promoted.set_blocks(vec![Block::Rule; 3]);
+    assert_eq!(all_promoted.carets(), vec![Caret::caret(1)]);
+
+    let mut solo_rule = doc_with_rules("", vec![Block::Rule]);
+    assert!(!solo_rule.add_caret(0));
+    assert_eq!(solo_rule.carets(), vec![Caret::caret(0)]);
 }
 
 #[test]

@@ -271,6 +271,9 @@ impl TextEdit {
         let mut f = Self::clamp_char_boundary(&self.text, focus);
         if a == f && self.on_rule(f) {
             let to = self.out_of_rule(f, f >= self.focus);
+            if self.on_rule(to) {
+                return false;
+            }
             (a, f) = (to, to);
         }
         self.secondary.push(SecondaryCaret::new(a, f));
@@ -296,15 +299,10 @@ impl TextEdit {
                 self.secondary.push(SecondaryCaret::new(a, f));
             }
         }
-        self.snap_off_rules(forward);
         self.typing = Typing::Inherited;
         self.column = Column::Free;
         self.affinity = Affinity::Downstream;
-        self.normalize_carets();
-        if self.anchor == self.focus && self.on_rule(self.focus) {
-            self.snap_off_rules(forward);
-            self.normalize_carets();
-        }
+        self.normalize_carets_with_rule_dir(forward);
         self.composition.forget_display_map_if_stale(self.text.len(), self.range());
     }
 
