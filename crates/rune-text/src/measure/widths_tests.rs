@@ -547,3 +547,18 @@ fn stream_line_metrics_25k_shape_budget_and_secure_isolation() {
     assert!(ts_sec.ascii.is_empty(), "secure = true must never populate TextSystem::ascii");
     assert!(ts_sec.shaped > 0, "secure = true must shape chunks via Keep::Secret");
 }
+
+#[test]
+fn custom_width_wrap_enforces_finite_width_contract() {
+    use crate::{PlainWrap, TextWidth};
+
+    for wrap_anywhere in [false, true] {
+        let wrap = if wrap_anywhere { PlainWrap::Anywhere } else { PlainWrap::Word };
+        assert_eq!(super::custom_width_wrap(None, wrap_anywhere), (TextWidth::MaxContent, PlainWrap::NoWrap));
+        assert_eq!(super::custom_width_wrap(Some(f32::INFINITY), wrap_anywhere), (TextWidth::MaxContent, PlainWrap::NoWrap));
+        for min_w in [0.0, -0.0, -1.0, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(super::custom_width_wrap(Some(min_w), wrap_anywhere), (TextWidth::MinContent, wrap));
+        }
+        assert_eq!(super::custom_width_wrap(Some(120.0), wrap_anywhere), (TextWidth::AtMost(120.0), wrap));
+    }
+}

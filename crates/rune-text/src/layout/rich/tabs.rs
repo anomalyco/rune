@@ -56,9 +56,14 @@ pub(crate) fn mono_tab_stops_with_styles(
         }
     };
     let len = text.len();
-    let has_non_mono_override = span_styles
-        .iter()
-        .any(|s| s.start() < s.end() && s.span_family().is_some_and(|f| !f.is_mono()));
+    let valid_range = |start: u32, end: u32| {
+        let (a, b) = ((start as usize).min(len), (end as usize).min(len));
+        (a < b && text.is_char_boundary(a) && text.is_char_boundary(b)).then_some((a, b))
+    };
+    let has_non_mono_override = span_styles.iter().any(|s| {
+        s.span_family().is_some_and(|f| !f.is_mono())
+            && valid_range(s.start(), s.end()).is_some()
+    });
     if mono_style && !has_non_mono_override {
         scan_run(&mut out, 0, text);
         return out;
@@ -69,18 +74,15 @@ pub(crate) fn mono_tab_stops_with_styles(
             entries.push((0..len, true));
         }
         for s in spans {
-            if s.mono && s.start < s.end {
-                entries.push(((s.start as usize).min(len)..(s.end as usize).min(len), true));
+            if s.mono && let Some((a, b)) = valid_range(s.start, s.end) {
+                entries.push((a..b, true));
             }
         }
         for s in span_styles {
             if let Some(fam) = s.span_family()
-                && s.start() < s.end()
+                && let Some((a, b)) = valid_range(s.start(), s.end())
             {
-                entries.push((
-                    (s.start() as usize).min(len)..(s.end() as usize).min(len),
-                    fam.is_mono(),
-                ));
+                entries.push((a..b, fam.is_mono()));
             }
         }
         let map = super::super::span_map::SpanMap::new(entries);
@@ -97,17 +99,14 @@ pub(crate) fn mono_tab_stops_with_styles(
     } else {
         let mut merged: Vec<(usize, usize)> = spans
             .iter()
-            .filter(|s| s.mono && s.start < s.end)
-            .map(|s| ((s.start as usize).min(len), (s.end as usize).min(len)))
+            .filter(|s| s.mono)
+            .filter_map(|s| valid_range(s.start, s.end))
             .chain(
                 span_styles
                     .iter()
-                    .filter(|s| {
-                        s.start() < s.end() && s.span_family().is_some_and(SpanFamily::is_mono)
-                    })
-                    .map(|s| ((s.start() as usize).min(len), (s.end() as usize).min(len))),
+                    .filter(|s| s.span_family().is_some_and(SpanFamily::is_mono))
+                    .filter_map(|s| valid_range(s.start(), s.end())),
             )
-            .filter(|&(a, b)| a < b)
             .collect();
         rune_core::sort::small_sort_unstable_by(&mut merged, |a, b| a < b);
         merged.dedup_by(|next, prev| {

@@ -147,29 +147,62 @@ pub fn swap_id() -> usize {
 }
 
 fn attr<'a>(el: &'a str, name: &str) -> Option<&'a str> {
-    let mut rest = el;
-    loop {
-        let i = rest.find(name)?;
-        let before = rest[..i].chars().last();
-        let after = &rest[i + name.len()..];
-        if before.is_some_and(|c| c.is_whitespace()) {
-            let trimmed = after.trim_start();
-            if let Some(after_eq) = trimmed.strip_prefix('=') {
-                let val = after_eq.trim_start();
-                if let Some(v) = val.strip_prefix('"') {
-                    return Some(&v[..v.find('"')?]);
-                }
-                if let Some(v) = val.strip_prefix('\'') {
-                    return Some(&v[..v.find('\'')?]);
-                }
-            }
-        }
-        rest = &rest[i + name.len()..];
+    let bytes = el.as_bytes();
+    let mut i = usize::from(bytes.first() == Some(&b'<'));
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        i += 1;
     }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || (bytes[i] == b'/' && bytes.get(i + 1).is_none_or(|&b| b == b'>')) {
+            return None;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        let key = &el[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+                i = view_box::skip_quoted(bytes, i)?;
+            } else if name_start == i {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+                i += 1;
+            }
+            continue;
+        }
+        let val_start = i + 1;
+        let after_q = view_box::skip_quoted(bytes, i)?;
+        if !key.is_empty() && key == name {
+            return Some(&el[val_start..after_q - 1]);
+        }
+        i = after_q;
+    }
+    None
 }
 
 fn num(el: &str, name: &str) -> f32 {
-    attr(el, name).and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(0.0)
+    attr(el, name)
+        .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
 }
 
 /// SVG path data for one icon element, in viewBox units.
@@ -512,7 +545,10 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
             paint_shape_clipped(&shape, ctm, origin, px, None, rule, whole * opacity(get("fill-opacity")), direct_clip, &mut buf, target);
         }
         if stroke {
-            let raw_w = get("stroke-width").and_then(|v| v.trim_end_matches("px").parse().ok()).unwrap_or(1.0f32);
+            let raw_w = get("stroke-width")
+                .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0f32);
             let non_scaling = attr(el, "vector-effect").is_some_and(|v| v.trim() == "non-scaling-stroke");
             let w = if non_scaling { raw_w } else { raw_w * stroke_scale };
             if w.is_finite() && w > 0.0 {
@@ -526,7 +562,10 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                     Some("bevel") => Join::Bevel,
                     _ => Join::Miter,
                 };
-                let miter_limit = get("stroke-miterlimit").and_then(|v| v.parse().ok()).unwrap_or(4.0);
+                let miter_limit = get("stroke-miterlimit")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(4.0);
                 let dash_array = attr(el, "stroke-dasharray")
                     .and_then(|v| dash::parse_dash_array(v, vb_diag, false))
                     .or_else(|| {
@@ -601,7 +640,7 @@ fn opacity(v: Option<&str>) -> f32 {
         Some(p) => p.trim().parse::<f32>().map(|p| p / 100.0),
         None => v.parse::<f32>(),
     };
-    n.map_or(1.0, |n| n.clamp(0.0, 1.0))
+    n.ok().filter(|n| n.is_finite()).map_or(1.0, |n| n.clamp(0.0, 1.0))
 }
 
 /// An SVG `transform` list as one transform from the element's units to its parent's: the
@@ -659,12 +698,12 @@ fn numbers(s: &str) -> Vec<f32> {
         let sep = c == ',' || c.is_whitespace();
         let starts = (c == '-' || c == '+') && !matches!(prev, 'e' | 'E');
         if sep || (starts && start < i) {
-            out.extend(s[start..i].parse::<f32>().ok());
+            out.extend(s[start..i].parse::<f32>().ok().filter(|v| v.is_finite()));
             start = if sep { i + c.len_utf8() } else { i };
         }
         prev = c;
     }
-    out.extend(s[start..].parse::<f32>().ok());
+    out.extend(s[start..].parse::<f32>().ok().filter(|v| v.is_finite()));
     out
 }
 

@@ -310,6 +310,30 @@ pub(super) fn parse_root_svg(body: &str) -> Option<RootSvg<'_>> {
     Some(RootSvg { attrs })
 }
 
+/// Returns `true` if `c` matches the XML 1.0 `NameStartChar` production.
+#[inline]
+fn is_xml_name_start(c: char) -> bool {
+    matches!(
+        c,
+        'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | ':'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
 /// Starting immediately after an opening `<svg ...>`, finds the byte offset immediately after its
 /// matching `</svg>`, respecting XML comments, CDATA sections, processing instructions, quoted
 /// attribute values, and nested `<svg>` elements.
@@ -348,6 +372,16 @@ fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
                     return Some(pos);
                 }
             }
+            continue;
+        }
+        // Ignore a stray `<` not immediately followed by an XML 1.0 `NameStartChar` so malformed
+        // text such as `<title>a < b</title>`, `1<2</svg>`, or `1<·2</svg>` does not swallow a
+        // closing tag.
+        let Some(first) = rem[1..].chars().next() else {
+            return None;
+        };
+        if !is_xml_name_start(first) {
+            pos += 1;
             continue;
         }
         // Opening or self-closing tag: scan tag name and skip quoted attribute values until `>`.

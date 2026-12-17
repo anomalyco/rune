@@ -882,3 +882,27 @@ fn layout_rich_l0_front_cache_is_aba_safe_and_invalidates_cleanly() {
     let l2_after = ts.layout_rich(&s2, &[], style, 2.0, None);
     assert!(!Rc::ptr_eq(&l2_2x, &l2_after));
 }
+
+#[test]
+fn mono_tab_stops_ignores_non_char_boundary_ranges() {
+    let nz = |n: u8| std::num::NonZeroU8::new(n).unwrap();
+    let text = "é\tx"; // 'é' is bytes 0..2, '\t' is byte 2, 'x' is byte 3.
+    let full = vec![(2, 3)];
+
+    // Invalid non-mono override ending inside 'é' must not split off 1..4 and drop the tab.
+    let bad_sans = [SpanStyle::new(0, 1).family(SpanFamily::Sans)];
+    assert_eq!(mono_tab_stops_with_styles(text, &[], &bad_sans, true, nz(4)), full);
+
+    // Invalid mono span starting inside 'é' is ignored and must not poison valid 2..4.
+    let spans = [Span::new(1, 3).mono(), Span::new(2, 4).mono()];
+    assert_eq!(mono_tab_stops(text, &spans, false, nz(4)), vec![(2, 4)]);
+    assert!(mono_tab_stops(text, &[Span::new(1, 4).mono()], false, nz(4)).is_empty());
+
+    // Invalid ranges alongside a valid non-mono override (SpanMap path) are also ignored.
+    let mixed = [
+        SpanStyle::new(3, 4).family(SpanFamily::Sans),
+        SpanStyle::new(1, 3).family(SpanFamily::Sans),
+        SpanStyle::new(1, 2).family(SpanFamily::Mono),
+    ];
+    assert_eq!(mono_tab_stops_with_styles(text, &[], &mixed, true, nz(4)), full);
+}

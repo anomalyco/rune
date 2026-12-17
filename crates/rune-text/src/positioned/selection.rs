@@ -38,6 +38,16 @@ impl LineBoxes {
     }
 }
 
+#[inline]
+fn span_box(x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+    [
+        x0,
+        y0,
+        (x1 as f64 - x0 as f64).clamp(0.0, f32::MAX as f64) as f32,
+        (y1 as f64 - y0 as f64).clamp(0.0, f32::MAX as f64) as f32,
+    ]
+}
+
 /// Clamps vertical overlap between boxes on consecutive positioned lines that share horizontal
 /// extent, splitting at the overlap midpoint while leaving disjoint columns untouched.
 fn clamp_line_boxes(prev: &mut LineBoxes, curr: &mut LineBoxes) {
@@ -45,19 +55,21 @@ fn clamp_line_boxes(prev: &mut LineBoxes, curr: &mut LineBoxes) {
         if p[2] <= 0.0 || p[3] <= 0.0 { return; }
         curr.for_each_mut(|c| {
             if p[3] <= 0.0 || c[2] <= 0.0 || c[3] <= 0.0 { return; }
-            let (p_x0, p_y0, p_x1, p_y1) = (p[0], p[1], p[0] + p[2], p[1] + p[3]);
-            let (c_x0, c_y0, c_x1, c_y1) = (c[0], c[1], c[0] + c[2], c[1] + c[3]);
+            let (p_x0, p_y0, p_x1, p_y1) =
+                (p[0] as f64, p[1] as f64, p[0] as f64 + p[2] as f64, p[1] as f64 + p[3] as f64);
+            let (c_x0, c_y0, c_x1, c_y1) =
+                (c[0] as f64, c[1] as f64, c[0] as f64 + c[2] as f64, c[1] as f64 + c[3] as f64);
             if !(p_x0 < c_x1 && p_x1 > c_x0) { return; }
             if p_y0 < c_y0 && p_y1 > c_y0 {
                 let split = 0.5 * (p_y1.min(c_y1) + c_y0);
-                p[3] = (split - p_y0).max(0.0);
-                c[1] = split;
-                c[3] = (c_y1 - split).max(0.0);
+                p[3] = (split - p_y0).clamp(0.0, f32::MAX as f64) as f32;
+                c[1] = split.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                c[3] = (c_y1 - split).clamp(0.0, f32::MAX as f64) as f32;
             } else if c_y0 < p_y0 && c_y1 > p_y0 {
                 let split = 0.5 * (c_y1.min(p_y1) + p_y0);
-                c[3] = (split - c_y0).max(0.0);
-                p[1] = split;
-                p[3] = (p_y1 - split).max(0.0);
+                c[3] = (split - c_y0).clamp(0.0, f32::MAX as f64) as f32;
+                p[1] = split.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                p[3] = (p_y1 - split).clamp(0.0, f32::MAX as f64) as f32;
             }
         });
     });
@@ -259,19 +271,19 @@ impl PositionedText {
                     None => cur = Some([rx0, ry0, rx1, ry1]),
                     Some([cx0, cy0, cx1, cy1]) => {
                         let v_overlap = cy1.min(ry1) > cy0.max(ry0);
-                        let h_gap = (rx0 - cx1).max(cx0 - rx1);
-                        let max_h = (cy1 - cy0).max(ry1 - ry0);
+                        let h_gap = (rx0 as f64 - cx1 as f64).max(cx0 as f64 - rx1 as f64);
+                        let max_h = (cy1 as f64 - cy0 as f64).max(ry1 as f64 - ry0 as f64);
                         if v_overlap && h_gap <= max_h * 2.0 {
                             cur = Some([cx0.min(rx0), cy0.min(ry0), cx1.max(rx1), cy1.max(ry1)]);
                         } else {
-                            curr.push([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
+                            curr.push(span_box(cx0, cy0, cx1, cy1));
                             cur = Some([rx0, ry0, rx1, ry1]);
                         }
                     }
                 }
             }
             if let Some([cx0, cy0, cx1, cy1]) = cur {
-                curr.push([cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0)]);
+                curr.push(span_box(cx0, cy0, cx1, cy1));
             }
             if curr.is_empty() { continue; }
             if !prev.is_empty() {

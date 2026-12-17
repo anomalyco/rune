@@ -948,3 +948,27 @@ fn tight_leading_superscript_short_left_col_and_stepped_a11y_rows() {
     assert_eq!((chunks[0].range.clone(), chunks[0].rect, chunks[0].continues_line), (0..1, [0.0, 0.0, 40.0, 20.0], false));
     assert_eq!((chunks[1].range.clone(), chunks[1].rect, chunks[1].continues_line), (1..2, [50.0, 25.0, 40.0, 20.0], true));
 }
+
+#[test]
+fn extreme_ligature_and_span_extents_stay_finite() {
+    let lig = PositionedText::new(
+        "fi",
+        vec![[-3.0e38, 0.0, 3.4e38, 10.0], [-2.0e38, 0.0, 3.4e38, 10.0]],
+    );
+    assert!(lig.inner.rects.iter().flatten().all(|v| v.is_finite()));
+    assert_eq!(lig.inner.rects[0][0], -3.0e38);
+    assert_eq!(lig.bounds()[2], f32::MAX);
+
+    let tall = PositionedText::new(
+        "fi",
+        vec![[0.0, -3.0e38, 10.0, 3.4e38], [0.0, -2.0e38, 10.0, 3.4e38]],
+    );
+    assert!(tall.inner.rects.iter().flatten().all(|v| v.is_finite()));
+    assert!(tall.bounds().iter().all(|v| v.is_finite()));
+
+    let wide = PositionedText::new(
+        "AB",
+        vec![[-3.0e38, -3.0e38, 1.0, 1.0], [3.0e38, 3.0e38, 1.0, 1.0]],
+    );
+    assert_eq!(wide.bounds(), [-3.0e38, -3.0e38, f32::MAX, f32::MAX]);
+}
