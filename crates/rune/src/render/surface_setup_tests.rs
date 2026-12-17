@@ -182,6 +182,32 @@ fn apple_latches_metal_unavailable_only_after_all_adapters_fail_device_create() 
     }
 }
 
+#[test]
+fn apple_distinct_candidates_check_fails_closed_on_duplicate_adapters() {
+    let cand = |index, name: &str, device| crate::gpu::fallback::Candidate {
+        index,
+        name: name.into(),
+        backend: rune_gpu::Backend::Metal,
+        device_type: rune_gpu::DeviceType::DiscreteGpu,
+        vendor: 0x1002,
+        device,
+        pci: String::new(),
+        surface_supported: true,
+        translucent: false,
+    };
+    let first = cand(0, "AMD FirePro D700", 0x6798);
+    let duplicate = cand(1, "AMD FirePro D700", 0x6798);
+    let distinct = cand(1, "Intel Iris Pro", 0x0d26);
+
+    assert!(!Gpu::all_distinct_candidates_tried(&[], &[]));
+    assert!(Gpu::all_distinct_candidates_tried(std::slice::from_ref(&first), std::slice::from_ref(&first)));
+    assert!(Gpu::all_distinct_candidates_tried(&[first.clone(), distinct.clone()], &[first.clone(), distinct.clone()]));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), distinct], std::slice::from_ref(&first)));
+    // Identical-model GPUs sharing `same_adapter` identity must fail closed.
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], std::slice::from_ref(&first)));
+    assert!(!Gpu::all_distinct_candidates_tried(&[first.clone(), duplicate.clone()], &[first, duplicate]));
+}
+
 /// When the initial instance exposes no adapters (e.g. empty Metal device list), `SwitchBackend`
 /// recovers even under `Policy::Pinned`.
 #[test]

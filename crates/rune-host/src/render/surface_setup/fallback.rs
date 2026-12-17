@@ -557,8 +557,7 @@ impl Gpu {
                             Policy::Automatic,
                             !last_stopped
                                 && !widened
-                                && !candidates.is_empty()
-                                && candidates.iter().all(|c| tried.iter().any(|seen| seen.same_adapter(c))),
+                                && Self::all_distinct_candidates_tried(&candidates, &tried),
                             all_device_create_failed,
                             kind,
                         ) {

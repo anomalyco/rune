@@ -195,6 +195,25 @@ impl Gpu {
             && matches!(kind, Failure::DeviceCreate)
     }
 
+    /// Whether `candidates` is non-empty, every pair of candidates has a distinct
+    /// [`crate::gpu::fallback::Candidate::same_adapter`] identity, and every candidate was tried.
+    ///
+    /// Fails closed when two enumerated adapters share the same `same_adapter` identity (for
+    /// example, identical-model Metal GPUs without distinct PCI IDs), because `order_fallbacks`
+    /// and `first_candidate` deduplicate by `same_adapter` and cannot prove every device was tried.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn all_distinct_candidates_tried(
+        candidates: &[crate::gpu::fallback::Candidate],
+        tried: &[crate::gpu::fallback::Candidate],
+    ) -> bool {
+        !candidates.is_empty()
+            && tried.len() == candidates.len()
+            && candidates.iter().enumerate().all(|(i, candidate)| {
+                !candidates[i + 1..].iter().any(|other| candidate.same_adapter(other))
+                    && tried.iter().any(|seen| seen.same_adapter(candidate))
+            })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn next_instance_fallback(
         can_switch_backend: bool,
