@@ -24,14 +24,7 @@ pub(crate) mod playground {
     use std::marker::PhantomData;
 
     /// Uninhabited zero-sized placeholder for `App::playground` when `devtools` is off.
-    pub(crate) struct Playground<S>(Infallible, PhantomData<fn(S)>);
-
-    impl<S> Playground<S> {
-        #[inline(always)]
-        pub(crate) fn is_enabled(&self) -> bool {
-            match self.0 {}
-        }
-    }
+    pub(crate) use crate::app::tooling_hooks::Playground;
 
     /// Uninhabited placeholder for `RuntimeHooks::playground` when `devtools` is off.
     /// `Option<Box<Live<S>>>` stays pointer-sized (8 B on 64-bit) and always `None` (never

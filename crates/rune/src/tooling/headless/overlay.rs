@@ -57,15 +57,15 @@ impl HeadlessApp for OverlayHeadlessApp {
     }
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn new_gate(&mut self, hz: f64) -> crate::motion_gate::Sampler {
-        self.overlay.new_gate(hz)
+        crate::motion_gate::HeadlessOverlayGateExt::new_gate(&mut self.overlay, hz)
     }
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_before(&mut self, gate: &mut crate::motion_gate::Sampler) {
-        self.overlay.gate_before(gate);
+        crate::motion_gate::HeadlessOverlayGateExt::gate_before(&mut self.overlay, gate);
     }
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
     fn gate_frame(&mut self, gate: &mut crate::motion_gate::Sampler, awake: bool) {
-        self.overlay.gate_frame(gate, awake);
+        crate::motion_gate::HeadlessOverlayGateExt::gate_frame(&mut self.overlay, gate, awake);
     }
     fn overlay_mut(&mut self) -> Option<&mut HeadlessOverlay> { Some(&mut self.overlay) }
     fn overlay_ref(&self) -> Option<&HeadlessOverlay> { Some(&self.overlay) }

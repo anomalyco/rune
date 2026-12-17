@@ -533,7 +533,7 @@ impl<S: 'static> std::ops::Deref for Live<S> {
 
 impl<S: 'static> Live<S> {
     pub(crate) fn new(playground: Playground<S>, spec: &crate::AppSpec<S>, menu: bool) -> Self {
-        let Playground { pages, triggers, sides, stages, sizes, shortcut, bar, enabled: _, scenes: show, fresh, keep, variants, typing, dark: app_dark, folds, widths, group_order } = playground;
+        let (PlaygroundSpec { pages, triggers, sides, stages, sizes, bar, scenes: show, fresh, keep, variants, typing, dark: app_dark, folds, widths, group_order }, shortcut) = playground.into_parts::<PlaygroundSpec<S>>();
         let scene_names: Vec<&'static str> = spec.scenes.iter().map(|(name, _)| *name).collect();
         let mut live_pages = Vec::with_capacity(pages.len());
         let mut page_specs = Vec::with_capacity(pages.len());

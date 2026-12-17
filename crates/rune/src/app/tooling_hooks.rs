@@ -3,13 +3,21 @@
 //! `app` modules (argument slots, `is_headless`, `run*` entry points, and `App::try_into_parts`)
 //! call through [`ToolingHooks`] instead of reaching directly into `tooling`'s CLI flag parser,
 //! help text, headless runner, or launch-timing helpers. While `app` and `tooling` live in the
-//! same crate, the first call lazily invokes `crate::tooling::ensure_registered()`; once
-//! `rune-devtools` splits out, the host crate calls [`register`] directly (or leaves the table
-//! unregistered for lean builds).
+//! same crate, the first call invokes the lazy initializer installed via [`register_bootstrap`]
+//! (falling back to `crate::ensure_el_hooks()` on targets without a pre-main constructor); once
+//! `rune-devtools` splits out, the facade crate installs that bootstrap or leaves the table
+//! unregistered for lean builds.
 
 use std::sync::OnceLock;
 
+use crate::runtime::RuntimeCore;
+
 use super::Args;
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+use super::args::Length;
+use super::args::PreferPrefs;
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+use super::args::Shutter;
 #[cfg(all(
     any(not(target_arch = "wasm32"), feature = "tooling"),
     any(feature = "tooling", all(debug_assertions, feature = "devtools"), test),
@@ -121,10 +129,21 @@ pub(crate) struct ToolingHooks {
 }
 
 static HOOKS: OnceLock<ToolingHooks> = OnceLock::new();
+static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the tooling callback table. The first registration wins.
 pub(crate) fn register(hooks: ToolingHooks) {
     HOOKS.get_or_init(|| hooks);
+}
+
+/// Registers the lazy initializer invoked once on the first [`ToolingHooks`] lookup before
+/// [`register`] has been called. The first registration wins.
+///
+/// Note: `window::host::tooling_hooks::register_default` still retains one direct
+/// `crate::tooling::ensure_window_hooks()` call until its matching `OnceLock<fn()>` bootstrap
+/// slot lands after parallel `window/host/tooling_hooks.rs` prep.
+pub(crate) fn register_bootstrap(boot: fn()) {
+    BOOTSTRAP.set(boot).ok();
 }
 
 #[inline]
@@ -138,7 +157,12 @@ fn get() -> Option<&'static ToolingHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static ToolingHooks> {
-    crate::tooling::ensure_registered();
+    if BOOTSTRAP.get().is_none() {
+        crate::ensure_el_hooks();
+    }
+    if let Some(boot) = BOOTSTRAP.get() {
+        boot();
+    }
     HOOKS.get()
 }
 
@@ -323,4 +347,396 @@ pub(crate) fn connect_hot_session(
 #[inline]
 pub(crate) fn playground_offered_by_env() -> bool {
     get().is_some_and(|hooks| (hooks.playground_offered_by_env)())
+}
+
+/// Type-erased callback used by `App::attach_playground` to attach a [`Playground`] to a window.
+pub(crate) type AttachPlayground<S> = fn(
+    &mut crate::Runtime<S>,
+    Option<Playground<S>>,
+    &crate::AppSpec<S>,
+    Option<Option<String>>,
+    Option<String>,
+    bool,
+) -> Result<(), String>;
+
+/// Type-erased carrier for a window's storybook, given to
+/// [`App::playground`](crate::App::playground).
+///
+/// Keeping this carrier here lets `crate::app` and `crate::window::spec` hold and attach a
+/// playground without importing `crate::playground`; the concrete builder methods and live stage
+/// runtime stay in `crate::playground`.
+#[cfg(any(feature = "devtools", test))]
+pub struct Playground<S: 'static> {
+    inner: Box<dyn std::any::Any>,
+    enabled: bool,
+    shortcut: Option<crate::Shortcut>,
+    attach: AttachPlayground<S>,
+    attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
+    _state: std::marker::PhantomData<fn(S) -> S>,
+}
+
+#[cfg(any(feature = "devtools", test))]
+impl<S: 'static> Playground<S> {
+    #[inline]
+    pub(crate) fn from_spec<T: 'static>(
+        spec: T,
+        enabled: bool,
+        shortcut: Option<crate::Shortcut>,
+        attach: AttachPlayground<S>,
+        attach_headless: fn(&mut crate::Runtime<S>, Self, &crate::AppSpec<S>),
+    ) -> Self {
+        Self {
+            inner: Box::new(spec),
+            enabled,
+            shortcut,
+            attach,
+            attach_headless,
+            _state: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw_spec_mut<T: 'static>(&mut self) -> &mut T {
+        let any: &mut dyn std::any::Any = &mut *self.inner;
+        any.downcast_mut::<T>().expect("Playground spec type mismatch")
+    }
+
+    #[inline]
+    pub(crate) fn into_parts<T: 'static>(self) -> (T, Option<crate::Shortcut>) {
+        let spec = *self.inner.downcast::<T>().expect("Playground spec type mismatch");
+        (spec, self.shortcut)
+    }
+
+    #[inline]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[inline]
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+    }
+
+    #[inline]
+    pub(crate) fn shortcut_key(&self) -> Option<&crate::Shortcut> {
+        self.shortcut.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_shortcut(&mut self, shortcut: Option<crate::Shortcut>) {
+        self.shortcut = shortcut;
+    }
+
+    #[inline]
+    pub(crate) fn attach_fn(&self) -> AttachPlayground<S> {
+        self.attach
+    }
+
+    #[inline]
+    pub(crate) fn attach_headless(self, rt: &mut crate::Runtime<S>, spec: &crate::AppSpec<S>) {
+        (self.attach_headless)(rt, self, spec);
+    }
+}
+
+/// Uninhabited zero-sized placeholder for [`App`](crate::App)'s playground slot when `devtools` is
+/// disabled.
+#[cfg(not(any(feature = "devtools", test)))]
+#[cfg_attr(
+    all(debug_assertions, feature = "json", not(any(feature = "devtools", test))),
+    doc(hidden)
+)]
+pub struct Playground<S: 'static>(std::convert::Infallible, std::marker::PhantomData<fn(S) -> S>);
+
+#[cfg(not(any(feature = "devtools", test)))]
+impl<S: 'static> Playground<S> {
+    #[cfg(all(debug_assertions, feature = "json"))]
+    #[inline(always)]
+    pub(crate) fn into_never<T>(self) -> T {
+        match self.0 {}
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn is_enabled(&self) -> bool {
+        match self.0 {}
+    }
+}
+
+#[cfg_attr(
+    any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
+    allow(dead_code)
+)]
+fn apply_prefer(prefer: PreferPrefs, rt: &mut RuntimeCore) {
+    if let Some(v) = prefer.reduce_motion {
+        rt.set_system_reduced_motion(v);
+    }
+    if let Some(v) = prefer.reduce_transparency {
+        rt.set_system_reduced_transparency(v);
+    }
+    if let Some(v) = prefer.increase_contrast {
+        rt.set_system_increased_contrast(v);
+    }
+}
+
+impl Args {
+    /// Static metadata for every command-line flag Rune's tooling parser accepts in this build.
+    ///
+    /// Alias of [`crate::tooling::flags`].
+    ///
+    /// ```
+    /// use rune::tooling::{Args, flags};
+    ///
+    /// assert_eq!(Args::flags(), flags());
+    /// ```
+    // Kept as `const fn`; `tooling/flags.rs` (pure const table) lowers into `app` when
+    // `rune-devtools` splits into its own crate.
+    pub const fn flags() -> &'static [crate::tooling::FlagSpec] {
+        crate::tooling::flags()
+    }
+
+    pub fn parse() -> Args {
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            super::app_args::set_extra_args(Vec::new());
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            let (args, extra) = match self::try_parse_process_split() {
+                Ok(value) => value,
+                Err(StartError::Help) => {
+                    eprintln!("{}", self::help_text());
+                    super::exit_process(0, "--help")
+                }
+                Err(error) => super::die(&error.message()),
+            };
+            super::app_args::set_extra_args(extra);
+            args
+        }
+    }
+
+    /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
+    ///
+    /// On `wasm32` builds without the `tooling` feature, no CLI flags are parsed: every argument
+    /// is latched into `extra_args` unchanged and default `Args` are returned without linking the
+    /// CLI flag table or help text.
+    pub fn parse_from(argv: Vec<String>) -> Args {
+        self::parse_from(argv)
+    }
+
+    /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
+        self::try_parse_from(argv)
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.plan.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            return Err("--plan needs a non-empty file path or - for stdin");
+        }
+        if self.plan.is_some() && (self.playground.is_some() || self.variant.is_some()) {
+            return Err("--plan specifies story and variant per shot; drop --playground and --variant");
+        }
+        #[cfg(feature = "hot")]
+        let plan_hot_conflict = self.snap_on_patch.is_some() || self.hot_control.is_some();
+        #[cfg(not(feature = "hot"))]
+        let plan_hot_conflict = false;
+        if self.plan.is_some()
+            && (self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some()
+                || self.tree.is_some() || self.trace.is_some() || self.html.is_some() || self.desktop.is_some()
+                || self.script.is_some() || self.clip_out.is_some() || self.list_scenes || self.list_stories.is_some()
+                || self.list_windows || self.first_pixels || self.frames.is_some() || self.duration.is_some()
+                || self.until_idle.is_some() || self.max_duration.is_some() || self.at_mark.is_some() || self.start_mark.is_some()
+                || self.native || self.realtime || self.inspect_socket.is_some() || self.shutter.is_some()
+                || self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()
+                || plan_hot_conflict)
+        {
+            return Err("--plan cannot be combined with single-run capture, script, or listing flags");
+        }
+        if self.plan.is_some() && self.at.is_some_and(|t| !t.is_finite() || t < 0.0) {
+            return Err("--at must be finite and non-negative");
+        }
+        if self.plan.is_some() && self.theme.as_deref().is_some_and(|t| !matches!(t, "dark" | "light")) {
+            return Err("--theme is dark or light");
+        }
+        if self.variant.is_some() && self.playground.is_none() { return Err("--variant needs --playground"); }
+        if self.stage.is_some() && self.playground.is_none() && self.plan.is_none() { return Err("--stage needs --playground"); }
+        if self.stage.is_some() && self.size.is_some() { return Err("--stage conflicts with --size"); }
+        if self.stage.is_some_and(|(w, h)| !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0) {
+            return Err("--stage must be finite and above zero");
+        }
+        if self.text_scale.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("--text-scale must be finite and above zero");
+        }
+        let pixels = self.snap.is_some() || self.video.is_some() || self.out.is_some() || self.strip.is_some() || self.plan.is_some();
+        let frame_range = self.frames.is_some() || self.duration.is_some() || self.until_idle.is_some() || self.max_duration.is_some();
+        let crop_target = pixels || frame_range;
+        if self.crop_key.is_some() && !crop_target { return Err("--crop KEY needs --snap, --video, --out, --strip or a frame range"); }
+        if self.whole_window && !crop_target { return Err("--whole-window needs --snap, --video, --out, --strip or a frame range"); }
+        if self.stage_only && (self.playground.is_none() || !crop_target) { return Err("--stage-only needs --playground and pixel output"); }
+        if self.stage_only && self.whole_window { return Err("--stage-only conflicts with --whole-window"); }
+        if !self.fps.is_finite() || self.fps <= 0.0 { return Err("--fps must be finite and above zero"); }
+        if self.shutter.is_some_and(|s| s.validate().is_err()) { return Err("--shutter expects N or N:ANGLE (samples in 1..=64, angle in (0, 360])"); }
+        if self.video_fps.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--video-fps must be finite and above zero"); }
+        if (self.seekable || self.video_fps.is_some()) && self.video.is_none() { return Err("--seekable and --video-fps need --video"); }
+        if (self.video_codec.is_some() || self.prores.is_some() || self.crf.is_some() || self.bitrate.is_some()) && self.video.is_none() { return Err("--codec, --prores, --crf and --bitrate need --video"); }
+        if self.crf.is_some() && self.bitrate.is_some() { return Err("--crf cannot be combined with --bitrate"); }
+        if self.video_codec.is_some() && self.prores.is_some() { return Err("--codec cannot be combined with --prores"); }
+        if self.until_idle.is_some_and(|v| !v.is_finite() || v < 0.0) { return Err("--until-idle must be finite and non-negative"); }
+        if self.max_duration.is_some_and(|v| !v.is_finite() || v <= 0.0) { return Err("--max-duration must be finite and above zero"); }
+        if self.native && (self.until_idle.is_some() || self.max_duration.is_some() || self.clip_out.is_some() || self.shutter.is_some()) { return Err("clip capture and shutter flags require a headless run"); }
+        if self.desktop.is_some() && (self.crop_key.is_some() || self.stage_only || self.until_idle.is_some() || self.clip_out.is_some() || self.list_stories.is_some() || self.shutter.is_some()) { return Err("keyed crop, idle stop, clip metadata, shutter and story listing require a single-window capture; drop --desktop"); }
+        let settle_target = pixels || self.tree.is_some() || self.frames.is_some();
+        if self.settle && !settle_target { return Err("--settle needs --snap, --tree, --video, --out, --strip or --frames"); }
+        if !self.tree_at.is_empty() && self.tree.is_none() { return Err("--tree-at needs --tree"); }
+        if self.cpu_boot.is_some() && self.snap.is_none() { return Err("--cpu-boot needs --snap"); }
+        if self.window_script.is_some() && self.headless() { return Err("--window-script replays in a real window: it does not combine with a headless run (--script, --snap, --tree, ...)"); }
+        if self.inspect_background && self.inspect_socket.is_none() { return Err("--inspect-background requires --inspect-socket"); }
+        if self.inspect_socket.as_ref().is_some_and(|p| p.as_os_str().is_empty()) { return Err("--inspect-socket needs a non-empty socket path"); }
+        if self.inspect_socket.is_some() {
+            #[cfg(feature = "hot")]
+            let inspect_hot_conflict = self.snap_on_patch.is_some() || self.hot_control.is_some();
+            #[cfg(not(feature = "hot"))]
+            let inspect_hot_conflict = false;
+            if self.realtime && self.native {
+                return Err("--inspect-socket cannot combine --realtime with --native");
+            }
+            if self.duration == Some(Length::Auto) {
+                return Err("--inspect-socket with --duration requires a numeric duration in seconds, not auto");
+            }
+            if let Some(Length::Seconds(d)) = self.duration
+                && (!d.is_finite() || d <= 0.0)
+            {
+                return Err("--duration with --inspect-socket must be finite and above zero");
+            }
+            if self.desktop.is_some() {
+                return Err("--inspect-socket cannot combine with --desktop backdrop capture (use --realtime --inspect-socket for multi-window headless inspect with cross-window input)");
+            }
+            if self.snap.is_some()
+                || self.plan.is_some()
+                || self.tree.is_some()
+                || self.html.is_some()
+                || (!self.native && (self.script.is_some() || self.trace.is_some() || self.frames.is_some() || self.out.is_some()))
+                || self.video.is_some()
+                || self.strip.is_some()
+                || self.list_scenes
+                || self.list_stories.is_some()
+                || self.until_idle.is_some()
+                || self.clip_out.is_some()
+                || self.first_pixels
+                || self.list_windows
+                || self.shutter.is_some()
+                || inspect_hot_conflict
+            {
+                return Err("--inspect-socket cannot combine with one-shot capture, script, export, or listing flags (use --realtime, --duration, or --max-duration for headless mode)");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(
+        any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
+        allow(dead_code)
+    )]
+    pub(crate) fn apply_accessibility_preferences(&self, rt: &mut RuntimeCore) {
+        apply_prefer(self.prefer, rt);
+        if let Some(scale) = self.text_scale {
+            rt.set_system_text_scale(scale);
+        }
+    }
+
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))),
+        allow(dead_code)
+    )]
+    pub(crate) fn apply_accessibility_preferences_with(&self, fallback: &Args, rt: &mut RuntimeCore) {
+        apply_prefer(self.prefer.merge(fallback.prefer), rt);
+        if let Some(scale) = self.text_scale.or(fallback.text_scale) {
+            rt.set_system_text_scale(scale);
+        }
+    }
+
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))),
+        allow(dead_code)
+    )]
+    pub(crate) fn video_rate(&self) -> f64 { self.video_fps.unwrap_or(self.fps) }
+
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))),
+        allow(dead_code)
+    )]
+    pub(crate) fn capture_crop_requested(&self) -> bool { self.crop_key.is_some() || self.stage_only }
+
+    /// Whether `--inspect-socket` runs against an offscreen GPU headless host rather than a live
+    /// OS window.
+    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
+    #[cfg_attr(
+        any(target_arch = "wasm32", not(any(feature = "tooling", feature = "devtools", test))),
+        allow(dead_code)
+    )]
+    pub(crate) fn headless_inspect_socket(&self) -> bool {
+        self.inspect_socket.is_some() && self.headless()
+    }
+
+    pub fn headless(&self) -> bool {
+        #[cfg(feature = "hot")]
+        if self.snap_on_patch.is_some() { return true; }
+        self.snap.is_some()
+            || self.plan.is_some()
+            || self.tree.is_some()
+            || self.html.is_some()
+            || (!self.native
+                && (self.script.is_some() || self.trace.is_some() || self.frames.is_some() || self.duration.is_some() || self.out.is_some()))
+            || self.video.is_some()
+            || self.strip.is_some()
+            || self.list_scenes
+            || self.list_stories.is_some()
+            || self.until_idle.is_some()
+            || self.max_duration.is_some()
+            || self.clip_out.is_some()
+            || self.first_pixels
+            || self.list_windows
+            || self.desktop.is_some()
+            || (self.inspect_socket.is_some() && self.realtime && !self.native)
+    }
+}
+
+#[cfg(any(feature = "tooling", feature = "devtools", test))]
+impl Shutter {
+    /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`) of
+    /// integer frame `frame_index` at `fps`, computed directly from integer indices for zero drift.
+    #[cfg_attr(
+        any(
+            target_arch = "wasm32",
+            not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))
+        ),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn sample_time(self, frame_index: u64, sample_index: u32, fps: f64) -> f64 {
+        let offset =
+            (f64::from(sample_index) + 0.5) / f64::from(self.samples) * self.exposure_fraction();
+        (frame_index as f64 + offset) / fps
+    }
+
+    /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`)
+    /// starting at nominal frame time `frame_start_s` at `fps`.
+    #[cfg_attr(
+        any(
+            target_arch = "wasm32",
+            not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test))
+        ),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn sample_time_from(self, frame_start_s: f64, sample_index: u32, fps: f64) -> f64 {
+        let offset =
+            (f64::from(sample_index) + 0.5) / f64::from(self.samples) * self.exposure_fraction();
+        frame_start_s + offset / fps
+    }
 }

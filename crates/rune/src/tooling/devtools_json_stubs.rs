@@ -27,14 +27,7 @@ pub(crate) mod playground {
     pub(crate) const FILTER: &str = "playground-filter";
 
     #[doc(hidden)]
-    pub struct Playground<S>(Infallible, PhantomData<fn(S)>);
-
-    impl<S> Playground<S> {
-        #[inline(always)]
-        pub(crate) fn is_enabled(&self) -> bool { match self.0 {} }
-        #[inline(always)]
-        pub(crate) fn into_never<T>(self) -> T { match self.0 {} }
-    }
+    pub use crate::app::tooling_hooks::Playground;
 
     pub(crate) struct Live<S> {
         never: Infallible,

@@ -12,7 +12,7 @@ use crate::frame::surface_stats::SurfaceCounts;
 use crate::render::Gpu;
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
-use crate::tooling::inspect_socket::HostInspectState;
+use super::inspect_state::HostInspectState;
 use crate::window::DriverBridge;
 
 use super::super::surface::{LoopFrame, TimerFrame, Win, max_surface_dim};

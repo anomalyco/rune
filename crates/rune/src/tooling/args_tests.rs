@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use super::args::{Args, HELP, RELAUNCH_DROPS, decode_argv};
+use super::args::{Args, ArgsParseExt as _, HELP, RELAUNCH_DROPS, decode_argv};
 use super::flags::{FlagId, FlagValue, flag_names, flags, flags_for, lookup_flag};
 
 fn vec_s(items: &[&str]) -> Vec<String> {
@@ -727,7 +727,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<tooling_hooks::TraceHandle>,",
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: inspect_state::HostInspectState,",
     ] {
         assert!(host.contains(gated), "missing release gate in window/host.rs: {gated}");
     }

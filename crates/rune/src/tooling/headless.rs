@@ -64,24 +64,6 @@ mod stepper;
 mod stepper {
     mod stub;
     pub use stub::HeadlessStepper;
-
-    impl<S: 'static> crate::app::App<S> {
-        #[doc(hidden)]
-        #[inline]
-        pub fn headless_stepper(self, config: super::rgba::HeadlessStepperConfig) -> Result<HeadlessStepper<S>, String> {
-            HeadlessStepper::new(self, config)
-        }
-
-        #[doc(hidden)]
-        #[inline]
-        pub fn headless_stepper_with_gpu(
-            self,
-            gpu: std::sync::Arc<crate::render::Gpu>,
-            config: super::rgba::HeadlessStepperConfig,
-        ) -> Result<HeadlessStepper<S>, String> {
-            HeadlessStepper::with_gpu(self, gpu, config)
-        }
-    }
 }
 #[cfg(any(feature = "tooling", feature = "devtools", test))]
 #[path = "headless/timeline.rs"]

@@ -19,7 +19,7 @@ use crate::tooling::inspect_socket::protocol::{
     ERR_WINDOW, FindMethod, InputMethod, Method, RecordStartMethod, SnapMethod,
     WaitCondition, WaitMethod, WindowAppearanceMethod, WindowResizeMethod, hello_result_with_meta,
 };
-use crate::tooling::inspect_socket::semantic::{ActionDispatchError, dispatch_semantic_action};
+use crate::tooling::inspect_socket::semantic::{ActionDispatchError, SemanticTracker, dispatch_semantic_action};
 use crate::tooling::inspect_socket::transport::{
     CaptureWriteJob, IncomingRequest, InspectServer, ReplyHandle,
 };
@@ -150,7 +150,7 @@ impl DesktopInspectBridge for InspectBridge {
         if self.server.take_idle_disconnect() {
             for slot in hosts.iter_mut().flatten() {
                 if let Some(h) = slot.as_inspect_host() {
-                    h.inspect_state_mut().semantic.trim_idle();
+                    if let Some(s) = h.inspect_state_mut().semantic_mut::<SemanticTracker>() { s.trim_idle(); }
                 }
             }
         }
@@ -333,7 +333,7 @@ impl InspectBridge {
                 let idle = host.inspect_is_idle();
                 let revision = host.inspect_rt().commit_generation();
                 let (rt, inspect) = host.inspect_rt_and_state_mut();
-                inspect.semantic.observe(rt, &PrivacyPolicy::Strict);
+                inspect.semantic_or_init::<SemanticTracker>().observe(rt, &PrivacyPolicy::Strict);
                 let tree = tree_json_core(rt, rt.clock);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
@@ -366,10 +366,11 @@ impl InspectBridge {
                     );
                     return;
                 }
+                host.inspect_state_mut().ensure_semantic::<SemanticTracker>();
                 let (rt, inspect) = host.inspect_rt_mut_and_state();
                 match dispatch_semantic_action(
                     rt,
-                    &inspect.semantic,
+                    inspect.semantic::<SemanticTracker>().expect("semantic tracker initialized"),
                     revision,
                     &target,
                     action,
@@ -477,7 +478,7 @@ impl InspectBridge {
                     PrivacyPolicy::Allowlist { keys: allow_keys }
                 };
                 let window_label = (!policy.is_strict()).then(|| key.clone());
-                let deltas = host.inspect_state().semantic.recent_deltas_for_policy(&policy);
+                let deltas = host.inspect_state().semantic::<SemanticTracker>().map_or_else(Vec::new, |s| s.recent_deltas_for_policy(&policy));
                 let opts = CaptureOptions {
                     max_bytes,
                     privacy: policy,
@@ -490,7 +491,7 @@ impl InspectBridge {
                     host.inspect_rt(),
                     clip.as_ref(),
                     None,
-                    Some(host.inspect_state().semantic.id_table()),
+                    host.inspect_state().semantic::<SemanticTracker>().map(SemanticTracker::id_table),
                     Some(&deltas),
                     Some(surface),
                     frame,

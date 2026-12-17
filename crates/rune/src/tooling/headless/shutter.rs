@@ -14,29 +14,6 @@ pub(super) use driver::try_run_shuttered_frame;
 
 pub use crate::app::args::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 
-impl Shutter {
-    /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`) of
-    /// integer frame `frame_index` at `fps`, computed directly from integer indices for zero drift.
-    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    #[inline]
-    pub(crate) fn sample_time(self, frame_index: u64, sample_index: u32, fps: f64) -> f64 {
-        let offset =
-            (f64::from(sample_index) + 0.5) / f64::from(self.samples) * self.exposure_fraction();
-        (frame_index as f64 + offset) / fps
-    }
-
-    /// Exact virtual timestamp (in seconds) for subframe `sample_index` (`0..self.samples`)
-    /// starting at nominal frame time `frame_start_s` at `fps`.
-    #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline]
-    pub(crate) fn sample_time_from(self, frame_start_s: f64, sample_index: u32, fps: f64) -> f64 {
-        let offset =
-            (f64::from(sample_index) + 0.5) / f64::from(self.samples) * self.exposure_fraction();
-        frame_start_s + offset / fps
-    }
-}
-
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 static SRGB_U8_TO_LINEAR: LazyLock<[f32; 256]> =

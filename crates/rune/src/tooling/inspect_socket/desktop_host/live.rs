@@ -134,7 +134,7 @@ impl InspectBridge {
             PrivacyPolicy::Allowlist { keys: allow_keys }
         };
         let (rt, inspect) = host.inspect_rt_and_state_mut();
-        let payload = inspect.semantic.diff_json(
+        let payload = inspect.semantic_or_init::<super::SemanticTracker>().diff_json(
             rt,
             &key,
             frame,
