@@ -47,40 +47,58 @@ impl VulkanCommandPool {
     }
 
     pub(crate) fn reset_after_completion(&mut self, raw_device: &vk::Device) {
-        for fb in self.framebuffers.drain(..) {
+        self.reset_after_completion_with(
             // SAFETY: submission referencing `fb` has finished on the GPU.
-            unsafe { raw_device.destroy_framebuffer(fb) };
-        }
+            |fb| unsafe { raw_device.destroy_framebuffer(fb) },
+            // SAFETY: creates a replacement `TRANSIENT` pool on `raw_device`.
+            |info| unsafe { raw_device.create_command_pool(info) },
+            // SAFETY: all buffers from `pool` are idle.
+            |pool| unsafe { raw_device.destroy_command_pool(pool) },
+            // SAFETY: `bufs` contains idle buffers owned by `pool`.
+            |pool, bufs| unsafe { raw_device.free_command_buffers(pool, bufs) },
+            // SAFETY: all buffers in `pool` are idle.
+            |pool| unsafe { raw_device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()) },
+            // SAFETY: `trim_command_pool` is a no-op if neither Vulkan 1.1 nor `VK_KHR_maintenance1` is present.
+            |pool| unsafe { raw_device.trim_command_pool(pool, vk::CommandPoolTrimFlags::empty()) },
+        );
+    }
+
+    pub(crate) fn reset_after_completion_with(
+        &mut self,
+        mut destroy_fb: impl FnMut(vk::Framebuffer),
+        create_pool: impl FnOnce(&vk::CommandPoolCreateInfo) -> vk::VkResult<vk::CommandPool>,
+        destroy_pool: impl FnOnce(vk::CommandPool),
+        free_bufs: impl FnOnce(vk::CommandPool, &[vk::CommandBuffer]),
+        reset_pool: impl FnOnce(vk::CommandPool) -> vk::VkResult<()>,
+        trim_pool: impl FnOnce(vk::CommandPool),
+    ) {
+        for fb in self.framebuffers.drain(..) { destroy_fb(fb); }
         let commands = core::mem::take(&mut self.current_submission_commands);
         let trim_effect = self.pool_trim.step(PoolTrimEvent::Reset { commands });
         self.free.append(&mut self.discarded);
         let has_unused = !self.free.is_empty();
+        let should_reclaim = has_unused || trim_effect == PoolTrimEffect::RecreatePool;
 
-        if has_unused || trim_effect == PoolTrimEffect::RecreatePool {
+        if should_reclaim {
             let info = vk::CommandPoolCreateInfo { queue_family_index: self.family_index, flags: vk::CommandPoolCreateFlags::TRANSIENT, ..Default::default() };
-            // SAFETY: creates a replacement `TRANSIENT` pool on `raw_device`.
-            if let Ok(new_pool) = unsafe { raw_device.create_command_pool(&info) } {
+            if let Ok(new_pool) = create_pool(&info) {
                 self.submitted.clear();
                 self.free.clear();
-                // SAFETY: all buffers from `self.raw` are idle.
-                unsafe { raw_device.destroy_command_pool(self.raw) };
+                destroy_pool(self.raw);
                 self.raw = new_pool;
                 self.pool_trim.step(PoolTrimEvent::Recreated);
                 return;
             }
             self.pool_trim.step(PoolTrimEvent::RecreateFailed);
             if has_unused {
-                // SAFETY: `self.free` contains idle buffers owned by `self.raw`.
-                unsafe { raw_device.free_command_buffers(self.raw, &self.free) };
+                free_bufs(self.raw, &self.free);
                 self.free.clear();
             }
         }
 
         self.free.append(&mut self.submitted);
-        // SAFETY: all buffers in `self.raw` are idle.
-        unsafe { raw_device.reset_command_pool(self.raw, vk::CommandPoolResetFlags::empty()) }.ok();
-        // SAFETY: `trim_command_pool` is a no-op if neither Vulkan 1.1 nor `VK_KHR_maintenance1` is present.
-        unsafe { raw_device.trim_command_pool(self.raw, vk::CommandPoolTrimFlags::empty()) };
+        reset_pool(self.raw).ok();
+        if should_reclaim { trim_pool(self.raw); }
     }
 
     pub(crate) fn destroy(mut self, raw_device: &vk::Device) {
