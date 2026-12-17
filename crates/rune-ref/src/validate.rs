@@ -1,6 +1,6 @@
 //! [`Scene::validate`]: rejects malformed replay files before CPU allocation or GPU upload.
 
-use crate::{MAX_LAYER_DEPTH, Primitive, Scene};
+use crate::{MAX_LAYER_DEPTH, MAX_LAYER_TARGET_DIM, Primitive, Scene, layer};
 
 /// `"{what} {node} ({source})"`, a primitive [`Scene::validate`] rejects. Out of line: a valid
 /// scene never formats one.
@@ -8,6 +8,40 @@ use crate::{MAX_LAYER_DEPTH, Primitive, Scene};
 #[inline(never)]
 fn reject(what: &str, p: &Primitive) -> String {
     format!("{what} {} ({})", p.node, p.source)
+}
+
+fn validate_layers(
+    primitives: &[Primitive],
+    range: std::ops::Range<usize>,
+    ctx: layer::LayerCtx,
+    additive: bool,
+) -> Result<(), String> {
+    let (mut cursor, end) = (range.start, range.end);
+    let max_dim = f64::from(MAX_LAYER_TARGET_DIM);
+    while cursor < end {
+        let p = &primitives[cursor];
+        if p.params[1] == 8.0 {
+            let close = layer::find_layer_close(primitives, cursor, end);
+            if layer::is_inline_layer(p, additive) {
+                validate_layers(primitives, cursor + 1..close, ctx.inline_child(p.clip), false)?;
+            } else if p.fill[3] > 0.0 {
+                let scope = layer::plan_scope(primitives, cursor, close, ctx);
+                if scope.visible {
+                    let [x0, y0, x1, y1] = scope.target_edges;
+                    let w = f64::from(x1) - f64::from(x0);
+                    let h = f64::from(y1) - f64::from(y0);
+                    if !w.is_finite() || !h.is_finite() || w > max_dim || h > max_dim {
+                        return Err(reject("layer target exceeds maximum size", p));
+                    }
+                    validate_layers(primitives, cursor + 1..close, scope.child_ctx, p.params[0] == 1.0)?;
+                }
+            }
+            cursor = close + 1;
+            continue;
+        }
+        cursor += 1;
+    }
+    Ok(())
 }
 
 impl Scene {
@@ -33,8 +67,10 @@ impl Scene {
             return Err("clear must be premultiplied linear RGBA".into());
         }
         let mut layer_depth = 0usize;
+        let mut has_layers = false;
         for p in &self.primitives {
             if p.params[1] == 8.0 {
+                has_layers = true;
                 // Each open scope holds a full-frame buffer, and the compositor has no layer blur.
                 if layer_depth == MAX_LAYER_DEPTH || p.params[2] != 0.0 {
                     return Err(reject("unsupported layer", p));
@@ -111,6 +147,14 @@ impl Scene {
         }
         if layer_depth != 0 {
             return Err("unclosed layer scope".into());
+        }
+        if has_layers {
+            validate_layers(
+                &self.primitives,
+                0..self.primitives.len(),
+                layer::LayerCtx::root((self.width, self.height)),
+                false,
+            )?;
         }
         Ok(())
     }

@@ -105,9 +105,10 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
         }
         1 => {
             let m = h[0].min(h[1]);
-            let raw = if i.uv[2] > 0.0 { [i.radii[0]; 4] } else { i.radii };
+            let has_hole = i.uv[2] > 0.0 && i.uv[3] > 0.0;
+            let raw = if has_hole { [i.radii[0]; 4] } else { i.radii };
             let mut cov = shadow(q, h, i.params[2].max(0.01), raw.map(|r| r.abs().min(m)));
-            if i.uv[2] > 0.0 {
+            if has_hole {
                 let hole = [i.uv[2] * 0.5, i.uv[3] * 0.5];
                 let at = [p[0] - (i.rect[0] + i.uv[0] + hole[0]), p[1] - (i.rect[1] + i.uv[1] + hole[1])];
                 cov *= clamp(0.5 + sd(at, hole, [i.radii[3]; 4]));
@@ -115,24 +116,33 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
             col = i.fill.map(|c| c * cov);
         }
         2 => {
+            let max_w = atlas.width.min(i32::MAX as u32) as f32;
+            let max_h = atlas.height.min(i32::MAX as u32) as f32;
             let cov = if i.uv[2] > 0.0 || rotated {
                 let span = if i.uv[2] > 0.0 { [i.uv[2], i.uv[3]] } else { [i.rect[2], i.rect[3]] };
                 let px = (p[0] - i.rect[0]) * span[0] / i.rect[2] - 0.5;
                 let py = (p[1] - i.rect[1]) * span[1] / i.rect[3] - 0.5;
-                let x = (i.uv[0] + floorf(px)) as i32;
-                let y = (i.uv[1] + floorf(py)) as i32;
-                let fx = px - floorf(px);
-                let fy = py - floorf(py);
-                mix(
-                    mix(atlas.load(x, y), atlas.load(x + 1, y), fx),
-                    mix(atlas.load(x, y + 1), atlas.load(x + 1, y + 1), fx),
-                    fy,
-                )
+                let (bx, by) = (floorf(px), floorf(py));
+                let (gx, gy) = (i.uv[0] + bx, i.uv[1] + by);
+                if gx >= -1.0 && gy >= -1.0 && gx < max_w && gy < max_h {
+                    let (x, y) = (gx as i32, gy as i32);
+                    let (fx, fy) = (px - bx, py - by);
+                    mix(
+                        mix(atlas.load(x, y), atlas.load(x + 1, y), fx),
+                        mix(atlas.load(x, y + 1), atlas.load(x + 1, y + 1), fx),
+                        fy,
+                    )
+                } else {
+                    0.0
+                }
             } else {
-                atlas.load(
-                    (i.uv[0] + floorf(p[0] - i.rect[0])) as i32,
-                    (i.uv[1] + floorf(p[1] - i.rect[1])) as i32,
-                )
+                let gx = i.uv[0] + floorf(p[0] - i.rect[0]);
+                let gy = i.uv[1] + floorf(p[1] - i.rect[1]);
+                if gx >= 0.0 && gy >= 0.0 && gx < max_w && gy < max_h {
+                    atlas.load(gx as i32, gy as i32)
+                } else {
+                    0.0
+                }
             };
             col = i.fill.map(|c| c * powf(cov, i.params[3]));
         }
@@ -217,6 +227,9 @@ pub(crate) fn fragment(i: &Primitive, atlas: &Atlas, screen: [f32; 2]) -> [f32; 
             let t0 = if lower_open { t0_raw - 2.0 } else { t0_raw };
             let t1 = if upper_open { t1_raw - 2.0 } else { t1_raw };
             let t = if i.uv[2] > 0.0 {
+                if i.uv[3] <= 0.0 {
+                    return [0.0; 4];
+                }
                 let dx = (p[0] - i.rect[0] - i.uv[0]) / i.uv[2];
                 let dy = (p[1] - i.rect[1] - i.uv[1]) / i.uv[3];
                 sqrtf(dx * dx + dy * dy)

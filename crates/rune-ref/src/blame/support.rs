@@ -60,7 +60,10 @@ pub(super) fn layer_scope_may_hit_pixel(
         return false;
     }
     let bounds = if scope.visible {
-        let [lx, ly, rx, ry] = scope.target.map(|v| v as f32);
+        let [lx, ly, rx, ry] = scope.target_edges;
+        if !scope.target_edges.iter().all(|v| v.is_finite()) {
+            return true;
+        }
         let perspective = layer::layer_perspective(p);
         let affine = (p.params[3] == 3.0).then_some([
             p.border[0],
@@ -94,18 +97,20 @@ pub(super) fn layer_scope_may_hit_pixel(
         let mut hi = [p.rect[0] + p.rect[2], p.rect[1] + p.rect[3]];
         let mut any = p.rect[2] > 0.0 && p.rect[3] > 0.0;
         for c in &primitives[start + 1..close] {
-            if c.rect[2] > 0.0 && c.rect[3] > 0.0 {
-                if !any {
-                    lo = [c.rect[0], c.rect[1]];
-                    hi = [c.rect[0] + c.rect[2], c.rect[1] + c.rect[3]];
-                    any = true;
-                } else {
-                    lo = [lo[0].min(c.rect[0]), lo[1].min(c.rect[1])];
-                    hi = [
-                        hi[0].max(c.rect[0] + c.rect[2]),
-                        hi[1].max(c.rect[1] + c.rect[3]),
-                    ];
-                }
+            if c.params[1] == 8.0 || c.params[1] == 9.0 {
+                continue;
+            }
+            let b = layer::primitive_layer_bounds(c);
+            if b[2] <= b[0] || b[3] <= b[1] {
+                continue;
+            }
+            if !any {
+                lo = [b[0], b[1]];
+                hi = [b[2], b[3]];
+                any = true;
+            } else {
+                lo = [lo[0].min(b[0]), lo[1].min(b[1])];
+                hi = [hi[0].max(b[2]), hi[1].max(b[3])];
             }
         }
         if !any {

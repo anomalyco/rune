@@ -50,7 +50,9 @@ impl LayerCtx {
 
 pub(crate) struct PlannedScope {
     pub(crate) child_ctx: LayerCtx,
-    /// Integer-aligned target edges `[x0, y0, x1, y1]` in device pixels.
+    /// Exact `f32` target edges `[x0, y0, x1, y1]` in device pixels before `i32` clamping.
+    pub(crate) target_edges: [f32; 4],
+    /// Integer-aligned target edges `[x0, y0, x1, y1]` in device pixels, clamped to `i32`.
     pub(crate) target: [i32; 4],
     /// Edges propagated to an enclosing uncached parent (after any turn).
     pub(crate) outer: [f32; 4],
@@ -76,6 +78,25 @@ pub(crate) fn find_layer_close(primitives: &[Primitive], start: usize, end: usiz
 /// Whether a layer's clip matches a hardware scissor (`layers/plan.rs` `is_scissor_clip`).
 pub(crate) fn is_scissor_clip(clip: [f32; 4], fade: [f32; 4]) -> bool {
     clip == NO_CLIP || (fade == [0.0; 4] && clip.iter().all(|&v| (v - roundf(v)).abs() < 1e-3))
+}
+
+/// Whether a layer open (`kind == 8`) can render inline with a scissor clip instead of an
+/// offscreen target.
+pub(crate) fn is_inline_layer(p: &Primitive, additive: bool) -> bool {
+    let clip_radii = if matches!(p.params[3], 3.0 | 5.0) {
+        p.clip_radii.unwrap_or([0.0; 4])
+    } else {
+        p.clip_radii.unwrap_or(p.border)
+    };
+    !additive
+        && p.params[3] == 0.0
+        && p.fill[3] == 1.0
+        && p.params[0] == 0.0
+        && p.params[2] == 0.0
+        && crate::shader::pack_clip_radii(p.clip, clip_radii) == 0
+        && is_scissor_clip(p.clip, p.fade)
+        && p.radii[3] == 0.0
+        && p.turn.is_none()
 }
 
 /// Upright bounds of edges `r` (`[x0, y0, x1, y1]`) under row-major 2×3 affine `m`.
@@ -444,14 +465,17 @@ pub(crate) fn plan_scope(
         _ => target_edges,
     };
 
+    let clamp_i32 = |v: f32| {
+        if v.is_nan() {
+            0
+        } else {
+            v.clamp(i32::MIN as f32, i32::MAX as f32) as i32
+        }
+    };
     PlannedScope {
         child_ctx,
-        target: [
-            target_edges[0] as i32,
-            target_edges[1] as i32,
-            target_edges[2] as i32,
-            target_edges[3] as i32,
-        ],
+        target_edges,
+        target: target_edges.map(clamp_i32),
         outer,
         visible,
     }

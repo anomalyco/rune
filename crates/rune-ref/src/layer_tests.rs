@@ -85,3 +85,32 @@ fn plan_scope_ignores_empty_declared_rect_when_unioning_children() {
     let empty_scope = plan_scope(&empty_prims, 0, 1, LayerCtx::root((1024, 1024)));
     assert!(!empty_scope.visible);
 }
+
+#[test]
+fn plan_scope_preserves_exact_f32_target_edges_and_clamps_i32_target() {
+    let mut open = prim(8.0, 0.0, 0.0);
+    open.rect = [0.0; 4];
+    open.params[3] = 3.0; // affine
+    open.border = [1e-8, 0.0, 0.0, 1.0];
+
+    let mut child = prim(0.0, 0.0, 0.0);
+    child.rect = [3_000_000_000.0, 10.0, 512.0, 20.0];
+    child.clip = [-4e9, -4e9, 4e9, 4e9];
+
+    let mut close = prim(9.0, 0.0, 0.0);
+    close.rect = [0.0; 4];
+
+    let pos = [open.clone(), child.clone(), close.clone()];
+    let scope = plan_scope(&pos, 0, 2, LayerCtx::root((64, 64)));
+    assert!(scope.visible);
+    assert_eq!(scope.target_edges, [3_000_000_000.0, 9.0, 3_000_000_512.0, 31.0]);
+    assert_eq!(scope.target, [i32::MAX, 9, i32::MAX, 31]);
+
+    open.border = [-1e-8, 0.0, 0.0, 1.0];
+    child.rect = [-3_000_000_512.0, 10.0, 512.0, 20.0];
+    let neg = [open, child, close];
+    let neg_scope = plan_scope(&neg, 0, 2, LayerCtx::root((64, 64)));
+    assert!(neg_scope.visible);
+    assert_eq!(neg_scope.target_edges, [-3_000_000_512.0, 9.0, -3_000_000_000.0, 31.0]);
+    assert_eq!(neg_scope.target, [i32::MIN, 9, i32::MIN, 31]);
+}

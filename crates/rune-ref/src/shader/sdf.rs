@@ -223,6 +223,9 @@ pub(super) fn ring_arc(p: [f32; 2], size: [f32; 2], radii: [f32; 4], bw: f32) ->
     (s, s_tl + arc[0])
 }
 pub(super) fn dash_cov(s: f32, total: f32, d: [f32; 3]) -> f32 {
+    if d[0] <= 0.0 || d[1] <= 0.0 {
+        return 0.0;
+    }
     let nominal = d[0] + d[1];
     let k = total.max(0.001) / ((floorf(total / nominal + 0.5)).max(1.0) * nominal);
     let period = nominal * k;
