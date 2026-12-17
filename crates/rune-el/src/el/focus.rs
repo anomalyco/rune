@@ -128,6 +128,8 @@ use crate::states::downcast;
     /// [`crate::El::caret_browsing`]: opt-in keyboard caret browsing on selectable text or a
     /// `selection_group(true)` container.
     pub caret_browsing: bool,
+    /// [`crate::El::caret_on_pointer_focus`]: paint the collapsed caret on pointer focus too.
+    pub caret_on_pointer_focus: bool,
     /// [`crate::El::caret_row_stops`]: opt-in per-row `Tab` / `Shift+Tab` caret stops inside a
     /// `selection_group(true).caret_browsing(true)` host, interleaved with each row's focusable
     /// controls and inline links.
@@ -185,6 +187,7 @@ impl crate::cold::Empty for FocusSpec {
         key: None,
         key_preview: None,
         caret_browsing: false,
+        caret_on_pointer_focus: false,
         caret_row_stops: false,
     };
 }

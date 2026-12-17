@@ -54,6 +54,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         key,
         key_preview,
         caret_browsing,
+        caret_on_pointer_focus,
         caret_row_stops,
     } = b;
     a.physical.is_some() == physical.is_some()
@@ -102,6 +103,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         && a.key.is_some() == key.is_some()
         && a.key_preview.is_some() == key_preview.is_some()
         && a.caret_browsing == *caret_browsing
+        && a.caret_on_pointer_focus == *caret_on_pointer_focus
         && a.caret_row_stops == *caret_row_stops
 }
 

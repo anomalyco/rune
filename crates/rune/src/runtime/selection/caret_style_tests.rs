@@ -354,6 +354,20 @@ fn secondary_carets_text_geometry_and_caret_browsing_use_caret_style() {
     brt.pointer_down(r[0] + 1.0, r[1] + r[3] * 0.5);
     brt.pointer_up(r[0] + 1.0, r[1] + r[3] * 0.5);
     brt.frame(0.0);
+    assert!(
+        find_caret_instances(&brt).is_empty(),
+        "plain pointer click on caret_browsing(true) must hide painted caret by default",
+    );
+    assert!(
+        brt.elements().into_iter().find(|e| e.key.as_deref() == Some("browse")).unwrap().caret.is_some(),
+        "logical ElementInfo::caret must remain populated on pointer focus",
+    );
+    assert!(
+        brt.core().caret_browse_endpoints().is_some(),
+        "accessibility caret_browse_endpoints must remain populated on pointer focus",
+    );
+    brt.key(KeyEvent::from(Key::Right));
+    brt.frame(0.0);
     let bq = single_caret(&brt);
     assert_eq!(bq.rect[2], 3.0);
     assert_eq!(bq.radii, [1.5; 4]);
@@ -660,6 +674,71 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
     mrt.frame(0.0);
     let m_node = mrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
     assert_eq!(m_node.text().unwrap().cold.caret_style, Some(custom));
+}
+
+#[test]
+fn caret_browsing_pointer_opt_in_and_group_modality_flip_invalidation() {
+    let mut prt = Runtime::new(
+        (),
+        |_, _| {
+            col().size(200.0, 40.0).child(
+                text("always browse")
+                    .key("browse")
+                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                    .selectable(true)
+                    .caret_browsing(true)
+                    .caret_on_pointer_focus()
+                    .caret(CARET_COLOR, SEL_COLOR)
+                    .caret_style(CaretStyle::new().width(3.0).inset(1.0).radius(1.5)),
+            )
+        },
+        (200.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    prt.frame(0.0);
+    let pr = prt.elements().into_iter().find(|e| e.key.as_deref() == Some("browse")).unwrap().rect;
+    prt.pointer_down(pr[0] + 1.0, pr[1] + pr[3] * 0.5);
+    prt.pointer_up(pr[0] + 1.0, pr[1] + pr[3] * 0.5);
+    prt.frame(0.0);
+    let pq = single_caret(&prt);
+    assert_eq!(pq.rect[2], 3.0);
+    assert_eq!(pq.radii, [1.5; 4]);
+
+    let mut grt = Runtime::new(
+        (),
+        |_, _| {
+            col()
+                .key("doc")
+                .size(200.0, 60.0)
+                .selection_group(true)
+                .caret_browsing(true)
+                .caret(CARET_COLOR, SEL_COLOR)
+                .child(
+                    text("first line")
+                        .key("p1")
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .selectable(true),
+                )
+        },
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    grt.frame(0.0);
+    grt.key(KeyEvent::from(Key::Tab));
+    grt.frame(0.0);
+    let _ = single_caret(&grt);
+    grt.frame(0.0);
+    let r = grt.elements().into_iter().find(|e| e.key.as_deref() == Some("p1")).unwrap().rect;
+    grt.pointer_down(r[0] + 1.0, r[1] + r[3] * 0.5);
+    grt.pointer_up(r[0] + 1.0, r[1] + r[3] * 0.5);
+    grt.frame(0.0);
+    assert!(
+        find_caret_instances(&grt).is_empty(),
+        "flipping keyboard focus modality off on selection_group must dirty and hide painted caret",
+    );
+    grt.key(KeyEvent::from(Key::Right));
+    grt.frame(0.0);
+    let _ = single_caret(&grt);
 }
 
 #[test]

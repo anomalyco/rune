@@ -181,6 +181,7 @@ impl InhBaseKey {
         .phase
         .selection()
         .filter(|sel| sel.far.is_none() && sel.anchor == sel.focus)
+        .filter(|_| rt.caret_browsing_focused_host().is_some_and(|h| rt.caret_browse_caret_visible(h)))
         .and_then(|_| rt.caret_browse_focus_in(&rt.tree.nodes))
         .map(|(fi, _, _)| fi);
     if let Some(fi) = collapsed_caret

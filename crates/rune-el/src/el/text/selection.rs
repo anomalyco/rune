@@ -75,13 +75,15 @@ impl El {
     }
     /// Opts an [`El::selectable`] text element or [`El::selection_group`] container into keyboard
     /// caret browsing, as in Chrome's caret browsing mode: the element becomes focusable via click
-    /// or Tab, draws a 1.5 pt caret when focused and collapsed (coloured by [`El::caret`], else
-    /// [`El::color`] / [`Cx::foreground`](crate::Cx::foreground)), moves by character, word, visual
-    /// line, page, and line or document `Home`/`End`, extends the selection with `Shift` across
-    /// mounted sibling texts and unmounted `virtual_rows` / `virtualize` rows in tree order (keeping
-    /// offscreen anchors pinned for copy), collapses a non-empty selection on plain `Left`/`Right`,
-    /// scrolls enclosing viewports to keep the caret in view, preserves `Cmd/Ctrl+C` and
-    /// `Cmd/Ctrl+A`, and publishes the caret and selection to accessibility. Off by default,
+    /// or Tab, draws a 1.5 pt caret when focused and collapsed under keyboard focus modality
+    /// (matching `:focus-visible`, or on pointer focus too via [`El::caret_on_pointer_focus`];
+    /// coloured by [`El::caret`], else [`El::color`] / [`Cx::foreground`](crate::Cx::foreground)),
+    /// moves by character, word, visual line, page, and line or document `Home`/`End`, extends the
+    /// selection with `Shift` across mounted sibling texts and unmounted `virtual_rows` /
+    /// `virtualize` rows in tree order (keeping offscreen anchors pinned for copy), collapses a
+    /// non-empty selection on plain `Left`/`Right`, scrolls enclosing viewports to keep the caret
+    /// in view, preserves `Cmd/Ctrl+C` and `Cmd/Ctrl+A`, and always keeps logical selection,
+    /// arrow-key navigation, and accessibility `TextPattern` endpoints active. Off by default,
     /// leaving ordinary [`El::selectable`] text non-focusable and untouched.
     ///
     /// ```
@@ -100,6 +102,22 @@ impl El {
         if on || self.cold.get().is_some() {
             self.cold_mut().focus.caret_browsing = on;
         }
+        self
+    }
+    /// Show the collapsed [`El::caret_browsing`] caret on pointer focus too, rather than only
+    /// under keyboard focus modality (matching `:focus-visible`). Parallels
+    /// [`El::focus_ring_always`].
+    ///
+    /// ```
+    /// use rune::{El, text};
+    ///
+    /// let _doc: El = text("Always show caret on click")
+    ///     .selectable(true)
+    ///     .caret_browsing(true)
+    ///     .caret_on_pointer_focus();
+    /// ```
+    pub fn caret_on_pointer_focus(mut self) -> Self {
+        self.cold_mut().focus.caret_on_pointer_focus = true;
         self
     }
     /// What copying a text selection inside this element puts on the clipboard (Cmd+C and the
