@@ -268,3 +268,314 @@ pub(crate) fn build_buf_img_copy_checked(
         },
     }))
 }
+
+/// Maximum number of consecutive independent buffer copies tracked before flushing conservatively.
+pub(crate) const MAX_PENDING_SPANS: usize = 32;
+
+/// Half-open byte range `[start, end)` within a single `VkBuffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct BufferSpan {
+    pub(crate) buffer: vk::Buffer,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl BufferSpan {
+    /// Creates a half-open `[start, end)` span for `buffer`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(buffer: vk::Buffer, start: u64, end: u64) -> Self {
+        Self { buffer, start, end }
+    }
+
+    /// Returns `true` when `self` and `other` share a buffer handle and have non-empty overlap.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn overlaps(self, other: Self) -> bool {
+        self.buffer.as_raw() == other.buffer.as_raw()
+            && self.start < other.end
+            && other.start < self.end
+    }
+}
+
+/// Bounded inline tracker for consecutive independent buffer-to-buffer copies whose trailing
+/// global `TRANSFER -> ALL_COMMANDS | HOST` barrier has been deferred.
+///
+/// # Non-aliasing invariant
+/// Every `VulkanBuffer` and `UploadSlab` is allocated exclusively through `VulkanAllocator`
+/// (disjoint TLSF subranges or dedicated `VkDeviceMemory` allocations) and retained in
+/// `EncoderUses` until submission completes, so distinct live `vk::Buffer` handles on the same
+/// device cannot alias or be recycled within a recording encoder.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingTransferBatch {
+    reads: [BufferSpan; MAX_PENDING_SPANS],
+    writes: [BufferSpan; MAX_PENDING_SPANS],
+    len: u8,
+}
+
+impl Default for PendingTransferBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PendingTransferBatch {
+    /// Creates an empty pending batch with zero heap allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        const EMPTY: BufferSpan = BufferSpan::new(vk::Buffer::null(), 0, 0);
+        Self { reads: [EMPTY; MAX_PENDING_SPANS], writes: [EMPTY; MAX_PENDING_SPANS], len: 0 }
+    }
+
+    /// Returns `true` when no copies await a deferred transfer-write barrier.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns `true` when recording a copy from `src` to `dst` requires flushing the deferred
+    /// barrier first due to a RAW, WAW, or WAR hazard against the pending run, or because the
+    /// inline span cap is full.
+    #[must_use]
+    pub(crate) fn needs_flush_before(&self, src: BufferSpan, dst: BufferSpan) -> bool {
+        let count = usize::from(self.len);
+        if count >= MAX_PENDING_SPANS {
+            return true;
+        }
+        for i in 0..count {
+            if src.overlaps(self.writes[i])
+                || dst.overlaps(self.writes[i])
+                || dst.overlaps(self.reads[i])
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records a non-conflicting copy after verifying [`Self::needs_flush_before`] returned `false`.
+    pub(crate) fn record(&mut self, src: BufferSpan, dst: BufferSpan) {
+        let idx = usize::from(self.len);
+        debug_assert!(idx < MAX_PENDING_SPANS, "caller must flush before reaching MAX_PENDING_SPANS");
+        self.reads[idx] = src;
+        self.writes[idx] = dst;
+        self.len += 1;
+    }
+
+    /// Clears all pending spans and returns `true` if at least one copy was deferred.
+    #[inline]
+    pub(crate) fn clear(&mut self) -> bool {
+        let had_pending = !self.is_empty();
+        self.len = 0;
+        had_pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use crate::types::{
+        BufferDescriptor, BufferTransition, BufferUsages, BufferUses, CommandEncoderDescriptor,
+        DeviceDescriptor, InstanceDescriptor, MapMode, RequestAdapterOptions,
+    };
+
+    use super::super::command::VulkanCommandEncoder;
+    use super::super::exports;
+    use super::super::vk_ffi as vk;
+    use super::{BufferSpan, MAX_PENDING_SPANS, PendingTransferBatch};
+
+    fn span(buf: u64, start: u64, end: u64) -> BufferSpan {
+        BufferSpan::new(vk::Buffer::from_raw(buf), start, end)
+    }
+
+    fn push_copy(batch: &mut PendingTransferBatch, src: BufferSpan, dst: BufferSpan, barriers: &mut u32) {
+        if batch.needs_flush_before(src, dst) && batch.clear() {
+            *barriers += 1;
+        }
+        batch.record(src, dst);
+    }
+
+    fn open_device() -> Option<(exports::Device, exports::Queue)> {
+        let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
+                .ok()?;
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default())).ok()
+    }
+
+    #[test]
+    fn pending_transfer_batch_groups_independent_and_disjoint_copies() {
+        let mut batch = PendingTransferBatch::default();
+        let mut barriers = 0;
+        assert!(batch.is_empty());
+        assert!(!batch.clear());
+
+        for (i, dst) in [2u64, 3, 4].into_iter().enumerate() {
+            let off = (i as u64) * 64;
+            push_copy(&mut batch, span(1, off, off + 64), span(dst, 0, 64), &mut barriers);
+        }
+        assert_eq!(barriers, 0);
+        assert!(!batch.is_empty());
+        assert!(batch.clear());
+        barriers += 1;
+        assert_eq!(barriers, 1);
+        assert!(batch.is_empty());
+
+        // Adjacent, non-overlapping ranges on the same destination stay grouped.
+        for i in 0..3u64 {
+            push_copy(&mut batch, span(1, i * 64, (i + 1) * 64), span(2, i * 64, (i + 1) * 64), &mut barriers);
+        }
+        assert_eq!(barriers, 1);
+        assert!(batch.clear());
+    }
+
+    #[test]
+    fn pending_transfer_batch_flushes_on_raw_waw_war_and_capacity() {
+        for (a_src, a_dst, b_src, b_dst) in [
+            // RAW (dependent copy)
+            (span(1, 0, 64), span(2, 0, 64), span(2, 32, 96), span(3, 0, 64)),
+            // WAW (overlapping write)
+            (span(1, 0, 64), span(2, 0, 64), span(1, 64, 128), span(2, 32, 96)),
+            // WAR (overwrite prior source)
+            (span(2, 0, 64), span(3, 0, 64), span(1, 0, 64), span(2, 32, 96)),
+        ] {
+            let mut batch = PendingTransferBatch::new();
+            let mut barriers = 0;
+            push_copy(&mut batch, a_src, a_dst, &mut barriers);
+            assert!(batch.needs_flush_before(b_src, b_dst));
+            push_copy(&mut batch, b_src, b_dst, &mut barriers);
+            assert_eq!(barriers, 1);
+            assert!(batch.clear());
+        }
+
+        // Capacity flush at MAX_PENDING_SPANS + 1.
+        let mut batch = PendingTransferBatch::new();
+        let mut barriers = 0;
+        for i in 0..=(MAX_PENDING_SPANS as u64) {
+            push_copy(&mut batch, span(1, i * 4, (i + 1) * 4), span(2, i * 4, (i + 1) * 4), &mut barriers);
+        }
+        assert_eq!(barriers, 1);
+        assert!(batch.clear());
+    }
+
+    #[test]
+    fn live_vulkan_transfer_barrier_coalescing_counts_and_controls() {
+        let Some((edev, equeue)) = open_device() else { return };
+        let (dev, queue) = (&edev.0, &equeue.0);
+        let mk = |size, usage| {
+            dev.create_buffer(&BufferDescriptor { label: None, size, usage, mapped_at_creation: false })
+                .expect("create buffer")
+        };
+        let cmds = |enc: &VulkanCommandEncoder| enc.pool.as_ref().expect("pool").current_submission_commands;
+
+        let rw = BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+        let uniform = BufferUsages::COPY_DST | BufferUsages::COPY_SRC | BufferUsages::UNIFORM;
+        let src = mk(256, rw);
+        let (u0, u1, u2) = (mk(64, uniform), mk(64, uniform), mk(64, uniform));
+        let rb = mk(64, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        let mut payload = [0u8; 256];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        queue.write_buffer(&src, 0, &payload).expect("seed src");
+
+        // 3 independent copies + zero-size + invalid copy + callback stay at 0 barriers until flush.
+        let mut enc = dev.create_command_encoder().expect("enc");
+        assert_eq!((enc.transfer_write_barriers, cmds(&enc)), (0, 1));
+        enc.copy_buffer_to_buffer(&src, 0, &u0, 0, 64).expect("c0");
+        enc.copy_buffer_to_buffer(&src, 64, &u1, 0, 64).expect("c1");
+        enc.copy_buffer_to_buffer(&src, 128, &u2, 0, 64).expect("c2");
+        assert_eq!((enc.transfer_write_barriers, cmds(&enc)), (0, 4));
+        enc.copy_buffer_to_buffer(&src, 0, &u0, 0, 0).expect("zero");
+        assert!(enc.copy_buffer_to_buffer(&u0, 0, &u0, 0, 4).is_err());
+        enc.on_submitted_work_done(|| {});
+        assert_eq!((enc.transfer_write_barriers, cmds(&enc)), (0, 4));
+        let cp = enc.begin_compute_pass();
+        drop(cp);
+        assert_eq!((enc.transfer_write_barriers, cmds(&enc)), (1, 5));
+        assert!(enc.pending_transfer.is_empty());
+        queue.submit(vec![enc.finish().expect("finish")]).expect("submit");
+
+        // Disjoint same-buffer writes stay grouped; WAW/RAW/WAR each emit an intermediate barrier.
+        let mut enc_dj = dev.create_command_encoder().expect("enc_dj");
+        enc_dj.copy_buffer_to_buffer(&src, 0, &u0, 0, 32).expect("dj0");
+        enc_dj.copy_buffer_to_buffer(&src, 32, &u0, 32, 32).expect("dj1");
+        assert_eq!(enc_dj.transfer_write_barriers, 0);
+        enc_dj.flush_pending_transfer_barrier();
+        assert_eq!((enc_dj.transfer_write_barriers, cmds(&enc_dj)), (1, 4));
+        drop(enc_dj);
+
+        for (s0, d0, o0, s1, d1, o1) in [
+            (&src, &u0, 0, &src, &u0, 16), // WAW
+            (&src, &u0, 0, &u0, &u1, 0),   // RAW
+            (&u0, &u1, 0, &src, &u0, 0),   // WAR
+        ] {
+            let mut e = dev.create_command_encoder().expect("enc_haz");
+            e.copy_buffer_to_buffer(s0, 0, d0, o0, 32).expect("h0");
+            e.copy_buffer_to_buffer(s1, 0, d1, o1, 32).expect("h1");
+            assert_eq!(e.transfer_write_barriers, 1);
+            e.flush_pending_transfer_barrier();
+            assert_eq!(e.transfer_write_barriers, 2);
+        }
+
+        // MAP_READ destination flushes immediately and reads back the submitted bytes.
+        let mut enc_rb = dev.create_command_encoder().expect("enc_rb");
+        enc_rb.copy_buffer_to_buffer(&u1, 0, &rb, 0, 64).expect("rb");
+        assert_eq!(enc_rb.transfer_write_barriers, 1);
+        assert!(enc_rb.pending_transfer.is_empty());
+        queue.submit(vec![enc_rb.finish().expect("finish rb")]).expect("submit rb");
+        rb.map_sync(MapMode::Read, 0..64, Some(Duration::from_secs(5))).expect("map");
+        assert_eq!(&*rb.get_mapped_range(0..64).expect("lease"), &payload[64..128]);
+        rb.unmap().expect("unmap");
+
+        // copy_upload_to_buffer shares the deferred barrier path.
+        let (ur0, mut g0) = queue.alloc_upload_slice(64, 4).expect("ur0");
+        g0.copy_from_slice(&[0x33; 64]);
+        g0.flush().expect("f0");
+        let (ur1, mut g1) = queue.alloc_upload_slice(64, 4).expect("ur1");
+        g1.copy_from_slice(&[0x44; 64]);
+        g1.flush().expect("f1");
+        let mut enc_up = dev.create_command_encoder().expect("enc_up");
+        enc_up.copy_upload_to_buffer(&ur0, &u0, 0, 64).expect("up0");
+        enc_up.copy_upload_to_buffer(&ur1, &u1, 0, 64).expect("up1");
+        assert_eq!((enc_up.transfer_write_barriers, cmds(&enc_up)), (0, 3));
+        enc_up.flush_pending_transfer_barrier();
+        assert_eq!((enc_up.transfer_write_barriers, cmds(&enc_up)), (1, 4));
+        drop(enc_up);
+
+        // finish() flushes a pending deferred barrier once before vkEndCommandBuffer.
+        let mut enc_fin = dev.create_command_encoder().expect("enc_fin");
+        enc_fin.copy_buffer_to_buffer(&src, 0, &u0, 0, 64).expect("fin0");
+        enc_fin.copy_buffer_to_buffer(&src, 64, &u1, 0, 64).expect("fin1");
+        assert_eq!(enc_fin.transfer_write_barriers, 0);
+        let cb_fin = enc_fin.finish().expect("finish_fin");
+        assert_eq!(cb_fin.pool.as_ref().expect("pool").current_submission_commands, 4);
+        drop(cb_fin);
+
+        // Abandoned encoder discards pending state without emitting a barrier.
+        let mut enc_drop = dev.create_command_encoder().expect("enc_drop");
+        enc_drop.copy_buffer_to_buffer(&src, 0, &u0, 0, 64).expect("d0");
+        enc_drop.copy_buffer_to_buffer(&src, 64, &u1, 0, 64).expect("d1");
+        enc_drop.discard_with(|_, _| Ok(()));
+        assert_eq!(enc_drop.transfer_write_barriers, 0);
+        assert!(enc_drop.pending_transfer.is_empty());
+
+        // exports::CommandEncoder::begin_compute_pass and transition_resources both flush.
+        let esrc = edev.create_buffer(&BufferDescriptor { label: None, size: 128, usage: rw, mapped_at_creation: false });
+        let edst = edev.create_buffer(&BufferDescriptor { label: None, size: 128, usage: uniform, mapped_at_creation: false });
+        let mut eenc = edev.create_command_encoder(&CommandEncoderDescriptor { label: None });
+        eenc.copy_buffer_to_buffer(&esrc, 0, &edst, 0, Some(64));
+        let ecp = eenc.begin_compute_pass(&exports::ComputePassDescriptor::default());
+        drop(ecp);
+        assert_eq!(eenc.enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 1);
+        eenc.copy_buffer_to_buffer(&esrc, 64, &edst, 64, Some(64));
+        eenc.transition_resources(
+            [BufferTransition { buffer: &edst, state: BufferUses::UNIFORM }].into_iter(),
+            core::iter::empty(),
+        );
+        assert_eq!(eenc.enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 2);
+    }
+}

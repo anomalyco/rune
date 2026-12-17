@@ -284,12 +284,14 @@ impl CommandEncoder {
 
     pub fn transition_resources<'a>(
         &mut self,
-        _buffer_transitions: impl Iterator<Item = BufferTransition<&'a Buffer>>,
+        buffer_transitions: impl Iterator<Item = BufferTransition<&'a Buffer>>,
         texture_transitions: impl Iterator<Item = TextureTransition<&'a Texture>>,
     ) {
+        let has_buf = buffer_transitions.count() != 0;
         let texs: Vec<_> = texture_transitions.collect();
         let hub = &self.hub;
         self.with_enc(|enc| {
+            if has_buf { enc.flush_pending_transfer_barrier(); }
             for tt in texs {
                 let Some(raw) = &tt.texture.raw else { continue };
                 if let Err(err) = super::super::pass_state::transition_texture_selector(enc, raw, tt.selector, tt.state) {
@@ -426,6 +428,7 @@ impl CommandEncoder {
                 return ComputePass::invalid(Arc::clone(&self.enc), hub);
             }
         };
+        enc.flush_pending_transfer_barrier();
         enc.pass_binds.reset();
         ComputePass {
             enc: Arc::clone(&self.enc),
