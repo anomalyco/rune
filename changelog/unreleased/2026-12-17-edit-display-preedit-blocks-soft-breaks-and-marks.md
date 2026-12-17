@@ -1,0 +1,1 @@
+- Fix IME preedit display-block splicing, equal-line-count `remap_lines` remapping, concealed soft-break leakage in `display_soft_breaks`, and selection preedit inline marks in `rune-edit` so composed text matches committed formatting and line ownership with and without display transforms.
