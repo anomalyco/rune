@@ -541,6 +541,7 @@ fn web_edit_rejects_stale_prefix_at_end_and_recovers_after_empty_preedit() {
     assert_eq!(rt.state.text, "Anyt");
     assert_eq!(rt.web_edit_context(&mut mirror), Some(true));
     assert!(!mirror.stale);
+    rt.frame(0.0);
 
     for stale in [
         commit.clone(),
@@ -551,7 +552,8 @@ fn web_edit_rejects_stale_prefix_at_end_and_recovers_after_empty_preedit() {
         assert_eq!(rt.state.text, "Anyt");
         assert_eq!((rt.state.anchor, rt.state.focus), (4, 4));
         assert!(mirror.stale, "rejected stale prefix must invalidate mirror for resync");
-        assert!(rt.web_context(&mut mirror));
+        assert_eq!(rt.web_edit_context(&mut mirror), Some(true));
+        assert_eq!(mirror.text, "Anyt");
     }
 
     // Explicit at_end: true also rejects a strict prefix even on an unsynced Mirror::default().

@@ -590,7 +590,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
-        selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
+        selection: null, copyText: '', composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
@@ -1017,6 +1017,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (document.hidden) return false;
         h.pendingFieldBlur = false;
         h.domFocused = false;
+        h.imeSoftReset = false;
         cancelReconcile();
         send({ kind: 'field_blur', key: h.key });
         return true;
@@ -1364,14 +1365,16 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // No Rune field has the keyboard: nothing to edit, so the field stays empty.
             if (!h.key || h.field !== textField) { textField.value = ''; return; }
             h.compositionPending = false;
+            if (!event.isComposing) h.imeSoftReset = false;
+            else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
             const isPreedit = h.composing || event.isComposing;
-            if (event.isComposing && textField.value !== h.domValue) h.composing = true;
             if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
             changed(textField, isPreedit);
         });
         listen(textField, 'compositionstart', () => {
             if ((h.key && h.field === textField) || isAppImeField(textField)) {
                 h.composing = true;
+                h.imeSoftReset = false;
                 h.composition = '';
                 h.compositionPending = false;
                 h.compositionJustEnded = false;
@@ -1398,8 +1401,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) return;
             h.composition = event.data ?? '';
-            // Re-arm if a soft empty-preedit cancelIme cleared h.composing mid-session.
-            if (h.composition) h.composing = true;
+            // Re-arm once if cancelIme cleared h.composing mid-session on the same snapshot.
+            if (h.composition && h.imeSoftReset) { h.composing = true; h.imeSoftReset = false; }
             h.compositionPending = true;
             const gen = ++h.compositionGen;
             queueMicrotask(() => {
@@ -1428,7 +1431,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
                 }
                 if (!h.key) textField.value = '';
@@ -1438,7 +1441,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.compositionGen += 1;
             const syncBefore = h.syncGen;
             changed(textField);
-            h.composing = false; h.composition = '';
+            h.composing = false; h.imeSoftReset = false; h.composition = '';
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
                 const endGen = ++h.compositionGen;
@@ -1465,7 +1468,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             if (!h.key || h.field !== textField) {
                 if (h.field === textField) {
-                    h.composing = false; h.composition = '';
+                    h.composing = false; h.imeSoftReset = false; h.composition = '';
                     h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
                 }
                 if (!h.key) textField.value = '';
@@ -1473,6 +1476,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             }
             const was = h.composing;
             h.composing = false;
+            h.imeSoftReset = false;
             h.composition = '';
             h.compositionPending = false;
             h.compositionJustEnded = false;
@@ -1758,6 +1762,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const isTempClipboard = event => !!event?.relatedTarget?.hasAttribute?.('data-rune-clipboard');
         const onFieldLostFocus = event => {
             if (h.disposed || h.syncing || field !== h.field || isTempClipboard(event)) return;
+            h.imeSoftReset = false;
             if (!h.key) {
                 if (isAppImeField(field) && h.domFocused) {
                     const gen = h.focusGen;
@@ -2750,12 +2755,16 @@ export function sync(
     const autoCap = wantAppIme ? '' : (autocapitalize || '');
     const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
+    const nextField = secure ? h.password : (useInput ? h.input : h.textarea);
+    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base) {
+        h.imeSoftReset = false;
+    }
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
     h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
     h.password.value = '';
-    h.field = secure ? h.password : (useInput ? h.input : h.textarea);
+    h.field = nextField;
     if (!key && !wantAppIme) {
         h.focusGen += 1;
         h.pendingFieldBlur = false;
@@ -2896,6 +2905,7 @@ export function sync(
 
 // Drops browser composition tracking after Rune finished/cancelled composition (e.g. on blur or hide).
 export function cancelIme(h) {
+    h.imeSoftReset = !!(h.composing && h.key);
     h.composing = false;
     h.composition = '';
     h.compositionPending = false;
