@@ -402,7 +402,8 @@ impl Orient {
     }
 }
 
-pub(crate) fn validate_orient(orient: Orient) -> Result<(), String> {
+#[doc(hidden)]
+pub fn validate_orient(orient: Orient) -> Result<(), String> {
     if orient.is_valid() {
         Ok(())
     } else {

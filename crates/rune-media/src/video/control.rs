@@ -5,7 +5,7 @@
 pub use crate::native_surface::{Pulled, Snapshot, fold};
 
 use super::phases::{Event, Run, Stage, step};
-use super::player::{Clock, Kind, PlayerState};
+use super::player::{Clock, Kind};
 use super::source::MediaSource;
 use super::{Backend, DEFAULT_FRAME, VirtualFrameRequest, WakerSlot, backend, playback_enabled};
 use crate::lock::lock;

@@ -173,7 +173,7 @@ pub use self::android::bridge as android_bridge;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use self::windows::{LayerStatus, LayerSurface};
-use crate::native_surface::{ByteFrame, NativeSurface, SurfaceVideoSource};
+use crate::native_surface::{ByteFrame, NativeSurface};
 use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -378,7 +378,7 @@ pub fn playback_enabled() -> bool {
 #[doc(hidden)]
 pub const IOS_MEDIA_ENABLED: bool = cfg!(feature = "ios-media");
 
-impl SurfaceVideoSource for Shared {
+impl crate::native_surface::SurfaceVideoSource for Shared {
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
         self
     }

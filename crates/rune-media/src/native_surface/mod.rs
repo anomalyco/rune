@@ -147,7 +147,9 @@ pub use types::{
 #[cfg(any(target_os = "linux", test))]
 #[doc(hidden)]
 pub use types::PlaneRecycler;
-pub(crate) use types::{Source, validate_orient};
+pub(crate) use types::Source;
+#[doc(hidden)]
+pub use types::validate_orient;
 #[doc(hidden)]
 pub use video_source::{
     Clock, Kind, PlayerState, Pulled, Snapshot, SurfaceVideoSource, WAKE_MIN, fold,
