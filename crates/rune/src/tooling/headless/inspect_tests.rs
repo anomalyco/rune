@@ -8,15 +8,21 @@ use serde_json::Value;
 
 use super::super::HeadlessWake;
 use super::super::windows::{HostedWindow, OpenedGuard, WindowPool};
-use super::dispatch::HeadlessInspectBridge;
+use super::dispatch::{HeadlessInspectBridge, find_window_index};
+use super::input::{HeadlessInputError, dispatch_headless_input};
+use super::live::{check_headless_batch_input_denied, record_dims_px};
+use super::pacing::{next_paced_tick, sanitize_tick_dur};
 use crate::frame::clock::FrameClock;
 use crate::tooling::inspect_socket::protocol::{
-    ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_SHUTDOWN, ERR_STALE_REVISION, ERR_TIMEOUT,
-    ERR_WINDOW, ParseOutcome, parse_line,
+    ERR_ACTION_REJECTED, ERR_CLOCK, ERR_INPUT, ERR_INPUT_DENIED, ERR_RECORDING, ERR_SHUTDOWN,
+    ERR_STALE_REVISION, ERR_TIMEOUT, ERR_WINDOW, ParseOutcome, parse_line,
 };
 use crate::tooling::inspect_socket::transport::{IncomingRequest, ReplyHandle};
-use crate::tooling::{Args, try_desktop};
-use crate::{App, AppSpec, Color, Cx, El, WindowOptions, col, el, text};
+use crate::tooling::{Args, Ev, Kind, Pos, PreferPrefs, try_desktop};
+use crate::{
+    App, AppSpec, Color, Cx, El, FileDialogChoice, FileDialogOptions, PopupItem, PopupMenu,
+    PowerEvent, Shortcut, UserPresenceError, UserPresenceOptions, WindowOptions, col, el, text,
+};
 
 const fn rgb(r: f32, g: f32, b: f32) -> Color {
     Color { r, g, b, a: 1.0 }
@@ -687,6 +693,279 @@ fn headless_drain_requests_propagates_wake_and_urgent_for_visible_and_hidden() {
     assert_eq!(pool.windows[1].app.rt().stats.commits, hidden_commits_before);
     assert!(!super::pacing::window_needs_immediate_work(&pool.windows[1]));
     assert!(pool.windows[1].app.rt().stale());
+}
+
+fn make_counter_window_with_handle(
+    key: &'static str,
+    init: fn() -> CounterState,
+    options: WindowOptions,
+    args: &Args,
+    wake: HeadlessWake,
+) -> (HostedWindow, crate::AppHandle<CounterState>) {
+    let app = App::new(AppSpec::new(key, (200.0, 120.0), init, counter_view));
+    let handle = app.handle();
+    let win = HostedWindow::from_app(
+        key.into(),
+        app,
+        options,
+        None,
+        false,
+        args,
+        key == "main",
+        key == "main",
+        1.0,
+        true,
+        wake,
+    )
+    .expect("build hosted window");
+    (win, handle)
+}
+
+#[test]
+fn headless_inspect_deny_input_matches_rposition_select_window() {
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let (mut w_main, _) = make_counter_window_with_handle(
+        "main",
+        main_counter_state,
+        WindowOptions::default(),
+        &args,
+        wake.clone(),
+    );
+    let (mut w_dup_ok, _) = make_counter_window_with_handle(
+        "dup",
+        inspector_counter_state,
+        WindowOptions::default(),
+        &args,
+        wake.clone(),
+    );
+    let (mut w_dup_denied, _) = make_counter_window_with_handle(
+        "dup",
+        inspector_counter_state,
+        WindowOptions::default().inspect_deny_input(true),
+        &args,
+        wake.clone(),
+    );
+    step_cpu_frame(&mut w_main, 0.0);
+    step_cpu_frame(&mut w_dup_ok, 0.0);
+    step_cpu_frame(&mut w_dup_denied, 0.0);
+    let mut pool =
+        WindowPool::new(vec![w_main, w_dup_ok, w_dup_denied], &args, &desktop, 1.0, true, wake)
+            .unwrap();
+    let now = crate::time::now();
+    let mut clocks = [FrameClock::new(now), FrameClock::new(now), FrameClock::new(now)];
+    let mut bridge = HeadlessInspectBridge::for_test(None);
+
+    assert_eq!(find_window_index(&pool, "dup"), Some(2));
+    let raw = r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"window":"main","awaitFrame":false,"events":[{"t":0,"window":"dup"},{"t":0,"type":"tap","key":"btn"}]}}"#;
+    let denied = send_rpc(&mut bridge, &mut pool, &mut clocks, raw, now, None)
+        .try_recv()
+        .unwrap();
+    assert_eq!(denied["error"]["code"], ERR_INPUT_DENIED);
+    assert_eq!(denied["error"]["data"]["window"], "dup");
+
+    pool.windows[2].keep_running = false;
+    pool.windows[2].close();
+    assert!(pool.windows[2].finished());
+    assert_eq!(find_window_index(&pool, "dup"), Some(1));
+    let ok = send_rpc(&mut bridge, &mut pool, &mut clocks, raw, now, None)
+        .try_recv()
+        .unwrap();
+    assert!(ok["error"].is_null(), "unexpected error: {ok}");
+    assert_eq!(ok["result"]["window"], "dup");
+}
+
+#[test]
+fn headless_inspect_deny_input_blocks_probed_dialogs_and_pool_wide_events() {
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let (mut w_main, main_handle) = make_counter_window_with_handle(
+        "main",
+        main_counter_state,
+        WindowOptions::default(),
+        &args,
+        wake.clone(),
+    );
+    let (mut w_vault, vault_handle) = make_counter_window_with_handle(
+        "vault",
+        inspector_counter_state,
+        WindowOptions::default().inspect_deny_input(true),
+        &args,
+        wake.clone(),
+    );
+    step_cpu_frame(&mut w_main, 0.0);
+    step_cpu_frame(&mut w_vault, 0.0);
+    let mut pool =
+        WindowPool::new(vec![w_main, w_vault], &args, &desktop, 1.0, true, wake).unwrap();
+    assert_eq!(pool.probe_order(), vec![0, 1]);
+    let now = crate::time::now();
+    let mut clocks = [FrameClock::new(now), FrameClock::new(now)];
+    let mut bridge = HeadlessInspectBridge::for_test(None);
+
+    let make_ev = |kind: Kind| Ev { t: 0.0, kind, pos: Pos::Rel(0.0, 0.0) };
+    let shortcut: Shortcut = "cmd+k".parse().expect("parse shortcut");
+    let pool_wide = [
+        Kind::Reopen,
+        Kind::Power(PowerEvent::WillSleep),
+        Kind::ClipboardChange,
+        Kind::Prefer(PreferPrefs::default()),
+        Kind::TextScale(1.25),
+        Kind::Shortcut(shortcut),
+        Kind::Menu("save".into()),
+    ];
+    for kind in &pool_wide {
+        let batch = [make_ev(kind.clone())];
+        assert_eq!(check_headless_batch_input_denied(&pool, 0, &batch), Some("vault".into()));
+        assert_eq!(
+            dispatch_headless_input(&mut pool, 0, "main", &batch, 1.0, 0.0).err(),
+            Some(HeadlessInputError::Denied("vault".into())),
+        );
+    }
+    let reopen = send_rpc(
+        &mut bridge,
+        &mut pool,
+        &mut clocks,
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"window":"main","events":[{"t":0,"reopen":true}]}}"#,
+        now,
+        None,
+    )
+    .try_recv()
+    .unwrap();
+    assert_eq!(reopen["error"]["code"], ERR_INPUT_DENIED);
+    assert_eq!(reopen["error"]["data"]["window"], "vault");
+
+    main_handle.update(|_, tx| {
+        tx.open_file(FileDialogOptions::default(), |_: &mut CounterState, _, _| {});
+    });
+    vault_handle.update(|_, tx| {
+        tx.open_file(FileDialogOptions::default(), |_: &mut CounterState, _, _| {});
+        let menu = PopupMenu::new().item(PopupItem::new("ok", "OK"));
+        tx.popup_menu(menu, "btn", |_: &mut CounterState, _, _| {});
+        tx.request_user_presence(
+            UserPresenceOptions::new("Unlock vault"),
+            |_: &mut CounterState, _, _| {},
+        );
+    });
+    for w in &mut pool.windows {
+        w.app.drain_updates(&mut w.menus);
+        step_cpu_frame(w, 0.0);
+    }
+
+    // Batch event 0 resolves main's dialog; event 1 probes vault and must be denied at runtime.
+    let batch_resp = send_rpc(
+        &mut bridge,
+        &mut pool,
+        &mut clocks,
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"window":"main","events":[{"t":0,"type":"file-dialog-cancel"},{"t":0,"type":"file-dialog-cancel"}]}}"#,
+        now,
+        None,
+    )
+    .try_recv()
+    .unwrap();
+    assert_eq!(batch_resp["error"]["code"], ERR_INPUT_DENIED);
+    assert_eq!(batch_resp["error"]["data"]["window"], "vault");
+    assert!(pool.windows[0].app.rt().file_dialog().is_none());
+    assert!(pool.windows[1].app.rt().file_dialog().is_some());
+
+    let probed = [
+        Kind::PopupMenu(None),
+        Kind::FileDialog(None),
+        Kind::FileDialogFiles(Vec::new()),
+        Kind::FileDialogChoice(FileDialogChoice::new(Vec::new(), None, Vec::new())),
+        Kind::UserPresence(Err(UserPresenceError::Cancelled)),
+    ];
+    for kind in &probed {
+        let batch = [make_ev(kind.clone())];
+        assert_eq!(check_headless_batch_input_denied(&pool, 0, &batch), Some("vault".into()));
+        assert_eq!(
+            dispatch_headless_input(&mut pool, 0, "main", &batch, 1.0, 0.0).err(),
+            Some(HeadlessInputError::Denied("vault".into())),
+        );
+    }
+    assert!(pool.windows[1].app.rt().popup_menu().is_some());
+    assert!(pool.windows[1].app.rt().file_dialog().is_some());
+    assert!(pool.windows[1].app.rt().user_presence().is_some());
+
+    pool.windows[1].keep_running = false;
+    pool.windows[1].close();
+    assert!(pool.windows[1].finished());
+    for kind in pool_wide.iter().chain(probed.iter()) {
+        assert_eq!(check_headless_batch_input_denied(&pool, 0, &[make_ev(kind.clone())]), None);
+    }
+}
+
+#[test]
+fn headless_inspect_pacing_and_record_start_scale() {
+    let default_tick = Duration::from_secs_f64(1.0 / 60.0);
+    for bad in [0.0, -0.0, -60.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(sanitize_tick_dur(bad), default_tick);
+    }
+    assert_eq!(sanitize_tick_dur(60.0), default_tick);
+    assert_eq!(sanitize_tick_dur(120.0), Duration::from_secs_f64(1.0 / 120.0));
+    assert_eq!(sanitize_tick_dur(1_000_000.0), Duration::from_micros(100));
+    assert_eq!(sanitize_tick_dur(f64::MAX), Duration::from_micros(100));
+    assert_eq!(sanitize_tick_dur(1e-6), Duration::from_secs(3600));
+    assert_eq!(sanitize_tick_dur(f64::MIN_POSITIVE), Duration::from_secs(3600));
+    assert_eq!(sanitize_tick_dur(f64::from_bits(1)), Duration::from_secs(3600));
+
+    let now = crate::time::now();
+    let step = Duration::from_millis(16);
+    assert_eq!(next_paced_tick(None, now, step), now + step);
+    assert_eq!(next_paced_tick(Some(now), now + Duration::from_millis(5), step), now + step);
+    assert_eq!(
+        next_paced_tick(Some(now), now + Duration::from_millis(20), step),
+        now + Duration::from_millis(36),
+    );
+    assert_eq!(next_paced_tick(None, now, Duration::MAX), now);
+    assert_eq!(next_paced_tick(Some(now), now, Duration::MAX), now);
+    assert_eq!(next_paced_tick(Some(now + Duration::from_secs(1)), now, Duration::MAX), now);
+
+    assert_eq!(
+        record_dims_px((200.0, 100.0), 0.5),
+        super::super::capture::clamped_dims_px((200.0, 100.0), 0.5, 8192),
+    );
+    assert_eq!(record_dims_px((200.0, 100.0), 0.5), (100, 50));
+    assert_eq!(record_dims_px((121.0, 61.0), 1.5), (182, 92));
+    assert_eq!(record_dims_px((1.0, 1.0), 0.25), (1, 1));
+    for bad in [0.0, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(record_dims_px((200.0, 100.0), bad), (200, 100));
+    }
+
+    let _opened = OpenedGuard::new();
+    let args = Args::parse_from(["--scale", "1"].map(String::from).into());
+    let desktop = try_desktop(&args, None).unwrap();
+    let wake = HeadlessWake::default();
+    let mut win = make_counter_window("main", main_counter_state, &args, wake.clone());
+    step_cpu_frame(&mut win, 0.0);
+    let mut pool = WindowPool::new(vec![win], &args, &desktop, 1.0, true, wake).unwrap();
+    pool.windows[0].size = (10_000.0, 10_000.0);
+    let mut clocks = vec![FrameClock::new(now)];
+    let mut bridge = HeadlessInspectBridge::for_test(None);
+
+    let start_at = |bridge: &mut HeadlessInspectBridge,
+                    pool: &mut WindowPool,
+                    clocks: &mut [FrameClock],
+                    scale: f32| {
+        let raw = r#"{"jsonrpc":"2.0","id":1,"method":"record.start","params":{"path":"out.mp4"}}"#;
+        let ParseOutcome::Request(request) = parse_line(raw) else {
+            panic!("expected record.start request");
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        let reply = ReplyHandle::new(request.id.clone(), tx);
+        bridge.dispatch_one(IncomingRequest { request, reply }, pool, scale, now, 0.0, clocks, None);
+        rx.try_recv().unwrap()
+    };
+    let half = start_at(&mut bridge, &mut pool, &mut clocks, 0.5);
+    assert_eq!(half["error"]["code"], ERR_RECORDING);
+    assert!(half["error"]["message"].as_str().unwrap_or("").contains("5000x5000"));
+    let nan = start_at(&mut bridge, &mut pool, &mut clocks, f32::NAN);
+    assert_eq!(nan["error"]["code"], ERR_RECORDING);
+    assert!(nan["error"]["message"].as_str().unwrap_or("").contains("10000x10000"));
+    assert!(bridge.recordings.is_empty());
 }
 
 #[cfg(any(unix, windows))]

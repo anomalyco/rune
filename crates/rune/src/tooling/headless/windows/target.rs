@@ -20,14 +20,16 @@ impl WindowPool {
     }
 
     /// Order to probe windows when resolving a keyed element or global shortcut/menu: active
-    /// window first, then remaining windows front to back.
+    /// window first, then remaining live windows front to back.
     pub(in crate::tooling::headless) fn probe_order(&self) -> Vec<usize> {
         let mut order = Vec::with_capacity(self.windows.len());
-        if let Some(a) = self.active {
+        if let Some(a) = self.active
+            && !self.windows[a].finished()
+        {
             order.push(a);
         }
         for &i in self.z.iter().rev() {
-            if Some(i) != self.active {
+            if Some(i) != self.active && !self.windows[i].finished() {
                 order.push(i);
             }
         }
@@ -35,7 +37,11 @@ impl WindowPool {
     }
 
     pub(in crate::tooling::headless) fn default_target(&self) -> usize {
-        self.active.or(self.capture).unwrap_or(0)
+        self.active
+            .filter(|&i| !self.windows[i].finished())
+            .or_else(|| self.capture.filter(|&i| !self.windows[i].finished()))
+            .or_else(|| self.z.iter().rev().copied().find(|&i| !self.windows[i].finished()))
+            .unwrap_or(0)
     }
 
     /// Whether window `i` is the explicitly requested `--window KEY` target and still live.

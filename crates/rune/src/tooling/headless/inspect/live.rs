@@ -166,6 +166,69 @@ pub(super) struct HeadlessRecording {
     pub(super) capture_in_flight: Arc<AtomicBool>,
 }
 
+/// Resolves the window index probed for pop-up menu, file dialog, or user-presence events,
+/// matching `WindowPool::probe_order` and falling back to `cur_idx` when none is pending.
+pub(super) fn resolve_probed_window_index(
+    pool: &WindowPool,
+    cur_idx: usize,
+    predicate: impl Fn(&RuntimeCore) -> bool,
+) -> usize {
+    pool.probe_order()
+        .into_iter()
+        .find(|&i| predicate(pool.windows[i].app.rt()))
+        .unwrap_or(cur_idx)
+}
+
+/// Checks whether dispatching `kind` with current window `cur_idx` would target or probe a window
+/// configured with `inspect_deny_input(true)`.
+pub(super) fn check_headless_event_input_denied(
+    pool: &WindowPool,
+    cur_idx: usize,
+    kind: &Kind,
+) -> Option<String> {
+    let denied_at = |idx: usize| {
+        let win = &pool.windows[idx];
+        win.app_options.is_inspect_input_denied().then(|| win.key.clone())
+    };
+    match kind {
+        Kind::Mark(_) | Kind::AwaitKey { .. } | Kind::SelectWindow(_) => None,
+        Kind::PopupMenu(_) => {
+            denied_at(resolve_probed_window_index(pool, cur_idx, |rt| rt.popup_menu().is_some()))
+        }
+        Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_) => {
+            denied_at(resolve_probed_window_index(pool, cur_idx, |rt| rt.file_dialog().is_some()))
+        }
+        Kind::UserPresence(_) => {
+            denied_at(resolve_probed_window_index(pool, cur_idx, |rt| rt.user_presence().is_some()))
+        }
+        Kind::Reopen
+        | Kind::Power(_)
+        | Kind::ClipboardChange
+        | Kind::Prefer(_)
+        | Kind::TextScale(_) => denied_at(cur_idx).or_else(|| {
+            pool.windows
+                .iter()
+                .find(|w| !w.finished() && w.app_options.is_inspect_input_denied())
+                .map(|w| w.key.clone())
+        }),
+        Kind::Shortcut(_) | Kind::Menu(_) => denied_at(cur_idx).or_else(|| {
+            pool.probe_order()
+                .into_iter()
+                .map(|i| &pool.windows[i])
+                .find(|w| !w.finished() && w.app_options.is_inspect_input_denied())
+                .map(|w| w.key.clone())
+        }),
+        _ => denied_at(cur_idx),
+    }
+}
+
+/// Computes physical recording dimensions matching `WindowSurface` (`dims_px`), defaulting
+/// non-finite or non-positive scales to `1.0` without clamping fractional scales up.
+pub(super) fn record_dims_px(size: (f32, f32), scale: f32) -> (u32, u32) {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    super::super::dims_px(size, s)
+}
+
 /// Checks whether any event in `events` targets a window with `inspect_deny_input(true)`.
 pub(super) fn check_headless_batch_input_denied(
     pool: &WindowPool,
@@ -174,17 +237,14 @@ pub(super) fn check_headless_batch_input_denied(
 ) -> Option<String> {
     let mut cur_idx = initial_idx;
     for ev in events {
-        match &ev.kind {
-            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
-            Kind::SelectWindow(target) => {
-                if let Some(next_idx) = find_window_index(pool, target) {
-                    cur_idx = next_idx;
-                }
+        if let Kind::SelectWindow(target) = &ev.kind {
+            if let Some(next_idx) = find_window_index(pool, target) {
+                cur_idx = next_idx;
             }
-            _ if pool.windows[cur_idx].app_options.is_inspect_input_denied() => {
-                return Some(pool.windows[cur_idx].key.clone());
-            }
-            _ => {}
+            continue;
+        }
+        if let Some(denied) = check_headless_event_input_denied(pool, cur_idx, &ev.kind) {
+            return Some(denied);
         }
     }
     None
@@ -327,10 +387,8 @@ impl HeadlessInspectBridge {
             );
             return;
         }
-        let s = scale.max(1.0);
-        let w = (win.size.0 * s).round().max(1.0) as u32;
-        let h = (win.size.1 * s).round().max(1.0) as u32;
-        if let Some(recorder) = LiveRecorder::start(key, (w, h), config, reply) {
+        let dims = record_dims_px(win.size, scale);
+        if let Some(recorder) = LiveRecorder::start(key, dims, config, reply) {
             self.recordings.push(HeadlessRecording {
                 recorder,
                 next_tick: now,

@@ -28,7 +28,7 @@ use crate::tooling::inspect_socket::transport::{
 use crate::tooling::tree_json_core;
 
 use super::super::windows::WindowPool;
-use super::input::{dispatch_headless_input, enqueue_headless_snap};
+use super::input::{HeadlessInputError, dispatch_headless_input, enqueue_headless_snap};
 use super::live::{HeadlessRecording, check_headless_batch_input_denied};
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.
@@ -522,7 +522,12 @@ impl HeadlessInspectBridge {
                             }));
                         }
                     }
-                    Err(msg) => reply.send_err(
+                    Err(HeadlessInputError::Denied(denied_key)) => reply.send_err(
+                        ERR_INPUT_DENIED,
+                        format!("window {denied_key:?} denies synthetic inspector input"),
+                        Some(json!({ "window": denied_key, "frame": before_frame })),
+                    ),
+                    Err(HeadlessInputError::Input(msg)) => reply.send_err(
                         ERR_INPUT,
                         msg,
                         Some(json!({ "window": key, "frame": before_frame })),
@@ -714,7 +719,7 @@ fn summarize_windows(
 }
 
 pub(super) fn find_window_index(pool: &WindowPool, key: &str) -> Option<usize> {
-    pool.windows.iter().position(|w| !w.finished() && w.key == key)
+    pool.windows.iter().rposition(|w| !w.finished() && w.key == key)
 }
 
 pub(super) fn resolve_window(
