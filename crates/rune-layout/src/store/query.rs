@@ -1,13 +1,16 @@
 //! Queries, dirty propagation, box-written tracking, and parking snapshots for [`LayoutStore`].
 
 use crate::cache::{CompactCache, NO_OVERFLOW};
-use crate::flex::cull::ScrollCullTarget;
+use crate::flex::cull::{ScrollCullTarget, normalize_pinned_children};
 use crate::geom::Size;
 use crate::style::LayoutStyle;
 use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, Layout};
 
 use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotChildIter, SlotId};
-use super::{LayoutStore, ParkedSlotLayout, UNMOUNTED, invalidate_uniform_grid_ancestor};
+use super::{
+    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent,
+    invalidate_uniform_grid_ancestor,
+};
 
 impl LayoutStore {
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -290,8 +293,81 @@ impl LayoutStore {
         self.overflow_uniform_grids(None);
     }
 
+    /// Clears `subroot`'s cached layout and, when uniform grids exist, marks `Overflow` only on
+    /// `subroot` and uniform grids inside its descendant subtree, leaving ancestors and unrelated
+    /// sibling grids on their incremental fast paths.
     #[inline]
-    pub fn set_scroll_cull_targets(&mut self, targets: Vec<ScrollCullTarget>) {
+    pub(crate) fn clear_culled_subtree_cache(&mut self, subroot: SlotId) {
+        let sub = subroot.0;
+        let idx = sub as usize;
+        if idx < self.caches.len() {
+            self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+        }
+        if self.uniform_grids.is_empty() || idx >= self.meta.len() {
+            return;
+        }
+        if let Some(ug) = self.uniform_grids.get_mut(&(sub as u64)) {
+            ug.dirty.step(UniformDirtyEvent::Overflow);
+        }
+        let Self {
+            meta,
+            node_idx,
+            prev_children,
+            curr_children,
+            uniform_grids,
+            scratch,
+            phase,
+            ..
+        } = self;
+        if meta[idx].child_len() == 0 {
+            return;
+        }
+        let is_flattening = *phase == CommitPhase::Flattening;
+        let stack = &mut scratch.hidden_stack;
+        let base = stack.len();
+        let mut cur = sub;
+        let mut remaining = meta.len();
+        while remaining > 0 {
+            remaining -= 1;
+            let Some(m) = meta.get(cur as usize).copied() else {
+                break;
+            };
+            let start = m.child_start as usize;
+            let len = m.child_len() as usize;
+            let arena = if is_flattening && node_idx.get(cur as usize).copied() == Some(UNMOUNTED) {
+                prev_children.as_slice()
+            } else {
+                curr_children.as_slice()
+            };
+            if let Some(end) = start.checked_add(len)
+                && let Some(kids) = arena.get(start..end)
+            {
+                for &child in kids {
+                    if child != sub
+                        && let Some(ug) = uniform_grids.get_mut(&(child as u64))
+                    {
+                        ug.dirty.step(UniformDirtyEvent::Overflow);
+                    }
+                    if child != sub
+                        && meta.get(child as usize).is_some_and(|cm| cm.child_len() != 0)
+                    {
+                        stack.push(child);
+                    }
+                }
+            }
+            if stack.len() <= base {
+                break;
+            }
+            cur = stack.pop().expect("len > base");
+        }
+        stack.truncate(base);
+    }
+
+    #[inline]
+    pub fn set_scroll_cull_targets(&mut self, mut targets: Vec<ScrollCullTarget>) {
+        for target in &mut targets {
+            normalize_pinned_children(&mut target.pinned_children);
+        }
         self.scroll_cull_targets = targets;
     }
 
