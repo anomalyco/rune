@@ -1,6 +1,10 @@
 //! Placement and input policy for native overlays. Coordinates inside a display are points.
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use crate::window::shell_hooks::OnMaterials;
 use crate::{Align, Cx, El, ScreenEdge};
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+type OnMaterials = Box<dyn FnMut(crate::MaterialFrame<'_>)>;
 
 #[path = "configured.rs"]
 mod configured;
@@ -458,7 +462,7 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) present_mode: Option<rune_gpu::PresentMode>,
     pub(crate) keyboard_dispatch: crate::KeyboardDispatch,
     pub(crate) pointer_dispatch: crate::PointerDispatch,
-    pub(crate) on_materials: Option<crate::system_material::OnMaterials>,
+    pub(crate) on_materials: Option<OnMaterials>,
     pub(crate) animate_reveal: bool,
     pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,

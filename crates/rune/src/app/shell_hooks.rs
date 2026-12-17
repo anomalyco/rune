@@ -6,10 +6,10 @@
 //! futures live here (re-exported verbatim from `crate::app`, `crate::power`, `crate::spotlight`,
 //! and `crate::open_url::scheme`) because `app/handle.rs` and `app/requests/shared.rs` stay
 //! private. While `app` and the shell modules live in the same crate, the first call invokes the
-//! optional [`register_bootstrap`] callback or falls back to
-//! `crate::session_lock::ensure_app_shell_hooks()`; once `rune-shell` splits out above
-//! `rune-host`, the facade installs the bootstrap callback (or calls [`register`] directly, or
-//! leaves the table unregistered for lean builds).
+//! lazy initializer installed via [`register_bootstrap`] (falling back to `crate::ensure_el_hooks()`
+//! on targets without a pre-main constructor or when called before one runs); once `rune-shell`
+//! splits out above `rune-host`, the facade installs the bootstrap callback (or calls [`register`]
+//! directly, or leaves the table unregistered for lean builds).
 
 #![forbid(unsafe_code)]
 
@@ -32,7 +32,9 @@ use rune_el::open_url::scheme::{
 // handles once `session_lock.rs`, `shortcuts/service/**`, and `Shared::shortcuts` callers switch
 // over.
 pub(crate) use crate::shortcuts::{
-    Hub as ShortcutsHub, handle_errors as shortcut_errors, handle_owner as shortcut_owner,
+    Hub as ShortcutsHub, app_allow_unmodified as shortcut_allow_unmodified,
+    app_pending_phase as shortcut_pending_phase, app_pending_press as shortcut_pending_press,
+    handle_errors as shortcut_errors, handle_owner as shortcut_owner,
     handle_register_phase as shortcut_register_phase,
     handle_register_press as shortcut_register_press, handle_unregister as shortcut_unregister,
 };
@@ -183,7 +185,6 @@ static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
     feature = "desktop-shell",
     not(any(target_arch = "wasm32", target_os = "android")),
 ))]
-#[allow(dead_code)]
 pub(crate) fn register_bootstrap(boot: fn()) {
     BOOTSTRAP.get_or_init(|| boot);
 }
@@ -216,12 +217,11 @@ fn get() -> Option<&'static AppShellHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static AppShellHooks> {
+    if BOOTSTRAP.get().is_none() {
+        crate::ensure_el_hooks();
+    }
     if let Some(boot) = BOOTSTRAP.get() {
         boot();
-    } else {
-        // Fallback while `runtime/host_hooks_bootstrap.rs`, `lib.rs`, and `session_lock.rs`
-        // stay outside this prep slice; remove once the facade registers `ensure_app_shell_hooks`.
-        crate::session_lock::ensure_app_shell_hooks();
     }
     HOOKS.get()
 }
