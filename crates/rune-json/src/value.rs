@@ -19,9 +19,9 @@ static NULL: Value = Value::Null;
 /// - `Float` holds `-0`, numbers with fractional/exponent syntax, and integers
 ///   outside `i64::MIN..=u64::MAX` that remain finite in `f64`.
 ///
-/// `Drop`, `Clone`, `PartialEq`, and `Debug` are implemented iteratively using
-/// an explicit heap stack so deeply nested values (when `ParseOptions::max_depth`
-/// is raised) never overflow the OS call stack.
+/// `Drop`, `Clone`, `PartialEq`, `Debug`, and `Display` are implemented
+/// iteratively using an explicit heap stack so deeply nested values (when
+/// `ParseOptions::max_depth` is raised) never overflow the OS call stack.
 #[derive(Default)]
 pub enum Value {
     /// JSON `null`.
@@ -74,6 +74,15 @@ impl Value {
         matches!(self, Self::Bool(_))
     }
 
+    /// Returns `true` if this value is `Bool`.
+    ///
+    /// Alias for [`Self::is_bool`].
+    #[inline]
+    #[must_use]
+    pub const fn is_boolean(&self) -> bool {
+        self.is_bool()
+    }
+
     /// Returns `true` if this value is `Int`, `Uint`, or `Float`.
     #[inline]
     #[must_use]
@@ -81,11 +90,41 @@ impl Value {
         matches!(self, Self::Int(_) | Self::Uint(_) | Self::Float(_))
     }
 
+    /// Returns `true` if this value is an integer that fits in `i64`.
+    #[inline]
+    #[must_use]
+    pub fn is_i64(&self) -> bool {
+        self.as_i64().is_some()
+    }
+
+    /// Returns `true` if this value is an integer that fits in `u64`.
+    #[inline]
+    #[must_use]
+    pub fn is_u64(&self) -> bool {
+        self.as_u64().is_some()
+    }
+
+    /// Returns `true` if this value is `Float`.
+    #[inline]
+    #[must_use]
+    pub const fn is_f64(&self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
     /// Returns `true` if this value is `String`.
     #[inline]
     #[must_use]
     pub const fn is_str(&self) -> bool {
         matches!(self, Self::String(_))
+    }
+
+    /// Returns `true` if this value is `String`.
+    ///
+    /// Alias for [`Self::is_str`].
+    #[inline]
+    #[must_use]
+    pub const fn is_string(&self) -> bool {
+        self.is_str()
     }
 
     /// Returns `true` if this value is `Array`.
@@ -172,6 +211,17 @@ impl Value {
     pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
         match self {
             Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Consumes this value and returns its element vector if it is `Array`.
+    #[inline]
+    #[must_use]
+    pub fn into_array(mut self) -> Option<Vec<Value>> {
+        // `Value` implements `Drop`, so swap in an empty `Vec` instead of moving out.
+        match &mut self {
+            Self::Array(items) => Some(core::mem::take(items)),
             _ => None,
         }
     }

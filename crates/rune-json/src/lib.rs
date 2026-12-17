@@ -30,6 +30,7 @@ mod macros;
 mod parser;
 mod tape;
 mod value;
+mod value_impls;
 mod writer;
 
 pub use cursor::ArrayIter;
