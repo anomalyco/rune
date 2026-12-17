@@ -28,6 +28,8 @@ mod libheif;
 mod picture;
 #[cfg(target_os = "windows")]
 mod wic;
+#[cfg(test)]
+mod validate_tests;
 
 /// Prefix shared by all graceful codec-unavailable errors returned when no OS/runtime AVIF
 /// decoder is present (mirrors `HeifError::CodecUnavailable`).
@@ -53,17 +55,12 @@ enum BackendError {
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(not(any(target_vendor = "apple", unix, windows)), allow(dead_code))]
 fn invalid(msg: &str) -> ImageError {
     ImageError(format!("AVIF: {msg}"))
 }
 
 #[cold]
 #[inline(never)]
-#[cfg_attr(
-    not(all(any(unix, windows), not(target_vendor = "apple"))),
-    allow(dead_code)
-)]
 fn avif_err(e: &dyn std::fmt::Display) -> ImageError {
     ImageError(format!("AVIF: {e}"))
 }
@@ -74,24 +71,68 @@ fn codec_unavailable(msg: &str) -> ImageError {
     ImageError(format!("{CODEC_UNAVAILABLE_PREFIX}{msg}"))
 }
 
+/// Parses and validates an AVIF container strictly as a single-frame `av01` still (with an
+/// optional `av01` alpha plane) before any OS or runtime decoder backend is loaded or invoked.
+fn parse_and_validate_avif(bytes: &[u8]) -> Result<rune_avif_parse::AvifData, ImageError> {
+    use rune_avif_parse::FourCc;
+
+    let parse_limits = rune_avif_parse::ParseLimits::new()
+        .with_ignore_oversized_icc(true)
+        .with_max_grid_tiles(0);
+    let avif = rune_avif_parse::read_avif_with_limits(bytes, parse_limits)
+        .map_err(|e| avif_err(&e))?;
+    if avif.file_type.is_animated() {
+        return Err(invalid("animated AVIF is not supported"));
+    }
+    if avif.file_type.major_brand != FourCc::AVIF {
+        return Err(invalid("ftyp major brand must be avif"));
+    }
+    if avif.grid.is_some() || avif.alpha_grid.is_some() {
+        return Err(invalid("grid-based AVIF collage is not supported"));
+    }
+    if avif.has_derived_items {
+        return Err(invalid("derived AVIF image items are not supported"));
+    }
+    if avif.primary_item_type != Some(FourCc::AV01) {
+        return Err(invalid(
+            "primary_item_id missing or type is not av01 in iinf box",
+        ));
+    }
+    if avif.primary_item.is_empty() {
+        return Err(invalid("primary AV1 item payload is empty"));
+    }
+    if avif.alpha_item.is_some() && avif.alpha_item_type != Some(FourCc::AV01) {
+        return Err(invalid("alpha item type is not av01 in iinf box"));
+    }
+    if avif.alpha_item.as_ref().is_some_and(Vec::is_empty) {
+        return Err(invalid("alpha AV1 item payload is empty"));
+    }
+    Ok(avif)
+}
+
 /// Decodes an AVIF still to straight-alpha RGBA8 under `limits`.
+///
+/// Validates container structure with pure-Rust `rune-avif-parse` before loading or invoking any
+/// OS/runtime backend so malformed or derived-image containers fail fatally rather than falling
+/// through to secondary decoders.
 pub(super) fn decode_avif(
     bytes: &[u8],
     limits: ImageLimits,
     has_icc: bool,
 ) -> Result<DecodedAvif, ImageError> {
     let frame_size_limit = limits.avif_frame_size_limit().ok_or_else(too_large)?;
+    let avif = parse_and_validate_avif(bytes)?;
 
     #[cfg(target_vendor = "apple")]
     {
-        let _ = frame_size_limit;
+        let _ = (frame_size_limit, avif);
         apple::decode_avif(bytes, limits, has_icc)
     }
 
     #[cfg(all(unix, not(target_vendor = "apple")))]
     {
         let _ = has_icc;
-        let dav1d_err = match dav1d::decode_avif(bytes, limits, frame_size_limit) {
+        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit) {
             Ok(decoded) => return Ok(decoded),
             Err(BackendError::Fatal(err)) => return Err(err),
             Err(BackendError::Unavailable(msg)) => msg,
@@ -108,7 +149,7 @@ pub(super) fn decode_avif(
     #[cfg(target_os = "windows")]
     {
         let _ = has_icc;
-        let dav1d_err = match dav1d::decode_avif(bytes, limits, frame_size_limit) {
+        let dav1d_err = match dav1d::decode_avif(avif, limits, frame_size_limit) {
             Ok(decoded) => return Ok(decoded),
             Err(BackendError::Fatal(err)) => return Err(err),
             Err(BackendError::Unavailable(msg)) => msg,
@@ -129,7 +170,7 @@ pub(super) fn decode_avif(
 
     #[cfg(not(any(target_vendor = "apple", unix, windows)))]
     {
-        let _ = (bytes, has_icc, frame_size_limit);
+        let _ = (bytes, has_icc, frame_size_limit, avif);
         Err(codec_unavailable(
             "no native AVIF decoder backend on this target",
         ))

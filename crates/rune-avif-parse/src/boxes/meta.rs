@@ -129,6 +129,11 @@ impl<'a> Meta<'a> {
             .any(|r| r.kind == FourCc::PREM && r.from == color_id && r.to == alpha_id)
     }
 
+    pub(crate) fn has_derived_items(&self) -> bool {
+        self.items.iter().any(|info| info.item_type.is_derived_image())
+            || self.references.iter().any(|r| r.kind == FourCc::DIMG)
+    }
+
     fn has_alpha_aux(&self, item_id: u32) -> bool {
         self.iprp.associations.iter().any(|assoc| {
             assoc.item_id == item_id
