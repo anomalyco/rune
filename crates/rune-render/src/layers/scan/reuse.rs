@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU8;
 
-use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Renderer, Target, descriptor, slab};
+use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Target, descriptor, slab};
 use crate::hash_bits;
 
 impl Target {

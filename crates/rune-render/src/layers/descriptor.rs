@@ -2,16 +2,17 @@
 //! `Renderer::write_layer_quad`). Core `DescriptorCtx`, `DescriptorCommit`, `SlotMeta`, and the
 //! tracked-encoder registry live in `crate::layers_core::descriptor`.
 
-use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
+use super::super::{Instance, LayerSpec, LayerTransform};
 use super::{CompositeGlobalsState, Layers, Target};
 
 pub use crate::layers_core::descriptor::{
     BatchGuard, DescriptorCommit, DescriptorCtx, DescriptorSlot, PROJECTION_BYTES, QUAD_BYTES,
     SCROLL_FADE_BLUR_UNIFORM_BYTES, SlotMeta, SlotSync,
 };
+#[cfg(test)]
+pub(crate) use crate::layers_core::descriptor::TrackedDescriptorRegistry;
 pub(crate) use crate::layers_core::descriptor::{
-    TrackedDescriptorRegistry, TrackedDescriptorTable, confirm_tracked_encoder,
-    drop_tracked_encoder, register_tracked_encoder,
+    TrackedDescriptorTable, confirm_tracked_encoder, drop_tracked_encoder, register_tracked_encoder,
 };
 
 const _: () = {

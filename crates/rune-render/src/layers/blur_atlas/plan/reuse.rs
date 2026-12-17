@@ -1,7 +1,6 @@
 //! Pooled [`PackedPage`] recycling, `O(C log C)` depth-0 cohort layout reuse, and scratch-backed
 //! Frame-1 depth-0 cohort packing.
 
-use crate::Renderer;
 use crate::layers::plan::rect_of;
 
 use super::super::pack::{

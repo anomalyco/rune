@@ -37,6 +37,7 @@ impl IndexedGap {
 }
 
 pub use rune_paint::backdrop_math::rects_overlap;
+#[cfg(test)]
 pub(crate) use rune_paint::backdrop_math::{gap_touches_region, summarize_gap};
 
 #[inline]

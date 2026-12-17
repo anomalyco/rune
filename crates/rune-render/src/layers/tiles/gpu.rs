@@ -17,6 +17,7 @@ use super::{
     TiledFramePlan, evaluate_tile_admission, pack_tile_coord, push_run_index, target_is_reusable,
     visit_dirty_tile_instances,
 };
+use crate::layers::LayersPrivFxExt as _;
 use crate::{Blend, Instance, LayerSpec, Renderer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

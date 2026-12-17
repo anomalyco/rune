@@ -8,7 +8,6 @@ use super::{
     RetainedTileInfo, TileAdmission, TileGrid, TileKey, TiledCandidate, TiledFramePlan,
     evaluate_tile_admission, scope_is_tileable,
 };
-use crate::Renderer;
 
 fn has_ancestor(mut parent: Option<usize>, plan: &[Layer], pred: impl Fn(usize) -> bool) -> bool {
     while let Some(p) = parent {

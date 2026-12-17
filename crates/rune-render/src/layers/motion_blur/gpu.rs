@@ -4,7 +4,7 @@
 use super::{LayerMotionBlurDraw, MotionBlurPipelines, MotionBlurUniforms, source};
 use crate::layers::{Planned, Target};
 use crate::pass::ActivePass;
-use crate::{Renderer, blend_mode_state, metallib, pipelines::cache};
+use crate::{blend_mode_state, metallib, pipelines::cache};
 use rune_core::BlendMode;
 use std::mem::size_of;
 use std::num::NonZeroU64;

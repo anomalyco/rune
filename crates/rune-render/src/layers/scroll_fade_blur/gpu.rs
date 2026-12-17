@@ -12,7 +12,8 @@ use super::{
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
-use crate::{BlendMode, Instance, Kind, LayerSpec, Renderer};
+use crate::layers::LayersPrivFxExt as _;
+use crate::{BlendMode, Instance, Kind, LayerSpec};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

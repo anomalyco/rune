@@ -6,6 +6,7 @@
 //! pyramid covers only the active packed batch, grows to fit, shrinks past 4× area hysteresis,
 //! and releases after idle frames. Built on the first record; frames without one never touch it.
 
+#[cfg(any(feature = "layer-effects", test))]
 use super::*;
 
 #[cfg(any(feature = "layer-effects", test))]

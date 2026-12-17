@@ -7,6 +7,7 @@
 
 mod batches;
 
+#[cfg(test)]
 pub(crate) use self::batches::{gap_touches_region, summarize_gap};
 pub use self::batches::{plan_batches, rects_overlap};
 use super::{MAX_BACKDROP_BLURS, SLOT, SLOTS, STEP};

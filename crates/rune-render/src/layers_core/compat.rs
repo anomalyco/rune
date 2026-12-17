@@ -42,13 +42,12 @@ pub mod descriptor {
         SCROLL_FADE_BLUR_UNIFORM_BYTES, SlotMeta, SlotSync,
     };
     pub(crate) use super::super::descriptor::{
-        TrackedDescriptorRegistry, TrackedDescriptorTable, confirm_tracked_encoder,
+        TrackedDescriptorTable, confirm_tracked_encoder,
         drop_tracked_encoder, register_tracked_encoder,
     };
 }
 
 pub mod slab {
-    pub(crate) use super::super::slab_bind::image_bind_group_mip;
     pub use super::super::slab_bind::{
         PROJ_BYTES, QUAD_STRIDE, align_projection_stride, bind_group,
     };

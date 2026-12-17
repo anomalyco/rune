@@ -23,6 +23,13 @@ pub use crate::layers_core::slab_bind::{
     PROJ_BYTES, QUAD_STRIDE, align_projection_stride, bind_group,
 };
 
+/// Initial slot capacity allocated on the first isolated layer target (16 slots = 4 KiB
+/// projection slab at 256 B alignment + 2 KiB quad vertex slab).
+pub const INITIAL_CAPACITY: u32 = 16;
+
+/// Hard upper bound on slab slots (16 Mi slots), preventing `u32` power-of-two or byte-size overflow.
+const MAX_SLAB_CAPACITY: u32 = 1 << 24;
+
 /// Computes the byte offset of `slot` in the shared projection uniform slab.
 #[inline]
 pub const fn projection_offset(slot: u32, proj_stride: u64) -> u64 {

@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::super::super::Target;
 use super::super::super::plan::Planned;
 use super::super::has_visible_in_range;
-use crate::{BatchBind, NO_CLIP, Renderer};
+use crate::{BatchBind, NO_CLIP};
 
 impl LayersTilesGpuDrawFxExt for crate::Renderer {
     /// Draws an instance range inside a single tiled cache target, preserving inline hardware

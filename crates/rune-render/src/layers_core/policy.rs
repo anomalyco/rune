@@ -132,7 +132,7 @@ impl SparePolicy {
     pub const STANDARD: Self = Self {
         max_targets: MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: SPARE_BYTES,
-        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
+        trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: None,
     };
 
@@ -142,7 +142,7 @@ impl SparePolicy {
     pub const INTEGRATED_GPU: Self = Self {
         max_targets: IGPU_MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: IGPU_SPARE_BYTES,
-        trim_grace_frames: rest::SPARE_TRIM_GRACE_FRAMES,
+        trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: Some(IGPU_EXCESS_SPARE_GRACE_FRAMES),
     };
 

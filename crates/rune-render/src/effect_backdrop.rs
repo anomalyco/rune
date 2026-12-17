@@ -10,7 +10,7 @@
 //! `ActivePass::split` whenever their clipped rects are pairwise disjoint and intervening draws
 //! do not write into any batch member's rect.
 
-use crate::{Instance, Kind, Renderer};
+use crate::{Instance, Kind};
 pub use rune_paint::backdrop_math::{
     EffectBackdropDraw, EffectBackdropInput, EffectBackdropState, MAX_EFFECT_BACKDROP_BATCH,
     PlannedEffectBackdrop, plan_effect_backdrop_batches, slot_scissor, slot_unclipped_rect_px,

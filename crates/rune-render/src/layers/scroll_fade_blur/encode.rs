@@ -13,7 +13,7 @@ use super::{
     ChildCompositeSpec, ScrollFadeExemptRange, clamp_scissor_rect, intersect_scissor_rects,
     scissor_for_rect_bounded, validated_strip_extent,
 };
-use crate::{ActivePass, BatchBind, BlendMode, EffectBackdropHook, NO_CLIP, Renderer};
+use crate::{ActivePass, BatchBind, BlendMode, EffectBackdropHook, NO_CLIP};
 
 impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
     /// Encodes Pass 0 (source capture into `src`) and Pass 1 (fade-axis blur into `tmp`) for every

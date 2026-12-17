@@ -8,7 +8,7 @@ use super::{MAX_DROP_SHADOWS, checked_viewport};
 use crate::layers::Target;
 use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
-use crate::{BlendMode, Renderer};
+use crate::BlendMode;
 
 impl LayersDropShadowEncodeFxExt for crate::Renderer {
 
