@@ -7,8 +7,8 @@ impl Source for Fake {
     fn take(&self, out: &mut Vec<Presented>) { out.append(&mut self.0.lock().unwrap()); }
 }
 
-fn written(out: &[u8]) -> Vec<serde_json::Value> {
-    String::from_utf8_lossy(out).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+fn written(out: &[u8]) -> Vec<rune_json::Value> {
+    String::from_utf8_lossy(out).lines().map(|l| rune_json::parse_owned(l).unwrap()).collect()
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn lines_wait_for_their_present_time_and_keep_their_order() {
     presents.push(r#"{"t":4"#.into(), Some(3), true, &mut out);
     let lines = written(&out);
     assert_eq!(lines.len(), 3, "frames 1–3 complete in order: {lines:?}");
-    assert_eq!(lines[0]["present_ms"], 25.0);
+    assert_eq!(lines[0]["present_ms"].as_f64(), Some(25.0));
     assert!(lines[0].get("present_dt_ms").is_none(), "the first present has no interval");
     assert_eq!(lines[1]["present_ms"], 33.333);
     assert_eq!(lines[1]["present_dt_ms"], 8.333);
@@ -64,7 +64,7 @@ fn idle_gaps_and_lost_presents_do_not_count_as_intervals() {
 /// Frames `(seq, continuous, present ms)` around a gap; `None` present: never reported.
 /// Returns the last line, which presented 508 ms in, right after the frame before it.
 #[allow(clippy::type_complexity)]
-fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> serde_json::Value {
+fn after_gap(frames: &[(Option<u64>, bool, Option<Option<u64>>)]) -> rune_json::Value {
     let start = crate::time::now();
     let fake = Arc::new(Fake::default());
     let mut presents = Presents::new(fake.clone(), start);
@@ -102,7 +102,7 @@ fn a_present_that_never_came_breaks_the_interval() {
     let last = after_gap(&[(Some(1), true, None)]);
     assert!(last.get("present_dt_ms").is_none(), "{last}");
     // The interval still spans two presented frames drawn back to back.
-    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"], 8.0);
+    assert_eq!(after_gap(&[(Some(1), true, Some(Some(500)))])["present_dt_ms"].as_f64(), Some(8.0));
 }
 
 const HEADER: &str = r#"{"type":"header","launch":"rune","width":480,"height":120,"hz":120.0,"scale":2,"clock":"wall"}"#;
@@ -121,7 +121,7 @@ fn summary_counts_bunched_and_missed_intervals_and_lag() {
         (58.0, Some(66.7), Some(8.4)),
     ];
     for (k, (target, present, dt)) in frames.into_iter().enumerate() {
-        let mut line = serde_json::json!({ "t": k, "n": 1, "target_ms": target });
+        let mut line = rune_json::json!({ "t": k, "n": 1, "target_ms": target });
         line["present_ms"] = present.into();
         if let Some(dt) = dt { line["present_dt_ms"] = dt.into(); }
         trace.push(line.to_string());

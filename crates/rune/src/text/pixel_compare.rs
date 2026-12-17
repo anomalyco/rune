@@ -284,7 +284,7 @@ pub fn available(set: Set) -> Result<(), String> {
 }
 
 /// The layout the CoreText references are drawn from, for `scripts/coretext-reference.swift`.
-pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
+pub fn export(set: Set, scale: f32) -> Result<rune_json::Value, String> {
     let mut text = text_system()?;
     let [regular, bold] = font_paths().map(|p| p.display().to_string());
     let system = system_font_path().map(|p| p.display().to_string());
@@ -297,18 +297,18 @@ pub fn export(set: Set, scale: f32) -> Result<serde_json::Value, String> {
     }
     let mut rows = Vec::new();
     for case in cases(set) {
-        let glyphs: Vec<_> = positions(&mut text, &case, scale).into_iter().map(|(id, x, y)| serde_json::json!([id, x, y])).collect();
-        rows.push(serde_json::json!({
-            "name": case.name, "font": case.font(), "size": case.size, "weight": case.weight, "opsz": case.size, "glyphs": glyphs,
+        let glyphs: Vec<_> = positions(&mut text, &case, scale).into_iter().map(|(id, x, y)| rune_json::json!([id, x, y])).collect();
+        rows.push(rune_json::json!({
+            "name": &case.name, "font": case.font(), "size": case.size, "weight": case.weight, "opsz": case.size, "glyphs": glyphs,
         }));
     }
     let sheets: Vec<_> = [Reference::Smoothed, Reference::Unsmoothed]
         .iter()
-        .flat_map(|r| r.pairs().iter().map(move |p| serde_json::json!({
+        .flat_map(|r| r.pairs().iter().map(move |p| rune_json::json!({
             "file": format!("{}{}-{scale}x.png", r.prefix(), p.name), "smooth": *r == Reference::Smoothed, "fg": p.fg, "bg": p.bg,
         })))
         .collect();
-    Ok(serde_json::json!({
+    Ok(rune_json::json!({
         "scale": scale,
         "width": (SHEET_WIDTH * scale) as u32,
         "height": (sheet_height(set) * scale) as u32,
