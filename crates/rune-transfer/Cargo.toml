@@ -25,7 +25,6 @@ rune-image = { workspace = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 wasm-bindgen = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -47,7 +46,6 @@ rune-x11 = { workspace = true, optional = true }
 [dev-dependencies]
 rune-edit = { workspace = true }
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -8,14 +8,14 @@ autotests = false
 
 [features]
 default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
-# JSON serialization and parsing in `rune`, `rune-core`, `rune-edit`, and `rune-image`
-# (`prefs::Prefs`, `Theme::from_json` / `Theme::from_value`, `Tracked<T>` serde impls,
-# Bodymovin/dotLottie JSON parsing, `TextEdit::history_json` / `restore_history_json`, and
-# `serde_json::Value` inspection APIs such as `Runtime::accessibility_json`, `Runtime::a11y_json`,
-# `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
-# `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
-# so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["full-runtime", "dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-vector/json"]
+# JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
+# `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
+# `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
+# `TextEdit::history_json` / `restore_history_json`, and `rune_json::Value` inspection APIs such as
+# `Runtime::accessibility_json`, `Runtime::a11y_json`, `tooling::set_tree_hook`, and
+# `PassTimings::to_json_value`). On by default and implied by `devtools`, `tooling`, `hot`, and
+# `text-compare`. Disable with `default-features = false` so lean native apps omit `rune-json`.
+json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-vector/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -435,8 +435,6 @@ rune-transfer = { workspace = true }
 rune-vector = { workspace = true }
 raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 rune-codecs = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
@@ -450,7 +448,6 @@ rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
 # Metal on macOS and iOS: present timing and system materials on macOS.
@@ -485,7 +482,6 @@ rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
 rune-render = { workspace = true, features = ["test-hooks"] }
 rune-wgsl = { workspace = true }
-serde_json = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }

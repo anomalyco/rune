@@ -113,7 +113,6 @@ frame-profile = ["rune/frame-profile"]
 [dev-dependencies]
 rune = { workspace = true, default-features = true }
 rune-theme-opencode = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

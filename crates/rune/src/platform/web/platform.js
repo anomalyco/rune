@@ -817,7 +817,7 @@ export function scheduleIdleTask(cb, timeoutMs = 200, fallbackMs = 50) {
     return cancel;
 }
 
-// Matches `MAX_FONT_BYTES` in `rune-text` (`crates/rune-text/src/fonts/full_faces.rs`).
+// Matches `MAX_FONT_BYTES` in `rune-text-fonts` (`crates/rune-text-fonts/src/fonts/full_faces.rs`).
 export const DEFAULT_MAX_FETCH_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 

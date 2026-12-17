@@ -8,8 +8,5 @@ publish = false
 [dependencies]
 rune = { workspace = true, default-features = true }
 
-[dev-dependencies]
-serde_json = { workspace = true }
-
 [lints]
 workspace = true

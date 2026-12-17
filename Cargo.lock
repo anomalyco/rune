@@ -1249,7 +1249,6 @@ name = "react-port"
 version = "0.0.1"
 dependencies = [
  "rune",
- "serde_json",
 ]
 
 [[package]]
@@ -1312,8 +1311,6 @@ dependencies = [
  "rune-win32",
  "rune-window",
  "rune-x11",
- "serde",
- "serde_json",
  "subsecond",
  "wasm-bindgen",
  "web-sys",
@@ -1406,7 +1403,6 @@ dependencies = [
  "rune-json",
  "rune-text",
  "rune-text-types",
- "serde_json",
 ]
 
 [[package]]
@@ -1428,8 +1424,6 @@ dependencies = [
  "rune-text-types",
  "rune-transfer",
  "rune-vector",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1589,7 +1583,6 @@ dependencies = [
  "rune-kit-core",
  "rune-svg",
  "rune-theme-opencode",
- "serde_json",
 ]
 
 [[package]]
@@ -1609,7 +1602,6 @@ dependencies = [
  "rune-svg",
  "rune-theme-opencode",
  "rune-unicode",
- "serde_json",
  "wasm-bindgen",
  "wasmi",
  "web-sys",
@@ -1850,7 +1842,6 @@ dependencies = [
  "rune-spell",
  "rune-text",
  "rune-transfer",
- "serde_json",
  "subsecond",
 ]
 
@@ -1999,7 +1990,6 @@ dependencies = [
  "rune-wayland",
  "rune-win32",
  "rune-x11",
- "serde_json",
  "wasm-bindgen",
 ]
 
@@ -2650,7 +2640,6 @@ dependencies = [
  "js-sys",
  "rune",
  "rune-headless",
- "serde_json",
  "wasm-bindgen",
 ]
 

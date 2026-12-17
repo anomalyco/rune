@@ -8,14 +8,13 @@ description = "Single and rich text-field editing, undo history, IME composition
 [features]
 default = ["json"]
 # JSON undo/redo history serialization (`TextEdit::history_json` / `restore_history_json`).
-# On by default; disable with `default-features = false` to drop `serde_json`.
-json = ["dep:rune-json", "dep:serde_json"]
+# On by default; disable with `default-features = false` to drop `rune-json`.
+json = ["dep:rune-json"]
 
 [dependencies]
 rune-core = { workspace = true }
 rune-json = { workspace = true, optional = true }
 rune-text-types = { workspace = true }
-serde_json = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }

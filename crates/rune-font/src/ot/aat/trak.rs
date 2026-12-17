@@ -1,5 +1,5 @@
 //! Zero-copy Apple AAT `trak` (tracking) table reader with horizontal track-0 linear interpolation
-//! across point sizes (matching `crates/rune-text/src/fonts/trak.rs` and HarfRust).
+//! across point sizes (matching `crates/rune-text-fonts/src/fonts/trak.rs` and HarfRust).
 
 use crate::be::{fixed_at, i16_at, round_f32_to_i32, slice_at, u16_at, u32_at};
 use crate::error::FontError;
