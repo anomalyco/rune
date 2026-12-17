@@ -369,6 +369,34 @@ fn direct_commit_rules_distinguish_ime_substitution_from_raw_keys() {
     };
     assert!(!should_direct_commit(&alt_shortcut, false, "å"));
 
+    let ctrl_kd = |chars: Option<&str>, ign: Option<&str>, alt: bool, cmd: bool, option_as_alt: bool| {
+        ActiveDirectKeyDown {
+            chars: chars.map(Into::into),
+            chars_ignoring_mods: ign.map(Into::into),
+            ctrl: true,
+            cmd,
+            alt,
+            option_as_alt,
+            commit: None,
+        }
+    };
+    // Russian layout Ctrl+Option+, / . and Ctrl+, emit layout punctuation differing from base key.
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, false), false, ","));
+    assert!(should_direct_commit(&ctrl_kd(Some("."), Some("ю"), true, false, false), false, "."));
+    assert!(should_direct_commit(&ctrl_kd(Some(","), Some("б"), false, false, false), false, ","));
+    // Option-as-Alt, Cmd, matching base key (US), whitespace, control bytes, letters, and missing base key stay off.
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, false, true), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some("б"), true, true, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), Some(","), true, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some(" "), true, false, false), false, " "));
+    assert!(!should_direct_commit(&ctrl_kd(Some(" "), Some("б"), true, false, false), false, " "));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{01}"), Some("a"), false, false, false), false, "\u{01}"));
+    assert!(!should_direct_commit(&ctrl_kd(Some("\u{03}"), Some("c"), false, false, false), false, "\u{03}"));
+    assert!(!should_direct_commit(&ctrl_kd(Some("t"), Some("е"), true, false, false), false, "t"));
+    assert!(!should_direct_commit(&ctrl_kd(Some("c"), Some("c"), false, false, false), false, "ç"));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, true, false, false), false, ","));
+    assert!(!should_direct_commit(&ctrl_kd(Some(","), None, false, false, false), false, ","));
+
     assert!(!option_as_alt_matches(OptionAsAlt::None, true, NX_DEVICELALTKEYMASK));
     assert!(option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICELALTKEYMASK));
     assert!(!option_as_alt_matches(OptionAsAlt::OnlyLeft, true, NX_DEVICERALTKEYMASK));
