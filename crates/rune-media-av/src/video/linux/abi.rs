@@ -17,6 +17,7 @@ pub(super) const G_TYPE_BOOLEAN: usize = 5 << 2;
 pub(super) const G_TYPE_INT: usize = 6 << 2;
 pub(super) const G_TYPE_DOUBLE: usize = 15 << 2;
 pub(super) const G_TYPE_STRING: usize = 16 << 2;
+pub(super) const G_SIGNAL_TYPE_STATIC_SCOPE: usize = 1 << 0;
 
 // `GstFormat` (`<gst/gstformat.h>`).
 pub(super) const GST_FORMAT_TIME: c_int = 3;
@@ -44,6 +45,7 @@ pub(super) const GST_MESSAGE_ASYNC_DONE: c_int = 1 << 21;
 
 // `GstStreamType` (`<gst/gststreams.h>`).
 pub(super) const GST_STREAM_TYPE_AUDIO: c_uint = 1 << 1;
+pub(super) const GST_STREAM_TYPE_VIDEO: c_uint = 1 << 2;
 
 // `GstIteratorResult` (`<gst/gstiterator.h>`).
 pub(super) const GST_ITERATOR_DONE: c_int = 0;
@@ -117,6 +119,33 @@ pub(super) struct GTypeClass {
 #[repr(C)]
 pub(super) struct GTypeInstance {
     pub(super) g_class: *mut c_void,
+}
+
+/// Stable GLib 2.0 `GSignalQuery` C ABI layout populated by `g_signal_query`.
+#[repr(C)]
+#[allow(dead_code)]
+pub(super) struct GSignalQuery {
+    pub(super) signal_id: c_uint,
+    pub(super) signal_name: *const c_char,
+    pub(super) itype: usize,
+    pub(super) signal_flags: c_uint,
+    pub(super) return_type: usize,
+    pub(super) n_params: c_uint,
+    pub(super) param_types: *const usize,
+}
+
+impl GSignalQuery {
+    pub(super) const fn zeroed() -> Self {
+        Self {
+            signal_id: 0,
+            signal_name: ptr::null(),
+            itype: 0,
+            signal_flags: 0,
+            return_type: 0,
+            n_params: 0,
+            param_types: ptr::null(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -229,7 +258,9 @@ pub(super) struct GstApi {
     pub(super) g_object_get_property: unsafe extern "C" fn(*mut c_void, *const c_char, *mut GValue),
     pub(super) g_object_class_find_property:
         unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+    pub(super) g_type_name: Option<unsafe extern "C" fn(usize) -> *const c_char>,
     pub(super) g_signal_lookup: Option<unsafe extern "C" fn(*const c_char, usize) -> c_uint>,
+    pub(super) g_signal_query: Option<unsafe extern "C" fn(c_uint, *mut GSignalQuery)>,
     pub(super) g_signal_connect_data: unsafe extern "C" fn(
         *mut c_void,
         *const c_char,
@@ -296,6 +327,8 @@ pub(super) struct GstApi {
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int) -> c_int,
     pub(super) gst_structure_get_fraction:
         unsafe extern "C" fn(*const c_void, *const c_char, *mut c_int, *mut c_int) -> c_int,
+    pub(super) gst_structure_get_name:
+        Option<unsafe extern "C" fn(*const c_void) -> *const c_char>,
     pub(super) gst_structure_get_string:
         unsafe extern "C" fn(*const c_void, *const c_char) -> *const c_char,
     pub(super) gst_sample_get_buffer: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -459,7 +492,9 @@ fn load_and_init_api() -> Result<GstApi, String> {
             g_object_set_property: dlsym_fn(gobj, c"g_object_set_property")?,
             g_object_get_property: dlsym_fn(gobj, c"g_object_get_property")?,
             g_object_class_find_property: dlsym_fn(gobj, c"g_object_class_find_property")?,
+            g_type_name: dlsym_opt(gobj, c"g_type_name"),
             g_signal_lookup: dlsym_opt(gobj, c"g_signal_lookup"),
+            g_signal_query: dlsym_opt(gobj, c"g_signal_query"),
             g_signal_connect_data: dlsym_fn(gobj, c"g_signal_connect_data")?,
 
             gst_init_check: dlsym_fn(gst, c"gst_init_check")?,
@@ -502,6 +537,7 @@ fn load_and_init_api() -> Result<GstApi, String> {
             gst_structure_free: dlsym_fn(gst, c"gst_structure_free")?,
             gst_structure_get_int: dlsym_fn(gst, c"gst_structure_get_int")?,
             gst_structure_get_fraction: dlsym_fn(gst, c"gst_structure_get_fraction")?,
+            gst_structure_get_name: dlsym_opt(gst, c"gst_structure_get_name"),
             gst_structure_get_string: dlsym_fn(gst, c"gst_structure_get_string")?,
             gst_sample_get_buffer: dlsym_fn(gst, c"gst_sample_get_buffer")?,
             gst_sample_get_caps: dlsym_fn(gst, c"gst_sample_get_caps")?,

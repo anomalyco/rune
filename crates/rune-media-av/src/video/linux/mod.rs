@@ -32,6 +32,8 @@
 
 #[cfg(target_os = "linux")]
 mod abi;
+#[cfg(test)]
+mod autoplug_tests;
 mod caps;
 #[cfg(test)]
 mod dmabuf_tests;
