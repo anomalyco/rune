@@ -8,12 +8,13 @@ use std::thread;
 use std::time::Duration;
 
 use rune_wayland::protocol::{
-    wl_callback, wl_display, wl_pointer, wl_registry, wl_seat, wl_surface,
+    wl_callback, wl_display, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
 };
 use rune_wayland::xdg::shell::client::{xdg_surface, xdg_toplevel};
 use rune_wayland::{Connection, ObjectId, Proxy};
 
-use crate::event::WindowEvent;
+use crate::event::{ElementState, MouseButton, WindowEvent};
+use crate::platform::wayland::WindowExtWayland;
 use crate::unix::QueuedEvent;
 use crate::window::WindowAttributes;
 
@@ -22,7 +23,11 @@ use super::window::FrameCallbackState;
 
 const XDG_TOPLEVEL_STATE_SUSPENDED: u32 = 9;
 const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 const WL_POINTER_AXIS_VERTICAL: u32 = 0;
+const WL_POINTER_BUTTON_RELEASED: u32 = 0;
+const WL_POINTER_BUTTON_PRESSED: u32 = 1;
+const BTN_LEFT: u32 = 0x110;
 
 #[test]
 fn frame_callback_state_transition_table() {
@@ -535,4 +540,301 @@ fn wayland_frame_callback_paces_redraws_and_recovers_on_unsuspend_and_close() {
 
     send_callback_done(&mut server, cb4_id, 164);
     event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll late cb4 done");
+}
+
+fn wl_fixed(value: f64) -> u32 {
+    (value * 256.0).round() as i32 as u32
+}
+
+fn send_pointer_frame(stream: &mut UnixStream, pointer_id: u32) {
+    send_wire_words(stream, pointer_id, wl_pointer::EVT_FRAME_OPCODE, &[]);
+}
+
+#[test]
+fn wayland_pointer_position_survives_keyboard_leave_and_tracks_active_seat() {
+    let Ok((client, mut server)) = UnixStream::pair() else {
+        return;
+    };
+    server.set_read_timeout(Some(Duration::from_secs(5))).expect("set read timeout");
+    let Ok(conn) = Connection::from_socket(client) else {
+        return;
+    };
+
+    let handshake = thread::spawn(move || -> Result<UnixStream, String> {
+        let mut registry_id = 0u32;
+        let mut sync_count = 0u32;
+        while sync_count < 2 {
+            let (sender, opcode, payload) = match read_blocking_msg(&mut server) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    server.shutdown(Shutdown::Both).ok();
+                    drop(server);
+                    return Err(format!("mock handshake failed after {sync_count}/2 syncs: {err}"));
+                }
+            };
+            if sender == 1 && opcode == wl_display::REQ_GET_REGISTRY_OPCODE {
+                registry_id = read_u32(&payload, 0);
+                send_registry_global(&mut server, registry_id, 1, "wl_compositor", 6);
+                send_registry_global(&mut server, registry_id, 2, "xdg_wm_base", 6);
+                send_registry_global(&mut server, registry_id, 3, "wl_seat", 5);
+                send_registry_global(&mut server, registry_id, 4, "wl_seat", 5);
+            } else if sender == registry_id && registry_id != 0 && opcode == wl_registry::REQ_BIND_OPCODE {
+                let name = read_u32(&payload, 0);
+                let padded = (read_u32(&payload, 4) as usize).next_multiple_of(4);
+                let new_id = read_u32(&payload, 12 + padded);
+                if name == 3 {
+                    send_wire_words(
+                        &mut server,
+                        new_id,
+                        wl_seat::EVT_CAPABILITIES_OPCODE,
+                        &[WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD],
+                    );
+                } else if name == 4 {
+                    send_wire_words(
+                        &mut server,
+                        new_id,
+                        wl_seat::EVT_CAPABILITIES_OPCODE,
+                        &[WL_SEAT_CAPABILITY_POINTER],
+                    );
+                }
+            } else if sender == 1 && opcode == wl_display::REQ_SYNC_OPCODE {
+                send_callback_done(&mut server, read_u32(&payload, 0), sync_count);
+                sync_count += 1;
+            }
+        }
+        Ok(server)
+    });
+
+    let event_loop_res = WaylandEventLoop::<()>::from_connection(conn);
+    let mut server = handshake
+        .join()
+        .expect("handshake thread panicked")
+        .expect("mock handshake failed");
+    let mut event_loop = event_loop_res.expect("init event loop");
+    event_loop.conn.flush().expect("flush initial requests");
+    let _ = drain_wire_msgs(&mut server);
+
+    let active = event_loop.make_active_loop();
+    let win1 = active.create_window(WindowAttributes::default()).expect("create win1");
+    let win2 = active.create_window(WindowAttributes::default()).expect("create win2");
+    let wl1 = win1.inner.as_wayland().unwrap();
+    let wl2 = win2.inner.as_wayland().unwrap();
+    let (id1, surf1_id, surf2_id) =
+        (win1.id(), wl1.wayland_surface_protocol_id(), wl2.wayland_surface_protocol_id());
+    event_loop.conn.flush().expect("flush windows");
+    let _ = drain_wire_msgs(&mut server);
+
+    let (ptr1_id, kb1_id, seat1_obj_id, ptr2_id, seat2_id, cursor_surface_id) = {
+        let st = event_loop.state.borrow();
+        let seat1 = st.seats.values().find(|s| s.global_name == 3).expect("seat 1 bound");
+        let seat2 = st.seats.values().find(|s| s.global_name == 4).expect("seat 2 bound");
+        let p1 = seat1.pointer.as_ref().expect("seat 1 pointer");
+        let p2 = seat2.pointer.as_ref().expect("seat 2 pointer");
+        (
+            p1.pointer.id().protocol_id(),
+            seat1.keyboard.as_ref().map(|k| k.keyboard.id().protocol_id()),
+            seat1.seat.id(),
+            p2.pointer.id().protocol_id(),
+            seat2.seat.id().protocol_id(),
+            p1.cursor_surface.as_ref().map(|s| s.id().protocol_id()),
+        )
+    };
+
+    #[derive(Debug, PartialEq)]
+    enum PtrEv { Move(f64, f64), Press, Release, Left }
+    let collect_ptr = |events: Vec<QueuedEvent>| -> Vec<PtrEv> {
+        events.into_iter().filter_map(|ev| match ev {
+            QueuedEvent::Window { window_id, event } if window_id == id1 => match event {
+                WindowEvent::CursorMoved { position, .. } => Some(PtrEv::Move(position.x, position.y)),
+                WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => Some(PtrEv::Press),
+                WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => Some(PtrEv::Release),
+                WindowEvent::CursorLeft { .. } => Some(PtrEv::Left),
+                _ => None,
+            },
+            _ => None,
+        }).collect()
+    };
+
+    assert_eq!(wl1.wayland_pointer_position(), None);
+    assert_eq!(wl2.wayland_pointer_position(), None);
+
+    // Enter and motion store the latest surface-local logical position.
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_ENTER_OPCODE, &[10, surf1_id, wl_fixed(12.5), wl_fixed(34.25)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll enter 1");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    let _ = drain_wire_msgs(&mut server);
+    assert_eq!(wl1.wayland_pointer_position(), Some((12.5, 34.25)));
+    assert_eq!(win1.wayland_pointer_position(), Some((12.5, 34.25)));
+
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_MOTION_OPCODE, &[11, wl_fixed(40.0), wl_fixed(20.5)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll motion 1");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert_eq!(wl1.wayland_pointer_position(), Some((40.0, 20.5)));
+
+    // Focused stationary press emits no spurious `CursorMoved`.
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_ENTER_OPCODE, &[12, surf1_id, 0]);
+        event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll kbd enter");
+        let evs: Vec<_> = event_loop.state.borrow_mut().events_sink.drain().collect();
+        assert!(evs.iter().any(|ev| matches!(ev, QueuedEvent::Window { window_id, event: WindowEvent::Focused(true) } if *window_id == id1)));
+    } else {
+        assert!(wl1.state.lock().unwrap().add_seat_focus(seat1_obj_id.clone()));
+    }
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[13, 19, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll focused button");
+    assert_eq!(collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()), vec![PtrEv::Press]);
+
+    // Blur keeps the entered position; an orphaned release emits no `CursorMoved` and does not
+    // consume `needs_cursor_resync`, even if keyboard focus returns before the next press.
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_LEAVE_OPCODE, &[14, surf1_id]);
+        event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll kbd leave");
+        let evs: Vec<_> = event_loop.state.borrow_mut().events_sink.drain().collect();
+        assert!(evs.iter().any(|ev| matches!(ev, QueuedEvent::Window { window_id, event: WindowEvent::Focused(false) } if *window_id == id1)));
+    } else {
+        assert!(wl1.state.lock().unwrap().remove_seat_focus(&seat1_obj_id));
+    }
+    assert_eq!(wl1.wayland_pointer_position(), Some((40.0, 20.5)));
+
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[15, 20, BTN_LEFT, WL_POINTER_BUTTON_RELEASED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll orphan release");
+    assert_eq!(collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()), vec![PtrEv::Release]);
+
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_ENTER_OPCODE, &[16, surf1_id, 0]);
+        event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll kbd refocus");
+        event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    } else {
+        assert!(wl1.state.lock().unwrap().add_seat_focus(seat1_obj_id.clone()));
+    }
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[17, 21, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll post-refocus press");
+    assert_eq!(
+        collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()),
+        vec![PtrEv::Move(40.0, 20.5), PtrEv::Press],
+    );
+
+    // Same-batch blur -> stationary press -> motion preserves the press's coordinates before motion.
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_LEAVE_OPCODE, &[18, surf1_id]);
+    } else {
+        assert!(wl1.state.lock().unwrap().remove_seat_focus(&seat1_obj_id));
+    }
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[19, 22, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_MOTION_OPCODE, &[23, wl_fixed(70.0), wl_fixed(80.0)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll batch press+motion");
+    assert_eq!(
+        collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()),
+        vec![PtrEv::Move(40.0, 20.5), PtrEv::Press, PtrEv::Move(70.0, 80.0)],
+    );
+    assert_eq!(wl1.wayland_pointer_position(), Some((70.0, 80.0)));
+
+    // Same-batch blur -> stationary press -> leave preserves the press before `CursorLeft`.
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_ENTER_OPCODE, &[20, surf1_id, 0]);
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_LEAVE_OPCODE, &[21, surf1_id]);
+    } else {
+        assert!(wl1.state.lock().unwrap().add_seat_focus(seat1_obj_id.clone()));
+        assert!(wl1.state.lock().unwrap().remove_seat_focus(&seat1_obj_id));
+    }
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[22, 24, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_LEAVE_OPCODE, &[23, surf1_id]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll batch press+leave");
+    assert_eq!(
+        collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()),
+        vec![PtrEv::Move(70.0, 80.0), PtrEv::Press, PtrEv::Left],
+    );
+    assert_eq!(wl1.wayland_pointer_position(), None);
+
+    // Motion after blur clears `needs_cursor_resync`, so a following press emits no duplicate move.
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_ENTER_OPCODE, &[24, surf1_id, wl_fixed(10.0), wl_fixed(10.0)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    if let Some(kb_id) = kb1_id {
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_ENTER_OPCODE, &[25, surf1_id, 0]);
+        send_wire_words(&mut server, kb_id, wl_keyboard::EVT_LEAVE_OPCODE, &[26, surf1_id]);
+    }
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll reenter+blur");
+    if kb1_id.is_none() {
+        assert!(wl1.state.lock().unwrap().add_seat_focus(seat1_obj_id.clone()));
+        assert!(wl1.state.lock().unwrap().remove_seat_focus(&seat1_obj_id));
+    }
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    let _ = drain_wire_msgs(&mut server);
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_MOTION_OPCODE, &[25, wl_fixed(25.0), wl_fixed(30.0)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[27, 26, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll motion+press");
+    assert_eq!(
+        collect_ptr(event_loop.state.borrow_mut().events_sink.drain().collect()),
+        vec![PtrEv::Move(25.0, 30.0), PtrEv::Press],
+    );
+
+    // Multi-seat: motion and button events promote the acting pointer to the back.
+    send_wire_words(&mut server, ptr2_id, wl_pointer::EVT_ENTER_OPCODE, &[28, surf1_id, wl_fixed(90.0), wl_fixed(15.0)]);
+    send_pointer_frame(&mut server, ptr2_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll enter 2");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    let _ = drain_wire_msgs(&mut server);
+    assert_eq!(wl1.wayland_pointer_position(), Some((90.0, 15.0)));
+
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_MOTION_OPCODE, &[27, wl_fixed(42.0), wl_fixed(22.0)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll motion seat 1");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert_eq!(wl1.wayland_pointer_position(), Some((42.0, 22.0)));
+
+    send_wire_words(&mut server, ptr2_id, wl_pointer::EVT_MOTION_OPCODE, &[28, wl_fixed(95.0), wl_fixed(18.0)]);
+    send_pointer_frame(&mut server, ptr2_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll motion seat 2");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert_eq!(wl1.wayland_pointer_position(), Some((95.0, 18.0)));
+
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_BUTTON_OPCODE, &[29, 29, BTN_LEFT, WL_POINTER_BUTTON_PRESSED]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll button seat 1");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert_eq!(wl1.wayland_pointer_position(), Some((42.0, 22.0)));
+
+    // Direct enter onto another window without prior leave evicts seat 1 from win1 only.
+    send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_ENTER_OPCODE, &[30, surf2_id, wl_fixed(7.5), wl_fixed(9.0)]);
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll enter win2");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    let _ = drain_wire_msgs(&mut server);
+    assert_eq!(wl2.wayland_pointer_position(), Some((7.5, 9.0)));
+    assert_eq!(wl1.wayland_pointer_position(), Some((95.0, 18.0)));
+
+    // Non-finite positions are rejected; entering a foreign surface or leaving clears win2.
+    wl2.state.lock().unwrap().entered_pointers[0].position.x = f64::NAN;
+    assert_eq!(wl2.wayland_pointer_position(), None);
+    if let Some(foreign_id) = cursor_surface_id {
+        send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_ENTER_OPCODE, &[31, foreign_id, wl_fixed(1.0), wl_fixed(1.0)]);
+    } else {
+        send_wire_words(&mut server, ptr1_id, wl_pointer::EVT_LEAVE_OPCODE, &[31, surf2_id]);
+    }
+    send_pointer_frame(&mut server, ptr1_id);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll clear win2");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert!(wl2.state.lock().unwrap().entered_pointers.is_empty());
+
+    // Dropping seat 2's pointer capability removes its entry from win1.
+    send_wire_words(&mut server, seat2_id, wl_seat::EVT_CAPABILITIES_OPCODE, &[0]);
+    event_loop.poll_once(Some(Duration::from_millis(200))).expect("poll seat2 drop pointer");
+    event_loop.state.borrow_mut().events_sink.drain().for_each(drop);
+    assert_eq!(wl1.wayland_pointer_position(), None);
+
+    drop(win2);
+    drop(win1);
+    drop(active);
+    let _ = event_loop.state.borrow_mut().take_closed_windows();
 }

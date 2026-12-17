@@ -738,4 +738,12 @@ impl WaylandWindow {
         let version = st.xdg_toplevel.version();
         st.last_configure.map(|c| c.wm_state(version))
     }
+
+    pub(crate) fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        let pos = {
+            let st = self.state.lock().unwrap();
+            st.entered_pointers.last().map(|p| p.position)
+        }?;
+        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
+    }
 }

@@ -413,10 +413,54 @@ impl Host {
 /// the runtime no pointer, and winit reports no move for a cursor that hasn't moved since, so a
 /// click at the same spot after the menu closes would otherwise be lost. The pointer moves
 /// there first, so hover is under it as the press lands.
-enum ButtonTarget {
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[doc(hidden)] pub enum ButtonTarget {
     At(f32, f32),
     ReleaseOffPlane,
     OffPlane,
+}
+
+/// Resolves a mouse button target from runtime state or a lazily sampled window-point fallback.
+/// On Wayland, releases without a live runtime pointer return `ReleaseOffPlane` without sampling
+/// or calling `app.pointer_move`, so orphaned releases after blur cannot revive hover.
+#[doc(hidden)] pub fn resolve_button_target(
+    app: &mut dyn WindowApp,
+    suppressed: Option<(f32, f32)>,
+    wayland: bool,
+    pressed: bool,
+    sample: impl FnOnce() -> Option<(f32, f32)>,
+) -> ButtonTarget {
+    if app.has_pointer_map() && app.rt().pointer_left() {
+        if !pressed {
+            return ButtonTarget::ReleaseOffPlane;
+        }
+        let Some((wx, wy)) = sample() else {
+            return ButtonTarget::OffPlane;
+        };
+        let Some((x, y)) = app.map_window_point(wx, wy) else {
+            return ButtonTarget::OffPlane;
+        };
+        app.pointer_move(x, y);
+        return ButtonTarget::At(x, y);
+    }
+    if let Some((x, y)) = app.rt().pointer() {
+        if let Some((sx, sy)) = suppressed {
+            if (x, y) != (sx, sy) { app.pointer_move(sx, sy); }
+            return ButtonTarget::At(sx, sy);
+        }
+        return ButtonTarget::At(x, y);
+    }
+    if wayland && !pressed {
+        return ButtonTarget::ReleaseOffPlane;
+    }
+    let Some((wx, wy)) = sample() else {
+        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
+    };
+    let Some((x, y)) = app.map_window_point(wx, wy) else {
+        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
+    };
+    app.pointer_move(x, y);
+    ButtonTarget::At(x, y)
 }
 
 fn button_at(app: &mut dyn WindowApp, window: &Window, pressed: bool) -> ButtonTarget {
@@ -433,32 +477,8 @@ fn button_at(app: &mut dyn WindowApp, window: &Window, pressed: bool) -> ButtonT
         if app.rt().pointer() != Some(at) { app.pointer_move(at.0, at.1); }
         return ButtonTarget::At(at.0, at.1);
     }
-    if app.has_pointer_map() && app.rt().pointer_left() {
-        if !pressed {
-            return ButtonTarget::ReleaseOffPlane;
-        }
-        let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::new().sample_window(window) else {
-            return ButtonTarget::OffPlane;
-        };
-        let Some((x, y)) = app.map_window_point(wx, wy) else {
-            return ButtonTarget::OffPlane;
-        };
-        app.pointer_move(x, y);
-        return ButtonTarget::At(x, y);
-    }
-    if let Some((x, y)) = app.rt().pointer() {
-        if let Some((sx, sy)) = suppressed {
-            if (x, y) != (sx, sy) { app.pointer_move(sx, sy); }
-            return ButtonTarget::At(sx, sy);
-        }
-        return ButtonTarget::At(x, y);
-    }
-    let Some((wx, wy)) = crate::input::drop_pointer::DropPointer::new().sample_window(window) else {
-        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
-    };
-    let Some((x, y)) = app.map_window_point(wx, wy) else {
-        return if pressed { ButtonTarget::OffPlane } else { ButtonTarget::ReleaseOffPlane };
-    };
-    app.pointer_move(x, y);
-    ButtonTarget::At(x, y)
+    let wayland = crate::input::drop_pointer::is_wayland_window(window);
+    resolve_button_target(app, suppressed, wayland, pressed, || {
+        crate::input::drop_pointer::DropPointer::sample_window_once(window)
+    })
 }

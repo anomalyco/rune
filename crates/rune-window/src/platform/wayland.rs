@@ -157,6 +157,8 @@ pub trait WindowExtWayland {
 
     /// Returns the structured [`WaylandWmState`] configure snapshot, if configured.
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState>;
+    /// Returns the most recently active entered pointer's surface-local position on Wayland.
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)>;
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), any(feature = "wayland", feature = "wayland-core")))]
@@ -250,6 +252,9 @@ impl WindowExtWayland for Window {
     }
     fn wayland_wm_state_info(&self) -> Option<WaylandWmState> {
         if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_wm_state), else None)
+    }
+    fn wayland_pointer_position(&self) -> Option<(f64, f64)> {
+        if_wayland!(as_wayland_window(self).and_then(WaylandWindow::wayland_pointer_position), else None)
     }
 }
 

@@ -13,7 +13,8 @@ use crate::{
 use super::Host;
 use super::keys::clear_unfocused_blur_pointer;
 use super::pointer::{
-    CursorMoveStep, for_each_cursor_move_step, should_sync_cursor_after_mouse_button,
+    ButtonTarget, CursorMoveStep, for_each_cursor_move_step, resolve_button_target,
+    should_sync_cursor_after_mouse_button,
 };
 
 fn collect_steps(redraw: bool, has_input_time: bool) -> Vec<CursorMoveStep> {
@@ -671,4 +672,104 @@ fn mouse_button_release_and_autoscroll_sync_cursor_before_redraw_under_batched_d
     let redraw_pos = btn_body.find("l.request_redraw()").expect("request_redraw in dispatch_mouse_button");
     assert!(menu_pos + menu_cancel_rel < imm_pos);
     assert!(imm_pos < gate_pos && gate_pos < apply_pos && apply_pos < redraw_pos);
+}
+
+#[test]
+fn wayland_button_target_recovers_stationary_press_after_blur_without_reviving_release_hover() {
+    let spec = AppSpec::new("wl-blur-press", (120.0, 80.0), PressState::default, press_view);
+    let mut app = TypedWindowApp::from_app(App::new(spec), Arc::new(|| {}));
+    app.rt.frame(0.0);
+    app.rt.window_focus(true);
+    app.rt.frame(0.0);
+
+    // Hover the button, then lose keyboard focus while the pointer stays stationary.
+    app.rt.pointer_move(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.pointer(), Some((40.0, 20.0)));
+    app.rt.window_focus(false);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.pointer(), None);
+    assert!(app.rt.core().pointer_left());
+
+    // 1. Orphaned Wayland release after blur returns ReleaseOffPlane without sampling or moving.
+    let mut sampled = 0usize;
+    let release = resolve_button_target(&mut app, None, true, false, || {
+        sampled += 1;
+        Some((40.0, 20.0))
+    });
+    assert_eq!(release, ButtonTarget::ReleaseOffPlane);
+    assert_eq!(sampled, 0, "Wayland release with cleared pointer must not sample");
+    assert_eq!(app.rt.pointer(), None, "Wayland release after blur must not revive hover");
+    assert_eq!(app.rt.state.presses, 0);
+
+    // 2. Stationary Wayland press after blur samples entered position, scales by zoom, and lands.
+    assert!(app.rt.core_mut().host.set_zoom(2.0).is_some());
+    assert_eq!(app.rt.core().zoom(), 2.0);
+    let press = resolve_button_target(&mut app, None, true, true, || {
+        sampled += 1;
+        Some((80.0, 40.0))
+    });
+    assert_eq!(press, ButtonTarget::At(40.0, 20.0));
+    assert_eq!(sampled, 1);
+    assert_eq!(app.rt.pointer(), Some((40.0, 20.0)), "press must restore hover before pointer_down");
+    app.rt.pointer_down(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert!(app.rt.pressing());
+
+    // 3. Subsequent stationary release uses the live runtime pointer and completes the click.
+    let up = resolve_button_target(&mut app, None, true, false, || {
+        sampled += 1;
+        None
+    });
+    assert_eq!(up, ButtonTarget::At(40.0, 20.0));
+    assert_eq!(sampled, 1, "live runtime pointer skips fallback sampling on release");
+    app.rt.pointer_up(40.0, 20.0);
+    app.rt.frame(0.0);
+    assert_eq!(app.rt.state.presses, 1);
+
+    // 4. Wayland press with no entered pointer or non-finite coordinates stays OffPlane.
+    assert!(app.rt.core_mut().host.set_zoom(1.0).is_some());
+    app.rt.pointer_leave();
+    assert_eq!(resolve_button_target(&mut app, None, true, true, || None), ButtonTarget::OffPlane);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((f32::NAN, 10.0))),
+        ButtonTarget::OffPlane,
+    );
+    assert_eq!(app.rt.pointer(), None);
+
+    // 5. Pointer-map surface: press after blur recovers mapped point; off-plane stays OffPlane;
+    //    release stays ReleaseOffPlane without sampling.
+    app.rt.set_pointer_map(|_, (x, y)| (x < 100.0).then_some((x * 0.5, y * 0.5)));
+    assert!(app.rt.core().pointer_left());
+    let mapped_rel = resolve_button_target(&mut app, None, true, false, || {
+        panic!("release on pointer-map after pointer_left must not sample");
+    });
+    assert_eq!(mapped_rel, ButtonTarget::ReleaseOffPlane);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((110.0, 20.0))),
+        ButtonTarget::OffPlane,
+    );
+    assert_eq!(app.rt.pointer(), None);
+    assert_eq!(
+        resolve_button_target(&mut app, None, true, true, || Some((60.0, 30.0))),
+        ButtonTarget::At(30.0, 15.0),
+    );
+    assert_eq!(app.rt.pointer(), Some((30.0, 15.0)));
+
+    // 6. Non-Wayland fallback keeps sampling on release when no pointer map is installed.
+    app.rt.clear_pointer_map();
+    app.rt.pointer_leave();
+    assert_eq!(
+        resolve_button_target(&mut app, None, false, false, || Some((10.0, 12.0))),
+        ButtonTarget::At(10.0, 12.0),
+    );
+    assert_eq!(app.rt.pointer(), Some((10.0, 12.0)));
+
+    // 7. Verify `drop_pointer.rs` checks `is_wayland()` before `Self::new()` / X11 connect.
+    let dp_src = include_str!("../../../../../../rune-host/src/input/drop_pointer.rs");
+    let once_start = dp_src.find("pub fn sample_window_once(").expect("find sample_window_once");
+    let once_end =
+        dp_src[once_start..].find("Self::new().sample_window(window)").expect("find Self::new");
+    assert!(dp_src[once_start..once_start + once_end].contains("wayland_pointer_position(window)"));
+    assert!(dp_src.contains("window.is_wayland().then("));
 }
