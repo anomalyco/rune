@@ -23,6 +23,7 @@ use codec::decode;
 use crate::*;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
+use rune_font::{FontRef, tags};
 
 /// The encoding's version: bump it whenever what's stored changes shape.
 const FORMAT: u32 = 2;
@@ -426,10 +427,10 @@ fn font_identity(bytes: &[u8]) -> u64 {
     h.write_usize(bytes.len());
     h.write(&bytes[..bytes.len().min(EDGE)]);
     h.write(&bytes[bytes.len().saturating_sub(EDGE)..]);
-    if let Ok(font) = skrifa::FontRef::from_index(bytes, 0)
-        && let Some(head) = font.table_data(skrifa::Tag::new(b"head"))
+    if let Ok(font) = FontRef::from_index(bytes, 0)
+        && let Some(head) = font.table_data(tags::HEAD)
     {
-        h.write(head.as_bytes());
+        h.write(head);
     }
     h.finish()
 }

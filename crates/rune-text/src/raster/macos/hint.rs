@@ -3,11 +3,7 @@
 //! point's y through a piecewise-linear transform that snaps the x-height ('o' top) and cap
 //! height ('X' top) to whole pixels. It runs after dilation and before flattening.
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::TableProvider;
-use skrifa::string::StringId;
-use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink, name_id, tags};
 
 /// Unscaled font-unit metrics. `x_height` and `cap_height` are the bounding-box tops of 'o'
 /// and 'X', not the OS/2 fields; `max_y` is the font bounding box's top; `stem_height` is the
@@ -112,7 +108,7 @@ pub(crate) fn autohint(m: HintMetrics, ppem: f64, d: f64) -> Option<HintTransfor
 /// unhinted.
 struct MaxYPen(f64);
 
-impl OutlinePen for MaxYPen {
+impl OutlineSink for MaxYPen {
     fn move_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
     fn line_to(&mut self, _x: f32, y: f32) { self.0 = self.0.max(y as f64); }
     fn quad_to(&mut self, _cx0: f32, cy0: f32, _x: f32, y: f32) { self.0 = self.0.max(cy0 as f64).max(y as f64); }
@@ -123,27 +119,26 @@ impl OutlinePen for MaxYPen {
 }
 
 pub(crate) fn truetype_metrics(font: &FontRef<'_>, coords: &[i16]) -> Option<HintMetrics> {
-    font.table_data(Tag::new(b"glyf"))?;
+    font.table_data(tags::GLYF)?;
     let head = font.head().ok()?;
-    let upem = head.units_per_em() as f64;
-    let max_y = head.y_max() as f64;
-    let mut stack_loc = [NormalizedCoord::default(); 16];
-    let heap_loc: Vec<NormalizedCoord>;
-    let location: &[NormalizedCoord] = if coords.len() <= stack_loc.len() {
+    let upem = head.units_per_em as f64;
+    let max_y = head.y_max as f64;
+    let mut stack_loc = [F2Dot14::ZERO; 16];
+    let heap_loc: Vec<F2Dot14>;
+    let location: &[F2Dot14] = if coords.len() <= stack_loc.len() {
         for (dst, &src) in stack_loc.iter_mut().zip(coords) {
-            *dst = NormalizedCoord::from_bits(src);
+            *dst = F2Dot14::from_raw(src);
         }
         &stack_loc[..coords.len()]
     } else {
-        heap_loc = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+        heap_loc = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
         &heap_loc
     };
-    let outlines = font.outline_glyphs();
-    let top = |name: (u16, &[u8])| {
+    let mut scratch = GlyphScratch::new();
+    let mut top = |name: (u16, &[u8])| {
         let id = post_glyph(font, name)?;
-        let g = outlines.get(GlyphId::new(id as u32))?;
         let mut pen = MaxYPen(f64::NEG_INFINITY);
-        g.draw(DrawSettings::unhinted(Size::new(upem as f32), LocationRef::new(location)), &mut pen).ok()?;
+        font.outline_glyph(GlyphId::new(id), location, &mut scratch, &mut pen).ok()?;
         Some(pen.0)
     };
     let x_height = top(O)?;
@@ -158,8 +153,7 @@ const X: (u16, &[u8]) = (59, b"X");
 /// The glyph the `post` table names `name`: format 1 keeps the standard order, format 2 indexes
 /// the standard names or its own Pascal strings after the index array. Format 3 names nothing.
 fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16> {
-    let post = font.table_data(Tag::new(b"post"))?;
-    let post = post.as_bytes();
+    let post = font.table_data(tags::POST)?;
     let u16_at = |at: usize| post.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     match post.get(0..4)? {
         [0, 1, 0, 0] => Some(standard),
@@ -198,7 +192,10 @@ fn post_glyph(font: &FontRef<'_>, (standard, name): (u16, &[u8])) -> Option<u16>
 /// isn't in any SFNT table (`post`, `OS/2` or `cvt `), so these are the values
 /// macOS 15.3 reports for the faces measured; other TrueType faces, Inter among them, report 0.
 fn descriptor_stem_height(font: &FontRef<'_>) -> f64 {
-    let Some(ps) = font.localized_strings(StringId::POSTSCRIPT_NAME).next() else {
+    let Ok(name) = font.name() else {
+        return 0.0;
+    };
+    let Some(ps) = name.localized_strings(name_id::POSTSCRIPT_NAME).next() else {
         return 0.0;
     };
     // SF Pro (SFNS.ttf) at every weight and optical size tried, and Helvetica Regular. iOS's

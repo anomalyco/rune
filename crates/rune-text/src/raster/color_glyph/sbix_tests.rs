@@ -71,7 +71,7 @@ fn a_font_of_pngs_has_no_foreign_image() {
 #[test]
 fn any_strike_with_a_foreign_image_counts() {
     // The small strike, which a small text would be drawn from, has no image for glyph 0 and
-    // a PNG for glyph 1; a larger one has the image skrifa can't draw.
+    // a PNG for glyph 1; a larger one has the image rune_font can't draw.
     let sbix = table(&[
         (20, &[None, Some((b"png ", &[1]))]),
         (40, &[Some((b"png ", &[1])), Some((b"png ", &[1]))]),
@@ -100,7 +100,7 @@ fn a_glyph_standing_for_another_is_followed_one_step() {
             Some((b"dupe", &[1, 0])),
         ],
     )]);
-    assert!(foreign_image(&sbix, 0), "it stands for an image skrifa can't draw");
+    assert!(foreign_image(&sbix, 0), "it stands for an image rune_font can't draw");
     // Glyph 1 stands for glyph 0, which stands for glyph 2: stops after one step, so
     // the glyph is the platform's to draw.
     assert!(foreign_image(&sbix, 1));
@@ -146,7 +146,7 @@ fn font(sbix: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn a_font_needs_the_platform_for_an_image_skrifa_cannot_draw() {
+fn a_font_needs_the_platform_for_an_image_rune_font_cannot_draw() {
     let data = font(&table(&[(160, &[None, Some((b"emjc", &[1, 2, 3])), Some((b"png ", &[4, 5]))])]));
     assert!(needs_platform(&data, 0, 1));
     assert!(!needs_platform(&data, 0, 2), "bitmap decoder draws a PNG");

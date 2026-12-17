@@ -2,6 +2,8 @@
 mod lines;
 mod replay;
 
+use rune_font::{FontRef, tags};
+
 use super::fill::Residency;
 use crate::raster::synthetic_bold;
 use crate::*;
@@ -224,9 +226,8 @@ impl TextSystem {
                     return Placed::Other;
                 };
                 // A colour glyph an earlier launch saved: no paint.
-                let has_table = |t: &[u8; 4]| font_ref.table_data(skrifa::Tag::new(t)).is_some();
-                let has_colr = has_table(b"COLR");
-                let has_bitmap = has_table(b"CBDT") || has_table(b"sbix");
+                let has_colr = font_ref.table_data(tags::COLR).is_some();
+                let has_bitmap = font_ref.table_data(tags::CBDT).is_some() || font_ref.table_data(tags::SBIX).is_some();
                 let color_font = has_colr || has_bitmap;
                 if color_font && let Some((pixels, at)) = self.cached_color(&color_key, face) {
                     let c = self.add_color_glyph(color_key, face, pixels, at);

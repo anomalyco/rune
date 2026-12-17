@@ -1,15 +1,13 @@
 //! COLR v0 and v1 colour glyphs (flat layers, gradients, transforms, compositing): Windows'
-//! Segoe UI Emoji and Noto Color Emoji. Walks skrifa's paint graph into premultiplied RGBA at
+//! Segoe UI Emoji and Noto Color Emoji. Walks `rune_font`'s paint graph into premultiplied RGBA at
 //! the glyph's pixel size, as Skia does for Chromium: each clip a coverage mask from `rune-svg`, each
 //! fill a solid colour or gradient evaluated per pixel, layers composited on pop. A glyph is
 //! drawn once per size; the image atlas keeps it.
 
-use skrifa::color::{Brush, ColorPainter, ColorStop, CompositeMode, Extend, Transform};
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::metrics::BoundingBox;
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::TableProvider;
-use skrifa::{GlyphId, MetadataProvider};
+use rune_font::{
+    Affine2D as Transform, Brush, ClipBox, ColorPainter, ColorStop, Colr, CompositeMode, Extend,
+    F2Dot14, FOREGROUND_PALETTE_INDEX, FontRef, GlyphId, GlyphScratch, OutlineSink, Rect,
+};
 use rune_svg::aaa::{Mask, Scratch};
 use rune_svg::{Command, Placement, Vector};
 
@@ -17,7 +15,7 @@ use rune_svg::{Command, Placement, Vector};
 /// its placement (left, top above the baseline, width, height): None when the font has no COLR
 /// entry for it.
 pub(crate) fn rasterize(
-    font: &skrifa::FontRef<'_>,
+    font: &FontRef<'_>,
     glyph: u32,
     size: f32,
     coords: &[i16],
@@ -30,182 +28,92 @@ pub(crate) fn rasterize(
 
 /// Y-up pixel bounding box of COLR v1/v0 `glyph` at `size` px, or `None` when `font` has no
 /// COLR entry (or no clip box / outline layers) for it.
+///
+/// Temporary DEP-6 Wave 2 signature bridge for `crate::layout::symbol_spacing` (ported in parallel
+/// PR 8); delegates directly to [`Colr::glyph_bounds`] and drops the `skrifa` wrapper in PR 10
+/// once `symbol_spacing` cuts over.
+#[allow(dead_code)] // Removed once PR 10 drops skrifa.
 pub(crate) fn bounds(
     font: &skrifa::FontRef<'_>,
     glyph: u32,
     size: f32,
-    location: LocationRef<'_>,
-) -> Option<BoundingBox> {
-    let color = font.color_glyphs().get(GlyphId::new(glyph))?;
-    let upem = font.head().ok()?.units_per_em() as f32;
-    if upem <= 0.0 || !size.is_finite() || size <= 0.0 {
-        return None;
-    }
-    let scale = size / upem;
-    let outlines = font.outline_glyphs();
-    color.bounding_box(location, Size::new(size)).or_else(|| {
-        let mut bp = BoundsPainter {
-            location,
-            outlines,
-            transforms: vec![Transform { xx: scale, yx: 0.0, xy: 0.0, yy: scale, dx: 0.0, dy: 0.0 }],
-            bounds: None,
-        };
-        color.paint(location, &mut bp).ok()?;
-        bp.bounds
-    })
+    location: skrifa::instance::LocationRef<'_>,
+) -> Option<skrifa::metrics::BoundingBox> {
+    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
+    let font = FontRef::from_index(font.data().as_bytes(), font.ttc_index().unwrap_or(0)).ok()?;
+    let coords: Vec<F2Dot14> = location.coords().iter().map(|c| F2Dot14::from_raw(c.to_bits())).collect();
+    let r = Colr::glyph_bounds(&font, gid, Some(size), &coords)?;
+    Some(skrifa::metrics::BoundingBox { x_min: r.x_min, y_min: r.y_min, x_max: r.x_max, y_max: r.y_max })
 }
 
 /// Glyph `glyph` of `font` as COLR v1 or v0 RGBA8 bytes at `size` px.
 pub(crate) fn rasterize_rgba(
-    font: &skrifa::FontRef<'_>,
+    font: &FontRef<'_>,
     glyph: u32,
     size: f32,
     coords: &[i16],
 ) -> Option<(Vec<u8>, Placement)> {
-    let color = font.color_glyphs().get(GlyphId::new(glyph))?;
-    let coords: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-    let location = LocationRef::new(&coords);
-    let upem = font.head().ok()?.units_per_em() as f32;
+    let gid = GlyphId::new(u16::try_from(glyph).ok()?);
+    let colr = font.colr().ok()??;
+    if colr.v1_paint_ref(gid).is_none() && colr.v0_layers(gid).is_none() {
+        return None;
+    }
+    let coords: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
+    let upem = font.head().ok()?.units_per_em as f32;
     if upem <= 0.0 || !size.is_finite() || size <= 0.0 {
         return None;
     }
     let scale = size / upem;
-    let outlines = font.outline_glyphs();
-    let bounds = bounds(font, glyph, size, location)
-        .or_else(|| {
-            // No clip box and no outline layers: fall back to the em square across the advance.
-            let advance = font.glyph_metrics(Size::new(size), location).advance_width(GlyphId::new(glyph))?;
-            Some(BoundingBox { x_min: 0.0, y_min: -0.25 * size, x_max: advance, y_max: size })
-        })?;
+    let bounds = Colr::glyph_bounds(font, gid, Some(size), &coords).or_else(|| {
+        // No clip box and no outline layers: fall back to the em square across the advance.
+        let advance = font.advance_width(gid, Some(size), &coords)?;
+        Some(Rect { x_min: 0.0, y_min: -0.25 * size, x_max: advance, y_max: size })
+    })?;
     let (left, top) = (bounds.x_min.floor() as i32, bounds.y_max.ceil() as i32);
     let (w, h) = ((bounds.x_max.ceil() as i32 - left).max(0) as u32, (top - bounds.y_min.floor() as i32).max(0) as u32);
     if w == 0 || h == 0 || w > 1024 || h > 1024 {
         return None;
     }
-    let cpal = font.cpal().ok();
     let palette = Palette {
-        records: cpal.as_ref().and_then(|c| c.color_records_array()).and_then(Result::ok).unwrap_or(&[]),
-        first: cpal.as_ref().and_then(|c| c.color_record_indices().first().map(|f| f.get() as usize)).unwrap_or(0),
+        records: font.cpal().ok().flatten().and_then(|c| c.palette_slice(0)).unwrap_or(&[]),
     };
     // Font units, y up, to image pixels, y down.
     let base = Transform { xx: scale, yx: 0.0, xy: 0.0, yy: -scale, dx: -left as f32, dy: top as f32 };
     let mut painter = Painter {
-        location,
+        font: *font,
+        coords: &coords,
         palette,
         w,
         h,
         transforms: vec![base],
-        outlines,
+        glyph_scratch: GlyphScratch::new(),
         clips: vec![Clip { cover: vec![1.0; (w * h) as usize], bounds: [0, 0, w as usize, h as usize], full: true }],
         scratch: Scratch::new(),
         layers: vec![(vec![[0.0; 4]; (w * h) as usize], CompositeMode::SrcOver)],
     };
-    color.paint(location, &mut painter).ok()?;
+    if !colr.paint(gid, &coords, &mut painter).ok()? {
+        return None;
+    }
     let rgba: Vec<u8> = painter.layers.pop()?.0.iter().flat_map(|p| p.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)).collect();
     Some((rgba, Placement { left, top, width: w, height: h }))
 }
 
-/// Computes the y-up pixel bounding box of a COLR glyph (used for COLR v0 and clip-box-less v1).
-struct BoundsPainter<'a> {
-    location: LocationRef<'a>,
-    outlines: skrifa::outline::OutlineGlyphCollection<'a>,
-    transforms: Vec<Transform>,
-    bounds: Option<BoundingBox>,
-}
-
-impl BoundsPainter<'_> {
-    fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
-
-    fn include_point(&mut self, x: f32, y: f32) {
-        self.bounds = Some(match self.bounds {
-            Some(b) => BoundingBox {
-                x_min: b.x_min.min(x),
-                y_min: b.y_min.min(y),
-                x_max: b.x_max.max(x),
-                y_max: b.y_max.max(y),
-            },
-            None => BoundingBox { x_min: x, y_min: y, x_max: x, y_max: y },
-        });
-    }
-
-    fn include_glyph(&mut self, glyph_id: GlyphId) {
-        let t = self.transform();
-        let mut pen = BoundsPen { t, bounds: self.bounds };
-        if let Some(outline) = self.outlines.get(glyph_id) {
-            outline.draw(DrawSettings::unhinted(Size::unscaled(), self.location), &mut pen).ok();
-        }
-        self.bounds = pen.bounds;
-    }
-}
-
-struct BoundsPen {
-    t: Transform,
-    bounds: Option<BoundingBox>,
-}
-
-impl BoundsPen {
-    fn add(&mut self, x: f32, y: f32) {
-        let (x, y) = apply(&self.t, x, y);
-        self.bounds = Some(match self.bounds {
-            Some(b) => BoundingBox {
-                x_min: b.x_min.min(x),
-                y_min: b.y_min.min(y),
-                x_max: b.x_max.max(x),
-                y_max: b.y_max.max(y),
-            },
-            None => BoundingBox { x_min: x, y_min: y, x_max: x, y_max: y },
-        });
-    }
-}
-
-impl OutlinePen for BoundsPen {
-    fn move_to(&mut self, x: f32, y: f32) { self.add(x, y); }
-    fn line_to(&mut self, x: f32, y: f32) { self.add(x, y); }
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) { self.add(cx0, cy0); self.add(x, y); }
-    fn curve_to(&mut self, c0x: f32, c0y: f32, c1x: f32, c1y: f32, x: f32, y: f32) {
-        self.add(c0x, c0y);
-        self.add(c1x, c1y);
-        self.add(x, y);
-    }
-    fn close(&mut self) {}
-}
-
-impl ColorPainter for BoundsPainter<'_> {
-    fn push_transform(&mut self, transform: Transform) {
-        let t = concat(&self.transform(), &transform);
-        self.transforms.push(t);
-    }
-    fn pop_transform(&mut self) {
-        if self.transforms.len() > 1 { self.transforms.pop(); }
-    }
-    fn push_clip_glyph(&mut self, glyph_id: GlyphId) { self.include_glyph(glyph_id); }
-    fn push_clip_box(&mut self, b: BoundingBox) {
-        let t = self.transform();
-        for (x, y) in [(b.x_min, b.y_min), (b.x_max, b.y_min), (b.x_max, b.y_max), (b.x_min, b.y_max)] {
-            let (px, py) = apply(&t, x, y);
-            self.include_point(px, py);
-        }
-    }
-    fn pop_clip(&mut self) {}
-    fn fill(&mut self, _brush: Brush<'_>) {}
-    fn fill_glyph(&mut self, glyph_id: GlyphId, _brush_transform: Option<Transform>, _brush: Brush<'_>) {
-        self.include_glyph(glyph_id);
-    }
-    fn push_layer(&mut self, _composite_mode: CompositeMode) {}
-    fn pop_layer(&mut self) {}
-}
-
-/// Palette 0, read where a paint asks for a colour: Segoe UI Emoji's has thousands of entries
-/// and a glyph uses a handful.
+/// Palette 0 raw BGRA bytes, read where a paint asks for a colour: Segoe UI Emoji's has thousands
+/// of entries and a glyph uses a handful.
 struct Palette<'a> {
-    records: &'a [skrifa::raw::tables::cpal::ColorRecord],
-    first: usize,
+    records: &'a [u8],
 }
 
 impl Palette<'_> {
     /// Straight RGBA in 0..1. 0xFFFF is the text's colour; an emoji's image takes none, so it's black.
     fn color(&self, index: u16, alpha: f32) -> [f32; 4] {
-        let c = self.records.get(self.first + index as usize).map_or([0.0, 0.0, 0.0, 1.0], |c| [c.red, c.green, c.blue, c.alpha].map(|v| v as f32 / 255.0));
+        if index == FOREGROUND_PALETTE_INDEX {
+            return [0.0, 0.0, 0.0, alpha];
+        }
+        let base = index as usize * 4;
+        let c = self.records.get(base..base + 4).map_or([0.0, 0.0, 0.0, 1.0], |bgra| {
+            [bgra[2], bgra[1], bgra[0], bgra[3]].map(|v| v as f32 / 255.0)
+        });
         [c[0], c[1], c[2], c[3] * alpha]
     }
 
@@ -215,11 +123,11 @@ impl Palette<'_> {
         let t = extend_t(extend, t);
         let at = |s: &ColorStop| premul(self.color(s.palette_index, s.alpha));
         let (Some(first), Some(last)) = (stops.first(), stops.last()) else { return [0.0; 4] };
-        if t <= first.offset { return at(first); }
+        if t <= first.stop_offset { return at(first); }
         for pair in stops.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            if t <= b.offset {
-                let k = (t - a.offset) / (b.offset - a.offset).max(1e-6);
+            if t <= b.stop_offset {
+                let k = (t - a.stop_offset) / (b.stop_offset - a.stop_offset).max(1e-6);
                 let (pa, pb) = (at(a), at(b));
                 return [0, 1, 2, 3].map(|i| pa[i] + (pb[i] - pa[i]) * k);
             }
@@ -228,13 +136,14 @@ impl Palette<'_> {
     }
 }
 
-struct Painter<'a> {
-    location: LocationRef<'a>,
+struct Painter<'a, 'c> {
+    font: FontRef<'a>,
+    coords: &'c [F2Dot14],
     palette: Palette<'a>,
     w: u32,
     h: u32,
     transforms: Vec<Transform>,
-    outlines: skrifa::outline::OutlineGlyphCollection<'a>,
+    glyph_scratch: GlyphScratch,
     /// Each the intersection of the clips under it.
     clips: Vec<Clip>,
     /// Premultiplied RGBA layers, each with the mode it merges down with.
@@ -288,7 +197,7 @@ impl Pen<'_> {
     }
 }
 
-impl OutlinePen for Pen<'_> {
+impl OutlineSink for Pen<'_> {
     fn move_to(&mut self, x: f32, y: f32) { let v = self.v(x, y); self.path.push(Command::MoveTo(v)); }
     fn line_to(&mut self, x: f32, y: f32) { let v = self.v(x, y); self.path.push(Command::LineTo(v)); }
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) { let (c, v) = (self.v(cx, cy), self.v(x, y)); self.path.push(Command::QuadTo(c, v)); }
@@ -299,16 +208,14 @@ impl OutlinePen for Pen<'_> {
     fn close(&mut self) { self.path.push(Command::Close); }
 }
 
-impl Painter<'_> {
+impl Painter<'_, '_> {
     fn transform(&self) -> Transform { self.transforms.last().copied().unwrap_or_default() }
 
     /// Glyph `glyph`'s outline in image pixels, through the current transform.
-    fn glyph_path(&self, glyph: GlyphId) -> Vec<Command> {
+    fn glyph_path(&mut self, glyph: GlyphId) -> Vec<Command> {
         let t = self.transform();
         let mut pen = Pen { t: &t, path: Vec::new() };
-        if let Some(outline) = self.outlines.get(glyph) {
-            outline.draw(DrawSettings::unhinted(Size::unscaled(), self.location), &mut pen).ok();
-        }
+        self.font.outline_glyph(glyph, self.coords, &mut self.glyph_scratch, &mut pen).ok();
         pen.path
     }
 
@@ -442,7 +349,7 @@ fn fill_brush(palette: &Palette<'_>, layer: &mut [[f32; 4]], w: usize, clip: &Cl
             let span = end_angle - start_angle;
             shade_line(layer, w, clip, &line(color_stops), extend, |x0, y, ts| for (i, t) in ts.iter_mut().enumerate() {
                 let p = apply(inv, x0 + i as f32, y);
-                // Clockwise degrees in font space (y up), as skrifa hands them over.
+                // Clockwise degrees in font space (y up), as `rune_font` hands them over.
                 let angle = (-(p.1 - c0.y).atan2(p.0 - c0.x).to_degrees()).rem_euclid(360.0);
                 *t = if span.abs() > 1e-6 { (angle - start_angle) / span } else { 0.0 };
             });
@@ -454,7 +361,7 @@ fn extend_t(extend: Extend, t: f32) -> f32 {
     match extend {
         Extend::Repeat => t - t.floor(),
         Extend::Reflect => { let m = t.rem_euclid(2.0); if m > 1.0 { 2.0 - m } else { m } }
-        _ => t.clamp(0.0, 1.0),
+        Extend::Pad => t.clamp(0.0, 1.0),
     }
 }
 
@@ -494,7 +401,7 @@ fn composite(mode: CompositeMode, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     }
 }
 
-impl ColorPainter for Painter<'_> {
+impl ColorPainter for Painter<'_, '_> {
     fn push_transform(&mut self, transform: Transform) {
         let t = concat(&self.transform(), &transform);
         self.transforms.push(t);
@@ -510,7 +417,7 @@ impl ColorPainter for Painter<'_> {
         self.clips.push(clip);
     }
 
-    fn push_clip_box(&mut self, b: BoundingBox) {
+    fn push_clip_box(&mut self, b: ClipBox) {
         let t = self.transform();
         let corners = [(b.x_min, b.y_min), (b.x_max, b.y_min), (b.x_max, b.y_max), (b.x_min, b.y_max)];
         let mut path: Vec<Command> = corners.iter().enumerate().map(|(i, &(x, y))| {

@@ -12,8 +12,7 @@ use std::ptr;
 
 use rune_core::HashMap;
 use rune_core::com::{ComPtr, IUnknown};
-use skrifa::instance::NormalizedCoord;
-use skrifa::{FontRef, MetadataProvider, Tag};
+use rune_font::{F2Dot14, FontRef, tags};
 use rune_win32::Win32::Foundation::RECT;
 
 use super::{owner, skia_gamma};
@@ -389,8 +388,7 @@ fn rendering_mode(source: &Source, ppem: f32) -> (DWRITE_RENDERING_MODE, f32) {
 }
 
 fn gasp(font: &FontRef<'_>) -> Option<Box<[(u16, u16)]>> {
-    let t = font.table_data(Tag::new(b"gasp"))?;
-    let t = t.as_bytes();
+    let t = font.table_data(tags::GASP)?;
     let u16_at = |i: usize| t.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
     if u16_at(0)? < 1 { return None; }
     let n = u16_at(2)? as usize;
@@ -398,8 +396,7 @@ fn gasp(font: &FontRef<'_>) -> Option<Box<[(u16, u16)]>> {
 }
 
 fn hinted(font: &FontRef<'_>) -> bool {
-    font.table_data(Tag::new(b"maxp"))
-        .map(|d| d.as_bytes())
+    font.table_data(tags::MAXP)
         .filter(|t| t.len() >= 32 && t[0..4] == [0, 1, 0, 0])
         .is_some_and(|t| u16::from_be_bytes([t[26], t[27]]) > 0)
 }
@@ -407,28 +404,31 @@ fn hinted(font: &FontRef<'_>) -> bool {
 /// The user-space axis values whose normalized coordinates (after `avar`) are `coords`, which
 /// DirectWrite normalizes again to the same ones.
 fn axis_values(font: &FontRef<'_>, coords: &[i16]) -> Vec<DWRITE_FONT_AXIS_VALUE> {
-    let axes = font.axes();
-    let mut loc = vec![NormalizedCoord::default(); axes.len()];
-    axes.iter()
+    let Ok(Some(fvar)) = font.fvar() else {
+        return Vec::new();
+    };
+    let avar = font.avar().ok().flatten();
+    let mut loc = vec![F2Dot14::ZERO; fvar.axis_count() as usize];
+    fvar.axes()
         .enumerate()
         .map(|(i, v)| {
             let target = coords.get(i).copied().unwrap_or(0);
             let value = if target == 0 {
-                v.default_value()
+                v.default_value.to_f32()
             } else {
                 let mut first_at = |above: bool| {
-                    let (mut lo, mut hi) = (v.min_value(), v.max_value());
+                    let (mut lo, mut hi) = (v.min_value.to_f32(), v.max_value.to_f32());
                     for _ in 0..48 {
                         let mid = (lo + hi) * 0.5;
-                        axes.location_to_slice([(v.tag(), mid)], &mut loc);
-                        let n = loc[i].to_bits();
+                        let _written = fvar.normalize_coords_into_slice(avar.as_ref(), &[(v.tag, mid)], &mut loc);
+                        let n = loc[i].to_raw();
                         if n > target || (!above && n == target) { hi = mid } else { lo = mid }
                     }
                     hi
                 };
                 (first_at(false) + first_at(true)) * 0.5
             };
-            DWRITE_FONT_AXIS_VALUE { axisTag: u32::from_le_bytes(v.tag().to_be_bytes()), value }
+            DWRITE_FONT_AXIS_VALUE { axisTag: u32::from_le_bytes(v.tag.to_bytes()), value }
         })
         .collect()
 }

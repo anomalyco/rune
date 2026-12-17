@@ -4,9 +4,7 @@
 
 use std::cell::{RefCell, RefMut};
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 use rune_svg::{Cap, Join, Transform};
 
 use super::synthetic_bold;
@@ -100,7 +98,7 @@ impl SkiaPen {
     }
 }
 
-impl OutlinePen for SkiaPen {
+impl OutlineSink for SkiaPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.any = true;
         let (x, y) = self.map(x, y);
@@ -142,11 +140,12 @@ fn glyph_path(
     shift_y: f32,
     skew: u8,
 ) -> Option<PathBuf> {
-    let g = font.outline_glyphs().get(GlyphId::new(glyph as u32))?;
-    let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
+    let upem = font.head().ok()?.units_per_em;
+    let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
     let mut pen = SkiaPen { lean, phase_x, shift_y, pb: PathBuilder::new(), any: false };
-    g.draw(DrawSettings::unhinted(Size::new(ppem), LocationRef::new(&location)), &mut pen).ok()?;
+    let mut scratch = GlyphScratch::new();
+    font.outline_glyph_scaled(GlyphId::new(glyph), &location, ppem / f32::from(upem), &mut scratch, &mut pen).ok()?;
     if !pen.any {
         return None;
     }
