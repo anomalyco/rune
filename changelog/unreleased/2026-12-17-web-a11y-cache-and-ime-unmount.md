@@ -1,0 +1,1 @@
+- Fix incremental web accessibility cache span composition across mid-commit `on_identity_gen` swaps by preserving `from_base`, `to_alias`, and pending identity chains in `WebSpanRing`, and update the web accessibility cache skip and IME unmount tests to supply `.growth(GrowthSpec::default())`, use zero-commit `update_if` scrolls, and opt into `Cx::no_focus_rescue()`.

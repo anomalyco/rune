@@ -36,30 +36,54 @@ pub(crate) struct A11yReusedSpan {
 const WEB_SPAN_RING_CAP: usize = 8;
 
 #[cfg(any(target_arch = "wasm32", test))]
+const WEB_ID_HOP_CAP: usize = 32;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct WebSpanSlot {
+    from_gen: u64,
+    to_gen: u64,
+    spans: Vec<A11yReusedSpan>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 struct WebSpanRing {
-    slots: [(u64, u64, Vec<A11yReusedSpan>); WEB_SPAN_RING_CAP],
+    slots: [WebSpanSlot; WEB_SPAN_RING_CAP],
     head: usize,
     len: usize,
+    /// Bounded FIFO ring of `(from_gen, to_gen)` identity-generation hops emitted by
+    /// `on_identity_gen`, retaining intermediate endpoints across multi-hop chains, slot
+    /// evictions, and empty rings (including after `clear()`/`rest()`).
+    id_hops: [(u64, u64); WEB_ID_HOP_CAP],
+    id_head: usize,
+    id_len: usize,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl WebSpanRing {
-    fn clear(&mut self) {
+    fn clear_slots(&mut self) {
         self.head = 0;
         self.len = 0;
         for slot in &mut self.slots {
-            slot.0 = 0;
-            slot.1 = 0;
-            slot.2.clear();
+            slot.from_gen = 0;
+            slot.to_gen = 0;
+            slot.spans.clear();
         }
+    }
+
+    fn clear(&mut self) {
+        self.clear_slots();
+        self.id_head = 0;
+        self.id_len = 0;
+        self.id_hops.fill((0, 0));
     }
 
     fn rest(&mut self) {
         self.clear();
         for slot in &mut self.slots {
-            if slot.2.capacity() > 32 {
-                slot.2.shrink_to(0);
+            if slot.spans.capacity() > 32 {
+                slot.spans.shrink_to(0);
             }
         }
     }
@@ -67,22 +91,49 @@ impl WebSpanRing {
     fn heap_bytes(&self) -> usize {
         self.slots
             .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.2.capacity()))
+            .fold(0usize, |acc, s| acc.saturating_add(s.spans.capacity()))
             .saturating_mul(std::mem::size_of::<A11yReusedSpan>())
+    }
+
+    /// Advances `g` along retained `(from, to)` identity hops (preferring the newest matching hop
+    /// if a generation were ever reused), stopping once `stop_at` is reached or after at most
+    /// `id_len` steps so cycles cannot loop.
+    #[inline]
+    fn resolve_alias(&self, mut g: u64, stop_at: u64) -> u64 {
+        if self.id_len == 0 || g == stop_at {
+            return g;
+        }
+        let oldest = (self.id_head + WEB_ID_HOP_CAP - self.id_len) % WEB_ID_HOP_CAP;
+        for _ in 0..self.id_len {
+            let Some(next) = (0..self.id_len).rev().find_map(|off| {
+                let (from, to) = self.id_hops[(oldest + off) % WEB_ID_HOP_CAP];
+                (from == g).then_some(to)
+            }) else {
+                break;
+            };
+            g = next;
+            if g == stop_at {
+                break;
+            }
+        }
+        g
     }
 
     fn push(&mut self, from_gen: u64, to_gen: u64, step: &[A11yReusedSpan]) {
         if self.len > 0 {
             let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
-            if self.slots[latest].1 != from_gen {
-                self.clear();
+            let latest_to = self.slots[latest].to_gen;
+            if self.resolve_alias(latest_to, from_gen) != from_gen {
+                // Keep retained `id_hops` so hops leading into `from_gen` after an unaliased gap
+                // still resolve for the newly pushed slot.
+                self.clear_slots();
             }
         }
         let slot = &mut self.slots[self.head];
-        slot.0 = from_gen;
-        slot.1 = to_gen;
-        slot.2.clear();
-        slot.2.extend_from_slice(step);
+        slot.from_gen = from_gen;
+        slot.to_gen = to_gen;
+        slot.spans.clear();
+        slot.spans.extend_from_slice(step);
         self.head = (self.head + 1) % WEB_SPAN_RING_CAP;
         if self.len < WEB_SPAN_RING_CAP {
             self.len += 1;
@@ -91,42 +142,57 @@ impl WebSpanRing {
 
     #[inline]
     fn on_identity_gen(&mut self, from_gen: u64, to_gen: u64) {
-        if self.len > 0 {
-            let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
-            if self.slots[latest].1 == from_gen {
-                self.slots[latest].1 = to_gen;
-            }
+        if from_gen == to_gen {
+            return;
+        }
+        self.id_hops[self.id_head] = (from_gen, to_gen);
+        self.id_head = (self.id_head + 1) % WEB_ID_HOP_CAP;
+        if self.id_len < WEB_ID_HOP_CAP {
+            self.id_len += 1;
         }
     }
 
+    /// Composes retained span slots and identity-generation hops from `from_gen` to `to_gen` into
+    /// `out`. Returns `true` with an empty `out` when `from_gen != to_gen` is linked solely by
+    /// retained identity hops, and `false` (with `out` cleared) when `from_gen == to_gen` or when
+    /// an unaliased bump or eviction breaks the chain.
     fn compose_into(&self, from_gen: u64, to_gen: u64, out: &mut Vec<A11yReusedSpan>) -> bool {
         out.clear();
-        if self.len == 0 || from_gen == to_gen {
+        if from_gen == to_gen {
+            return false;
+        }
+        if self.resolve_alias(from_gen, to_gen) == to_gen {
+            return true;
+        }
+        if self.len == 0 {
             return false;
         }
         let oldest = (self.head + WEB_SPAN_RING_CAP - self.len) % WEB_SPAN_RING_CAP;
-        let Some(mut off) = (0..self.len).find(|&o| self.slots[(oldest + o) % WEB_SPAN_RING_CAP].0 == from_gen) else {
+        let Some(mut off) = (0..self.len).find(|&o| {
+            let s = &self.slots[(oldest + o) % WEB_SPAN_RING_CAP];
+            self.resolve_alias(from_gen, s.from_gen) == s.from_gen
+        }) else {
             return false;
         };
         let first = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-        out.extend_from_slice(&first.2);
-        let mut cur_gen = first.1;
+        out.extend_from_slice(&first.spans);
+        let mut cur_gen = first.to_gen;
         off += 1;
-        if cur_gen == to_gen {
+        if self.resolve_alias(cur_gen, to_gen) == to_gen {
             return true;
         }
         let mut tmp = Vec::with_capacity(out.len());
         while off < self.len {
             let slot = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-            if slot.0 != cur_gen {
+            if self.resolve_alias(cur_gen, slot.from_gen) != slot.from_gen {
                 out.clear();
                 return false;
             }
             tmp.clear();
-            compose_spans(out, &slot.2, &mut tmp);
+            compose_spans(out, &slot.spans, &mut tmp);
             std::mem::swap(out, &mut tmp);
-            cur_gen = slot.1;
-            if cur_gen == to_gen {
+            cur_gen = slot.to_gen;
+            if self.resolve_alias(cur_gen, to_gen) == to_gen {
                 return true;
             }
             off += 1;
@@ -593,5 +659,176 @@ impl A11yReusedTracker {
         std::mem::swap(&mut self.spans, &mut self.scratch);
         self.scratch.clear();
         self.to_nodes_gen = cur_nodes_gen;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(new_start: u32, old_start: u32, len: u32) -> A11yReusedSpan {
+        A11yReusedSpan {
+            new_start,
+            old_start,
+            len,
+            box_clean: true,
+            local_xy_clean: true,
+        }
+    }
+
+    #[test]
+    fn multi_hop_alias_retains_intermediate_endpoints_and_composes() {
+        let mut ring = WebSpanRing::default();
+        let s1 = span(2, 0, 4);
+        let s2 = span(5, 3, 3);
+        let mut out = Vec::new();
+
+        ring.on_identity_gen(10, 12);
+        ring.on_identity_gen(12, 14);
+        ring.push(14, 15, &[s1]);
+
+        assert!(ring.compose_into(10, 15, &mut out));
+        assert_eq!(out, [s1]);
+        assert!(ring.compose_into(12, 15, &mut out));
+        assert_eq!(out, [s1]);
+        assert!(ring.compose_into(14, 15, &mut out));
+        assert_eq!(out, [s1]);
+
+        ring.on_identity_gen(15, 17);
+        ring.on_identity_gen(17, 19);
+        ring.push(19, 20, &[s2]);
+
+        assert!(ring.compose_into(10, 17, &mut out));
+        assert_eq!(out, [s1]);
+        assert!(ring.compose_into(12, 20, &mut out));
+        assert_eq!(out, [span(5, 1, 3)]);
+        assert!(ring.compose_into(17, 20, &mut out));
+        assert_eq!(out, [s2]);
+    }
+
+    #[test]
+    fn identity_only_composition_on_empty_and_non_empty_rings() {
+        let mut ring = WebSpanRing::default();
+        let mut out = vec![span(0, 0, 1)];
+
+        assert!(!ring.compose_into(10, 10, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(10, 12, &mut out));
+        assert!(out.is_empty());
+
+        ring.on_identity_gen(10, 12);
+        ring.on_identity_gen(12, 14);
+
+        out.push(span(0, 0, 1));
+        assert!(ring.compose_into(10, 12, &mut out));
+        assert!(out.is_empty());
+        out.push(span(0, 0, 1));
+        assert!(ring.compose_into(10, 14, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(12, 14, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(14, 10, &mut out));
+        assert!(!ring.compose_into(10, 10, &mut out));
+
+        let s = span(1, 0, 2);
+        ring.push(14, 15, &[s]);
+        ring.on_identity_gen(15, 17);
+
+        out.push(s);
+        assert!(ring.compose_into(10, 12, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(10, 14, &mut out));
+        assert!(out.is_empty());
+        out.push(s);
+        assert!(ring.compose_into(15, 17, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(14, 17, &mut out));
+        assert_eq!(out, [s]);
+
+        ring.clear();
+        assert!(!ring.compose_into(10, 12, &mut out));
+        assert!(!ring.compose_into(14, 15, &mut out));
+    }
+
+    #[test]
+    fn hop_and_slot_eviction_fail_closed() {
+        let mut ring = WebSpanRing::default();
+        let mut out = Vec::new();
+        for i in 0..=WEB_ID_HOP_CAP as u64 {
+            ring.on_identity_gen(100 + i, 101 + i);
+        }
+        let hop_tip = 101 + WEB_ID_HOP_CAP as u64;
+        assert!(!ring.compose_into(100, hop_tip, &mut out));
+        assert!(!ring.compose_into(100, 101, &mut out));
+        assert!(ring.compose_into(101, hop_tip, &mut out));
+        assert!(out.is_empty());
+
+        let mut ring = WebSpanRing::default();
+        let s = span(0, 0, 2);
+        for i in 0..=WEB_SPAN_RING_CAP as u64 {
+            ring.push(10 + i, 11 + i, &[s]);
+        }
+        let slot_tip = 11 + WEB_SPAN_RING_CAP as u64;
+        assert!(!ring.compose_into(10, slot_tip, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(11, slot_tip, &mut out));
+        assert_eq!(out, [s]);
+
+        // Evicting a hop linking two retained slots breaks composition across them.
+        let mut ring = WebSpanRing::default();
+        ring.push(1, 2, &[s]);
+        ring.on_identity_gen(2, 4);
+        ring.push(4, 5, &[s]);
+        assert!(ring.compose_into(1, 5, &mut out));
+        for i in 0..WEB_ID_HOP_CAP as u64 {
+            ring.on_identity_gen(5 + i, 6 + i);
+        }
+        assert!(!ring.compose_into(1, 5, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(4, 5 + WEB_ID_HOP_CAP as u64, &mut out));
+        assert_eq!(out, [s]);
+    }
+
+    #[test]
+    fn unaliased_bump_discontinuity_and_cycles_fail_closed() {
+        let mut ring = WebSpanRing::default();
+        let mut out = Vec::new();
+        let s = span(0, 0, 3);
+
+        ring.on_identity_gen(10, 12);
+        ring.on_identity_gen(12, 14);
+        ring.push(14, 15, &[s]);
+
+        assert!(!ring.compose_into(10, 16, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(11, 15, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(10, 13, &mut out));
+        assert!(out.is_empty());
+
+        // Unaliased gap 15 -> 16 drops prior slots while retaining hop 16 -> 18 for the new slot.
+        ring.on_identity_gen(16, 18);
+        ring.push(18, 19, &[s]);
+        assert!(!ring.compose_into(10, 19, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(14, 19, &mut out));
+        assert!(out.is_empty());
+        assert!(!ring.compose_into(15, 19, &mut out));
+        assert!(out.is_empty());
+        assert!(ring.compose_into(16, 19, &mut out));
+        assert_eq!(out, [s]);
+        assert!(ring.compose_into(18, 19, &mut out));
+        assert_eq!(out, [s]);
+
+        ring.on_identity_gen(19, 19);
+        assert!(!ring.compose_into(19, 19, &mut out));
+        ring.on_identity_gen(20, 22);
+        ring.on_identity_gen(22, 20);
+        assert!(!ring.compose_into(20, 25, &mut out));
+        assert!(out.is_empty());
+
+        ring.rest();
+        assert!(!ring.compose_into(16, 19, &mut out));
+        assert!(!ring.compose_into(16, 18, &mut out));
     }
 }

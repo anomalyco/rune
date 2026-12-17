@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::super::super::patch::PatchState;
 use super::super::super::{A11yItem, A11yMirror};
-use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, memo, row, text};
+use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, row, text};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct MirrorModel {
@@ -214,7 +214,7 @@ fn windowed_virtual_streaming_with_500_sibling_nodes_skips_siblings_and_clean_wi
             }
             c
         });
-        let rows = col().key("rows").w_full().virtual_rows(
+        let rows = col().key("rows").w_full().growth(GrowthSpec::default()).virtual_rows(
             s.count,
             32.0,
             |_: &State, i| Cow::Owned(format!("b{i}")),
@@ -262,7 +262,7 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
     prt.frame(0.0);
     let (mut pm, mut pmod) = (A11yMirror::default(), MirrorModel::default());
     assert!(sync_and_check(&prt, &mut pm, &mut pmod, "plain-init").is_some());
-    prt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 120.333));
+    prt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 120.333); false });
     prt.frame(0.0);
     assert!(sync_and_check(&prt, &mut pm, &mut pmod, "plain-scroll").is_some());
     let ws = pm.tree_cache.last_stats();
@@ -285,13 +285,13 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
     srt.frame(0.0);
     let (mut sm, mut smod) = (A11yMirror::default(), MirrorModel::default());
     assert!(sync_and_check(&srt, &mut sm, &mut smod, "sticky-init").is_some());
-    srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 20.333));
+    srt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 20.333); false });
     srt.frame(0.0);
     assert!(sync_and_check(&srt, &mut sm, &mut smod, "sticky-unstuck").is_some());
     let ws = sm.tree_cache.last_stats();
     assert_eq!((ws.same_topology, ws.items_rebuilt, ws.items_cloned), (true, 1, 0));
     assert!(ws.pose_steps <= 8 && ws.geom_hashes == 0, "sticky-unstuck: {ws:?}");
-    srt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 180.333));
+    srt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 180.333); false });
     srt.frame(0.0);
     assert!(sync_and_check(&srt, &mut sm, &mut smod, "sticky-stuck").is_some());
     let ws = sm.tree_cache.last_stats();
@@ -316,7 +316,7 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
     art.frame(0.0);
     let (mut am, mut amod) = (A11yMirror::default(), MirrorModel::default());
     assert!(sync_and_check(&art, &mut am, &mut amod, "anch-init").is_some());
-    art.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 30.333));
+    art.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 30.333); false });
     art.frame(0.0);
     assert!(sync_and_check(&art, &mut am, &mut amod, "anch-scroll").is_some());
     let ws = am.tree_cache.last_stats();
@@ -429,7 +429,7 @@ fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
     let hdr_y0 = find_y(&model, "/hdr");
     let pin_y0 = find_y(&model, "/pin-text");
 
-    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 100.0));
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 100.0); false });
     rt.frame(0.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-scroll").is_some());
     assert!(mirror.tree_cache.last_stats().same_topology);
@@ -438,7 +438,7 @@ fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
     assert!((hdr_y1 - hdr_y0 - 100.0).abs() <= 0.5, "hdr should counter-shift: {hdr_y0} -> {hdr_y1}");
     assert!((pin_y1 - pin_y0 + 100.0).abs() <= 0.5, "static child parent-relative y must shift: {pin_y0} -> {pin_y1}");
 
-    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 0.0));
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 0.0); false });
     rt.frame(0.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "sticky-child-return").is_some());
 }
@@ -563,7 +563,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert!(ws.items_rebuilt <= 2 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "tail: {ws:?}");
 
     // Scrolling with active duplicate keys stays on the Stage 1 O(1) fast path.
-    rt.update(|_, tx| tx.scroll_to_instant("pane", 0.0, 80.0));
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 80.0); false });
     rt.frame(0.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-scroll").is_some());
     let ws = mirror.tree_cache.last_stats();
