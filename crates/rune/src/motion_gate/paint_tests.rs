@@ -586,7 +586,11 @@ fn a_centered_scale_anchor_label_does_not_jitter_and_static_scaled_scroll_stays_
     }
 }
 
-impl Run<S> {
+trait PlayAndCheck {
+    fn play_and_check(&mut self) -> Vec<Finding>;
+}
+
+impl PlayAndCheck for Run<S> {
     fn play_and_check(&mut self) -> Vec<Finding> {
         self.play(1.0);
         self.finish()

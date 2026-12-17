@@ -717,7 +717,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         ),
         "ErasedOverlay::into_headless_spec must remain gated under tooling/devtools-debug builds"
     );
-    let headless_spec = include_str!("headless/windows/spec.rs").replace("\r\n", "\n");
+    let headless_spec = include_str!("../../../rune-devtools/src/tooling/headless/windows/spec.rs").replace("\r\n", "\n");
     assert!(
         headless_spec.contains(
             "fn without_tooling_error() -> crate::app::StartError {\n    crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())\n}"
@@ -750,10 +750,10 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
         "run_configured must reject --window-script and --trace when compiled without tooling"
     );
 
-    let args = include_str!("args.rs").replace("\r\n", "\n");
+    let args = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     assert!(
         args.contains(
-            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test))]\n        if a.window_script.is_some()"
+            "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"devtools\"), test, feature = \"test-hooks\"))]\n        if a.window_script.is_some()"
         ),
         "Args::try_parse_split must gate try_read_window_script out of non-tooling release builds"
     );
@@ -776,7 +776,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
             "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
         );
     }
-    assert!(rune.contains("media = [\"full-runtime\", \"dep:rune-media-surface\", \"dep:rune-media-av\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/media\"]"));
+    assert!(rune.contains("media = [\"full-runtime\", \"dep:rune-media-surface\", \"dep:rune-media-av\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/media\", \"rune-devtools/media\"]"));
     assert!(rune.contains("audio-decode = [\"media\", \"rune-media-av?/audio-decode\"]"));
     assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media-av?/ogg-audio\"]"));
     assert!(rune.contains("woff2 = [\"text-full\", \"rune-text/woff2\"]"));
@@ -888,18 +888,18 @@ fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
         assert!(flags_src.contains(gated), "missing wasm32 CLI gate in tooling/flags.rs: {gated}");
     }
 
-    let args_src = include_str!("args.rs").replace("\r\n", "\n");
+    let args_src = include_str!("../../../rune-devtools/src/tooling/args.rs").replace("\r\n", "\n");
     for gated in [
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            set_extra_args(argv);\n            Args::defaults()\n        }",
         "#[cfg(all(target_arch = \"wasm32\", not(feature = \"tooling\")))]\n        {\n            Ok((Args::defaults(), argv))\n        }",
         "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n    fn try_parse_split(",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) static HELP:",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\npub(super) fn unwrap_parsed",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub static HELP:",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n#[doc(hidden)] pub fn unwrap_parsed",
     ] {
         assert!(args_src.contains(gated), "missing wasm32 CLI gate in tooling/args.rs: {gated}");
     }
 
-    let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
+    let tooling_src = include_str!("../../../rune-devtools/src/tooling.rs").replace("\r\n", "\n");
     for gated in [
         "extra_args,",
         "set_extra_args,",

@@ -1281,6 +1281,7 @@ dependencies = [
  "rune-core",
  "rune-cpu-boot",
  "rune-dbus",
+ "rune-devtools",
  "rune-edit",
  "rune-el",
  "rune-font",
@@ -1296,7 +1297,6 @@ dependencies = [
  "rune-objc",
  "rune-paint",
  "rune-present",
- "rune-preview",
  "rune-render-core",
  "rune-render-fx",
  "rune-runtime",
@@ -1311,14 +1311,12 @@ dependencies = [
  "rune-svg",
  "rune-text",
  "rune-transfer",
- "rune-unix",
  "rune-vector",
  "rune-wayland",
  "rune-wgsl",
  "rune-win32",
  "rune-window",
  "rune-x11",
- "subsecond",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -1412,6 +1410,34 @@ dependencies = [
 [[package]]
 name = "rune-deflate"
 version = "0.1.0"
+
+[[package]]
+name = "rune-devtools"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "libc",
+ "procwatch",
+ "rune-codecs",
+ "rune-core",
+ "rune-el",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-json",
+ "rune-media-av",
+ "rune-motion",
+ "rune-preview",
+ "rune-runtime",
+ "rune-runtime-a11y",
+ "rune-runtime-paint",
+ "rune-staging",
+ "rune-transfer",
+ "rune-unix",
+ "rune-win32",
+ "rune-window",
+ "subsecond",
+]
 
 [[package]]
 name = "rune-edit"

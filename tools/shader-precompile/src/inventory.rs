@@ -258,8 +258,8 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         extract_raw_wgsl(&scroll_fade_rs, "const COMPOSITE_BODY_WGSL: &str = r#\"");
 
     let dmabuf_rs = read_lf(root, "crates/rune-media-surface/src/native_surface/dmabuf_format.rs");
-    let hdr_encode_rs = read_lf(root, "crates/rune/src/tooling/headless/hdr_encode.rs");
-    let vd_composite_rs = read_lf(root, "crates/rune/src/tooling/virtual_desktop/composite.rs");
+    let hdr_encode_rs = read_lf(root, "crates/rune-devtools/src/tooling/headless/hdr_encode.rs");
+    let vd_composite_rs = read_lf(root, "crates/rune-devtools/src/tooling/virtual_desktop/composite.rs");
 
     vec![
         // ---- Flat core (always linked in rune-gpu for minimal flat-only binaries) ----

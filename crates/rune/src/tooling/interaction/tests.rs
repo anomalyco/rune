@@ -1,16 +1,9 @@
-use std::cell::RefCell;
 use std::time::Duration;
 
 use super::names::normalize;
 use super::rollup::Rollup;
 use super::*;
 use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, el, text_input};
-
-thread_local! {
-    pub(super) static SENT: RefCell<Vec<Slow>> = const { RefCell::new(Vec::new()) };
-    pub(super) static FRAMES: RefCell<Vec<SlowFrame>> = const { RefCell::new(Vec::new()) };
-    pub(super) static OVERLOADED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 fn norm(path: &str, keep: usize) -> String {
     let mut out = String::new();

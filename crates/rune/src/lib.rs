@@ -31,15 +31,6 @@ pub use rune_el::{Cx, El, KeyEvent, Tx, col, el, row, text};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 mod app;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-#[path = "tooling/devtools.rs"]
-mod devtools;
-#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
-#[path = "tooling/devtools_json_stubs.rs"]
-#[allow(dead_code)]
-mod devtools_json_stubs;
-#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 mod flight;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 mod frame;
@@ -156,24 +147,19 @@ pub(crate) use rune_shell::message_dialog;
 #[cfg(any(feature = "devtools", test))]
 pub mod motion_gate;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
+#[cfg(not(any(feature = "devtools", test)))]
 #[doc(hidden)]
-pub use devtools::motion_gate;
-#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
-#[doc(hidden)]
-pub use devtools_json_stubs::motion_gate;
+#[allow(unused_imports)]
+pub use rune_devtools::motion_gate;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod native_view;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(any(feature = "devtools", test))]
 pub mod playground;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-pub(crate) use devtools::playground;
-#[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
-pub(crate) use devtools_json_stubs::playground;
+#[cfg(not(any(feature = "devtools", test)))]
+#[allow(unused_imports)]
+pub(crate) use rune_devtools::playground;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "desktop-shell")]
 pub mod popup;
@@ -200,7 +186,8 @@ pub mod render;
 pub mod rewind;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-pub(crate) use devtools::rewind;
+#[allow(unused_imports)]
+pub(crate) use rune_devtools::rewind;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod runtime;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -729,11 +716,13 @@ pub use platform::win32::raise_threads;
 pub use playground::{Play, Playground, Stage, Step, Story};
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test)))]
-pub(crate) use devtools::playground::Playground;
+#[allow(unused_imports)]
+pub(crate) use rune_devtools::playground::Playground;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))))]
 #[doc(hidden)]
-pub use devtools_json_stubs::playground::Playground;
+#[allow(unused_imports)]
+pub use rune_devtools::playground::Playground;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "desktop-shell")]
 pub use popup::{
