@@ -27,20 +27,20 @@ use crate::{
 };
 
 use super::com::{
-    AgileComServer, IID_IAGILE_OBJECT, IRawElementProviderSimple, ITextRangeProvider,
+    AgileComServer, IID_IAGILE_OBJECT, ITextRangeProvider,
     ITextRangeProviderVtbl, agile_iunknown_vtbl_for_slot, drop_ftm,
 };
 use super::context::Context;
 use super::node::com_out_ptr;
 use super::text_move::{
     State, long_endpoint, position_from_endpoint, runs, set_endpoint_position, set_long_endpoint,
-    uia_catch, upgrade_range, upgrade_range_node,
+    uia_catch, upgrade_range,
 };
 use super::util::{
     AnnotationTypes, StringBuffer, Variant, WideString, bstr_from_str_max_utf16,
     element_not_available, element_not_enabled, invalid_arg, invalid_operation,
     locale_lcid_variant, range_culture_variant, reserved_not_supported_value,
-    safe_array_from_com_slice, safe_array_from_f64_slice,
+    safe_array_from_f64_slice,
 };
 
 pub(crate) struct PlatformRange {
@@ -256,12 +256,7 @@ impl PlatformRange {
         self.with_tree_and_context(|tree, _| f(tree))
     }
 
-    fn upgrade_node<'a>(&self, tree: &'a A11yTree) -> ComResult<NodeRef<'a>> {
-        let state = self.read_state();
-        upgrade_range_node(runs(&state)?, tree)
-    }
-
-    fn upgrade_for_read<'a>(&self, tree: &'a A11yTree) -> ComResult<Range<'a>> {
+    pub(super) fn upgrade_for_read<'a>(&self, tree: &'a A11yTree) -> ComResult<Range<'a>> {
         let state = self.read_state();
         upgrade_range(runs(&state)?, tree)
     }
@@ -429,20 +424,6 @@ impl PlatformRange {
             });
         }
         self.read_with_context(|range, context| pack(range.bounding_boxes(), context))
-    }
-
-    fn get_enclosing_element(&self) -> ComResult<ComPtr<IRawElementProviderSimple>> {
-        if self.is_long() {
-            return self.long_read(|_, node, context, _, _| {
-                Ok(context.get_or_create_platform_node(node.id())?.into_simple())
-            });
-        }
-        uia_catch(|| {
-            let context = self.upgrade_context()?;
-            let tree = context.read_tree();
-            let id = self.upgrade_node(&tree)?.id();
-            Ok(context.get_or_create_platform_node(id)?.into_simple())
-        })
     }
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
@@ -754,6 +735,6 @@ unsafe extern "system" fn range_get_children(
     this: *mut c_void,
     ret_val: *mut *mut SAFEARRAY,
 ) -> HResult {
-    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
-    unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), || safe_array_from_com_slice(&[])) }
+    // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer and `ret_val` is writable when non-null.
+    unsafe { range_out(this, ret_val, ptr::null_mut(), PlatformRange::get_children) }
 }

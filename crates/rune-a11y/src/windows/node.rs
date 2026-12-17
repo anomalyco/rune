@@ -475,7 +475,7 @@ pub(crate) unsafe fn com_out_ptr<T: Copy>(
 // Slot 0: IRawElementProviderSimple
 // ---------------------------------------------------------------------------
 
-static VTBL_SIMPLE: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
+pub(super) static VTBL_SIMPLE: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
     base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 0>(),
     ProviderOptions: simple_provider_options,
     GetPatternProvider: simple_get_pattern_provider,

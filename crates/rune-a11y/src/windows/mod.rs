@@ -14,6 +14,7 @@ mod node;
 mod patterns;
 mod table_scroll;
 mod text;
+mod document;
 mod text_move;
 mod util;
 mod wrapper;
@@ -28,5 +29,7 @@ mod adapter_tests;
 mod scroll_tests;
 #[cfg(test)]
 mod table_tests;
+#[cfg(test)]
+mod document_tests;
 #[cfg(test)]
 mod text_tests;
