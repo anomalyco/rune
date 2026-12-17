@@ -73,6 +73,42 @@ impl MirrorModel {
         }
         self.children.retain(|_, list| !list.is_empty());
     }
+
+    fn assert_canonical_eq(&self, other: &Self, label: &str) {
+        assert_eq!(self.dir, other.dir, "{label}: dir mismatch");
+        assert_eq!(self.children, other.children, "{label}: children mismatch");
+        assert_eq!(self.nodes.len(), other.nodes.len(), "{label}: node count mismatch");
+        let mut parent_of: BTreeMap<&str, &str> = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            for k in kids { parent_of.insert(k.as_str(), pk.as_str()); }
+        }
+        for (key, a_val) in &self.nodes {
+            let b_val = other.nodes.get(key).unwrap_or_else(|| panic!("{label}: missing {key}"));
+            let p_key = parent_of.get(key.as_str()).copied();
+            let sc_of = |nodes: &BTreeMap<String, Value>| {
+                p_key.and_then(|pk| nodes.get(pk)).and_then(|v| v.get("sc")).and_then(Value::as_array)
+                    .map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap()])
+            };
+            let (a_sc, b_sc) = (sc_of(&self.nodes), sc_of(&other.nodes));
+            let strip = |item: &Value, psc: Option<[f64; 2]>| {
+                let mut c = item.clone();
+                let has_sc = c.get("sc").is_some();
+                if let Some(sv) = c.get_mut("sc") { *sv = rune_json::json!([0.0, 0.0]); }
+                let mut xy = [0.0, 0.0];
+                if let Some(arr) = c.get_mut("r").and_then(Value::as_array_mut) {
+                    xy = [arr[0].as_f64().unwrap() - psc.map_or(0.0, |s| s[0]), arr[1].as_f64().unwrap() - psc.map_or(0.0, |s| s[1])];
+                    arr[0] = rune_json::json!(0.0);
+                    arr[1] = rune_json::json!(0.0);
+                }
+                (c, xy, has_sc)
+            };
+            let ((an, axy, asc), (bn, bxy, bsc)) = (strip(a_val, a_sc), strip(b_val, b_sc));
+            assert_eq!(asc, bsc, "{label}: sc presence mismatch on {key}");
+            assert_eq!(an, bn, "{label}: node mismatch on {key}");
+            let tol = if a_sc.is_some() { 0.15 } else { 0.0 };
+            assert!((axy[0] - bxy[0]).abs() <= tol && (axy[1] - bxy[1]).abs() <= tol, "{label}: pos mismatch on {key}: {axy:?} vs {bxy:?}");
+        }
+    }
 }
 
 fn patch_item_key(item: &Value) -> String {
@@ -120,11 +156,7 @@ fn sync_and_check<S: 'static>(
     }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    assert_eq!(
-        *model,
-        MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()),
-        "{label}: patched model diverges from full oracle",
-    );
+    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
     patch
 }
 

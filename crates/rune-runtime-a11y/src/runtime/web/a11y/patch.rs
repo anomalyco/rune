@@ -14,6 +14,10 @@ use rune_json::{Value, json};
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub mod cached;
+#[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+mod origins;
+#[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+use self::origins::{ScrollOrigin, shift_scroll};
 
 use super::A11yItem;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -109,27 +113,47 @@ fn json_f32_1(v: f32) -> f64 {
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl SentItem {
     #[inline]
-    #[doc(hidden)] pub fn from_owned(mut item: A11yItem, parent_origin: [f32; 2]) -> Self {
+    #[doc(hidden)] pub fn from_owned(
+        mut item: A11yItem,
+        parent_origin: [f32; 2],
+        scroll_base: [f32; 2],
+    ) -> Self {
         item.rect = [
             clean_zero(round1(item.rect[0] - parent_origin[0])),
             clean_zero(round1(item.rect[1] - parent_origin[1])),
             clean_zero(item.rect[2]),
             clean_zero(item.rect[3]),
         ];
-        item.scroll = item.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
+        item.scroll = shift_scroll(item.scroll, scroll_base);
         item.parent = None;
         Self(item)
     }
 
-    /// Zero-clone equality against an unnormalized `raw` item shifted by `parent_origin`.
-    #[doc(hidden)] pub fn matches_ref(&self, raw: &A11yItem, parent_origin: [f32; 2]) -> bool {
+    #[inline]
+    pub(super) fn scroll(&self) -> Option<[f32; 2]> {
+        self.0.scroll
+    }
+
+    #[inline]
+    pub(super) fn rect_xy(&self) -> [f32; 2] {
+        [self.0.rect[0], self.0.rect[1]]
+    }
+
+    /// Zero-clone equality against an unnormalized `raw` item shifted by `parent_origin` and
+    /// `scroll_base`.
+    #[doc(hidden)] pub fn matches_ref(
+        &self,
+        raw: &A11yItem,
+        parent_origin: [f32; 2],
+        scroll_base: [f32; 2],
+    ) -> bool {
         let expected_rect = [
             clean_zero(round1(raw.rect[0] - parent_origin[0])),
             clean_zero(round1(raw.rect[1] - parent_origin[1])),
             raw.rect[2],
             raw.rect[3],
         ];
-        let expected_scroll = raw.scroll.map(|[x, y]| [clean_zero(x), clean_zero(y)]);
+        let expected_scroll = shift_scroll(raw.scroll, scroll_base);
         let A11yItem {
             kind, path, rect, font_size, level, expanded, text, runs, tag, role, parent: _,
             id, href, font, selectable, description, value, pressed, selected, checked, set,
@@ -355,6 +379,8 @@ impl DiffScratch {
     sent: HashMap<String, SentEntry>,
     /// Child key lists per parent key (`""` for the mirror root, `"{tag}:{path}"` for containers).
     #[doc(hidden)] pub orders: HashMap<String, OrderEntry>,
+    /// Per-scroller rebased content origins (empty until an anchor shift occurs).
+    scroll_origins: HashMap<String, ScrollOrigin>,
     root_dir: Option<&'static str>,
     root_lang: Option<String>,
     field_labels: Option<(String, String)>,
@@ -406,6 +432,11 @@ impl PatchState {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn last_stats(&self) -> PatchDiffStats {
         self.last_stats
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn scroll_origin(&self, key: &str) -> Option<[f32; 2]> {
+        self.scroll_origins.get(key).map(|o| o.base)
     }
 
     fn bump_epoch(&mut self) -> u64 {
@@ -494,7 +525,7 @@ impl PatchState {
         let epoch = self.prepare_scratch(&items);
         let has_dup = {
             let DiffScratch {
-                key_arena, key_spans, origins, parent_spans, is_final,
+                key_arena, key_spans, origins: raw_origins, parent_spans, is_final,
                 order_parents, order_lists, upsert_order, ..
             } = &mut self.scratch;
             let key_arena: &str = key_arena.as_str();
@@ -535,13 +566,46 @@ impl PatchState {
             }
 
             let has_dup = key_seen.len() < item_count;
+            if !self.sent.is_empty() {
+                for idx in 0..item_count {
+                    if !is_final[idx] {
+                        continue;
+                    }
+                    let (ks, ke) = key_spans[idx];
+                    let key = &key_arena[ks..ke];
+                    if items[idx].scroll.is_none()
+                        && (self.scroll_origins.is_empty() || !self.scroll_origins.contains_key(key))
+                    {
+                        continue;
+                    }
+                    let children = parent_slot
+                        .get(key)
+                        .map_or(&[][..], |&sl| order_lists[sl].as_slice());
+                    origins::evaluate_scroller(
+                        key,
+                        [items[idx].rect[0], items[idx].rect[1]],
+                        items[idx].scroll,
+                        &self.sent,
+                        &self.orders,
+                        &mut self.scroll_origins,
+                        children.iter().map(|&c| {
+                            let (cs, ce) = key_spans[c];
+                            (&key_arena[cs..ce], items[c].rect)
+                        }),
+                    );
+                }
+            }
             for (idx, item) in items.into_iter().enumerate() {
                 if !is_final[idx] {
                     continue;
                 }
                 let (ks, ke) = key_spans[idx];
                 let key = &key_arena[ks..ke];
-                let normalized = SentItem::from_owned(item, origins[idx]);
+                let (ps, pe) = parent_spans[idx];
+                let parent_key = &key_arena[ps..pe];
+                let origin = origins::effective_origin(&self.scroll_origins, parent_key, raw_origins[idx]);
+                let scroll_base = origins::base_of(&self.scroll_origins, key);
+                let normalized = SentItem::from_owned(item, origin, scroll_base);
                 if let Some(entry) = self.sent.get_mut(key) {
                     entry.seen_epoch = epoch;
                     if entry.item != normalized {
@@ -579,6 +643,7 @@ impl PatchState {
                 false
             }
         });
+        origins::prune_scroll_origins(&mut self.scroll_origins, &self.sent);
         rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
 
         let s = &self.scratch;
