@@ -1,7 +1,7 @@
 //! Glyph-quad emission and decoration methods on `TextSystem`.
 //!
-//! Under `feature = "text-system"`, rasterizes `R8Unorm` glyph alpha masks into [`crate::Atlas`]
-//! via [`crate::system_text::SystemTextEngine`] and emits [`GlyphQuad`]s. Without `text-system`,
+//! Under `feature = "text-system-core"`, rasterizes `R8Unorm` glyph alpha masks into [`crate::Atlas`]
+//! via [`crate::system_text::SystemTextEngine`] and emits [`GlyphQuad`]s. Without `text-system-core`,
 //! emission is a zero-allocation no-op.
 
 use std::ops::Range;
@@ -22,7 +22,7 @@ use super::system::TextSystem;
 use super::views::LineView;
 
 impl TextSystem {
-    #[cfg(feature = "text-system")]
+    #[cfg(feature = "text-system-core")]
     fn ink_for_byte(&self, byte: u32) -> u32 {
         let mut ink = 0u32;
         for &(start, end, val) in &self.ink_spans {
@@ -45,7 +45,7 @@ impl TextSystem {
         x_band: Option<Range<f32>>,
         out: &mut Vec<GlyphQuad>,
     ) {
-        #[cfg(feature = "text-system")]
+        #[cfg(feature = "text-system-core")]
         {
             use super::atlas::SysGlyphKey;
             let k = if k.is_finite() && k > 0.0 { k } else { 1.0 };
@@ -114,7 +114,7 @@ impl TextSystem {
                 }
             }
         }
-        #[cfg(not(feature = "text-system"))]
+        #[cfg(not(feature = "text-system-core"))]
         {
             let _ = (layout, line_range, origin, k, bytes, y_band, x_band, out);
         }
