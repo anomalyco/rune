@@ -357,7 +357,11 @@ fn manifest_gates_rune_hunspell_behind_hunspell_feature() {
         "rune must define spellcheck feature enabling dep:rune-spell"
     );
     assert!(
-        rune_manifest.contains("hunspell = [\"spellcheck\", \"rune-spell?/hunspell\"]"),
+        rune_manifest.lines().any(|line| {
+            line.starts_with("hunspell = [")
+                && line.contains("\"spellcheck\"")
+                && line.contains("\"rune-spell?/hunspell\"")
+        }),
         "rune must forward hunspell feature to spellcheck and weak rune-spell?/hunspell"
     );
     assert!(

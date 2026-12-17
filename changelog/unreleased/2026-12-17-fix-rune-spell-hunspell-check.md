@@ -1,0 +1,1 @@
+- Fix `manifest_gates_rune_hunspell_behind_hunspell_feature` in `crates/rune-spell/src/linux_tests.rs` to match any `hunspell = [...]` feature line in `crates/rune/Cargo.toml` containing `"spellcheck"` and `"rune-spell?/hunspell"`, matching the `spellcheck` check in #8955 after #9032 added `"rune-runtime/hunspell"`.
