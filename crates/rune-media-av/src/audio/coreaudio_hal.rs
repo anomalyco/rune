@@ -24,6 +24,7 @@ pub(crate) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 =
     u32::from_be_bytes(*b"dIn ");
 pub(crate) const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 =
     u32::from_be_bytes(*b"dOut");
+pub(crate) const K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE: u32 = u32::from_be_bytes(*b"livn");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_NOMINAL_SAMPLE_RATE: u32 = u32::from_be_bytes(*b"nsrt");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_STREAM_CONFIGURATION: u32 = u32::from_be_bytes(*b"slay");
 pub(crate) const K_AUDIO_DEVICE_PROPERTY_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
@@ -107,6 +108,15 @@ pub(crate) fn default_device_id(selector: u32) -> Option<u32> {
         )
     };
     (status == 0 && device != 0).then_some(device)
+}
+
+pub(crate) fn is_device_alive(device: u32) -> bool {
+    read_u32_property(
+        device,
+        K_AUDIO_DEVICE_PROPERTY_DEVICE_IS_ALIVE,
+        K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+    )
+    .is_some_and(|v| v != 0)
 }
 
 pub(crate) fn read_nominal_sample_rate(device: u32) -> u32 {
