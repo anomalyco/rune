@@ -160,6 +160,8 @@ impl AudioClip {
 
     /// Decodes an uncompressed `RIFF`/`WAVE` byte buffer (8/16/24/32-bit PCM, 32/64-bit IEEE float,
     /// and `WAVE_FORMAT_EXTENSIBLE`). Always available, even with default features disabled.
+    /// Truncated or `0xFFFF_FFFF`-sized `data` chunks decode all complete frames present (still
+    /// rejecting `data` chunks with zero complete frames).
     pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self, AudioClipError> {
         let decoded = decode::decode_wav(bytes)?;
         Self::from_decoded(decoded)
