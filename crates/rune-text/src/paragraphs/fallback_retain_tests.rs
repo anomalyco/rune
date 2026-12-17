@@ -43,6 +43,13 @@ fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
         .collect()
 }
 
+fn layout_weaks(pl: &ParagraphLayout) -> Vec<std::rc::Weak<BrokenParagraph>> {
+    pl.paragraphs
+        .iter()
+        .map(|p| Rc::downgrade(&p.layout))
+        .collect()
+}
+
 fn glyph_snapshot(layout: &BrokenParagraph) -> Vec<(u64, u32, crate::fonts::locale::Synthesis, Vec<(u32, u32, u32)>)> {
     let mut out = Vec::new();
     for line in layout.lines() {
@@ -323,6 +330,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         None,
     );
     let base_ptrs = layout_ptrs(as_paragraphs(&base_tl));
+    let base_weaks = layout_weaks(as_paragraphs(&base_tl));
     register_synthetic_cjk(&mut ts2);
     register_synthetic_emoji(&mut ts2);
 
@@ -361,6 +369,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
             );
         }
     }
+    drop(base_weaks);
 }
 
 /// Suite 3: Shared-family priority (`"RuneTestArrivingSans7270, Inter"`), same-family bold arrival
@@ -445,6 +454,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let bold0_ptrs = layout_ptrs(as_paragraphs(&bold0));
+    let bold0_weaks = layout_weaks(as_paragraphs(&bold0));
     let reg0_ptrs = layout_ptrs(as_paragraphs(&reg0));
 
     let semi_blob = Blob::new(Arc::new(INTER_SEMI));
@@ -465,6 +475,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     );
     assert_eq!(ts_bold.shaped - shaped_before_bold, 3, "weight 600 note must rebuild on Inter-SemiBold arrival");
     assert_ne!(layout_ptrs(as_paragraphs(&bold1)), bold0_ptrs);
+    assert!(bold0_weaks.iter().all(|w| w.upgrade().is_none()));
 
     let shaped_before_reg = ts_bold.shaped;
     let reg1 = ts_bold.layout_text_owned(
@@ -493,6 +504,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
         None,
     );
     let gen0_ptrs = layout_ptrs(as_paragraphs(&gen0));
+    let gen0_weaks = layout_weaks(as_paragraphs(&gen0));
     register_synthetic_cjk(&mut ts_gen);
     let shaped_before_gen = ts_gen.shaped;
     let gen1 = ts_gen.layout_text_owned(
@@ -505,6 +517,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     );
     assert_eq!(ts_gen.shaped - shaped_before_gen, 3, "Generic(_) prefix must force full rebuild");
     assert_ne!(layout_ptrs(as_paragraphs(&gen1)), gen0_ptrs);
+    assert!(gen0_weaks.iter().all(|w| w.upgrade().is_none()));
 }
 
 /// Suite 4: Non-fallback invalidations (`set_language`, `set_script_fallback`,
@@ -535,6 +548,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
             None,
         );
         let ptrs0 = layout_ptrs(as_paragraphs(&tl0));
+        let old_weaks = layout_weaks(as_paragraphs(&tl0));
         let ep0 = ts.text_epoch();
         mutate(&mut ts);
         assert!(ts.text_epoch() > ep0, "{label}: must advance shaped_epoch");
@@ -553,6 +567,7 @@ fn non_fallback_font_mutations_retain_full_invalidation() {
         );
         assert_eq!(ts.shaped - shaped_before, 3, "{label}: must rebuild all 3 paragraphs");
         assert_ne!(layout_ptrs(as_paragraphs(&tl1)), ptrs0, "{label}: must not reuse old Layout Rcs");
+        assert!(old_weaks.iter().all(|w| w.upgrade().is_none()), "{label}: old Layout Rcs must be dropped");
     };
 
     check_full_invalidation("set_language", true, |ts| {
