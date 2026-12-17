@@ -58,16 +58,24 @@ pub fn rubber_band_with(overshoot: f32, dimension: f32, c: f32) -> f32 {
 }
 
 /// Maps a raw drag position into `[min, max]`, rubber-banding whatever lies outside.
-/// Swapped finite bounds are ordered, non-finite bounds leave their side unbounded, and `NaN`
-/// input clamps `0.0` into the normalized bounds.
+/// Swapped finite bounds are ordered, non-finite bounds leave their side unbounded, and non-finite
+/// `x` returns a finite bound fallback (or `0.0` when neither bound is finite).
 pub fn rubber_band_clamp(x: f32, min: f32, max: f32, dimension: f32) -> f32 {
     let (lo, hi) = (
         if min.is_finite() { min } else { f32::NEG_INFINITY },
         if max.is_finite() { max } else { f32::INFINITY },
     );
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-    if x.is_nan() {
-        return 0.0_f32.clamp(lo, hi);
+    if !x.is_finite() {
+        return if x == f32::INFINITY {
+            if hi.is_finite() { hi } else if lo.is_finite() { lo } else { 0.0 }
+        } else if lo.is_finite() {
+            lo
+        } else if hi.is_finite() {
+            hi
+        } else {
+            0.0
+        };
     }
     if x < lo {
         lo + rubber_band(x - lo, dimension)

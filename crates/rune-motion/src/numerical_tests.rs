@@ -663,6 +663,11 @@ fn velocity_tracker_and_rubber_band_clamp_guard_non_finite_and_order() {
     assert_eq!(rubber_band_clamp(50.0, 0.0, f32::NAN, d), 50.0);
     assert_eq!(rubber_band_clamp(50.0, f32::INFINITY, f32::INFINITY, d), 50.0);
     assert_eq!(rubber_band_clamp(50.0, f32::NEG_INFINITY, f32::NEG_INFINITY, d), 50.0);
+    assert_eq!(rubber_band_clamp(f32::INFINITY, 0.0, f32::INFINITY, d), 0.0);
+    assert_eq!(rubber_band_clamp(f32::NEG_INFINITY, f32::NEG_INFINITY, 100.0, d), 100.0);
+    assert_eq!(rubber_band_clamp(f32::NAN, f32::NAN, 100.0, d), 100.0);
+    assert_eq!(rubber_band_clamp(f32::INFINITY, 0.0, 100.0, d), 100.0);
+    assert_eq!(rubber_band_clamp(f32::NEG_INFINITY, 0.0, 100.0, d), 0.0);
 
     let mut tr = VelocityTracker::<f32>::new();
     tr.add(0.0, 0.0);

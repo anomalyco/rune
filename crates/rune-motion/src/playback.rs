@@ -629,14 +629,53 @@ impl PlaybackClock {
                         let period = 2.0 * dur;
                         let clamped = self.clip_t.clamp(0.0, dur);
                         let (sample_t, rev_leg, velocity) = if !period.is_finite() {
-                            let leg_vel = if self.ping_reverse_leg { -speed } else { speed };
-                            let candidate = clamped + dt * leg_vel;
-                            let next = if candidate.is_finite() && (0.0..=dur).contains(&candidate) {
-                                candidate
+                            let step = dt * speed;
+                            if !step.is_finite() {
+                                (clamped, self.ping_reverse_leg, if self.ping_reverse_leg { -speed } else { speed })
                             } else {
-                                clamped
-                            };
-                            (next, self.ping_reverse_leg, leg_vel)
+                                let (mut leg0, mut off0) =
+                                    if self.ping_reverse_leg { (1.0_f64, dur - clamped) } else { (0.0_f64, clamped) };
+                                if off0 >= dur {
+                                    off0 = 0.0;
+                                    leg0 += 1.0;
+                                }
+                                let direct = off0 + step;
+                                let (rem, q) = if direct.is_finite() && (0.0..dur).contains(&direct) {
+                                    (direct, leg0)
+                                } else {
+                                    let mut dq = (step / dur).floor();
+                                    if step < 0.0 && dq == 0.0 {
+                                        dq = -1.0;
+                                    }
+                                    let mut drem = step.rem_euclid(dur);
+                                    if drem >= dur {
+                                        drem = 0.0;
+                                        dq += 1.0;
+                                    }
+                                    let mut rem = off0 + drem;
+                                    let mut carry = 0.0_f64;
+                                    if !rem.is_finite() || rem >= dur {
+                                        rem = (off0 - (dur - drem)).clamp(0.0, dur);
+                                        carry = 1.0;
+                                    }
+                                    (rem, leg0 + dq + carry)
+                                };
+                                let odd = q.is_finite() && q.rem_euclid(2.0) >= 1.0;
+                                if !odd {
+                                    let v = if ((rem - dur).abs() <= 1e-9 && speed > 0.0)
+                                        || (rem <= 1e-9 && speed < 0.0)
+                                    {
+                                        -speed
+                                    } else {
+                                        speed
+                                    };
+                                    (rem, false, v)
+                                } else if rem == 0.0 && speed < 0.0 {
+                                    (dur, false, speed)
+                                } else {
+                                    ((dur - rem).clamp(0.0, dur), true, -speed)
+                                }
+                            }
                         } else {
                             let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
                             let raw = phase + dt * speed;

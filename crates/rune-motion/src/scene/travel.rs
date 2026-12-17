@@ -365,9 +365,11 @@ impl Scene {
 
 #[inline]
 fn shortest_angle_delta_f64(from: f64, to: f64) -> f64 {
-    let mut d = (to - from).rem_euclid(core::f64::consts::TAU);
-    if d > core::f64::consts::PI {
-        d -= core::f64::consts::TAU;
+    let pi = f64::from(core::f32::consts::PI);
+    let tau = 2.0 * pi;
+    let mut d = (to - from).rem_euclid(tau);
+    if d > pi {
+        d -= tau;
     }
     d
 }
@@ -438,6 +440,8 @@ mod tests {
         assert_eq!(blend_rotation(0.3, 0.9, 0.0), 0.3);
         assert_eq!(blend_rotation(0.3, 0.9, 1.0), 0.9);
         assert_eq!(shortest_angle_delta(0.0, core::f32::consts::PI), core::f32::consts::PI);
+        assert_eq!(shortest_angle_delta(0.0, -core::f32::consts::PI), core::f32::consts::PI);
+        assert_eq!(shortest_angle_delta(0.0, core::f32::consts::TAU), 0.0);
 
         for (from, to) in [(f32::MAX, -f32::MAX), (-f32::MAX, f32::MAX)] {
             let d = shortest_angle_delta(from, to);

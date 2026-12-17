@@ -229,7 +229,7 @@ fn non_finite_timestamps_and_overflowing_wrap_stay_finite() {
     let lp_over = lp_clock.advance(lp, 1.0, false, f64::MAX, false);
     assert!(lp_over.sample_t.is_finite() && (0.0..=1.0).contains(&lp_over.sample_t));
 
-    // `2.0 * dur` overflow in `PingPong`.
+    // `2.0 * dur` overflow in `PingPong` reflects across `dur` instead of stalling or emitting `NaN`.
     let mut pp = PlaybackClock::new();
     let mode = AnimPlayback::play().ping_pong();
     assert_eq!(pp.advance(mode, f64::MAX, false, 0.0, false).sample_t, 0.0);
@@ -237,6 +237,12 @@ fn non_finite_timestamps_and_overflowing_wrap_stay_finite() {
     assert!((p1.sample_t - 0.5).abs() < 1e-12);
     let p2 = pp.advance(mode.speed(f32::MAX), f64::MAX, false, f64::MAX, false);
     assert!(p2.sample_t.is_finite() && (0.0..=f64::MAX).contains(&p2.sample_t));
+
+    let mut pp_refl = PlaybackClock::new();
+    assert_eq!(pp_refl.advance(mode, 1e308, false, 0.0, false).sample_t, 0.0);
+    let reflected = pp_refl.advance(mode, 1e308, false, 1.25e308, false);
+    assert!((reflected.sample_t - 7.5e307).abs() <= 1e294, "got {}", reflected.sample_t);
+    assert_eq!(reflected.velocity, -1.0);
 
     let mut pp_rev = PlaybackClock::new();
     let pr0 = pp_rev.advance(mode.reverse(), f64::MAX, false, 0.0, false);
