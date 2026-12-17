@@ -17,6 +17,8 @@ use super::{
 mod live;
 mod plain;
 
+#[cfg(test)]
+pub(super) use live::merge_resolved_live;
 use live::{read_changes, removed_bytes_live, resolve_and_merge_live};
 use plain::apply_edits_plain;
 pub(super) use plain::PlainDoc;

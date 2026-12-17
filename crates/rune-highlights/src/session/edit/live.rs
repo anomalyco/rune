@@ -95,10 +95,16 @@ pub(super) fn resolve_and_merge_live<'a>(
         });
     }
     sort_and_check_overlaps(&mut items)?;
+    merge_resolved_live(wasm, items)
+}
 
+pub(in crate::session) fn merge_resolved_live<'a>(
+    wasm: &mut Wasm,
+    items: Vec<ResolvedEdit<'a>>,
+) -> Result<Vec<ResolvedEdit<'a>>, EditError> {
     let mut merged: Vec<ResolvedEdit<'a>> = Vec::with_capacity(items.len());
     for e in items {
-        if is_noop_live(wasm, &e) {
+        if is_noop_live(wasm, &e)? {
             continue;
         }
         // The native `liveApplyEdits` batch contract requires at most one entry ending/starting
@@ -108,7 +114,7 @@ pub(super) fn resolve_and_merge_live<'a>(
         {
             let gap = live_line_str(wasm, e.sl)
                 .and_then(|s| s.get(prev.ec_byte..e.sc_byte))
-                .unwrap_or("");
+                .ok_or(EditError::Faulted)?;
             append_merged(&mut prev.new_text, gap, &e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;
@@ -135,36 +141,32 @@ pub(super) fn removed_bytes_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> usize
     total + e.ec_byte
 }
 
-fn is_noop_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> bool {
+fn is_noop_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> Result<bool, EditError> {
     let range_bytes = removed_bytes_live(wasm, e);
     if range_bytes != e.new_text.len() {
-        return false;
+        return Ok(false);
     }
     if range_bytes == 0 {
-        return true;
+        return Ok(true);
     }
     let target = e.new_text.as_bytes();
     let mut offset = 0usize;
     for line in e.sl..=e.el {
-        let Some(text) = live_line_str(wasm, line) else {
-            return false;
-        };
+        let text = live_line_str(wasm, line).ok_or(EditError::Faulted)?;
         let a = if line == e.sl { e.sc_byte } else { 0 };
         let b = if line == e.el { e.ec_byte } else { text.len() };
-        let Some(slice) = text.get(a..b) else {
-            return false;
-        };
+        let slice = text.get(a..b).ok_or(EditError::Faulted)?;
         if !target.get(offset..).is_some_and(|t| t.starts_with(slice.as_bytes())) {
-            return false;
+            return Ok(false);
         }
         offset += slice.len();
         if line < e.el {
             let term = line_ending_from_flags(wasm.live_line_flags(line as i32)).as_str();
             if !target.get(offset..).is_some_and(|t| t.starts_with(term.as_bytes())) {
-                return false;
+                return Ok(false);
             }
             offset += term.len();
         }
     }
-    offset == target.len()
+    Ok(offset == target.len())
 }

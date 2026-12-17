@@ -1,12 +1,13 @@
 //! Unit tests for coalesced `LineChange` spans across CRLF batches, binary-searched `PlainDoc`
 //! byte lookup, and compaction replacement gating.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::Lang;
 
 use super::auto_doc::AutoDoc;
-use super::edit::{PlainDoc, push_coalesced_line_change};
+use super::edit::{PlainDoc, ResolvedEdit, merge_resolved_live, push_coalesced_line_change};
 use super::{
     COMPACT_MIN_BYTES, CompactFloor, EditError, EditReport, Engine, FreezeState, HighlightSession,
     LineBytePos, LineChange, LineEnding, PendingCursor, SessionEdit, Utf16Pos,
@@ -589,4 +590,84 @@ fn paste_then_delete_churn_compacts_via_apply_edit_and_preserves_tokens() {
             "line {line} tokens diverged after apply_edit compaction"
         );
     }
+}
+
+#[test]
+fn live_merge_faults_on_guest_read_failure_instead_of_dropping_gap() {
+    let c_lang = Lang::from_name("c").expect("registered C language");
+    let make_pair = |prev_ec: usize, next_sc: usize| {
+        vec![
+            ResolvedEdit {
+                sl: 0,
+                sc_u16: 0,
+                sc_byte: 0,
+                el: 0,
+                ec_u16: prev_ec,
+                ec_byte: prev_ec,
+                new_text: Cow::Borrowed("long"),
+            },
+            ResolvedEdit {
+                sl: 0,
+                sc_u16: next_sc,
+                sc_byte: next_sc,
+                el: 0,
+                ec_u16: next_sc + 3,
+                ec_byte: next_sc + 3,
+                new_text: Cow::Borrowed("quux"),
+            },
+        ]
+    };
+
+    // Baseline: valid guest memory merges same-line edits and preserves the untouched gap.
+    let mut engine = init_engine(c_lang, "int foo = bar;\n");
+    let Engine::Live { wasm, .. } = &mut engine else {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        return;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        panic!("expected Engine::Live for C on native target");
+    };
+    let merged = merge_resolved_live(wasm, make_pair(3, 10)).expect("valid gap merge");
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].new_text, "long foo = quux");
+
+    // Out-of-bounds byte slice on the gap must fault rather than silently drop the gap.
+    assert_eq!(
+        merge_resolved_live(wasm, make_pair(3, 99)).err(),
+        Some(EditError::Faulted),
+        "out-of-bounds gap slice must fault"
+    );
+
+    // Corrupting line 0 in guest memory (invalid UTF-8) must fault instead of dropping the gap.
+    let line0_ptr = wasm.live_line_text_ptr(0) as u32 as usize;
+    wasm.write_staged(line0_ptr, &[0xFF]);
+    assert_eq!(
+        merge_resolved_live(wasm, make_pair(3, 10)).err(),
+        Some(EditError::Faulted),
+        "guest UTF-8 read failure must fault"
+    );
+
+    // Mid-char-boundary byte slice on a multi-byte UTF-8 line must also fault.
+    let mut utf8_engine = init_engine(c_lang, "int é = bar;\n");
+    if let Engine::Live { wasm, .. } = &mut utf8_engine {
+        // "int é = bar;" has 'é' spanning bytes 4..6; slicing from byte 5 splits the scalar.
+        assert_eq!(
+            merge_resolved_live(wasm, make_pair(5, 9)).err(),
+            Some(EditError::Faulted),
+            "mid-char-boundary gap slice must fault"
+        );
+    }
+
+    // Corrupting an interior line during a same-length multi-line edit must fault in is_noop_live.
+    let mut session = HighlightSession::new(c_lang, "aaa\nbbb\nccc\n");
+    session.flush();
+    if let Engine::Live { wasm, .. } = &mut session.engine {
+        let line1_ptr = wasm.live_line_text_ptr(1) as u32 as usize;
+        wasm.write_staged(line1_ptr, &[0xFF]);
+    }
+    let res = session.apply_edit(SessionEdit::from_line_bytes(
+        LineBytePos::new(0, 0),
+        LineBytePos::new(2, 3),
+        "aaa\nbbb\nccc",
+    ));
+    assert_eq!(res, Err(EditError::Faulted), "interior line guest read failure must fault");
 }
