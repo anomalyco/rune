@@ -111,6 +111,18 @@ mod client {
         }
     }
 
+    /// Shuts down and joins a `Connection`; must be called without holding `LinuxBackend::conn`
+    /// so a re-entrant `sink.on_failed` reconnect cannot deadlock.
+    fn teardown_connection(mut dead: Connection) {
+        dead.shutting_down.store(true, Ordering::Release);
+        // Drop `tx` BEFORE joining `writer` so it exits `cmd_rx.recv()` if handshake completed
+        // right as `recv_timeout` expired.
+        drop(dead.tx);
+        dead.stream.shutdown_both();
+        join_if_not_current(dead.writer.take());
+        join_if_not_current(dead.reader.take());
+    }
+
     pub(crate) struct LinuxBackend {
         sink: SpeechSink,
         voices: Arc<Mutex<Arc<[SpeechVoice]>>>,
@@ -157,18 +169,16 @@ mod client {
         }
 
         fn ensure_connected(&self) -> Result<(), SpeechError> {
-            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.as_ref() {
-                if !existing.disconnected.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if let Some(mut dead) = guard.take() {
-                    dead.shutting_down.store(true, Ordering::Release);
-                    drop(dead.tx);
-                    dead.stream.shutdown_both();
-                    join_if_not_current(dead.writer.take());
-                    join_if_not_current(dead.reader.take());
-                }
+            loop {
+                let dead = {
+                    let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
+                        return Ok(());
+                    }
+                    guard.take()
+                };
+                let Some(dead) = dead else { break };
+                teardown_connection(dead);
             }
 
             let stream = self.open_transport()?;
@@ -211,38 +221,37 @@ mod client {
                 })
                 .map_err(|e| SpeechError::Unavailable(format!("spawn SSIP writer: {e}")))?;
 
+            let new_conn = Connection {
+                tx: cmd_tx,
+                stream,
+                shutting_down,
+                disconnected,
+                writer: Some(writer),
+                reader: Some(reader),
+            };
             // Slightly exceed `reply_timeout` so a single stalled init command surfaces its own error.
             match ready_rx.recv_timeout(reply_timeout.saturating_add(Duration::from_millis(100))) {
                 Ok(Ok(())) => {
-                    *guard = Some(Connection {
-                        tx: cmd_tx,
-                        stream,
-                        shutting_down,
-                        disconnected,
-                        writer: Some(writer),
-                        reader: Some(reader),
-                    });
+                    let obsolete = {
+                        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|c| !c.disconnected.load(Ordering::Acquire)) {
+                            Some(new_conn)
+                        } else {
+                            guard.replace(new_conn)
+                        }
+                    };
+                    if let Some(dead) = obsolete {
+                        teardown_connection(dead);
+                    }
                     Ok(())
                 }
                 Ok(Err(err)) => {
-                    shutting_down.store(true, Ordering::Release);
-                    drop(cmd_tx);
-                    stream.shutdown_both();
-                    join_if_not_current(Some(writer));
-                    join_if_not_current(Some(reader));
+                    teardown_connection(new_conn);
                     Err(err)
                 }
                 Err(_) => {
-                    shutting_down.store(true, Ordering::Release);
-                    // Drop `cmd_tx` BEFORE joining `writer` so it exits `cmd_rx.recv()` if
-                    // handshake completed right as `recv_timeout` expired.
-                    drop(cmd_tx);
-                    stream.shutdown_both();
-                    join_if_not_current(Some(writer));
-                    join_if_not_current(Some(reader));
-                    Err(SpeechError::Unavailable(
-                        "speech-dispatcher handshake timed out".into(),
-                    ))
+                    teardown_connection(new_conn);
+                    Err(SpeechError::Unavailable("speech-dispatcher handshake timed out".into()))
                 }
             }
         }

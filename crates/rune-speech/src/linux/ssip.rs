@@ -263,6 +263,19 @@ pub(crate) fn resolve_endpoint(
     None
 }
 
+fn is_valid_ipv6_host(host: &str) -> bool {
+    let ip = match host.split_once('%') {
+        Some((addr, zone))
+            if !zone.is_empty() && !zone.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            addr
+        }
+        Some(_) => return false,
+        None => host,
+    };
+    ip.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 fn parse_inet_socket(raw: &str) -> Option<SsipEndpoint> {
     let r = raw.trim();
     if r.is_empty() {
@@ -271,7 +284,7 @@ fn parse_inet_socket(raw: &str) -> Option<SsipEndpoint> {
     if let Some(after_open) = r.strip_prefix('[') {
         let (host, tail) = after_open.split_once(']')?;
         let host = host.trim();
-        if host.is_empty() {
+        if !is_valid_ipv6_host(host) {
             return None;
         }
         let port = if tail.is_empty() {
@@ -282,14 +295,7 @@ fn parse_inet_socket(raw: &str) -> Option<SsipEndpoint> {
         return Some(SsipEndpoint::Tcp { host: host.to_owned(), port });
     }
     if r.matches(':').count() > 1 {
-        let ip = match r.split_once('%') {
-            Some((addr, zone)) if !zone.is_empty() => addr,
-            Some(_) => return None,
-            None => r,
-        };
-        return ip
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok()
+        return is_valid_ipv6_host(r)
             .then(|| SsipEndpoint::Tcp { host: r.to_owned(), port: DEFAULT_SSIP_PORT });
     }
     if let Some((host, port_s)) = r.rsplit_once(':') {

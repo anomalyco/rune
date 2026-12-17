@@ -259,7 +259,14 @@ fn endpoint_resolution_ipv6_and_malformed() {
         "inet_socket:127.0.0.1:bad",
         "inet_socket:127.0.0.1:",
         "inet_socket:fe80::1%",
+        "inet_socket:fe80::1%eth 0",
         "inet_socket:not:an:ipv6",
+        "inet_socket:[fe80::1%]",
+        "inet_socket:[fe80::1%]:6560",
+        "inet_socket:[fe80::1%eth 0]:6560",
+        "inet_socket:[fe80::1%eth\n0]:6560",
+        "inet_socket:[not:an:ipv6]",
+        "inet_socket:[not:an:ipv6]:6560",
     ] {
         assert_eq!(
             resolve_endpoint(Some(bad), Some("/run/user/7"), None),
