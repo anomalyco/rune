@@ -536,7 +536,9 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert_eq!(item_id(&mirror, "target-wrap/badge").as_deref(), Some("badge"));
 
     // 1 -> 2 flips the untouched memo descendant's id in O(dirty) without rebuilding the 16 steady chunks.
-    rt.update(|s, _| s.extra_panels = 1);
+    // Land setup commits with `tx.instant()` so `list`'s height spring is not still running on the
+    // bare `Runtime` (`motion_needs_cause == false`) during the Stage 1 scroll-only check below.
+    rt.update(|s, tx| { s.extra_panels = 1; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-1-to-2").is_some());
     let ws = mirror.tree_cache.last_stats();
@@ -547,7 +549,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert!(ws.items_rebuilt <= 4 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "1->2: {ws:?}");
 
     // 2 -> 3 keeps collision state steady: clean memo descendant stays skipped.
-    rt.update(|s, _| s.extra_panels = 2);
+    rt.update(|s, tx| { s.extra_panels = 2; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-2-to-3").is_some());
     let ws = mirror.tree_cache.last_stats();
@@ -555,7 +557,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert!(ws.items_rebuilt <= 4 && ws.nodes_visited <= 16 && ws.items_reused >= 256, "2->3: {ws:?}");
 
     // Unrelated edit while duplicates are active skips all steady duplicate chunks and panels.
-    rt.update(|s, _| s.tail_rev = 1);
+    rt.update(|s, tx| { s.tail_rev = 1; tx.instant(); });
     rt.frame(1.0 / 60.0);
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-tail").is_some());
     let ws = mirror.tree_cache.last_stats();
