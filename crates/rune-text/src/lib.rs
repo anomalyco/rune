@@ -13,7 +13,6 @@
 use {
     fonts::collection::{FamilyId, FontCollection as Collection},
     fonts::css::FontFamilyName,
-    fonts::locale::FallbackKey,
     rune_core::color::Color,
     rune_core::tok::{Family, TextStyle},
     rune_core::{HashMap as FxHashMap, HashSet as FxHashSet},
@@ -102,20 +101,17 @@ pub use system_text::rasterize_alpha_mask;
 #[cfg(feature = "text-full")]
 use {
     atlas::{
-        AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized,
+        AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, IconKey, Rasterized,
         glyph_emit::{self, Face},
     },
     fonts::{
         families,
-        hidden_axes::hidden_axes,
         system_fonts::{
             self, LoadedFiles, family_list, named_list, named_list_uses_system_mono,
             names_system_mono,
         },
-        system_weight,
-        trak::{Trak, Traks, font_trak},
+        trak::{Trak, font_trak},
     },
-    icon::{anim::AnimatedIcons, color::ColorIcons, rasterize_icon},
     layout::{
         cache::{Cache, Entry},
         cursor,
@@ -124,7 +120,7 @@ use {
         rich::mono_tab_stops,
         span::{self, HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, pill_index},
     },
-    raster::{macos, support, windfoil, windows},
+    raster::{macos, windows},
 };
 #[cfg(all(feature = "text-full", target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 use fonts::platform_face;
@@ -132,6 +128,7 @@ use fonts::platform_face;
 use {
     atlas::MAX_STEADY_PAGES,
     fonts::fallback::{self, Route},
+    fonts::locale::FallbackKey,
     fonts::system_fonts::{CJK_FONT_FILES, system_font_files},
     layout::cache::STALE_BYTES,
 };

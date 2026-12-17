@@ -18,7 +18,9 @@ use std::rc::Rc;
 
 use crate::BrokenParagraph;
 
-pub(crate) use crate::atlas::cache_gauge::{CACHES_GAUGE, CacheLease, hashbrown_map_bytes};
+#[cfg(test)]
+pub(crate) use crate::atlas::cache_gauge::CACHES_GAUGE;
+pub(crate) use crate::atlas::cache_gauge::{CacheLease, hashbrown_map_bytes};
 
 pub(crate) static LAYOUTS_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.layouts");
 

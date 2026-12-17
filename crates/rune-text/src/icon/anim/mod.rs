@@ -138,7 +138,7 @@ pub(crate) struct AnimatedIcons {
     scratch_overrides: Vec<NodeOverrides>,
     scratch_scopes: Vec<RenderScope>,
     has_any: bool,
-    gauge: crate::layout::cache::CacheLease,
+    gauge: crate::atlas::cache_gauge::CacheLease,
     #[cfg(test)]
     rasterizations: usize,
 }
