@@ -8,12 +8,10 @@
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vulkan_stubs {
-    use std::time::Duration;
-
     use crate::vulkan::vk_ffi as vk;
 
     use crate::noop::command::NoopCommandEncoder;
-    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue, NoopSurface};
+    use crate::noop::{NoopAdapter, NoopDevice, NoopInstance, NoopQueue};
     use crate::noop::exports::{Texture, TextureDescriptor};
 
     impl NoopInstance {
@@ -88,6 +86,15 @@ mod vulkan_stubs {
             None
         }
     }
+}
+
+// Shared across non-Apple Unix (Linux, Android, FreeBSD, etc.); uses no Vulkan FFI types and
+// stays disjoint from dx12_stubs::set_present_rects(&[RECT]) on Windows.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod unix_surface_stubs {
+    use std::time::Duration;
+
+    use crate::noop::NoopSurface;
 
     impl NoopSurface<'_> {
         #[must_use] pub const fn presents_rects(&self) -> bool { false }
