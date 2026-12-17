@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", 
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["full-runtime", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
+json = ["full-runtime", "dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -416,6 +416,7 @@ rune-edit = { workspace = true, optional = true }
 rune-el = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
 rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
@@ -446,6 +447,7 @@ libc = { workspace = true }
 rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
+rune-json = { workspace = true }
 serde_json = { workspace = true }
 web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
 
@@ -474,6 +476,7 @@ libc = { workspace = true }
 rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
+rune-json = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
