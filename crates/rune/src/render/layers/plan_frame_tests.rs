@@ -352,7 +352,7 @@ fn spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep
     );
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::element_shader::register_element_shader_render();
+    rune_render_core::element_shader::register_element_shader_render();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     assert!(!renderer.layers_fx().has_targets());
 

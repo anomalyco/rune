@@ -74,7 +74,7 @@ fn apply_prewarm_shaders_impl(
     rt: &mut RuntimeCore,
 ) {
     let changed =
-        rune_render::element_shader::merge_prewarm_specs(retained, incoming.iter().cloned());
+        rune_render_core::element_shader::merge_prewarm_specs(retained, incoming.iter().cloned());
     if let Some((gpu, renderer)) = gpu_and_renderer {
         renderer.set_frame_wake(rt.live_wake());
         if changed {

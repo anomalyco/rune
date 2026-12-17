@@ -31,14 +31,14 @@ impl Gpu {
         let pipelines = crate::render::pipelines::cache::DevicePipelineGuard::register(&adapter, &device);
         let callbacks = GpuCallbacks::new(&device, draws_surfaces, &pipelines, device_key);
         #[cfg(not(target_arch = "wasm32"))]
-        let image_uploader = rune_render::ImageUploadGuard::register(
+        let image_uploader = rune_render_core::ImageUploadGuard::register(
             &device,
             &queue,
             device_key,
             callbacks.lost_flag(),
         );
         #[cfg(target_arch = "wasm32")]
-        let image_uploader = rune_render::ImageUploadGuard::noop();
+        let image_uploader = rune_render_core::ImageUploadGuard::noop();
         let removal = rune_gpu::health::Removal::watch(&device);
         let lease = crate::compose::Lease::new(&device, &queue);
         Gpu {

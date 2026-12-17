@@ -37,7 +37,7 @@ use rune_gpu::win_com::{
 };
 
 fn render_file(rel: &str) -> String {
-    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-render").join(rel))
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-render-core").join(rel))
         .unwrap_or_else(|e| panic!("read {rel}: {e}"))
         .replace("\r\n", "\n")
 }
@@ -68,9 +68,13 @@ fn assemble_uber_wgsl() -> (String, String, String) {
 }
 
 fn dxbc_path(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../rune-render/shaders/dxbc")
-        .join(name)
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let core = manifest.join("../rune-render-core/shaders/dxbc").join(name);
+    if core.is_file() {
+        core
+    } else {
+        manifest.join("../rune-render-fx/shaders/dxbc").join(name)
+    }
 }
 
 fn open_warp() -> (Dx12Instance, Dx12Device, Dx12Queue) {

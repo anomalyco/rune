@@ -708,9 +708,9 @@ fn streaming_pixels_ring_rotates_with_zero_gpu_waits_and_zero_steady_allocations
             clip: NO_CLIP,
             fade: [0; 4],
         };
-        let _reset = rune_render::take_image_upload_thread_counters();
+        let _reset = rune_render_core::take_image_upload_thread_counters();
         renderer.upload_images(device, queue, &mut images);
-        let counters = rune_render::take_image_upload_thread_counters();
+        let counters = rune_render_core::take_image_upload_thread_counters();
         if frame >= 4 {
             steady_textures_created += counters.textures_created;
             steady_catchup_bytes += counters.ring_catchup_bytes;

@@ -36,12 +36,12 @@ accessibility = ["a11y-tree", "rune-a11y?/android", "rune-el/accessibility"]
 dbus = ["rune-el/dbus"]
 desktop-shell = ["rune-el/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile"]
+frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile"]
 headless = ["rune-el/headless"]
 hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
 json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
-media = ["dep:rune-media-surface", "rune-render/media", "rune-el/media"]
+media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]
 retained-paint = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
 test-helpers = [
@@ -78,7 +78,7 @@ rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
-rune-render = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
@@ -91,7 +91,7 @@ rune-json = { workspace = true }
 rune-a11y = { workspace = true }
 rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-json = { workspace = true }
-rune-render = { workspace = true, features = ["test-hooks"] }
+rune-render-core = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
 
 [lints]

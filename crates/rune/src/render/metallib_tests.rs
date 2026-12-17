@@ -41,7 +41,7 @@ fn precompiled_uber_metallib_is_fresh() {
     {
         assert!(UBER_NATIVE_METALLIB.starts_with(b"MTLB") && UBER_NATIVE_METALLIB.len() > 1024);
         assert_eq!(fnv1a64(UBER_NATIVE_METALLIB), UBER_NATIVE_METALLIB_FNV64,
-            "crates/rune-render/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
+            "crates/rune-render-core/src/shaders/uber_native.metallib does not match recorded hash; run scripts/precompile-metal-shaders.sh");
         #[cfg(feature = "metal-wgsl-compiler")]
         assert_eq!(native_uber_msl_hash(&native_uber_msl(&wgsl)).to_hex().as_str(), UBER_NATIVE_MSL_BLAKE3,
             "the Metal backend's MSL or its compile flags changed; run scripts/precompile-metal-shaders.sh");
@@ -56,7 +56,7 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     if std::env::var_os("RUNE_METAL_CAPTURE").is_some() {
         return;
     }
-    let windfoil_hash_rs = include_str!("../../../rune-render/src/uber/windfoil_hash.rs");
+    let windfoil_hash_rs = include_str!("../../../rune-render-core/src/uber/windfoil_hash.rs");
     let expected_windfoil = format!("WINDFOIL_WGSL_BLAKE3: &str = \"{}\";", super::super::uber_wgsl::WINDFOIL_BLAKE3);
     assert!(
         windfoil_hash_rs.contains(&expected_windfoil),
@@ -78,19 +78,19 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     assert!(!macos_recorded.is_empty(), "builtin_table.rs MACOS_SOURCES must not be empty");
     assert!(!ios_recorded.is_empty(), "builtin_table.rs IOS_SOURCES must not be empty");
 
-    let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl");
+    let clip = include_str!("../../../rune-render-core/src/shaders/clip.wgsl");
     let core_shaders: [(&str, String); 3] = [
         (
             "rune/glyph_compact.wgsl",
-            format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/glyph_compact.wgsl")),
+            format!("{clip}\n{}", include_str!("../../../rune-render-core/src/shaders/glyph_compact.wgsl")),
         ),
         (
             "rune/glyph_compact_unfaded.wgsl",
-            include_str!("../../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
         ),
         (
             "rune/surface_alpha.wgsl",
-            include_str!("../../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/surface_alpha.wgsl").to_owned(),
         ),
     ];
     for (name, wgsl) in &core_shaders {
@@ -110,9 +110,9 @@ fn precompiled_builtin_and_windfoil_metallibs_match_rune_wgsl() {
     let effects_recorded = parse_sources(effects_table, "static SOURCES:");
     assert!(!effects_recorded.is_empty(), "effects_table.rs SOURCES must not be empty");
     let effects_shaders: [(&str, String); 3] = [
-        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned()),
-        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render/src/shaders/backdrop_composite.wgsl"))),
-        ("rune/layer_blur.wgsl", include_str!("../../../rune-render/src/shaders/layer_blur.wgsl").to_owned()),
+        ("rune/backdrop_blur.wgsl", include_str!("../../../rune-render-fx/src/shaders/backdrop_blur.wgsl").to_owned()),
+        ("rune/backdrop_composite.wgsl", format!("{clip}\n{}", include_str!("../../../rune-render-fx/src/shaders/backdrop_composite.wgsl"))),
+        ("rune/layer_blur.wgsl", include_str!("../../../rune-render-fx/src/shaders/layer_blur.wgsl").to_owned()),
     ];
     for (name, wgsl) in &effects_shaders {
         let hash = super::super::builtin_wgsl_hash(wgsl);

@@ -1297,7 +1297,8 @@ dependencies = [
  "rune-paint",
  "rune-present",
  "rune-preview",
- "rune-render",
+ "rune-render-core",
+ "rune-render-fx",
  "rune-runtime",
  "rune-runtime-a11y",
  "rune-runtime-paint",
@@ -1559,7 +1560,8 @@ dependencies = [
  "rune-objc",
  "rune-paint",
  "rune-present",
- "rune-render",
+ "rune-render-core",
+ "rune-render-fx",
  "rune-runtime",
  "rune-staging",
  "rune-text",
@@ -1871,7 +1873,7 @@ name = "rune-register"
 version = "0.1.0"
 
 [[package]]
-name = "rune-render"
+name = "rune-render-core"
 version = "0.0.1"
 dependencies = [
  "bytemuck",
@@ -1880,7 +1882,6 @@ dependencies = [
  "rune-core",
  "rune-gpu",
  "rune-image",
- "rune-motion",
  "rune-objc",
  "rune-paint",
  "rune-present",
@@ -1890,6 +1891,25 @@ dependencies = [
  "rune-wgsl",
  "rune-win32",
  "web-sys",
+]
+
+[[package]]
+name = "rune-render-fx"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "procwatch",
+ "rune-core",
+ "rune-gpu",
+ "rune-image",
+ "rune-motion",
+ "rune-objc",
+ "rune-paint",
+ "rune-present",
+ "rune-render-core",
+ "rune-staging",
+ "rune-text",
+ "rune-win32",
 ]
 
 [[package]]
@@ -1910,7 +1930,7 @@ dependencies = [
  "rune-paint",
  "rune-present",
  "rune-preview",
- "rune-render",
+ "rune-render-core",
  "rune-spell",
  "rune-text",
  "rune-transfer",
@@ -1947,7 +1967,7 @@ dependencies = [
  "rune-motion",
  "rune-paint",
  "rune-present",
- "rune-render",
+ "rune-render-core",
  "rune-runtime",
  "rune-spell",
  "rune-text",

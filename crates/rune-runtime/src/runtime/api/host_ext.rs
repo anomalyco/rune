@@ -21,8 +21,8 @@ use super::*;
 use crate::runtime::driver::{HeadlessLifecycleDriver, HeadlessSharedDriver};
 
 #[inline(never)]
-fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render::EffectSlot<'_>> {
-    rune_render::effect_slots_in(instances).find(|slot| slot.mark == mark)
+fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<rune_render_core::EffectSlot<'_>> {
+    rune_render_core::effect_slots_in(instances).find(|slot| slot.mark == mark)
 }
 
 #[cfg(feature = "desktop-shell")]
@@ -225,12 +225,12 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[inline]
-    pub fn effect_slots(&self) -> impl Iterator<Item = rune_render::EffectSlot<'_>> {
-        rune_render::effect_slots_in(&self.instances)
+    pub fn effect_slots(&self) -> impl Iterator<Item = rune_render_core::EffectSlot<'_>> {
+        rune_render_core::effect_slots_in(&self.instances)
     }
 
     #[inline]
-    pub fn effect_slot(&self, mark: u32) -> Option<rune_render::EffectSlot<'_>> {
+    pub fn effect_slot(&self, mark: u32) -> Option<rune_render_core::EffectSlot<'_>> {
         find_effect_slot(&self.instances, mark)
     }
 

@@ -350,7 +350,7 @@ fn striped_bg(size: (u32, u32)) -> Vec<Instance> {
 #[test]
 fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -431,7 +431,7 @@ fn gpu_partial_damage_backdrop_blur_disjoint_overlap_and_changes() {
 #[test]
 fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -477,7 +477,7 @@ fn gpu_partial_damage_aborts_for_cascading_overlapping_backdrop_blurs() {
 #[test]
 fn gpu_partial_damage_blurred_turned_and_shader_layers() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::element_shader::register_element_shader_render();
+    rune_render_core::element_shader::register_element_shader_render();
     let size = (320, 160);
     let clear = [0.06, 0.06, 0.09, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -586,7 +586,7 @@ fn gpu_partial_damage_blurred_turned_and_shader_layers() {
 #[test]
 fn gpu_arm_loop_keeps_partial_with_disjoint_blur_and_turned_layer_and_aborts_on_overlap() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -734,7 +734,7 @@ fn cull_runs_does_not_bridge_short_gap_across_layer_blur_or_effect() {
 #[test]
 fn gpu_partial_damage_rejects_root_backdrop_blur_when_dst_lacks_copy_src() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (320, 128);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -895,7 +895,7 @@ fn check_hazards_prefix_allows_halo_only_when_after_blur_and_outside_rect() {
 #[test]
 fn gpu_partial_damage_caret_painter_order_within_backdrop_blur_reach() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (220, 200);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());

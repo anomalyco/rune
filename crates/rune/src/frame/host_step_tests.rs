@@ -819,10 +819,10 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
         BackdropFilterDraw, ElementShaderDraw, LayerMaskDraw, LayerMotionBlurDraw,
         LayerScrollFadeBlurDraw, OFFSCREEN_FORMAT, ScrollFadeBlurEdge, ScrollFadeExemptRange,
     };
-    use rune_render::ShaderSpec;
+    use rune_render_core::ShaderSpec;
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
 
     let shader = ElementShaderDraw::new(

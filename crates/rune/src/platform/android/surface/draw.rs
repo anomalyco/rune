@@ -35,7 +35,7 @@ use super::{
 struct PreparedPageFrame {
     frame: rune_gpu::SurfaceTexture,
     target: rune_gpu::TextureView,
-    encoder: rune_render::draw::TrackedEncoder,
+    encoder: rune_render_core::draw::TrackedEncoder,
     size: (u32, u32),
     format: rune_gpu::TextureFormat,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
@@ -167,12 +167,12 @@ impl AndroidSurface {
         }
         renderer.set_frame_wake(rt.live_wake());
         if let Some(list) = persisted {
-            if rune_render::element_shader::merge_prewarm_specs(list, prewarm.iter().cloned()) {
+            if rune_render_core::element_shader::merge_prewarm_specs(list, prewarm.iter().cloned()) {
                 renderer.set_prewarm_shaders(list.iter().cloned());
             }
         } else {
             let mut merged = renderer.prewarm_shaders().to_vec();
-            if rune_render::element_shader::merge_prewarm_specs(
+            if rune_render_core::element_shader::merge_prewarm_specs(
                 &mut merged,
                 prewarm.iter().cloned(),
             ) {
@@ -189,7 +189,7 @@ impl AndroidSurface {
         &mut self,
         renderer: &mut Renderer,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
-        mode: rune_render::gpu_timer::TimerPollMode,
+        mode: rune_render_core::gpu_timer::TimerPollMode,
     ) {
         let completed = renderer.poll_gpu_timer_with_mode(
             &self.gpu.device,
@@ -253,9 +253,9 @@ impl AndroidSurface {
             // before `acquire()`, harvest ready durations non-blockingly, and arm this frame.
             renderer.finish_gpu_timer_submit(&self.gpu.queue);
             let mode = if renderer.gpu_timer_has_idle_slot() {
-                rune_render::gpu_timer::TimerPollMode::HarvestSignalsOnly
+                rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly
             } else {
-                rune_render::gpu_timer::TimerPollMode::PollDevice
+                rune_render_core::gpu_timer::TimerPollMode::PollDevice
             };
             self.harvest_completed_gpu_times(renderer, gpu_telemetry, mode);
             let timer_seq = self.gpu_timer_seq;
@@ -718,9 +718,9 @@ impl FrameHost for PageDraw<'_> {
         if let Some((gate_epoch, current_seq)) = self.frame_reports.obs_fast_path_target() {
             if !self.offloaded_present && !self.surface.gpu.is_lost() {
                 let mode = if self.renderer.gpu_timer_has_idle_slot() {
-                    rune_render::gpu_timer::TimerPollMode::HarvestSignalsOnly
+                    rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly
                 } else {
-                    rune_render::gpu_timer::TimerPollMode::PollDevice
+                    rune_render_core::gpu_timer::TimerPollMode::PollDevice
                 };
                 self.surface
                     .harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);

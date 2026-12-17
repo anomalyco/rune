@@ -255,14 +255,14 @@ pub mod gpu {
     /// native backends when `wgsl-compiler` is enabled.
     #[inline]
     pub fn register_wgsl_compiler() {
-        rune_render::register_wgsl_compiler();
+        rune_render_core::register_wgsl_compiler();
     }
 
     /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table for Metal and other native
     /// backends when `wgsl-compiler` is enabled.
     #[inline]
     pub fn register_metal_wgsl_compiler() {
-        rune_render::register_wgsl_compiler();
+        rune_render_core::register_wgsl_compiler();
     }
 }
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]

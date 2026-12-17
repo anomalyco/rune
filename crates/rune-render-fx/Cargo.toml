@@ -1,0 +1,53 @@
+[package]
+name = "rune-render-fx"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching, and background effect-pipeline prewarming for Rune."
+
+[lib]
+doctest = false
+
+[features]
+default = ["media", "metal-backend", "metal-wgsl-compiler", "uber-shaders", "wgsl-compiler", "rune-render-core/default", "rune-gpu/effects-shaders"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core/alloc-sites"]
+frame-profile = ["rune-render-core/frame-profile"]
+gles = ["rune-render-core/gles"]
+media = ["rune-render-core/media"]
+metal-backend = ["rune-gpu/metal-backend", "rune-render-core/metal-backend", "uber-shaders"]
+direct-metal = ["metal-backend", "rune-render-core/direct-metal"]
+direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core/direct-dx12"]
+direct-vulkan = ["rune-render-core/direct-vulkan"]
+uber-shaders = ["rune-gpu/effects-shaders", "rune-gpu/uber-shaders", "rune-render-core/uber-shaders"]
+wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-render-core/wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render-core/metal-wgsl-compiler"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core/test-gpu-counters"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop"]
+test-hooks = ["rune-paint/test-hooks", "rune-render-core/test-hooks", "uber-shaders", "wgsl-compiler"]
+webgl = ["rune-render-core/webgl"]
+wgpu-metal-fallback = ["rune-render-core/wgpu-metal-fallback"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-gpu = { workspace = true }
+rune-image = { workspace = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
+rune-staging = { workspace = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rune-objc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+
+[dev-dependencies]
+rune-render-core = { workspace = true, features = ["test-hooks"] }
+rune-text = { workspace = true, features = ["embedded-fonts", "icons"] }
+
+[lints]
+workspace = true

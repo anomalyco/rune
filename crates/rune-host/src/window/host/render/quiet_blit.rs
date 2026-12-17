@@ -168,7 +168,7 @@ impl EmptyDamageBlitGate {
     now: crate::time::Instant,
 ) -> bool {
     if target_format != renderer.format()
-        || !rune_render::damaged::supports_clear(clear)
+        || !rune_render_core::damaged::supports_clear(clear)
         || renderer.core.redraws_in_place(false).is_err()
         || (dst.width(), dst.height()) != size
     {
@@ -180,19 +180,19 @@ impl EmptyDamageBlitGate {
         || d.looped
         || d.scroll_blit.is_some()
         || d.pixel.is_some()
-        || d.slots != rune_render::damaged::Slots::Off
+        || d.slots != rune_render_core::damaged::Slots::Off
         || d.clear != clear
         || !d.armed.is_empty()
     {
         return false;
     }
-    if let rune_render::damaged::RetainedState::Current {
+    if let rune_render_core::damaged::RetainedState::Current {
         unfocused_since: Some(since),
         ..
     } = &mut d.retained
     {
         if now.saturating_duration_since(*since)
-            >= rune_render::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
+            >= rune_render_core::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
         {
             return false;
         }
@@ -202,7 +202,7 @@ impl EmptyDamageBlitGate {
         return false;
     }
     let can_copy = d.use_copy
-        && d.copy_ring_target == rune_render::damaged::CopyRingTarget::NonPreserving
+        && d.copy_ring_target == rune_render_core::damaged::CopyRingTarget::NonPreserving
         && dst.usage().contains(rune_gpu::TextureUsages::COPY_DST)
         && d.retained
             .as_allocated()
@@ -306,7 +306,7 @@ fn try_draw_cached_retained_blit_core(
     require_synthetic_arm: bool,
 ) -> bool {
     if target_format != renderer.format()
-        || !rune_render::damaged::supports_clear(clear)
+        || !rune_render_core::damaged::supports_clear(clear)
         || renderer.core.redraws_in_place(false).is_err()
     {
         return false;
@@ -326,7 +326,7 @@ fn try_draw_cached_retained_blit_core(
         || d.looped
         || d.scroll_blit.is_some()
         || d.pixel.is_some()
-        || d.slots != rune_render::damaged::Slots::Off
+        || d.slots != rune_render_core::damaged::Slots::Off
         || d.clear != clear
         || !armed_ok
         || !d.retained.is_current()
@@ -334,7 +334,7 @@ fn try_draw_cached_retained_blit_core(
         return false;
     }
     let can_copy = d.use_copy
-        && d.copy_ring_target == rune_render::damaged::CopyRingTarget::NonPreserving
+        && d.copy_ring_target == rune_render_core::damaged::CopyRingTarget::NonPreserving
         && dst.usage().contains(rune_gpu::TextureUsages::COPY_DST)
         && d.retained
             .as_allocated()
@@ -382,7 +382,7 @@ fn try_draw_cached_retained_blit_core(
     d.loop_armed = false;
     let policy = d.policy;
     d.retained
-        .step_with_policy(rune_render::damaged::RetainedEvent::BeginDraw, policy);
+        .step_with_policy(rune_render_core::damaged::RetainedEvent::BeginDraw, policy);
     drop(guard);
 
     renderer.core.flush_uploads(encoder);
@@ -425,14 +425,14 @@ fn try_draw_cached_retained_blit_core(
     let retired_scroll = d.retained.tick_scroll_back_idle();
     let policy = d.policy;
     d.retained.step_with_policy(
-        rune_render::damaged::RetainedEvent::FinishDraw { partial: true },
+        rune_render_core::damaged::RetainedEvent::FinishDraw { partial: true },
         policy,
     );
     d.scratch.stash_runs(runs);
     d.sync_gauge();
     d.last_restore.record(can_copy);
     if can_copy {
-        d.last_copy_plan.record(rune_render::damaged::CopyPlan::Whole);
+        d.last_copy_plan.record(rune_render_core::damaged::CopyPlan::Whole);
     }
     d.drawn = Some(Ok(crate::render::KeptDraw::Partial));
     drop(d);

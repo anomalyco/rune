@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::shader_consts_tests::sources_tests::{LoadedShaders, SHADER_FILES, load_shaders};
+use crate::shader_consts_tests::sources_tests::{LoadedShaders, SHADER_FILES, canonical_crate_for, load_shaders};
 
 struct TempDir(PathBuf);
 
@@ -78,18 +78,19 @@ fn crate_local_shaders_load_and_match_rune_render() {
         );
     }
 
-    let workspace_render = manifest_dir.join("../rune-render/src/shaders");
-    if workspace_render.is_dir() {
-        for (name, text) in shader_texts(&loaded) {
+    for (name, text) in shader_texts(&loaded) {
+        let owner = canonical_crate_for(name);
+        let workspace_render = manifest_dir.join(format!("../{owner}/src/shaders"));
+        if workspace_render.is_dir() {
             let canonical = read_lf(&workspace_render.join(name));
             assert_eq!(
                 text, canonical,
-                "crates/rune-paint/shaders/{name} must match crates/rune-render/src/shaders/{name}"
+                "crates/rune-paint/shaders/{name} must match crates/{owner}/src/shaders/{name}"
             );
             assert!(
                 loaded
                     .rerun_paths
-                    .contains(&format!("../rune-render/src/shaders/{name}")),
+                    .contains(&format!("../{owner}/src/shaders/{name}")),
                 "missing workspace rerun path for {name}"
             );
         }
@@ -100,7 +101,7 @@ fn crate_local_shaders_load_and_match_rune_render() {
 fn versioned_vendor_layout_builds_without_unversioned_sibling() {
     let tmp = TempDir::new("versioned-vendor");
     let paint_dir = tmp.path().join("rune-paint-0.0.1");
-    let render_dir = tmp.path().join("rune-render-0.0.1/src/shaders");
+    let render_dir = tmp.path().join("rune-render-core-0.0.1/src/shaders");
     copy_local_shaders(&paint_dir.join("shaders"));
     copy_local_shaders(&render_dir);
 
@@ -132,9 +133,9 @@ fn standalone_vendored_rune_paint_builds_without_any_rune_render_sibling() {
 fn workspace_drift_is_rejected_with_sync_diagnostic() {
     let tmp = TempDir::new("workspace-drift");
     let paint_dir = tmp.path().join("rune-paint");
-    let render_dir = tmp.path().join("rune-render/src/shaders");
     copy_local_shaders(&paint_dir.join("shaders"));
-    copy_local_shaders(&render_dir);
+    copy_local_shaders(&tmp.path().join("rune-render-core/src/shaders"));
+    copy_local_shaders(&tmp.path().join("rune-render-fx/src/shaders"));
 
     let drifted = paint_dir.join("shaders/outline.wgsl");
     let mut text = read_lf(&drifted);
@@ -147,12 +148,12 @@ fn workspace_drift_is_rejected_with_sync_diagnostic() {
         "unexpected error: {err}"
     );
     assert!(
-        err.contains("crates/rune-render/src/shaders/outline.wgsl"),
+        err.contains("crates/rune-render-core/src/shaders/outline.wgsl"),
         "unexpected error: {err}"
     );
     assert!(
         err.contains(
-            "copy crates/rune-render/src/shaders/outline.wgsl to crates/rune-paint/shaders/outline.wgsl"
+            "copy crates/rune-render-core/src/shaders/outline.wgsl to crates/rune-paint/shaders/outline.wgsl"
         ),
         "unexpected error: {err}"
     );
@@ -162,13 +163,13 @@ fn workspace_drift_is_rejected_with_sync_diagnostic() {
 fn missing_local_shader_names_expected_file_and_folder() {
     let tmp = TempDir::new("missing-local");
     let paint_dir = tmp.path().join("rune-paint");
-    let render_dir = tmp.path().join("rune-render/src/shaders");
     copy_local_shaders(&paint_dir.join("shaders"));
-    copy_local_shaders(&render_dir);
+    copy_local_shaders(&tmp.path().join("rune-render-core/src/shaders"));
+    copy_local_shaders(&tmp.path().join("rune-render-fx/src/shaders"));
     fs::remove_file(paint_dir.join("shaders/layer_blur.wgsl")).expect("remove local shader");
 
     let err = load_shaders(&paint_dir)
-        .expect_err("missing crate-local shader must fail without falling back to rune-render");
+        .expect_err("missing crate-local shader must fail without falling back to rune-render-core/fx");
     assert!(err.contains("layer_blur.wgsl"), "unexpected error: {err}");
     assert!(err.contains("shaders"), "unexpected error: {err}");
 
@@ -183,16 +184,17 @@ fn missing_local_shader_names_expected_file_and_folder() {
 fn missing_workspace_sibling_shader_fails_parity() {
     let tmp = TempDir::new("missing-workspace-sibling");
     let paint_dir = tmp.path().join("rune-paint");
-    let render_dir = tmp.path().join("rune-render/src/shaders");
+    let fx_dir = tmp.path().join("rune-render-fx/src/shaders");
     copy_local_shaders(&paint_dir.join("shaders"));
-    copy_local_shaders(&render_dir);
-    fs::remove_file(render_dir.join("backdrop_blur.wgsl"))
+    copy_local_shaders(&tmp.path().join("rune-render-core/src/shaders"));
+    copy_local_shaders(&fx_dir);
+    fs::remove_file(fx_dir.join("backdrop_blur.wgsl"))
         .expect("remove workspace sibling shader");
 
     let err = load_shaders(&paint_dir)
-        .expect_err("missing shader in existing ../rune-render/src/shaders must fail parity");
+        .expect_err("missing shader in existing ../rune-render-fx/src/shaders must fail parity");
     assert!(err.contains("backdrop_blur.wgsl"), "unexpected error: {err}");
-    assert!(err.contains("rune-render"), "unexpected error: {err}");
+    assert!(err.contains("rune-render-fx"), "unexpected error: {err}");
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

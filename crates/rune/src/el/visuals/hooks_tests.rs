@@ -14,11 +14,11 @@ use crate::{
 fn el_effect_modifiers_register_rune_render_lazy_hooks() {
     let _bb = el().backdrop_blur(BackdropBlur::new(8.0));
     assert!(
-        rune_render::backdrop_blur::backdrop_blur_registered(),
+        rune_render_fx::backdrop_blur::backdrop_blur_registered(),
         "El::backdrop_blur must register BACKDROP_BLUR_HOOK"
     );
     assert!(
-        rune_render::effect_warm::effect_warm_registered(),
+        rune_render_fx::effect_warm::effect_warm_registered(),
         "El::backdrop_blur must register EFFECT_WARM_HOOK"
     );
 
@@ -36,7 +36,7 @@ fn el_effect_modifiers_register_rune_render_lazy_hooks() {
     let _ed = el().enter_delay(0.05);
     let _ef = el().effect(1);
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "layer effect modifiers must register LAYER_EFFECTS_HOOK"
     );
 
@@ -45,7 +45,7 @@ fn el_effect_modifiers_register_rune_render_lazy_hooks() {
     );
     let _sh = el().shader(ElementShader::new(spec));
     assert!(
-        rune_render::element_shader::element_shader_render_registered(),
+        rune_render_core::element_shader::element_shader_render_registered(),
         "El::shader / ElementShader::new must register ELEMENT_SHADER_RENDER_HOOK"
     );
 }
@@ -66,32 +66,32 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
     for (name, apply) in effect_setters {
         let _built = apply(el());
         assert!(
-            rune_render::layers::layer_effects_registered(),
+            rune_render_fx::layers::layer_effects_registered(),
             "El::{name} must register LAYER_EFFECTS_HOOK"
         );
     }
 
     let _press = el().on_press(|s: &mut bool| *s = !*s);
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "El::on_press must register LAYER_EFFECTS_HOOK"
     );
 
     let _key = KeyHandler::new(|_: &mut (), _, _: &mut Tx| false);
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "KeyHandler::new must register LAYER_EFFECTS_HOOK"
     );
 
     let _action = ActionHandler::new(|_: &mut (), _: &mut Tx| false);
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "ActionHandler::new must register LAYER_EFFECTS_HOOK"
     );
 
     let _growth = col().growth(GrowthSpec::default());
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "El::growth must register LAYER_EFFECTS_HOOK"
     );
 
@@ -146,7 +146,7 @@ fn el_effect_sibling_setters_and_interactive_entry_points_register_layer_effects
     tx.handoff_drag_out(DragItem::new().text("drag"));
     tx.popup_menu(PopupMenu::new(), "trigger", |_: &mut (), _, _| {});
     assert!(
-        rune_render::layers::layer_effects_registered(),
+        rune_render_fx::layers::layer_effects_registered(),
         "text input, focus, selection, paste, modal, scroll, popup menu, and virtual entry points must register LAYER_EFFECTS_HOOK"
     );
 }

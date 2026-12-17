@@ -36,12 +36,12 @@ fn parse_spv_entries(src: &str, marker: &str) -> Vec<rune_gpu::BuiltinSpvEntry> 
 }
 
 fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
-    let clip = include_str!("../../../rune-render/src/shaders/clip.wgsl").replace("\r\n", "\n");
-    let shader = include_str!("../../../rune-render/src/shaders/shader.wgsl").replace("\r\n", "\n");
-    let outline = include_str!("../../../rune-render/src/shaders/outline.wgsl").replace("\r\n", "\n");
+    let clip = include_str!("../../../rune-render-core/src/shaders/clip.wgsl").replace("\r\n", "\n");
+    let shader = include_str!("../../../rune-render-core/src/shaders/shader.wgsl").replace("\r\n", "\n");
+    let outline = include_str!("../../../rune-render-core/src/shaders/outline.wgsl").replace("\r\n", "\n");
     let classic = format!("{clip}\n{shader}");
     let windfoil = windfoil_wgsl(&clip, &shader, &outline);
-    let variant_rs = include_str!("../../../rune-render/src/variant.rs");
+    let variant_rs = include_str!("../../../rune-render-core/src/variant.rs");
     let dual_entry = extract_raw_wgsl(variant_rs, "pub const DUAL_ENTRY: &str = r#\"");
     let dual_body = windfoil
         .replacen(
@@ -69,34 +69,34 @@ fn vulkan_extra_core_shaders() -> Vec<(&'static str, String)> {
             "rune/glyph_compact_lcd.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_compact_lcd.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_compact_lcd.wgsl")
             ),
         ),
         (
             "rune/glyph_compact_lcd_unfaded.wgsl",
             format!(
                 "enable dual_source_blending;\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_compact_lcd_unfaded.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_compact_lcd_unfaded.wgsl")
             ),
         ),
         (
             "rune/glyph_lcd_atlas.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                include_str!("../../../rune-render/src/shaders/glyph_lcd_atlas.wgsl")
+                include_str!("../../../rune-render-core/src/shaders/glyph_lcd_atlas.wgsl")
             ),
         ),
         (
             "rune/image_fast.wgsl",
-            include_str!("../../../rune-render/src/shaders/image_fast.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/image_fast.wgsl").to_owned(),
         ),
         (
             "rune/rect_opaque.wgsl",
-            include_str!("../../../rune-render/src/shaders/rect_opaque.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/rect_opaque.wgsl").to_owned(),
         ),
         (
             "rune/rect_fast.wgsl",
-            include_str!("../../../rune-render/src/shaders/rect_fast.wgsl").to_owned(),
+            include_str!("../../../rune-render-core/src/shaders/rect_fast.wgsl").to_owned(),
         ),
         ("rune/pinned_classic (k0 rect)", pin(&classic, 0)),
         ("rune/pinned_classic (k1 shadow)", pin(&classic, 1)),

@@ -37,7 +37,8 @@ members = [
     "crates/rune-present",
     "crates/rune-preview",
     "crates/rune-rand",
-    "crates/rune-render",
+    "crates/rune-render-core",
+    "crates/rune-render-fx",
     "crates/rune-runtime",
     "crates/rune-runtime-a11y",
     "crates/rune-runtime-paint",
@@ -161,7 +162,8 @@ default-members = [
     "crates/rune-paint",
     "crates/rune-present",
     "crates/rune-preview",
-    "crates/rune-render",
+    "crates/rune-render-core",
+    "crates/rune-render-fx",
     "crates/rune-runtime",
     "crates/rune-runtime-a11y",
     "crates/rune-runtime-paint",
@@ -259,7 +261,8 @@ rune-preview = { path = "crates/rune-preview" }
 rune-rand = { path = "crates/rune-rand" }
 rune-ref = { path = "crates/rune-ref" }
 rune-register = { path = "crates/rune-register" }
-rune-render = { path = "crates/rune-render", default-features = false }
+rune-render-core = { path = "crates/rune-render-core", default-features = false }
+rune-render-fx = { path = "crates/rune-render-fx", default-features = false }
 rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-runtime-a11y = { path = "crates/rune-runtime-a11y", default-features = false }
 rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = false }
@@ -351,7 +354,7 @@ debug = 0
 
 # Compile large test-harness crates unoptimised so test builds stay fast and within CI runner RAM,
 # while dependencies and leaf compute crates (rune-motion, rune-paint, rune-layout, rune-svg,
-# rune-text, rune-image, rune-render, rune-core) remain at opt-level = 2.
+# rune-text, rune-image, rune-render-core, rune-render-fx, rune-core) remain at opt-level = 2.
 [profile.test.package.rune]
 opt-level = 0
 
@@ -470,7 +473,10 @@ codegen-units = 8
 [profile.release.package.rune-text-raster]
 codegen-units = 8
 
-[profile.release.package.rune-render]
+[profile.release.package.rune-render-core]
+codegen-units = 8
+
+[profile.release.package.rune-render-fx]
 codegen-units = 8
 
 [profile.release.package.rune-image]
@@ -558,7 +564,9 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-text-raster]
 codegen-units = 1
-[profile.release-lean.package.rune-render]
+[profile.release-lean.package.rune-render-core]
+codegen-units = 1
+[profile.release-lean.package.rune-render-fx]
 codegen-units = 1
 [profile.release-lean.package.rune-image]
 codegen-units = 1
@@ -608,7 +616,10 @@ codegen-units = 16
 [profile.perf.package.rune-text-raster]
 codegen-units = 16
 
-[profile.perf.package.rune-render]
+[profile.perf.package.rune-render-core]
+codegen-units = 16
+
+[profile.perf.package.rune-render-fx]
 codegen-units = 16
 
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction

@@ -317,7 +317,7 @@ fn sign_float_and_signed_int_scalar_and_vector_emit_fsign_and_ssign() {
 
 #[test]
 fn desktop_clip_wgsl_with_egg_and_office_shaders_compile_across_spv_msl_hlsl() {
-    let clip_wgsl = include_str!("../../../rune-render/src/shaders/clip.wgsl");
+    let clip_wgsl = include_str!("../../../rune-render-core/src/shaders/clip.wgsl");
 
     let egg_with_clip = format!(
         "{clip_wgsl}\n{}",

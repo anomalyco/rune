@@ -17,6 +17,8 @@
     all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))),
 ))]
 extern crate rune_window as winit;
+#[doc(hidden)]
+extern crate rune_render_core as rune_render;
 
 #[doc(hidden)]
 #[allow(unused_imports, ambiguous_glob_reexports)]
@@ -113,14 +115,14 @@ pub mod gpu {
     /// native backends when `wgsl-compiler` is enabled.
     #[inline]
     pub fn register_wgsl_compiler() {
-        rune_render::register_wgsl_compiler();
+        rune_render_core::register_wgsl_compiler();
     }
 
     /// Lazily installs the `rune-wgsl` runtime WGSL compiler hook table for Metal and other native
     /// backends when `wgsl-compiler` is enabled.
     #[inline]
     pub fn register_metal_wgsl_compiler() {
-        rune_render::register_wgsl_compiler();
+        rune_render_core::register_wgsl_compiler();
     }
 }
 

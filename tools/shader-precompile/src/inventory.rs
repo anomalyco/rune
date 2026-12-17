@@ -1,7 +1,7 @@
 //! Canonical built-in WGSL shader inventory across `rune-render`, `rune-gpu`, `rune-fx`,
 //! `rune-light`, `rune-media-surface`, `rune-media-av`, and `rune` tooling.
 //!
-//! Mirrors `crates/rune-render/build.rs`, `crates/rune-render/src/variant.rs`, and
+//! Mirrors `crates/rune-render/build.rs`, `crates/rune-render-core/src/variant.rs`, and
 //! `crates/rune-light/tests/builtin_shaders.rs` so every LF-normalized WGSL string hashes to the
 //! exact same BLAKE3 digest at compile time and runtime.
 
@@ -234,10 +234,10 @@ fn dxbc_only_with_layout(
 /// Loads every built-in WGSL shader from `root` (67 distinct shaders + 5 `layer_blur` override
 /// variants = 72 lookup entries / 71 unique SPIR-V 1.3 modules).
 pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
-    let clip = read_lf(root, "crates/rune-render/src/shaders/clip.wgsl");
-    let shader = read_lf(root, "crates/rune-render/src/shaders/shader.wgsl");
-    let outline = read_lf(root, "crates/rune-render/src/shaders/outline.wgsl");
-    let variant_rs = read_lf(root, "crates/rune-render/src/variant.rs");
+    let clip = read_lf(root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let shader = read_lf(root, "crates/rune-render-core/src/shaders/shader.wgsl");
+    let outline = read_lf(root, "crates/rune-render-core/src/shaders/outline.wgsl");
+    let variant_rs = read_lf(root, "crates/rune-render-core/src/variant.rs");
     let classic = format!("{clip}\n{shader}");
     let windfoil = windfoil_wgsl(&clip, &shader, &outline);
     let dual = dual_wgsl(&windfoil, &variant_rs);
@@ -247,8 +247,8 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
     let gi = read_lf(root, "crates/rune-light/src/shaders/gi.wgsl");
     let glass = read_lf(root, "crates/rune-light/src/shaders/glass.wgsl");
 
-    let drop_shadow_rs = read_lf(root, "crates/rune-render/src/layers/drop_shadow/wgsl.rs");
-    let scroll_fade_rs = read_lf(root, "crates/rune-render/src/layers/scroll_fade_blur/wgsl.rs");
+    let drop_shadow_rs = read_lf(root, "crates/rune-render-fx/src/layers/drop_shadow/wgsl.rs");
+    let scroll_fade_rs = read_lf(root, "crates/rune-render-fx/src/layers/scroll_fade_blur/wgsl.rs");
     let sfb_gauss = extract_raw_wgsl(
         &scroll_fade_rs,
         "const PROGRESSIVE_GAUSSIAN_WGSL: &str = r#\"",
@@ -266,13 +266,13 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         with_layout(
             Bucket::Flat,
             "rune/glyph_compact_unfaded.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/glyph_compact_unfaded.wgsl"),
+            read_lf(root, "crates/rune-render-core/src/shaders/glyph_compact_unfaded.wgsl"),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         with_layout(
             Bucket::Flat,
             "rune/rect_fast.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/rect_fast.wgsl"),
+            read_lf(root, "crates/rune-render-core/src/shaders/rect_fast.wgsl"),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         // ---- Uber (lazily registered via `register_uber_shader_library`; dead-stripped when unused) ----
@@ -282,7 +282,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         with_layout(
             Bucket::Uber,
             "rune/glyph_compact.wgsl",
-            format!("{clip}\n{}", read_lf(root, "crates/rune-render/src/shaders/glyph_compact.wgsl")),
+            format!("{clip}\n{}", read_lf(root, "crates/rune-render-core/src/shaders/glyph_compact.wgsl")),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         with_layout(
@@ -290,7 +290,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/glyph_compact_lcd.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                read_lf(root, "crates/rune-render/src/shaders/glyph_compact_lcd.wgsl")
+                read_lf(root, "crates/rune-render-core/src/shaders/glyph_compact_lcd.wgsl")
             ),
             DxbcLayoutKind::WindfoilGroup0,
         ),
@@ -299,7 +299,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/glyph_compact_lcd_unfaded.wgsl",
             format!(
                 "enable dual_source_blending;\n{}",
-                read_lf(root, "crates/rune-render/src/shaders/glyph_compact_lcd_unfaded.wgsl")
+                read_lf(root, "crates/rune-render-core/src/shaders/glyph_compact_lcd_unfaded.wgsl")
             ),
             DxbcLayoutKind::WindfoilGroup0,
         ),
@@ -308,20 +308,20 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/glyph_lcd_atlas.wgsl",
             format!(
                 "enable dual_source_blending;\n{clip}\n{}",
-                read_lf(root, "crates/rune-render/src/shaders/glyph_lcd_atlas.wgsl")
+                read_lf(root, "crates/rune-render-core/src/shaders/glyph_lcd_atlas.wgsl")
             ),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         with_layout(
             Bucket::Uber,
             "rune/image_fast.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/image_fast.wgsl"),
+            read_lf(root, "crates/rune-render-core/src/shaders/image_fast.wgsl"),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         with_layout(
             Bucket::Uber,
             "rune/rect_opaque.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/rect_opaque.wgsl"),
+            read_lf(root, "crates/rune-render-core/src/shaders/rect_opaque.wgsl"),
             DxbcLayoutKind::WindfoilGroup0,
         ),
         // Windows `start_pinned` only runs on `Uber::Windfoil`, so every pinned DXBC fragment
@@ -372,7 +372,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             Bucket::Uber,
             "rune/damage_blit",
             extract_raw_wgsl(
-                &read_lf(root, "crates/rune-render/src/damaged.rs"),
+                &read_lf(root, "crates/rune-render-core/src/damaged.rs"),
                 "pub const BLIT_WGSL: &str = r#\"",
             ),
         ),
@@ -380,7 +380,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             Bucket::Uber,
             "rune/backdrop_blit",
             extract_raw_wgsl(
-                &read_lf(root, "crates/rune-render/src/pass/blit.rs"),
+                &read_lf(root, "crates/rune-render-core/src/pass/blit.rs"),
                 "pub const BACKDROP_BLIT_WGSL: &str = r#\"",
             ),
         ),
@@ -388,7 +388,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             Bucket::Uber,
             "rune/damage_clear",
             extract_raw_wgsl(
-                &read_lf(root, "crates/rune-render/src/damaged/retained/blit.rs"),
+                &read_lf(root, "crates/rune-render-core/src/damaged/retained/blit.rs"),
                 "const CLEAR_WGSL: &str = r#\"",
             ),
         ),
@@ -396,20 +396,20 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             Bucket::Uber,
             "rune/csd_corners",
             extract_raw_wgsl(
-                &read_lf(root, "crates/rune-render/src/csd_corners.rs"),
+                &read_lf(root, "crates/rune-render-core/src/csd_corners.rs"),
                 "Some(\"rounded corners\"),\n                            r#\"",
             ),
         ),
         plain(
             Bucket::Uber,
             "rune/surface_alpha.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/surface_alpha.wgsl"),
+            read_lf(root, "crates/rune-render-core/src/shaders/surface_alpha.wgsl"),
         ),
         // ---- Effects (lazily registered offscreen layers, backdrop blur, mipmaps, tooling) ----
         with_layout(
             Bucket::Effects,
             "rune/backdrop_blur.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/backdrop_blur.wgsl"),
+            read_lf(root, "crates/rune-render-fx/src/shaders/backdrop_blur.wgsl"),
             DxbcLayoutKind::BackdropBlur,
         ),
         with_layout(
@@ -417,7 +417,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             "rune/backdrop_composite.wgsl",
             format!(
                 "{clip}\n{}",
-                read_lf(root, "crates/rune-render/src/shaders/backdrop_composite.wgsl")
+                read_lf(root, "crates/rune-render-fx/src/shaders/backdrop_composite.wgsl")
             ),
             DxbcLayoutKind::WindfoilGroup0,
         ),
@@ -427,7 +427,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    &read_lf(root, "crates/rune-render/src/backdrop_blur/filter.rs"),
+                    &read_lf(root, "crates/rune-render-fx/src/backdrop_blur/filter.rs"),
                     "pub const FILTER_COMPOSITE_WGSL: &str = r#\""
                 )
             ),
@@ -436,7 +436,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         ShaderSpec {
             bucket: Bucket::Effects,
             label: "rune/layer_blur.wgsl",
-            wgsl: read_lf(root, "crates/rune-render/src/shaders/layer_blur.wgsl"),
+            wgsl: read_lf(root, "crates/rune-render-fx/src/shaders/layer_blur.wgsl"),
             dxbc_layout: DxbcLayoutKind::ShaderDeclared,
             override_variants: vec![
                 vec![("MODE", 0.0), ("ADDITIVE", 0.0)],
@@ -450,14 +450,14 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         plain(
             Bucket::Effects,
             "rune/blur_atlas.wgsl",
-            read_lf(root, "crates/rune-render/src/shaders/blur_atlas.wgsl"),
+            read_lf(root, "crates/rune-render-fx/src/shaders/blur_atlas.wgsl"),
         ),
         with_layout(
             Bucket::Effects,
             "rune/blur_atlas_composite.wgsl",
             format!(
                 "{clip}\n{}",
-                read_lf(root, "crates/rune-render/src/shaders/blur_atlas_composite.wgsl")
+                read_lf(root, "crates/rune-render-fx/src/shaders/blur_atlas_composite.wgsl")
             ),
             DxbcLayoutKind::WindfoilGroup0,
         ),
@@ -492,7 +492,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    &read_lf(root, "crates/rune-render/src/layers/mask.rs"),
+                    &read_lf(root, "crates/rune-render-fx/src/layers/mask.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -504,7 +504,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    &read_lf(root, "crates/rune-render/src/layers/affine.rs"),
+                    &read_lf(root, "crates/rune-render-fx/src/layers/affine.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -516,7 +516,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    &read_lf(root, "crates/rune-render/src/layers/cutout/wgsl.rs"),
+                    &read_lf(root, "crates/rune-render-fx/src/layers/cutout/wgsl.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -528,7 +528,7 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    &read_lf(root, "crates/rune-render/src/layers/motion_blur/wgsl.rs"),
+                    &read_lf(root, "crates/rune-render-fx/src/layers/motion_blur/wgsl.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),

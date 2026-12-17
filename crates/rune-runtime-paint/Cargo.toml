@@ -29,12 +29,12 @@ default = [
 a11y-tree = ["rune-el/a11y-tree", "rune-runtime/a11y-tree"]
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile", "rune-runtime/frame-profile"]
+frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell", "rune-runtime/hunspell"]
 json = ["rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
-media = ["dep:rune-media-surface", "rune-render/media", "rune-el/media", "rune-runtime/media"]
+media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media", "rune-runtime/media"]
 retained-paint = ["rune-runtime/retained-paint"]
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck", "rune-runtime/spellcheck"]
 test-helpers = [
@@ -64,7 +64,7 @@ rune-media-surface = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
-rune-render = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
 rune-runtime = { workspace = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }

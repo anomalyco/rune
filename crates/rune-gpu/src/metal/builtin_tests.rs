@@ -290,7 +290,7 @@ fn register_builtin_library_is_idempotent_and_resolves_registered_entries() {
 #[test]
 fn transparent_clear_shader_hits_precompiled_metallib_key() {
     use super::shader::{EntryPointResources, Ir, Point, ShaderStage};
-    // Exact WGSL from crates/rune-render/src/damaged/retained/blit.rs (CLEAR_WGSL)
+    // Exact WGSL from crates/rune-render-core/src/damaged/retained/blit.rs (CLEAR_WGSL)
     // and ShaderRuntimeChecks::checked() must produce keys present in MACOS_FUNCTIONS.
     let checks_dbg = format!("{:?}", crate::types::ShaderRuntimeChecks::checked());
     assert!(

@@ -15,7 +15,7 @@ use crate::present::{
 #[cfg(all(feature = "metal-backend", not(feature = "test-gpu-noop")))]
 #[doc(hidden)] pub struct MetalLeaseResources {
     surface: rune_gpu::MetalSurfaceLease,
-    encoder: rune_render::pose::PoseLeaseEncoder,
+    encoder: rune_render_core::pose::PoseLeaseEncoder,
     present_log: Arc<crate::frame::present_time::metal::Log>,
 }
 

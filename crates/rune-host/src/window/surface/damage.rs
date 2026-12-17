@@ -18,7 +18,7 @@
 
 use crate::pixels::DirtyAtlasRect;
 use crate::render::{Instance, Kind};
-#[doc(hidden)] pub use rune_render::damaged::RectList;
+#[doc(hidden)] pub use rune_render_core::damaged::RectList;
 
 #[doc(hidden)] pub mod diff;
 #[doc(hidden)] pub mod images;
@@ -38,7 +38,7 @@ use diff::{bounds, changed, changed_general, changed_with_prefix, middle_union};
 /// Above this integer percentage of the window, a frame draws all of it.
 #[doc(hidden)] pub const MOST_PCT: u32 = 60;
 /// Raised partial-damage integer percentage cap on
-/// [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`] adapters so ~80%–88% main-pane
+/// [`rune_render_core::damaged::RetainedDamagePolicy::LowFillRateUma`] adapters so ~80%–88% main-pane
 /// animations stay scissored instead of redrawing unchanged sidebar/chrome pixels on fill-rate-limited
 /// UMA memory.
 #[doc(hidden)] pub const LOW_UMA_MOST_PCT: u32 = 88;
@@ -60,7 +60,7 @@ use diff::{bounds, changed, changed_general, changed_with_prefix, middle_union};
     ((u128::from(total_px) * u128::from(most_pct)) / 100) as u64
 }
 
-/// Returns [`LOW_UMA_MOST_PCT`] on [`rune_render::damaged::RetainedDamagePolicy::LowFillRateUma`]
+/// Returns [`LOW_UMA_MOST_PCT`] on [`rune_render_core::damaged::RetainedDamagePolicy::LowFillRateUma`]
 /// adapters and [`MOST_PCT`] on all other policies.
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
@@ -68,10 +68,10 @@ use diff::{bounds, changed, changed_general, changed_with_prefix, middle_union};
 )]
 #[inline]
 #[doc(hidden)] pub const fn most_pct_for_policy(
-    policy: rune_render::damaged::RetainedDamagePolicy,
+    policy: rune_render_core::damaged::RetainedDamagePolicy,
 ) -> u32 {
     match policy {
-        rune_render::damaged::RetainedDamagePolicy::LowFillRateUma => LOW_UMA_MOST_PCT,
+        rune_render_core::damaged::RetainedDamagePolicy::LowFillRateUma => LOW_UMA_MOST_PCT,
         _ => MOST_PCT,
     }
 }

@@ -7,7 +7,7 @@ description = "GPU-rendered Rust UI framework with keyed element trees, Taffy la
 autotests = false
 
 [features]
-default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present/default", "rune-render/default", "rune-text/default", "rune-transfer/default"]
+default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", "desktop-shell", "devtools", "embedded-fonts", "full-runtime", "gif", "headless", "hunspell", "icc", "ico", "icons", "jpeg", "json", "jspi", "layer-effects", "macos-media", "macos-standard-menus", "media", "metal-backend", "metal-wgsl-compiler", "partial-damage", "pdf-preview", "png", "retained-paint", "spellcheck", "svg", "svg-raster", "text-edit", "text-full", "text-selection", "uber-shaders", "virtual-list", "wayland-csd-frame", "wayland-csd-title", "web-browser", "web-video", "webp", "wgsl-compiler", "windows-media", "x11", "rune-core/default", "rune-edit?/default", "rune-gpu/default", "rune-image/default", "rune-media-av?/default", "rune-media-surface?/default", "rune-present/default", "rune-render-core/default", "rune-render-fx?/default", "rune-text/default", "rune-transfer/default"]
 # JSON serialization and parsing via first-party `rune-json` in `rune`, `rune-core`, `rune-edit`,
 # `rune-el`, `rune-runtime`, `rune-image`, and `rune-vector` (`prefs::Prefs`,
 # `Theme::from_json` / `Theme::from_value`, Bodymovin/dotLottie JSON parsing,
@@ -38,7 +38,7 @@ retained-paint = ["full-runtime", "rune-runtime/retained-paint", "rune-runtime-p
 # tracking and `pixel_check`). On by default (and in unit-test builds via
 # `rune-render/test-hooks`); disable with `default-features = false` so lean builds omit those
 # modules and redraw whole swap-chain frames via thin stubs while keeping all public APIs intact.
-partial-damage = ["full-runtime", "rune-render/partial-damage", "rune-host/partial-damage"]
+partial-damage = ["full-runtime", "rune-render-core/partial-damage", "rune-host/partial-damage"]
 # Full deterministic cross-platform text stack (`rune-font`, `rune-unicode`, Windfoil
 # GPU outlines, rich spans, SVG icons, and system-font discovery), forwarded to
 # `rune-text/text-full`. Enabled by `default` (alongside `rune-text/default`).
@@ -114,9 +114,9 @@ keys-overlay = ["tooling", "rune-host/keys-overlay"]
 # browser `Intl.Segmenter` delegation.
 segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
-frame-profile = ["tooling", "rune-render/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile"]
+frame-profile = ["tooling", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-el/frame-profile", "rune-runtime/frame-profile", "rune-runtime-paint/frame-profile", "rune-host/frame-profile"]
 # A measuring build's heap dumps (procwatch's `alloc-sites`) also list the GPU device's allocations.
-alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites", "rune-host/alloc-sites"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core/alloc-sites", "rune-render-fx?/alloc-sites", "rune-host/alloc-sites"]
 # OS peripheral desktop-shell modules and platform backends: printing, login items, native message
 # dialogs, update-handoff helpers, jump lists, system tray, Spotlight, local path open/reveal,
 # taskbar/Dock badges, power/idle events, global desktop pointer observation, OS credential stores,
@@ -153,7 +153,7 @@ windows-system-material = ["desktop-shell", "rune-runtime/windows-system-materia
 # `rune-media-av`. On by default; disable with `default-features = false` when an app never shows
 # a `NativeSurface` or plays/records media so neither media crate is linked. `SurfaceFit`,
 # `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]
+media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio`. Off by default so minimal windows avoid
 # compiling the audio codec crate; uncompressed WAV and raw PCM stay available.
@@ -352,23 +352,23 @@ x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11"]
 # apps must enable `metal-backend` (there is no `wgpu` fallback after retiring `wgpu`, `wgpu-hal`,
 # and `naga`; `wgpu-metal-fallback` below is a deprecated no-op compatibility alias). No effect on
 # other platforms.
-metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render/metal-backend", "rune-host/metal-backend", "uber-shaders"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core/metal-backend", "rune-render-fx?/metal-backend", "rune-host/metal-backend", "uber-shaders"]
 # Apple: opt-in direct native Metal backend forwarder (implies `metal-backend` and
 # `rune-render/direct-metal`).
-direct-metal = ["metal-backend", "rune-render/direct-metal"]
+direct-metal = ["metal-backend", "rune-render-core/direct-metal", "rune-render-fx?/direct-metal"]
 # Windows: opt-in direct DX12 backend forwarder (`rune-gpu/direct-dx12`,
 # `rune-render/direct-dx12`).
-direct-dx12 = ["rune-gpu/direct-dx12", "rune-render/direct-dx12"]
+direct-dx12 = ["rune-gpu/direct-dx12", "rune-render-core/direct-dx12", "rune-render-fx?/direct-dx12"]
 # Linux and Android: opt-in direct Vulkan backend forwarder (`rune-gpu/direct-vulkan`,
 # `rune-render/direct-vulkan`).
-direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render/direct-vulkan"]
+direct-vulkan = ["rune-gpu/direct-vulkan", "rune-render-core/direct-vulkan", "rune-render-fx?/direct-vulkan"]
 # Runtime WGSL compiler (`rune-wgsl`) for custom or unarchived shaders across DX12, Metal,
 # and Vulkan. On by default (and implied by `metal-wgsl-compiler`); disable with
 # `default-features = false` on lean builds backed strictly by precompiled shader archives.
-wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render/wgsl-compiler"]
+wgsl-compiler = ["rune-gpu/wgsl-compiler", "rune-media-surface?/wgsl-compiler", "rune-media-av?/wgsl-compiler", "rune-render-core/wgsl-compiler", "rune-render-fx?/wgsl-compiler"]
 # macOS and iOS: runtime WGSL->MSL translation via `rune-wgsl` for custom shaders.
 # Off (with `metal-backend` on), Apple builds serve built-in shaders from precompiled `.metallib` archives.
-metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render/metal-wgsl-compiler"]
+metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-render-core/metal-wgsl-compiler", "rune-render-fx?/metal-wgsl-compiler"]
 # Offscreen layer compositor, backdrop blur, Gaussian layer blur, effect-backdrop batching,
 # background effect prewarming, `rune-present`'s `PresentBridge` retained-layer composition bridge,
 # and precompiled effects/mipmap shader archives across `rune-gpu`, `rune-present`, and
@@ -377,13 +377,13 @@ metal-wgsl-compiler = ["wgsl-compiler", "rune-gpu/metal-wgsl-compiler", "rune-re
 # by default (and in `rune` unit tests via `rune-render/test-hooks`); disable with
 # `default-features = false` (such as `examples/hello-400k`) to omit `EFFECTS_ARCHIVE` and
 # shader-backed layer passes while keeping public APIs intact.
-layer-effects = ["uber-shaders", "rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects", "rune-host/layer-effects"]
+layer-effects = ["uber-shaders", "rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "dep:rune-render-fx", "rune-render-fx/uber-shaders", "rune-host/layer-effects"]
 # Full uber, Windfoil outline, dual-source LCD, and pinned per-kind built-in shaders across
 # `rune-gpu` and `rune-render`. On by default (and in `rune` unit tests via
 # `rune-render/test-hooks`); disable with `default-features = false` (such as
 # `examples/hello-400k`) so `Renderer` boots in `Uber::FlatCore` (`rect_fast` +
 # `glyph_compact_unfaded`) and lowers `Kind::Shadow` to an outset feathered `Kind::Rect`.
-uber-shaders = ["full-runtime", "rune-gpu/uber-shaders", "rune-render/uber-shaders"]
+uber-shaders = ["full-runtime", "rune-gpu/uber-shaders", "rune-render-core/uber-shaders", "rune-render-fx?/uber-shaders"]
 # Deprecated no-op compatibility aliases kept so existing manifests and CI commands continue to build
 # cleanly after retiring `wgpu`, `wgpu-hal`, and `naga`.
 gles = []
@@ -404,9 +404,9 @@ accessibility = ["a11y-tree", "rune-a11y?/macos", "rune-a11y?/windows", "rune-a1
 # Enable from `[dev-dependencies]` only.
 test-support = ["full-runtime", "rune-el/test-support", "rune-runtime/test-support"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
-test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render/test-gpu-counters"]
+test-gpu-counters = ["rune-gpu/test-gpu-counters", "rune-render-core/test-gpu-counters", "rune-render-fx?/test-gpu-counters"]
 # GPU-free noop backend for Linux surface-failure and device-loss tests.
-test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop", "rune-host/test-gpu-noop"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop", "rune-render-fx?/test-gpu-noop", "rune-host/test-gpu-noop"]
 # The CoreText pixel comparison harness (`text::pixel_compare`) and its
 # `--example coretext_compare`: a development tool, off in every app build.
 text-compare = ["png", "json", "rune-host/text-compare"]
@@ -430,7 +430,8 @@ rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
-rune-render = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
+rune-render-fx = { workspace = true, default-features = false, optional = true }
 rune-runtime = { workspace = true }
 rune-runtime-a11y = { workspace = true }
 rune-runtime-paint = { workspace = true }
@@ -491,7 +492,8 @@ rune-json = { workspace = true }
 # The HLSL wgpu generates, for the precompiled uber shader (`render/dxbc_tests.rs`).
 rune-log = { workspace = true }
 # WGSL validation in mask/motion-blur/transform unit tests.
-rune-render = { workspace = true, features = ["test-hooks"] }
+rune-render-core = { workspace = true, features = ["test-hooks"] }
+rune-render-fx = { workspace = true, features = ["test-hooks"] }
 rune-wgsl = { workspace = true }
 # Accessibility tree and action types for unit tests when running `--no-default-features --tests`.
 rune-a11y = { workspace = true }

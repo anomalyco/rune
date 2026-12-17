@@ -465,7 +465,7 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
         crate::runtime::hooks::register_shader();
-        self.set_prewarm_shaders_inner(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self.set_prewarm_shaders_inner(rune_render_core::element_shader::dedup_prewarm_specs(specs));
         self
     }
 
@@ -604,7 +604,7 @@ fn apply_family_features_slot(
 }
 
 /// Sets the `rune_core::render_used` latches matching
-/// `rune_render::effect_warm::register_for_effects` so `effect_warm`, `backdrop_blur`, and
+/// `rune_render_core::effect_warm::register_for_effects` so `effect_warm`, `backdrop_blur`, and
 /// `layers` hooks initialize lazily on first use.
 #[inline]
 fn mark_prewarm_effects(effects: crate::PrewarmEffects) {

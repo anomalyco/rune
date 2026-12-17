@@ -374,7 +374,7 @@ fn compact_gray_glyph_stream_matches_wide_path_0_lsb_across_dpi_clip_opacity_and
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let (w, h) = (256u32, 160u32);
 
     // 1. Multi-format (sRGB-blend + byte-source `prepare_ui`, and linear-blend `prepare`),
@@ -596,7 +596,7 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (256u32, 128u32);
     let mut text_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));

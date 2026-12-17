@@ -220,9 +220,9 @@ pub mod present {
 #[allow(unused_imports)]
 pub mod render {
     pub use rune_core::{Blend, BlendMode};
-    pub use rune_render::*;
+    pub use rune_render_core::*;
 
-    pub type SubtreeCapture = rune_render::SubtreeCapture<crate::text::FontSmoothing>;
+    pub type SubtreeCapture = rune_render_core::SubtreeCapture<crate::text::FontSmoothing>;
 
     #[cfg(feature = "media")]
     pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
@@ -230,13 +230,13 @@ pub mod render {
     #[cfg(feature = "media")]
     #[inline]
     pub fn end_layer(
-        instances: &mut Vec<rune_render::Instance>,
+        instances: &mut Vec<rune_render_core::Instance>,
         surfaces: &mut [PaintSurfaceDraw],
         marks: &mut Vec<u32>,
         start: usize,
         surface_start: usize,
     ) {
-        rune_render::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
+        rune_render_core::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
     }
 
     pub mod cpu_boot {

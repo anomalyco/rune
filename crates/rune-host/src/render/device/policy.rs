@@ -409,7 +409,7 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// rune::set_pipeline_cache(false);
 /// ```
 pub fn set_pipeline_cache(enabled: bool) {
-    apply_pipeline_cache(enabled, rune_render::choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
+    apply_pipeline_cache(enabled, rune_render_core::choose_pipeline_cache, invalidate_prewarm_for_pipeline_cache);
 }
 
 /// Updates the pipeline cache flag before invalidating any prewarmed or parked GPU so a

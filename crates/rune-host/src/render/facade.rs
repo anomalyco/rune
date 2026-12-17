@@ -1,7 +1,7 @@
 //! Host GPU attachment, constructors, and associated helpers on Rune's [`Renderer`] facade.
 //!
 //! All `&self` / `&mut self` rendering, damage, upload, and residency methods delegate directly
-//! through `Deref<Target = rune_render::RendererCore>` / `DerefMut` in `render.rs`.
+//! through `Deref<Target = rune_render_core::RendererCore>` / `DerefMut` in `render.rs`.
 
 #[cfg(feature = "media")]
 #[doc(hidden)] pub mod surface_backend;
@@ -22,7 +22,7 @@ struct AttachedHostHooks {
     handle: crate::compose::GpuHandle,
 }
 
-impl rune_render::HostDeviceHooks for AttachedHostHooks {
+impl rune_render_core::HostDeviceHooks for AttachedHostHooks {
     #[inline]
     fn is_lost(&self) -> bool {
         self.callbacks.is_lost()
@@ -51,10 +51,10 @@ impl Renderer {
         let key = gpu.device_key();
         self.core.set_device_key(key);
         self.core
-            .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+            .set_prefer_backdrop_blit(rune_render_core::should_prefer_backdrop_blit(Some(&gpu.adapter)));
         self.core.set_supports_first_instance(true);
         self.core.set_retained_damage_policy(
-            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+            rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
         self.core
             .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
@@ -143,7 +143,7 @@ impl Renderer {
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render::RendererCore::try_new_classified(device, format)?,
+            core: rune_render_core::RendererCore::try_new_classified(device, format)?,
             gpu_host: None,
         })
     }
@@ -154,7 +154,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
     ) -> Result<warmup::WarmRenderer, ShaderError> {
         ensure_host_services();
-        rune_render::RendererCore::try_new_warm(device, format)
+        rune_render_core::RendererCore::try_new_warm(device, format)
     }
 
     #[doc(hidden)]
@@ -169,7 +169,7 @@ impl Renderer {
     ) -> Result<Renderer, String> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render::RendererCore::try_new_classic(device, format)?,
+            core: rune_render_core::RendererCore::try_new_classic(device, format)?,
             gpu_host: None,
         })
     }
@@ -177,14 +177,14 @@ impl Renderer {
     #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
     #[inline]
     #[doc(hidden)] pub fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
-        rune_render::RendererCore::clear_dx12_shader_cache(device)
+        rune_render_core::RendererCore::clear_dx12_shader_cache(device)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     #[inline]
     pub fn bench_calibrate_cpu_clock() {
-        rune_render::RendererCore::bench_calibrate_cpu_clock();
+        rune_render_core::RendererCore::bench_calibrate_cpu_clock();
     }
 
     #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -193,7 +193,7 @@ impl Renderer {
         format: rune_gpu::TextureFormat,
     ) -> warmup::WarmRenderer {
         ensure_host_services();
-        rune_render::RendererCore::new_warm(device, format)
+        rune_render_core::RendererCore::new_warm(device, format)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -204,7 +204,7 @@ impl Renderer {
     ) -> Result<Renderer, ShaderError> {
         ensure_host_services();
         Ok(Renderer {
-            core: rune_render::RendererCore::try_create(device, format, classic)?,
+            core: rune_render_core::RendererCore::try_create(device, format, classic)?,
             gpu_host: None,
         })
     }
@@ -213,25 +213,25 @@ impl Renderer {
     #[doc(hidden)] pub fn pipeline(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,
-        shader: &rune_render::dxbc::Shaders,
+        shader: &rune_render_core::dxbc::Shaders,
         format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         blend: Blend,
     ) -> rune_gpu::RenderPipeline {
-        rune_render::RendererCore::pipeline(device, layout, shader, format, vertex_entry, blend)
+        rune_render_core::RendererCore::pipeline(device, layout, shader, format, vertex_entry, blend)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn pipeline_with(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,
-        shader: &rune_render::dxbc::Shaders,
+        shader: &rune_render_core::dxbc::Shaders,
         format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
         blend: rune_gpu::BlendState,
     ) -> rune_gpu::RenderPipeline {
-        rune_render::RendererCore::pipeline_with(
+        rune_render_core::RendererCore::pipeline_with(
             device,
             layout,
             shader,
@@ -246,13 +246,13 @@ impl Renderer {
     #[doc(hidden)] pub fn pipeline_with_blend(
         device: &rune_gpu::Device,
         layout: &rune_gpu::PipelineLayout,
-        shader: &rune_render::dxbc::Shaders,
+        shader: &rune_render_core::dxbc::Shaders,
         format: rune_gpu::TextureFormat,
         vertex_entry: &str,
         label: &str,
         blend: Option<rune_gpu::BlendState>,
     ) -> rune_gpu::RenderPipeline {
-        rune_render::RendererCore::pipeline_with_blend(
+        rune_render_core::RendererCore::pipeline_with_blend(
             device,
             layout,
             shader,
@@ -265,12 +265,12 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn image_texture(device: &rune_gpu::Device, width: u32, height: u32) -> rune_gpu::Texture {
-        rune_render::RendererCore::image_texture(device, width, height)
+        rune_render_core::RendererCore::image_texture(device, width, height)
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)] pub fn target_bytes(t: &rune_render::layers::Target) -> u64 {
-        rune_render::RendererCore::target_bytes(t)
+    #[cfg(all(any(test, feature = "test-hooks"), any(feature = "layer-effects", feature = "test-hooks")))]
+    #[doc(hidden)] pub fn target_bytes(t: &rune_render_fx::layers::Target) -> u64 {
+        <rune_render_core::RendererCore as rune_render_fx::RendererFxAccessExt>::target_bytes(t)
     }
 
     /// Scoped RAII guard forcing CPU atlas, image, and outline retention (and `Support::MasksOnly`)
@@ -344,13 +344,13 @@ impl Renderer {
     /// `rune-media-surface` backend hooks when `scaled.surfaces` is non-empty.
     #[cfg(feature = "media")]
     #[inline]
-    pub fn prepare_scaled<S: rune_render::scaled::ScaledSurface>(
+    pub fn prepare_scaled<S: rune_render_core::scaled::ScaledSurface>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         images: &mut rune_image::pixels::ImageAtlas,
         atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
-        scaled: &rune_render::ScaledPaint<S>,
+        scaled: &rune_render_core::ScaledPaint<S>,
     ) {
         if !scaled.surfaces.is_empty() {
             surface_backend::ensure_surface_backend_hooks();
@@ -364,14 +364,14 @@ impl Renderer {
     #[cfg(feature = "media")]
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn draw_scaled_target_range_with<S: rune_render::scaled::ScaledSurface>(
+    pub fn draw_scaled_target_range_with<S: rune_render_core::scaled::ScaledSurface>(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
         encoder: &mut rune_gpu::CommandEncoder,
         images: &mut rune_image::pixels::ImageAtlas,
         atlas: &mut dyn rune_paint::atlas::GlyphAtlas,
-        scaled: &rune_render::ScaledPaint<S>,
+        scaled: &rune_render_core::ScaledPaint<S>,
         view: &rune_gpu::TextureView,
         format: rune_gpu::TextureFormat,
         load: rune_gpu::LoadOp<rune_gpu::Color>,
@@ -401,7 +401,7 @@ impl Renderer {
         data: &[u8],
         rows: (u32, u32),
     ) {
-        rune_render::RendererCore::write_rows(staging, texture, data, rows);
+        rune_render_core::RendererCore::write_rows(staging, texture, data, rows);
     }
 }
 

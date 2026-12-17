@@ -732,7 +732,7 @@ fn renderer_upload_paths_preserve_batch_counts_promotion_and_loss_recovery() {
     assert_eq!(
         sr1.bytes - sr0.bytes,
         (geom.len() * size_of::<Instance>() + std::mem::size_of::<crate::render::Globals>()) as u64
-            + rune_render::layers::slab::PROJ_BYTES,
+            + rune_render_fx::layers::slab::PROJ_BYTES,
         "full recovery re-upload writes all instances, reset globals, and 16 B fallback projection",
     );
     assert_eq!(

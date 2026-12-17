@@ -460,7 +460,7 @@ fn gpu_offscreen_and_cpu_boot_parity_across_all_blend_modes() {
 
 #[test]
 fn clear_color_derives_from_first_opaque_ground_rect_and_skips_in_ground_range() {
-    use rune_render::draw::ground::{PassTarget, cleared_ground_range, ground_of};
+    use rune_render_core::draw::ground::{PassTarget, cleared_ground_range, ground_of};
     use rune_gpu::TextureFormat as F;
 
     let bg = Color { r: 0.08, g: 0.12, b: 0.18, a: 1.0 };

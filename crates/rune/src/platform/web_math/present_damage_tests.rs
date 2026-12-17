@@ -1,5 +1,5 @@
 use bytemuck::Zeroable;
-use rune_render::damaged::RetainedDamagePolicy;
+use rune_render_core::damaged::RetainedDamagePolicy;
 
 use super::*;
 use crate::render::{Instance, KIND_RECT, NO_CLIP};

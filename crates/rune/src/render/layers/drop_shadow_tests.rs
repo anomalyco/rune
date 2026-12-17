@@ -11,13 +11,14 @@ use super::drop_shadow::{
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
-    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, pack_u64_f32,
+    Gpu, Instance, KIND_SHADOW, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
+    RendererFxAccessExt as _, pack_u64_f32,
 };
 use crate::runtime::{Node, same_visual};
 use crate::{Color, Cx, El, Env, Live, Pixels, Runtime, Shadow, Tx, el};
 use rune_motion::Vec2;
 use rune_paint::Kind;
-use rune_render::damaged::{LayerHazards, hazards::check_patched_slots};
+use rune_render_core::damaged::{LayerHazards, hazards::check_patched_slots};
 
 fn pixel_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * width + x) * 4) as usize;

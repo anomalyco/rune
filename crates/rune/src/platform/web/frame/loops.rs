@@ -723,7 +723,7 @@ impl Running {
         let rt = self.app.rt_mut();
         let incoming = rt.take_prewarm_shaders();
         if !incoming.is_empty() {
-            rune_render::element_shader::merge_prewarm_specs(
+            rune_render_core::element_shader::merge_prewarm_specs(
                 &mut self.prewarm_shaders,
                 incoming.iter().cloned(),
             );

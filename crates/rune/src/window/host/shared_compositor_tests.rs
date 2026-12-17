@@ -615,9 +615,9 @@ fn offscreen_copy_dst(gpu: &Gpu, size: (u32, u32), label: &str) -> Offscreen {
 
 struct CompositorStepResult {
     active: bool,
-    slots: rune_render::damaged::Slots,
+    slots: rune_render_core::damaged::Slots,
     drawn: Result<crate::render::KeptDraw, &'static str>,
-    copy_plan: Option<rune_render::damaged::CopyPlan>,
+    copy_plan: Option<rune_render_core::damaged::CopyPlan>,
     scroll_blit: Option<crate::render::ScrollBlit>,
     seeded: u8,
     is_seeded: bool,
@@ -716,7 +716,7 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
     use crate::frame::stage::{FrameStage, StageBoundary, StageGuard, new_host_observability};
     use crate::render::{CopyRingTarget, KeptDraw};
     use crate::window::surface::damage::Damage;
-    use rune_render::damaged::{CopyPlan, Slots};
+    use rune_render_core::damaged::{CopyPlan, Slots};
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
     let gpu = Arc::new(gpu);
@@ -858,7 +858,7 @@ fn compositor_mid_session_transition_resets_copy_ring_and_reseeds_before_subrect
     use crate::render::{CopyRingTarget, KeptDraw};
     use crate::window::host::render::is_compositor_active;
     use crate::window::surface::damage::Damage;
-    use rune_render::damaged::{CopyPlan, Slots};
+    use rune_render_core::damaged::{CopyPlan, Slots};
 
     const FX_MARK: u32 = 42;
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };

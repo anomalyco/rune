@@ -547,7 +547,7 @@ fn push_layer_scope_bounds(
                                 return None;
                             }
                             let pad = (if sigma > 0.0 { (3.0 * sigma).ceil() } else { 0.0 })
-                                + if is_mb { rune_render::MAX_MOTION_BLUR_RADIUS } else { 0.0 };
+                                + if is_mb { rune_render_core::MAX_MOTION_BLUR_RADIUS } else { 0.0 };
                             if pad > 0.0 {
                                 raw = [raw[0] - pad, raw[1] - pad, raw[2] + pad, raw[3] + pad];
                             }

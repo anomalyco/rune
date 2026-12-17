@@ -108,13 +108,13 @@ fn warm_image_draws_on_first_frame_with_zero_ui_thread_gpu_work() {
     let target = Offscreen::with_format(&gpu.device, 128, 64, OFFSCREEN_FORMAT);
 
     // Reset UI-thread counters right before first frame placement + upload.
-    let _reset_gpu = rune_render::take_image_upload_thread_counters();
+    let _reset_gpu = rune_render_core::take_image_upload_thread_counters();
     let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
 
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
 
-    let ui = rune_render::take_image_upload_thread_counters();
+    let ui = rune_render_core::take_image_upload_thread_counters();
     let ui_mips = rune_image::take_sub_mip_builds_on_current_thread();
     assert_eq!(ui.textures_created, 0, "UI thread must create 0 textures for warmed images");
     assert_eq!(ui.texture_writes, 0, "UI thread must perform 0 writes for warmed images");
@@ -151,7 +151,7 @@ fn never_draws_half_written_texture_during_upload_pause() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let release_rx = std::sync::Mutex::new(release_rx);
-    rune_render::install_half_write_hook(
+    rune_render_core::install_half_write_hook(
         key,
         img.id(),
         Arc::new(move || {
@@ -209,13 +209,13 @@ fn never_draws_half_written_texture_during_upload_pause() {
         wait_until(Duration::from_secs(5), || img.is_resident_on(key)),
         "image must become resident once worker resumes"
     );
-    rune_render::clear_half_write_hook(key, img.id());
+    rune_render_core::clear_half_write_hook(key, img.id());
 
-    let _reset = rune_render::take_image_upload_thread_counters();
+    let _reset = rune_render_core::take_image_upload_thread_counters();
     rt.invalidate();
     rt.frame(1.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let ui = rune_render::take_image_upload_thread_counters();
+    let ui = rune_render_core::take_image_upload_thread_counters();
     assert_eq!(ui.textures_created, 0);
     assert_eq!(ui.texture_writes, 0);
 
@@ -279,7 +279,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
     rt.images.set_gpu_device_key(Some(key));
     let target = Offscreen::with_format(&gpu.device, 256, 64, OFFSCREEN_FORMAT);
 
-    let _reset_gpu = rune_render::take_image_upload_thread_counters();
+    let _reset_gpu = rune_render_core::take_image_upload_thread_counters();
     let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
 
     let mut total_adopted = 0u64;
@@ -303,7 +303,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
         rt.frame(1.0 / 60.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, rt);
 
-        let ui = rune_render::take_image_upload_thread_counters();
+        let ui = rune_render_core::take_image_upload_thread_counters();
         assert_eq!(ui.textures_created, 0, "{label}: UI thread created textures");
         assert_eq!(ui.texture_writes, 0, "{label}: UI thread wrote textures");
         *total_adopted += ui.textures_adopted;
@@ -328,7 +328,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
     rt.invalidate();
     rt.frame(0.5);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let warm_back_ui = rune_render::take_image_upload_thread_counters();
+    let warm_back_ui = rune_render_core::take_image_upload_thread_counters();
     assert_eq!(warm_back_ui.textures_created, 0);
     assert_eq!(warm_back_ui.texture_writes, 0);
     total_adopted += warm_back_ui.textures_adopted;
@@ -338,7 +338,7 @@ fn scroll_fling_and_reshow_perform_zero_ui_thread_image_gpu_work() {
     }
 
     // Evict GPU resident cache, scroll away and back -> re-uploads off-thread with zero UI work.
-    rune_render::evict_all_resident(key);
+    rune_render_core::evict_all_resident(key);
     verify_window(&mut renderer, &mut rt, &mut total_adopted, 8, "post-evict away");
     verify_window(&mut renderer, &mut rt, &mut total_adopted, 0, "post-evict scroll-back");
 
@@ -409,7 +409,7 @@ fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redeco
     // Frames 1..=30: keep `pinned` alive and place 30 distinct 128x128 small images on the same
     // shelf page, forcing multiple power-of-two height growths (64 -> 128 -> 256 -> 512).
     let mut extras = Vec::new();
-    let _reset = rune_render::take_image_upload_thread_counters();
+    let _reset = rune_render_core::take_image_upload_thread_counters();
     let mut total_growth_copies = 0u64;
     let mut total_writes = 0u64;
     for i in 0..30u8 {
@@ -424,7 +424,7 @@ fn gpu_only_small_image_survives_shelf_growth_with_zero_rewrites_and_zero_redeco
         images.end_frame();
         renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
 
-        let c = rune_render::take_image_upload_thread_counters();
+        let c = rune_render_core::take_image_upload_thread_counters();
         total_growth_copies += c.gpu_copies;
         total_writes += c.texture_writes;
 
@@ -553,7 +553,7 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
     rt.set_srgb_blend(true);
     let target = Offscreen::with_format(&gpu.device, 64, 64, OFFSCREEN_FORMAT);
 
-    let _reset_gpu = rune_render::take_image_upload_thread_counters();
+    let _reset_gpu = rune_render_core::take_image_upload_thread_counters();
     let _reset_mip = rune_image::take_sub_mip_builds_on_current_thread();
 
     rt.frame(0.0);
@@ -562,7 +562,7 @@ fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
         "resident gpu_only standalone image must emit a KIND_IMAGE instance on frame 0"
     );
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
-    let ui = rune_render::take_image_upload_thread_counters();
+    let ui = rune_render_core::take_image_upload_thread_counters();
     let ui_mips = rune_image::take_sub_mip_builds_on_current_thread();
     assert_eq!(ui.textures_created, 0, "UI thread must create 0 textures for warmed gpu_only image");
     assert_eq!(ui.texture_writes, 0, "UI thread must perform 0 writes for warmed gpu_only image");

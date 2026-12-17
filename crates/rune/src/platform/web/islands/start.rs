@@ -195,7 +195,7 @@ impl IslandManager {
                                             && let Ok(renderer) =
                                                 crate::render::Renderer::try_new(&ready.gpu.device, format)
                                         {
-                                            let ctx = renderer.core.web_effect_warm_context();
+                                            let ctx = renderer.web_effect_warm_context();
                                             let bg_device = ready.gpu.device.clone();
                                             let bg_shared = shared_core.clone();
                                             rune_core::web_promise::spawn_local(async move {

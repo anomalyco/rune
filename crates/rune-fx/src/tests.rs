@@ -518,7 +518,7 @@ fn clip_wgsl_matches_rune() {
     assert_eq!(
         crate::pipes::CLIP.replace("\r\n", "\n"),
         rune::render::CLIP_WGSL,
-        "crates/rune-fx/src/shaders/clip.wgsl drifted from crates/rune-render/src/shaders/clip.wgsl; keep them byte-identical"
+        "crates/rune-fx/src/shaders/clip.wgsl drifted from crates/rune-render-core/src/shaders/clip.wgsl; keep them byte-identical"
     );
 }
 

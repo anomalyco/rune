@@ -475,7 +475,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// `wasm32`.
     pub fn prewarm_shaders(mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) -> Self {
         crate::runtime::hooks::register_shader();
-        self.prewarm_shaders = Some(rune_render::element_shader::dedup_prewarm_specs(specs));
+        self.prewarm_shaders = Some(rune_render_core::element_shader::dedup_prewarm_specs(specs));
         self
     }
 

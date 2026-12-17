@@ -339,7 +339,7 @@ pub(super) fn canvas_config(
 /// GPU frame resources prepared before encoding and submission.
 pub(super) struct PreparedGpu {
     frame: rune_gpu::SurfaceTexture,
-    encoder: rune_render::draw::TrackedEncoder,
+    encoder: rune_render_core::draw::TrackedEncoder,
     size: (u32, u32),
     armed_loop: bool,
     pub(super) pose_only: bool,

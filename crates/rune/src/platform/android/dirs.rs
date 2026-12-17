@@ -60,7 +60,7 @@ pub fn set_cache_dir(path: impl Into<PathBuf>) -> bool {
         return false;
     };
     #[cfg(target_os = "android")]
-    rune_render::set_android_vulkan_cache_dir(valid.clone());
+    rune_render_core::set_android_vulkan_cache_dir(valid.clone());
     rune_core::dirs::set_android_cache_dir(valid)
 }
 
@@ -80,7 +80,7 @@ pub fn set_app_dirs(files_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>
         return false;
     };
     #[cfg(target_os = "android")]
-    rune_render::set_android_vulkan_cache_dir(cache.clone());
+    rune_render_core::set_android_vulkan_cache_dir(cache.clone());
     rune_core::dirs::set_android_dirs(files, cache)
 }
 
@@ -93,7 +93,7 @@ pub(crate) fn apply_captured(raw_files: Option<&str>, raw_cache: Option<&str>) {
     let stored_cache = rune_core::dirs::set_android_dirs_if_unset(valid_files, valid_cache);
     #[cfg(target_os = "android")]
     if let Some(cache) = stored_cache {
-        rune_render::set_android_vulkan_cache_dir(cache);
+        rune_render_core::set_android_vulkan_cache_dir(cache);
     }
     #[cfg(not(target_os = "android"))]
     let _ = stored_cache;

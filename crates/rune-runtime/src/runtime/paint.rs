@@ -23,10 +23,10 @@ pub mod build {
 
 /// Isolated scale-override paint payload bound to Rune's concrete surface handle.
 #[cfg(feature = "media")]
-pub type ScaledPaint = rune_render::ScaledPaint<crate::NativeSurface>;
+pub type ScaledPaint = rune_render_core::ScaledPaint<crate::NativeSurface>;
 /// Isolated scale-override paint payload when the `media` feature is disabled.
 #[cfg(not(feature = "media"))]
-pub type ScaledPaint = rune_render::ScaledPaint;
+pub type ScaledPaint = rune_render_core::ScaledPaint;
 pub use build::snapshot::types::{
     CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame,
     UnsupportedPaint,

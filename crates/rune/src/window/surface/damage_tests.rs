@@ -896,7 +896,7 @@ fn over_256_changed_rects_in_separate_panes_cluster_instead_of_collapsing() {
 
 #[test]
 fn low_uma_partial_damage_cap_preserves_82_percent_main_pane_and_caps_over_88_percent() {
-    use rune_render::damaged::RetainedDamagePolicy;
+    use rune_render_core::damaged::RetainedDamagePolicy;
     assert_eq!(most_pct_for_policy(RetainedDamagePolicy::LowFillRateUma), LOW_UMA_MOST_PCT);
     for other in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::AppleTbdr, RetainedDamagePolicy::MobileTbdr] {
         assert_eq!(most_pct_for_policy(other), MOST_PCT);
