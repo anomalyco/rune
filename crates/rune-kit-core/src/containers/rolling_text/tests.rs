@@ -617,3 +617,170 @@ fn rolled_digits_keep_identical_baseline_at_fractional_scales() {
         }
     }
 }
+
+#[test]
+fn non_finite_and_invalid_spring_blur_and_edge_fade_are_guarded() {
+    let default_spring = wheel::spring(RollingText::DURATION);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(wheel::spring(bad), default_spring);
+    }
+    assert_eq!(wheel::spring(0.0), wheel::spring(1e-3));
+    assert_eq!(wheel::spring(-2.0), wheel::spring(1e-3));
+    assert_eq!(wheel::spring(1e9), wheel::spring(10.0));
+
+    let none = RollingText::new("sp-none", "1").spring(Spring::NONE);
+    assert_eq!((none.spring, none.duration), (Spring::NONE, 0.01));
+
+    let tiny = Spring::new(1e-5, 0.2);
+    let rt_tiny = RollingText::new("sp-tiny", "1").spring(tiny);
+    assert_eq!((rt_tiny.spring, rt_tiny.duration), (tiny, 0.01));
+
+    let slow = Spring::new(5000.0, 0.0);
+    let rt_slow = RollingText::new("sp-slow", "1").spring(slow);
+    assert_eq!((rt_slow.spring, rt_slow.duration), (slow, 10.0));
+
+    let valid = Spring::new(0.4, 0.1);
+    let rt_valid = RollingText::new("sp-valid", "1").spring(valid);
+    assert_eq!(rt_valid.spring, valid);
+    assert!((rt_valid.duration - wheel::duration_of(valid)).abs() < 1e-6);
+
+    for bad in [
+        Spring { duration: 0.0, bounce: 0.0 },
+        Spring { duration: -0.5, bounce: 0.0 },
+        Spring { duration: 1e4, bounce: 0.0 },
+        Spring { duration: f32::NAN, bounce: 0.0 },
+        Spring { duration: f32::INFINITY, bounce: 0.0 },
+        Spring { duration: 0.5, bounce: 1.0 },
+        Spring { duration: 0.5, bounce: -1.0 },
+        Spring { duration: 0.5, bounce: f32::NAN },
+    ] {
+        let rt = RollingText::new("sp-bad", "1").spring(bad);
+        assert_eq!((rt.spring, rt.duration), (RollingText::SPRING, RollingText::DURATION));
+    }
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
+        assert_eq!(wheel::blur_beats(wheel::Roll::FromRest(5), bad), (None, None));
+        assert_eq!(wheel::blur_beats(wheel::Roll::Cruise(48), bad), (None, None));
+    }
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0] {
+        assert_eq!(RollingText::new("ef-bad", "1").edge_fade(bad).edge, Some(0.0));
+    }
+    assert_eq!(RollingText::new("ef-ok", "1").edge_fade(4.5).edge, Some(4.5));
+
+    plan("smear-guard", "1");
+    let p = plan("smear-guard", "9");
+    let col = p.cols.iter().find(|c| c.token == "n0d0").unwrap().clone();
+    let mut w = col.wheel.clone().unwrap();
+    let look = Look {
+        font: FONT,
+        color: Color::WHITE,
+        h: 16.0,
+        d: RollingText::DURATION,
+        rise: 1.0,
+        run: Run::new("9"),
+        spring: RollingText::SPRING,
+        reduced: false,
+        blur: true,
+        trailing: false,
+        edge: Some(100.0),
+    };
+    let mut key_buf = KeyBuf::new("smear-guard");
+    key_buf.set_col(col.id);
+    for bad_delay in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+        w.delay = bad_delay;
+        let slot = look.wheel(&mut key_buf, &col, &w);
+        assert_eq!(slot.vis.clip, Some([0.0, -8.0, 0.0, -8.0]));
+        let mut entering = col.clone();
+        entering.enters = true;
+        entering.delay = bad_delay;
+        entering.dx = 10.0;
+        let _ = look.wheel(&mut key_buf, &entering, &w);
+        let _ = look.symbol(&mut key_buf, &entering);
+    }
+
+    let w_nan = w.clone().with_test_state(f32::NAN, (1, 9));
+    let (sharp, _) = look.smear(&mut key_buf, &w_nan, 1, 9, Anim::INSTANT);
+    assert!(sharp.is_none());
+}
+
+#[test]
+fn wheel_track_position_retarget_and_span_guard_non_finite_and_extreme_values() {
+    // Test `position_of` directly because `Live::set` drops `NaN` and clamps `±Inf`.
+    for (top, y, h, height) in [
+        (50.0, 40.0, 1e-6, 20.0),
+        (50.0, 40.0, 0.49, 20.0),
+        (50.0, 40.0, 20.0, 0.25),
+        (f32::NAN, 40.0, 20.0, 20.0),
+        (50.0, f32::NAN, 20.0, 20.0),
+        (50.0, 40.0, f32::NAN, 20.0),
+        (50.0, 40.0, 20.0, f32::NAN),
+        (f32::INFINITY, 40.0, 20.0, 20.0),
+        (50.0, f32::NEG_INFINITY, 20.0, 20.0),
+        (50.0, 40.0, f32::INFINITY, 20.0),
+        (50.0, 40.0, 20.0, f32::NEG_INFINITY),
+        (f32::MAX, -f32::MAX, 1.0, 1.0),
+    ] {
+        assert!(memory::position_of(top, y, h, height).is_none(), "({top}, {y}, {h}, {height})");
+    }
+    assert_eq!(memory::position_of(50.0, 40.0, 20.0, 20.0), Some(0.5));
+
+    let mut w = memory::Wheel::new(1).retarget(2, 1, 0.0, false);
+    let track = w.track.as_ref().unwrap();
+    for (slot, reel) in [
+        ([0.0, 50.0, 10.0, 0.49], [0.0, 40.0, 10.0, 20.0]),
+        ([0.0, 50.0, 10.0, 20.0], [0.0, 40.0, 10.0, 0.25]),
+        ([0.0, f32::MAX, 10.0, 1.0], [0.0, -f32::MAX, 10.0, 1.0]),
+    ] {
+        track.slot.set(slot);
+        track.reel.set(reel);
+        assert!(track.position().is_none(), "slot={slot:?} reel={reel:?}");
+    }
+
+    // Extreme finite track readings clamp within ±20 faces of [pending.0.min(target), pending.1.max(target)].
+    track.slot.set([0.0, 10_000.0, 10.0, 1.0]);
+    track.reel.set([0.0, 0.0, 10.0, 1.0]);
+    assert_eq!(track.position(), Some(10_000.0));
+    assert_eq!(w.retarget(3, 1, 0.0, false).painted(), 21.0);
+    track.slot.set([0.0, -10_000.0, 10.0, 1.0]);
+    assert_eq!(w.retarget(3, 1, 0.0, false).painted(), -20.0);
+
+    // Non-finite `self.painted` recovers to `(target - base) as f32` and invalid delay sanitizes to 0.0.
+    track.slot.set([0.0, 0.0, 0.0, 0.0]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let poisoned = w.clone().with_test_state(bad, (1, 2));
+        assert_eq!(poisoned.retarget(2, 0, f32::NAN, false).painted(), 1.0);
+        let moved = poisoned.retarget(5, 1, f32::NAN, false);
+        assert_eq!((moved.painted(), moved.delay), (1.0, 0.0));
+        let (lo, hi) = poisoned.span();
+        assert!(hi.saturating_sub(lo) <= 64 && lo <= poisoned.target && poisoned.target <= hi);
+    }
+
+    // `Wheel::span` caps spans to at most 64 faces wide, centered on `target`, without i64 overflow.
+    w = w.with_test_state(1e20, (-500, 500));
+    let (lo, hi) = w.span();
+    assert_eq!((lo, hi), (w.target - 32, w.target + 32));
+    assert!(hi.saturating_sub(lo) <= 64);
+
+    assert_eq!(roll_target(i64::MIN, 0, -1), i64::MIN);
+    assert_eq!(roll_target(i64::MIN, 0, 1), i64::MIN + 8);
+    assert_eq!(roll_target(i64::MIN, 5, 1), i64::MIN + 3);
+    assert_eq!(roll_target(i64::MAX, 9, 1), i64::MAX);
+    assert_eq!(roll_target(i64::MAX, 9, -1), i64::MAX - 8);
+    assert_eq!(roll_target(i64::MAX, 5, -1), i64::MAX - 2);
+
+    let mut extreme = w.clone().with_test_state(1e20, (i64::MIN, i64::MAX));
+    extreme.base = i64::MAX;
+    extreme.target = i64::MAX;
+    assert_eq!(extreme.span(), (i64::MAX - 32, i64::MAX));
+    let at_max = extreme.clone().with_test_state(0.0, (i64::MAX, i64::MAX));
+    assert_eq!(at_max.retarget(9, 1, 0.0, false).target, i64::MAX);
+    assert_eq!(at_max.retarget(9, -1, 0.0, false).target, i64::MAX - 8);
+    extreme.base = i64::MIN;
+    extreme.target = i64::MIN;
+    let extreme_min = extreme.with_test_state(-1e20, (i64::MIN, i64::MAX));
+    assert_eq!(extreme_min.span(), (i64::MIN, i64::MIN + 32));
+    let at_min = extreme_min.with_test_state(0.0, (i64::MIN, i64::MIN));
+    assert_eq!(at_min.retarget(0, -1, 0.0, false).target, i64::MIN);
+    assert_eq!(at_min.retarget(0, 1, 0.0, false).target, i64::MIN + 8);
+}

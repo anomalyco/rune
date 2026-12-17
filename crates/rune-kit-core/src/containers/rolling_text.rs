@@ -41,6 +41,11 @@ use crate::Kit;
 use memory::{Col, Opts};
 use tokens::Kind;
 
+#[inline]
+fn finite_non_neg(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.0) } else { 0.0 }
+}
+
 /// A label whose numbers roll, digit by digit, like Kit's rolling-number.
 ///
 /// ```
@@ -118,8 +123,16 @@ impl RollingText {
     /// The roll and slide spring (default [`RollingText::SPRING`]). The entrance, fades and
     /// cascade scale to the duration it stands for (its period × 10 / 2π).
     pub fn spring(mut self, spring: Spring) -> Self {
-        self.spring = spring;
-        self.duration = wheel::duration_of(spring);
+        if spring == Spring::NONE {
+            self.spring = Spring::NONE;
+            self.duration = 0.01;
+        } else if let Some(valid) = Spring::try_new(spring.duration, spring.bounce) {
+            self.spring = valid;
+            self.duration = wheel::duration_of(valid).clamp(0.01, 10.0);
+        } else {
+            self.spring = Self::SPRING;
+            self.duration = Self::DURATION;
+        }
         self
     }
     /// The longest gap between one new glyph and the next in the cascade, in seconds (default
@@ -169,7 +182,7 @@ impl RollingText {
     /// Height in points of the top and bottom linear edge mask on each digit slot.
     /// Defaults to `0.12 em` with a `2.5 pt` floor (clamped clear of resting cap height).
     pub fn edge_fade(mut self, pt: f32) -> Self {
-        self.edge = Some(pt.max(0.0));
+        self.edge = Some(finite_non_neg(pt));
         self
     }
 
@@ -356,7 +369,7 @@ impl Look {
             .w_full()
             .h(self.h)
             .frame_motion(Anim::INSTANT)
-            .offset(0.0, -((w.target - w.base) as f32) * self.h + dy)
+            .offset(0.0, -(w.target.saturating_sub(w.base) as f32) * self.h + dy)
             .offset_motion(roll)
             .pixel_snap_offset(false)
             .transition(Transition::identity());
@@ -366,7 +379,7 @@ impl Look {
                     .key(key_buf.with_suffix_face(suffix, p))
                     .font(self.font)
                     .color(self.color)
-                    .absolute(0.0, (p - w.base) as f32 * self.h)
+                    .absolute(0.0, p.saturating_sub(w.base) as f32 * self.h)
                     .w_full()
                     .align(Align::Center)
                     .transition(Transition::none())
@@ -382,9 +395,10 @@ impl Look {
         let size = self.font.size;
         let side = size * 0.15;
         let clear = ((self.h - 0.73 * size) * 0.5 - 0.5).max(0.0);
-        let fade = self.edge.unwrap_or_else(|| (size * 0.12).max(2.5).min(clear));
+        let fade = finite_non_neg(self.edge.unwrap_or_else(|| (size * 0.12).max(2.5).min(clear)));
+        let fade = if self.h.is_finite() { fade.min((self.h * 0.5).max(0.0)) } else { fade };
         let (lo, hi) = w.span();
-        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(w.curve(self.spring)).delay(w.delay) };
+        let roll: Anim = if self.reduced { Anim::INSTANT } else { Anim::from(w.curve(self.spring)).delay(finite_non_neg(w.delay)) };
         // The reel moves by whole lines from its base; face `p` sits at line `p − base` of it
         // for the wheel's life, so faces come and go without anything moving, a face's baseline
         // is the same at rest and in flight, and the reel lands exactly.
@@ -411,7 +425,7 @@ impl Look {
             rise = rise
                 .transition(Transition::asymmetric(Transition::offset(0.0, self.rise * self.h), Transition::identity()))
                 .transition_motion(Curve::tween(self.d, Easing::Piecewise(wheel::ENTRANCE.as_slice())), Anim::INSTANT)
-                .enter_delay(c.delay);
+                .enter_delay(finite_non_neg(c.delay));
         } else {
             rise = rise.transition(Transition::identity());
         }
@@ -441,7 +455,7 @@ impl Look {
         let quick = self.quick();
         // A new separator waits for the digit beside it to rise.
         let hold = if c.kind == Kind::Group && !c.replaces && !self.reduced { wheel::HOLD * self.d } else { 0.0 };
-        let wait = c.delay + hold;
+        let wait = finite_non_neg(finite_non_neg(c.delay) + finite_non_neg(hold));
         let fade = if c.replaces { Transition::scale(0.96) } else { Transition::opacity() };
         let mut glyph = text(c.text.as_str()).key(key_buf.with_suffix(".t")).font(self.font).color(self.color).advance_in(&self.run, c.at).transition(Transition::identity()).a11y_hidden();
         // The row reads the whole label; its columns are only drawing.
@@ -467,13 +481,28 @@ impl Look {
     /// than blurring sideways too.
     fn smear(&self, key_buf: &mut KeyBuf, w: &memory::Wheel, lo: i64, hi: i64, roll: Anim) -> (Option<rune::Sequence>, El) {
         const SMEAR_SUFFIXES: [&str; 4] = [".m0", ".m1", ".m2", ".m3"];
-        let sigma = 0.035 * self.h;
+        let sigma = 0.035 * finite_non_neg(self.h);
         let (sharp, smear) = match w.curve(self.spring) {
-            Curve::Hermite { duration, .. } => wheel::blur_beats(wheel::Roll::Cruise(wheel::cruise(self.spring).round() as u32), duration),
-            _ => wheel::blur_beats(wheel::Roll::FromRest(w.travel().abs().round() as u64), self.d),
+            Curve::Hermite { duration, .. } => {
+                let speed = wheel::cruise(self.spring);
+                if speed.is_finite() && speed > 0.0 {
+                    wheel::blur_beats(wheel::Roll::Cruise(speed.round().min(u32::MAX as f32) as u32), duration)
+                } else {
+                    (None, None)
+                }
+            }
+            _ => {
+                let travel = w.travel().abs();
+                if travel.is_finite() {
+                    wheel::blur_beats(wheel::Roll::FromRest(travel.round().min(12.0) as u64), self.d)
+                } else {
+                    (None, None)
+                }
+            }
         };
         // A new spec replays a one-shot sequence; the parity keeps a rebuild from replaying it.
-        let replay = |s: &'static [rune::Beat]| rune::Sequence::new(s).delay(f64::from(w.delay) + (w.rolls % 2) as f64 * 1e-6);
+        let delay = f64::from(finite_non_neg(w.delay)) + (w.rolls % 2) as f64 * 1e-6;
+        let replay = |s: &'static [rune::Beat]| rune::Sequence::new(s).delay(delay);
         let mut layer = el().key(key_buf.with_suffix(".m")).absolute(0.0, 0.0).w_full().h_full().transition(Transition::identity()).opacity(0.0);
         if let Some(beats) = smear.filter(|_| w.rolls > 0) {
             layer = layer.opacity(1.0).sequence(replay(beats));

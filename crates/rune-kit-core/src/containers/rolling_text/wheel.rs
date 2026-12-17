@@ -14,7 +14,8 @@ use rune::{Beat, Easing, Spring};
 /// rolling-number's spring over `duration` seconds: `x(t) = target + (d + (v + 10d)·t)·e^(−10t)`
 /// with `t` in durations, critically damped at `ω = 10 / duration`.
 pub(crate) fn spring(duration: f32) -> Spring {
-    Spring::new(duration.max(1e-3) * TAU / 10.0, 0.0)
+    let d = if duration.is_finite() { duration.clamp(1e-3, 10.0) } else { super::RollingText::DURATION };
+    Spring::new(d * TAU / 10.0, 0.0)
 }
 
 /// The duration a spring of this period stands for (the inverse of [`spring`]).
@@ -25,16 +26,17 @@ pub(crate) fn duration_of(spring: Spring) -> f32 {
 /// The nearest wheel position showing `index` from `position`, rolling only the way `trend`
 /// points (up for `1`, down for `-1`, the short way for `0`).
 pub(crate) fn roll_target(position: i64, index: i64, trend: i32) -> i64 {
-    let mut target = position.div_euclid(10) * 10 + index;
-    if trend > 0 && target < position {
+    let pos = i128::from(position);
+    let mut target = pos.div_euclid(10) * 10 + i128::from(index);
+    if trend > 0 && target < pos {
         target += 10;
-    } else if trend < 0 && target > position {
+    } else if trend < 0 && target > pos {
         target -= 10;
     } else if trend == 0 {
-        let d = position - target;
-        target += (d as f64 / 10.0).round() as i64 * 10;
+        let d = pos - target;
+        target += (d as f64 / 10.0).round() as i128 * 10;
     }
-    target
+    target.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 /// Nominal speed of a continuously retargeted wheel, in faces per second.
@@ -192,6 +194,9 @@ pub(crate) enum Roll {
 /// smear's, or none when the roll never gets fast enough to smear. Built once per roll length
 /// and duration (in 10 ms steps) and kept for the life of the thread, at most 256 of them.
 pub(crate) fn blur_beats(roll: Roll, duration: f32) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
+    if !duration.is_finite() || duration <= 0.0 {
+        return (None, None);
+    }
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
     type BeatsCache = HashMap<(Roll, u32), Beats, BuildHasherDefault<rune_motion::Fx>>;
     thread_local! {
