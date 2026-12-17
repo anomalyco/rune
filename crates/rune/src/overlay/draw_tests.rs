@@ -689,12 +689,12 @@ fn window_focus_keep_hover_finishes_deferred_pointer_leave_from_capture() {
     rt.frame(0.0);
     assert!(rt.pressing());
 
-    // Leaving during capture retains coordinates and records `pointer.left()`.
+    // Leaving during capture retains coordinates, `pointer.left()`, and hover until capture ends.
     rt.pointer_leave();
     rt.frame(0.0);
     assert!(rt.core().pointer_left());
     assert!(rt.pointer().is_some());
-    assert_eq!(rt.state.hover, [true, false]);
+    assert_eq!(rt.state.hover, [true]);
 
     // Keyboard blur cancels capture and must finish the deferred leave instead of resurrecting hover.
     rt.with_scoped_driver(|c, a| c.window_focus_keep_hover(a, false));
