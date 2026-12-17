@@ -2197,6 +2197,7 @@ dependencies = [
  "rune-brotli",
  "rune-core",
  "rune-deflate",
+ "rune-font",
  "rune-image",
  "rune-json",
  "rune-justify",

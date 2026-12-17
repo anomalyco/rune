@@ -17,6 +17,7 @@ text-full = [
     "dep:harfrust",
     "dep:libc",
     "dep:procwatch",
+    "dep:rune-font",
     "dep:rune-justify",
     "dep:rune-objc",
     "dep:rune-svg",
@@ -87,6 +88,7 @@ bytemuck = { workspace = true, optional = true }
 harfrust = { workspace = true, optional = true }
 procwatch = { workspace = true, optional = true }
 rune-core = { workspace = true }
+rune-font = { workspace = true, optional = true }
 rune-image = { workspace = true }
 rune-justify = { workspace = true, optional = true }
 rune-motion = { workspace = true }
