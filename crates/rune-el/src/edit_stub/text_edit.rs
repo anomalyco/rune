@@ -501,6 +501,10 @@ impl TextEdit {
     pub fn substitutions(&self) -> TextSubstitutions { TextSubstitutions::NONE }
     pub fn set_substitutions(&mut self, _substitutions: TextSubstitutions) {}
     pub fn with_substitutions(self, _substitutions: TextSubstitutions) -> Self { self }
+    #[doc(hidden)]
+    pub fn can_arm_double_space_period(&self, _space_start: usize) -> bool { false }
+    #[doc(hidden)]
+    pub fn try_substitute_double_space_period(&mut self, _insert_start: usize, _insert_end: usize) -> bool { false }
     pub fn text_replacements(&self) -> &[TextReplacement] { &[] }
     pub fn set_text_replacements(&mut self, _replacements: Option<Arc<[TextReplacement]>>) {}
     pub fn with_text_replacements(

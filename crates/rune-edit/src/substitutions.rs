@@ -72,7 +72,12 @@ pub struct TextSubstitutions {
     /// Expand user-defined text replacements (e.g. macOS System Settings > Keyboard > Text
     /// Replacements such as `omw` -> `On my way!`) when a word boundary is typed.
     pub text_replacement: bool,
+    /// Convert two consecutive non-repeat spaces typed quickly after a word or closing delimiter
+    /// into `". "` (matching macOS "Add period with double-space").
+    pub smart_period: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<TextSubstitutions>() == 4);
 
 impl TextSubstitutions {
     /// All automatic text substitutions disabled (the default).
@@ -80,13 +85,16 @@ impl TextSubstitutions {
         smart_quotes: false,
         smart_dashes: false,
         text_replacement: false,
+        smart_period: false,
     };
 
-    /// All prose substitutions enabled (Smart Quotes, Smart Dashes, and Text Replacement).
+    /// All prose substitutions enabled (Smart Quotes, Smart Dashes, Text Replacement, and Smart
+    /// Period).
     pub const PROSE: Self = Self {
         smart_quotes: true,
         smart_dashes: true,
         text_replacement: true,
+        smart_period: true,
     };
 
     /// Alias for [`Self::PROSE`].
@@ -95,7 +103,7 @@ impl TextSubstitutions {
     /// Whether any substitution flag is enabled.
     #[inline]
     pub const fn any(self) -> bool {
-        self.smart_quotes || self.smart_dashes || self.text_replacement
+        self.smart_quotes || self.smart_dashes || self.text_replacement || self.smart_period
     }
 
     /// Returns a copy with `smart_quotes` set to `on`.
@@ -116,6 +124,13 @@ impl TextSubstitutions {
     #[inline]
     pub const fn with_text_replacement(mut self, on: bool) -> Self {
         self.text_replacement = on;
+        self
+    }
+
+    /// Returns a copy with `smart_period` set to `on`.
+    #[inline]
+    pub const fn with_smart_period(mut self, on: bool) -> Self {
+        self.smart_period = on;
         self
     }
 }
@@ -176,6 +191,22 @@ pub(crate) fn smart_dash_match(before: &str, insert_start: usize) -> Option<(usi
     } else {
         None
     }
+}
+
+/// Whether `ch` immediately before the first space of a double-space can end a sentence and
+/// trigger `". "` substitution. Excludes whitespace, sentence/clause punctuation, and the inline
+/// pill sentinel `'\u{FFFC}'`.
+#[inline]
+fn is_period_preceding_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, ')' | ']' | '}' | '"' | '\'' | '\u{201D}' | '\u{2019}')
+}
+
+#[inline]
+fn has_period_preceding_char(text: &str, space_start: usize) -> bool {
+    // An ASCII `' '` byte guarantees `space_start` is a valid UTF-8 char boundary.
+    space_start > 0
+        && text.as_bytes().get(space_start) == Some(&b' ')
+        && text[..space_start].chars().next_back().is_some_and(is_period_preceding_char)
 }
 
 /// Whether typing `c` terminates a word and triggers user text replacements.
@@ -385,6 +416,52 @@ impl TextEdit {
         }
 
         false
+    }
+
+    /// Whether a freshly typed single ASCII space at `space_start..space_start + 1` may arm
+    /// automatic double-space period substitution ([`TextSubstitutions::smart_period`]).
+    #[doc(hidden)]
+    pub fn can_arm_double_space_period(&self, space_start: usize) -> bool {
+        !self.secure
+            && self.secondary.is_empty()
+            && self.substitutions.smart_period
+            && self.preedit().is_none()
+            && self.anchor == self.focus
+            && self.focus == space_start.saturating_add(1)
+            && has_period_preceding_char(&self.text, space_start)
+            && !self.range_intersects_code(space_start, space_start)
+    }
+
+    /// Replaces two consecutive ASCII spaces ending at `insert_end` (where the second space was
+    /// just inserted at `insert_start..insert_end`) with `". "` as a standalone undoable step
+    /// when [`TextSubstitutions::smart_period`] is enabled and the preceding character qualifies.
+    #[doc(hidden)]
+    pub fn try_substitute_double_space_period(
+        &mut self,
+        insert_start: usize,
+        insert_end: usize,
+    ) -> bool {
+        if self.secure
+            || !self.secondary.is_empty()
+            || !self.substitutions.smart_period
+            || self.preedit().is_some()
+            || insert_start < 1
+            || insert_end != insert_start.saturating_add(1)
+            || self.anchor != insert_end
+            || self.focus != insert_end
+            || self.text.as_bytes().get(insert_start) != Some(&b' ')
+        {
+            return false;
+        }
+        let first_space = insert_start - 1;
+        // Both `first_space` and `insert_start` hold ASCII `b' '`, so both are char boundaries.
+        if !has_period_preceding_char(&self.text, first_space)
+            || self.range_intersects_code(first_space, first_space)
+            || self.range_intersects_code(first_space, insert_end)
+        {
+            return false;
+        }
+        self.apply_substitution(first_space, insert_end, ". ", insert_end)
     }
 
     /// Replaces `a..b` with `replacement` as a standalone undoable step (`EditKind::Other`) and

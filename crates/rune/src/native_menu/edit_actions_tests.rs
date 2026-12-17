@@ -74,7 +74,7 @@ fn substitutions_and_spelling_submenus_dispatch_and_toggle_state() {
     fire(&app.shared, StandardEditAction::CheckSpellingWhileTyping.id()).unwrap();
     drain(&app, &mut state);
 
-    assert_eq!(state.subs, TextSubstitutions::PROSE);
+    assert_eq!(state.subs, TextSubstitutions::PROSE.with_smart_period(false));
     assert!(state.spellcheck);
 
     // Toggling Smart Quotes again flips only Smart Quotes back off.

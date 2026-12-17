@@ -1,0 +1,1 @@
+- Add opt-in `smart_period` automatic double-space period substitution (`"  "` -> `". "`) across `TextSubstitutions`, `El::smart_period`, `TextInput::smart_period`, and `SystemSubstitutionPrefs` backed by macOS `NSSpellChecker::isAutomaticPeriodSubstitutionEnabled` (`NSAutomaticPeriodSubstitutionEnabled`).

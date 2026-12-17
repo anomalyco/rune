@@ -318,6 +318,7 @@ impl RuntimeCore {
         }
         let active = !matches!(ev, Ime::Enabled | Ime::Disabled)
             && (composing || matches!(&ev, Ime::Preedit(s, ..) | Ime::Commit(s) if !s.is_empty()));
+        if !matches!(ev, Ime::Enabled) { self.edit.pending_period_space = None; }
         if active { self.cancel_pending_keymap(); }
         let ran = if app_target {
             let r = self.app_ime_event(app, &ev, one);
@@ -571,6 +572,7 @@ impl RuntimeCore {
             return self.app_ime_event(app, &Ime::Commit(text), one);
         }
         if self.finish_field_composition_inner(app, one, reset_ime) {
+            self.edit.pending_period_space = None;
             return true;
         }
         if had_empty {

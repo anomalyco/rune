@@ -225,6 +225,9 @@ macro_rules! common_field_setters {
             /// Enable or disable Smart Dashes (`--` -> `–`, `---` -> `—`) on this field
             /// ([`El::smart_dashes`](rune::El::smart_dashes)).
             [vis] smart_dashes(on: bool);
+            /// Enable or disable automatic double-space period substitution (`"  "` -> `". "`) on
+            /// this field ([`El::smart_period`](rune::El::smart_period)).
+            [vis] smart_period(on: bool);
             /// Enable or disable system Text Replacement on this field
             /// ([`El::text_replacement`](rune::El::text_replacement)).
             [vis] text_replacement(on: bool);

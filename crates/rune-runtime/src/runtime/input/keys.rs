@@ -5,6 +5,7 @@
 use super::*;
 #[doc(hidden)] pub mod focused;
 #[doc(hidden)] pub mod scroll;
+#[doc(hidden)] pub mod smart_period;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommandDispatch {
@@ -71,7 +72,9 @@ impl RuntimeCore {
         one: &mut Tx,
     ) -> input::KeyOutcome {
         let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
+        let before_period = self.edit.pending_period_space;
         let outcome = self.route_key_inner(app, ev, repeat, commands, one);
+        smart_period::clear_if_unconsumed(&mut self.edit.pending_period_space, before_period);
         one.replace_input_visual(prev_visual);
         outcome
     }
@@ -99,6 +102,7 @@ impl RuntimeCore {
         if self.composing(app) || self.focused_input().is_none() || commands.cmds.is_empty() {
             return Ignored;
         }
+        self.edit.pending_period_space = None;
         let read_only = self.focused_input_read_only();
         if self.run_focused_edit_commands(app, &commands.cmds, read_only, one) { Handled } else { Ignored }
     }
@@ -427,17 +431,7 @@ impl RuntimeCore {
             }
             let single_line = self.focused_input().is_some_and(|i| i.single_line);
             let cause = self.edit.key_cause_override.unwrap_or_else(|| focused::key_input_cause(ev, key_platform, single_line));
-            let layout = self.focused_layout();
-            if self.with_focused(
-                app,
-                cause,
-                |e| {
-                    let view = layout.as_ref().map(TextLayout::view);
-                    let flow = view.as_ref().map(|f| crate::text::EditFlowRef(f));
-                    if read_only { e.key_in_read_only_on(ev, flow, key_platform) } else { e.key_in_on(ev, flow, key_platform) }
-                },
-                one,
-            ) {
+            if self.dispatch_focused_key_with_period(app, ev, read_only, key_platform, ext_mod, cause, one) {
                 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
                 if ev.edit_command_on(key_platform) == Some('a') {
                     self.primary_selection_changed();
@@ -455,6 +449,7 @@ impl RuntimeCore {
         commit_content: bool,
         one: &mut Tx,
     ) -> (bool, bool) {
+        self.edit.pending_period_space = None;
         let hook = self.focused_input().and_then(|i| i.paste.clone());
         let own_pills = content.has_own_pills();
         let mut field_accepted = false;

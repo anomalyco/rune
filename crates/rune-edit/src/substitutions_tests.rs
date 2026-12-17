@@ -261,3 +261,99 @@ fn substitutions_never_overwrite_whole_pills_partial_code_spans_or_concealed_del
     assert_eq!(replaced.text, "omw ");
     assert_eq!(replaced.replacements(), &[(0..2, "OM".to_owned())]);
 }
+
+#[test]
+fn smart_period_replaces_double_space_with_single_step_undo_and_guards() {
+    assert_eq!(std::mem::size_of::<TextSubstitutions>(), 4);
+    assert!(!TextSubstitutions::NONE.smart_period);
+    assert!(TextSubstitutions::PROSE.smart_period);
+    assert!(TextSubstitutions::NONE.with_smart_period(true).any());
+
+    let subs = TextSubstitutions::NONE.with_smart_period(true);
+
+    // Basic word + Cmd+Z reverts only `". "` -> `"  "`, Cmd+Shift+Z redoes `". "`.
+    let mut edit = TextEdit::new("").with_substitutions(subs);
+    type_str(&mut edit, "hello ");
+    assert!(edit.can_arm_double_space_period(5));
+    type_str(&mut edit, " ");
+    assert!(edit.try_substitute_double_space_period(6, 7));
+    assert_eq!(edit.text, "hello. ");
+    assert_eq!((edit.anchor, edit.focus), (7, 7));
+    edit.key(&cmd_z(), None);
+    assert_eq!(edit.text, "hello  ");
+    edit.key(&cmd_shift_z(), None);
+    assert_eq!(edit.text, "hello. ");
+
+    // Multi-byte alphanumeric, digits, and closing delimiters qualify.
+    for (prefix, expected) in [
+        ("caf\u{00E9}", "caf\u{00E9}. "),
+        ("in 2026", "in 2026. "),
+        ("(ok)", "(ok). "),
+        ("[ok]", "[ok]. "),
+        ("{ok}", "{ok}. "),
+        ("\"ok\"", "\"ok\". "),
+        ("'ok'", "'ok'. "),
+        ("ok\u{201D}", "ok\u{201D}. "),
+        ("ok\u{2019}", "ok\u{2019}. "),
+    ] {
+        let mut e = TextEdit::new(prefix).with_substitutions(subs);
+        e.set_caret(prefix.len());
+        type_str(&mut e, "  ");
+        let n = e.text.len();
+        assert!(e.try_substitute_double_space_period(n - 1, n), "expected period after {prefix:?}");
+        assert_eq!(e.text, expected);
+    }
+
+    // Start-of-text, whitespace, punctuation, opening delimiters, and pill sentinel do not.
+    for prefix in ["", " ", "hi ", "hi.", "hi!", "hi?", "hi,", "hi;", "hi:", "hi-", "hi/", "(", "[", "{", "hi\u{FFFC}"] {
+        let mut e = TextEdit::new(prefix).with_substitutions(subs);
+        e.set_caret(prefix.len());
+        type_str(&mut e, " ");
+        assert!(!e.can_arm_double_space_period(prefix.len()), "should not arm after {prefix:?}");
+        type_str(&mut e, " ");
+        let n = e.text.len();
+        assert!(!e.try_substitute_double_space_period(n - 1, n), "should not trigger after {prefix:?}");
+        assert_eq!(e.text, format!("{prefix}  "));
+    }
+
+    // Disabled flag, invalid offsets, secure field, Block::Code, and Mark::Code are skipped.
+    let mut off = TextEdit::new("hello  ");
+    off.set_caret(7);
+    assert!(!off.can_arm_double_space_period(5));
+    assert!(!off.try_substitute_double_space_period(6, 7));
+
+    let mut bad = TextEdit::new("hello  ").with_substitutions(subs);
+    bad.set_caret(7);
+    assert!(!bad.try_substitute_double_space_period(0, 1));
+    assert!(!bad.try_substitute_double_space_period(6, 8));
+    bad.set_selection(5, 7);
+    assert!(!bad.try_substitute_double_space_period(6, 7));
+
+    let mut secure = TextEdit::new("hello").with_substitutions(subs).secure();
+    secure.set_caret(5);
+    type_str(&mut secure, "  ");
+    assert!(!secure.try_substitute_double_space_period(6, 7));
+    assert_eq!(secure.text, "hello  ");
+
+    let mut code_blk = TextEdit::new("hello").rich().with_substitutions(subs);
+    code_blk.set_block(Block::Code);
+    code_blk.set_caret(5);
+    type_str(&mut code_blk, " ");
+    assert!(!code_blk.can_arm_double_space_period(5));
+    type_str(&mut code_blk, " ");
+    assert!(!code_blk.try_substitute_double_space_period(6, 7));
+    assert_eq!(code_blk.text, "hello  ");
+
+    let mut code_mark = TextEdit::from_parts(
+        "foo",
+        vec![MarkRange::new(0..3, Mark::Code)],
+        vec![Block::Paragraph],
+    )
+    .with_substitutions(subs);
+    code_mark.set_caret(3);
+    type_str(&mut code_mark, " ");
+    assert!(!code_mark.can_arm_double_space_period(3));
+    type_str(&mut code_mark, " ");
+    assert!(!code_mark.try_substitute_double_space_period(4, 5));
+    assert_eq!(code_mark.text, "foo  ");
+}

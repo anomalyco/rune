@@ -145,6 +145,7 @@ struct SingleCaretEntry {
     #[doc(hidden)] pub kill_buffer: rune_core::zeroize::Zeroizing<String>,
     /// Temporary `InputCause` override for secure-field IME commits routed as `Key::Text`.
     #[doc(hidden)] pub key_cause_override: Option<crate::InputCause>,
+    #[doc(hidden)] pub pending_period_space: Option<crate::runtime::input::keys::smart_period::PendingPeriodSpace>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
     /// Scratch runtimes leave the thread-local `InputSpec` pool untouched on drop.
@@ -165,6 +166,7 @@ impl TextInputState {
         crate::runtime::rest::shrink_map(&mut self.input_scroll, 16);
         self.single_caret_cache.set(None);
         self.reflow_caret = None;
+        self.pending_period_space = None;
         self.sel_heard.rest();
     }
 
@@ -217,6 +219,7 @@ impl TextInputState {
             clear_secret_request: false,
             kill_buffer: rune_core::zeroize::Zeroizing::new(String::new()),
             key_cause_override: None,
+            pending_period_space: None,
             clipboard: None,
             preserve_shared_input_pool: false,
         }
