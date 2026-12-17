@@ -24,7 +24,11 @@ impl PageStack {
             eprintln!("rune: a window keyed {:?} is already open", spec.key());
             return None;
         }
-        let PageEntry(mut page) = PageEntry::from_erased(spec.into_android_page());
+        let mut incoming = None;
+        let erased = spec.into_android_page(&mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        let PageEntry(mut page) = PageEntry::from_erased(erased, incoming.unwrap_or_default());
         let slot = self.slots.len();
         let start_visible = force_root || page.start_visible();
         let queue = Arc::clone(&self.handle_events);

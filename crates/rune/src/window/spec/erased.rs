@@ -149,8 +149,8 @@ impl AnyWindowSpec {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub(crate) fn into_android_page(self) -> crate::platform::target_hooks::ErasedAndroidPage {
-        self.0.into_android_page()
+    pub(crate) fn into_android_page(self, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
+        self.0.into_android_page(subscribe)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -199,7 +199,7 @@ trait ErasedWindow {
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, env_cpu_first: Option<&str>) -> bool;
     #[cfg(any(target_os = "android", test))]
-    fn into_android_page(self: Box<Self>) -> crate::platform::target_hooks::ErasedAndroidPage;
+    fn into_android_page(self: Box<Self>, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage;
     #[cfg(target_arch = "wasm32")]
     fn has_canvas_id(&self) -> bool { false }
     #[cfg(target_arch = "wasm32")]
@@ -351,9 +351,9 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         wants_mobile_prewarm_core(self.spec.app.cpu_first, self.spec.app.gpu.is_some(), env_cpu_first)
     }
     #[cfg(any(target_os = "android", test))]
-    fn into_android_page(self: Box<Self>) -> crate::platform::target_hooks::ErasedAndroidPage {
+    fn into_android_page(self: Box<Self>, subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
         let Erased { spec, handle, secondary } = *self;
-        crate::platform::target_hooks::ErasedAndroidPage::from_spec(spec, handle, secondary)
+        crate::platform::target_hooks::ErasedAndroidPage::from_spec(spec, handle, secondary, subscribe)
     }
     #[cfg(target_arch = "wasm32")]
     fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() }
@@ -410,7 +410,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
         wants_mobile_prewarm_core(crate::CpuFirst::Auto, false, env_cpu_first)
     }
     #[cfg(any(target_os = "android", test))]
-    fn into_android_page(self: Box<Self>) -> crate::platform::target_hooks::ErasedAndroidPage {
+    fn into_android_page(self: Box<Self>, _subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
         let ErasedShared { spec, shared_state, handle } = *self;
         crate::platform::target_hooks::ErasedAndroidPage::from_shared_spec(spec, shared_state, handle)
     }
@@ -465,7 +465,7 @@ impl ErasedWindow for ErasedOverlay {
     #[cfg(any(target_os = "android", test))]
     fn wants_mobile_prewarm(&self, _env_cpu_first: Option<&str>) -> bool { false }
     #[cfg(any(target_os = "android", test))]
-    fn into_android_page(self: Box<Self>) -> crate::platform::target_hooks::ErasedAndroidPage {
+    fn into_android_page(self: Box<Self>, _subscribe: &mut dyn FnMut(crate::platform::target_hooks::MobileIncomingSinks)) -> crate::platform::target_hooks::ErasedAndroidPage {
         unreachable!("overlays are never turned into Android stack pages")
     }
     #[cfg(any(target_arch = "wasm32", test))]

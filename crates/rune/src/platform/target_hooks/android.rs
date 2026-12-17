@@ -529,7 +529,6 @@ pub(crate) struct ErasedAndroidPage {
     pub(crate) on_ready: Option<OnWindow>,
     pub(crate) frame_reports: FrameReports,
     pub(crate) observability: HostObservability,
-    pub(crate) incoming: Option<MobileIncomingSinks>,
     pub(crate) state: Box<dyn AndroidPageState>,
 }
 
@@ -538,6 +537,7 @@ impl ErasedAndroidPage {
         spec: WindowSpec<S>,
         handle: Option<WindowHandle>,
         secondary: bool,
+        subscribe: &mut dyn FnMut(MobileIncomingSinks),
     ) -> Self {
         let WindowSpec {
             mut app,
@@ -545,7 +545,7 @@ impl ErasedAndroidPage {
             key,
             on_created,
         } = spec;
-        let incoming = Some(MobileIncomingSinks::from_app(&app));
+        subscribe(MobileIncomingSinks::from_app(&app));
         let handle = handle.unwrap_or_else(|| WindowHandle::new(&key));
         let start_visible = app.open && options.visible;
         let transparent = options.transparent;
@@ -639,7 +639,6 @@ impl ErasedAndroidPage {
             on_ready,
             frame_reports,
             observability,
-            incoming,
             state: Box::new(TypedAndroidPageState {
                 shared,
                 compositor,
@@ -768,7 +767,6 @@ impl ErasedAndroidPage {
             on_ready,
             frame_reports,
             observability,
-            incoming: None,
             state: Box::new(TypedAndroidPageState {
                 shared: Arc::default(),
                 compositor,

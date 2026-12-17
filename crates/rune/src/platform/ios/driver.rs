@@ -52,9 +52,9 @@ mod turn;
 pub(super) use api::IosApp;
 
 pub(super) struct BoxedApp {
+    pub(super) host: Option<ErasedLayerHost>,
     pub(super) state: Box<dyn IosAppState>,
     pending_observability: Option<WindowObservability>,
-    pub(super) host: Option<ErasedLayerHost>,
     pub(super) color_scheme: ColorScheme,
     surface_config: super::host::IosSurfaceConfig,
     on_window: Option<crate::app::OnWindow>,
@@ -103,8 +103,7 @@ pub(super) struct BoxedApp {
 }
 
 impl BoxedApp {
-    pub(super) fn new(prepared: PreparedIosApp) -> Box<dyn IosApp> {
-        let incoming = crate::open_url::incoming::listen_mobile(prepared.incoming);
+    pub(super) fn new(prepared: PreparedIosApp, incoming: Listeners) -> Box<dyn IosApp> {
         let surface_config = super::host::IosSurfaceConfig {
             wide_color: prepared.wide_color,
             wide_color_blend: prepared.wide_color_blend,

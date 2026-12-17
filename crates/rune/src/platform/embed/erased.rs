@@ -7,9 +7,7 @@ use std::ffi::c_void;
 use crate::frame::clock::FrameClock;
 use crate::frame::compositor::CompositorArgs;
 use crate::frame::host_step::Acquire;
-use crate::platform::embed_frame::{
-    self, EmbedDamageTarget, EmbedSurface, EmbedSurfaceHealth, FrameSummary,
-};
+use crate::platform::embed_frame::{self, EmbedSurface, EmbedSurfaceHealth, FrameSummary};
 use crate::platform::target_hooks::{IosAppState, IosRuntimeTarget};
 use crate::runtime::{AppDriver, Env, RuntimeCore, Waker};
 use crate::time::Instant;

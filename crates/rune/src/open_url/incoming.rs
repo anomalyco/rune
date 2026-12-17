@@ -321,23 +321,6 @@ struct Sinks {
     services: Option<crate::app::service::ServiceListening>,
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-fn listen_shares(core: Arc<crate::app::SharedCore>) -> Option<Listening<crate::SharedContent>> {
-    crate::share::incoming::listen_core(core)
-}
-
-#[cfg(any(target_os = "ios", target_os = "android"))]
-fn listen_shares(core: Arc<crate::app::SharedCore>) -> Option<Listening<crate::SharedContent>> {
-    // `share::incoming::listen_core` is gated desktop-only; attach `core` via `listen` with a
-    // transient `App<()>` so `share/incoming.rs` stays untouched in this prep change.
-    let mut shared = crate::app::Shared::<()>::default();
-    shared.core = core;
-    let mut app = App::new(crate::AppSpec::new("", (0.0, 0.0), || (), |_, _| crate::el()));
-    app.shared = Arc::new(shared);
-    app.on_share = Some(Box::new(|_, _, _| {}));
-    crate::share::incoming::listen(&app)
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn listen_sinks(sinks: Sinks) -> Listeners {
     let _urls = sinks.urls.and_then(|sink| INBOX.listen_sink(&NativeUrl, sink));
@@ -362,7 +345,10 @@ fn listen_sinks(sinks: Sinks) -> Listeners {
             )
         })
         .flatten();
-    let _shares = sinks.shares.then(|| listen_shares(sinks.shared_core)).flatten();
+    let _shares = sinks
+        .shares
+        .then(|| crate::share::incoming::listen_core(sinks.shared_core))
+        .flatten();
     Listeners {
         _urls,
         _files,

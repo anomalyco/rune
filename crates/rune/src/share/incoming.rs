@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use crate::app::App;
+#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test)), allow(unused_imports))]
 pub(crate) use crate::app::shell_hooks::OnShare;
 pub use crate::app::shell_hooks::SharedContent;
 use crate::open_url::incoming::{Glue, Inbox, Listening};
@@ -42,7 +43,7 @@ impl Glue for NativeShare {
 
 /// Sends incoming shared content from `inbox` to `app`'s [`App::on_share`] queue while the
 /// returned guard lives, flushing any shares buffered before the window started.
-#[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn listen_with_inbox<S: 'static>(
     inbox: &'static Inbox<SharedContent>,
     app: &App<S>,
@@ -66,12 +67,12 @@ pub(crate) fn prepare() {
 }
 
 /// Registers `app` as a listener for incoming shared content while the returned guard lives.
-#[cfg_attr(not(any(test, target_os = "ios", target_os = "android")), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn listen<S: 'static>(app: &App<S>) -> Option<Listening<SharedContent>> {
     listen_with_inbox(&SHARE_INBOX, app, &NativeShare)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn listen_core(core: Arc<crate::app::SharedCore>) -> Option<Listening<SharedContent>> {
     SHARE_INBOX.listen_sink(
         &NativeShare,

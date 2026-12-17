@@ -81,11 +81,10 @@ pub(in crate::platform::android) enum PageShellAction {
 pub(crate) struct PageEntry(pub(in crate::platform::android) Box<dyn AndroidPage>);
 
 impl PageEntry {
-    pub(crate) fn from_erased(erased: ErasedAndroidPage) -> Self {
-        let incoming = erased
-            .incoming
-            .map(crate::open_url::incoming::listen_mobile)
-            .unwrap_or_default();
+    pub(crate) fn from_erased(
+        erased: ErasedAndroidPage,
+        incoming: crate::open_url::incoming::Listeners,
+    ) -> Self {
         Self(Box::new(TypedPage {
             key: erased.key,
             keep_running: erased.keep_running,
@@ -148,7 +147,11 @@ impl PageEntry {
         handle: Option<WindowHandle>,
         secondary: bool,
     ) -> Self {
-        Self::from_erased(ErasedAndroidPage::from_spec(spec, handle, secondary))
+        let mut incoming = None;
+        let erased = ErasedAndroidPage::from_spec(spec, handle, secondary, &mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        Self::from_erased(erased, incoming.unwrap_or_default())
     }
 
     #[cfg(test)]
@@ -157,7 +160,10 @@ impl PageEntry {
         shared_state: Rc<SharedState<S>>,
         handle: WindowHandle,
     ) -> Self {
-        Self::from_erased(ErasedAndroidPage::from_shared_spec(spec, shared_state, handle))
+        Self::from_erased(
+            ErasedAndroidPage::from_shared_spec(spec, shared_state, handle),
+            crate::open_url::incoming::Listeners::default(),
+        )
     }
 }
 

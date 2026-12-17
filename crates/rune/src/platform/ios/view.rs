@@ -405,10 +405,11 @@ pub fn view_app<S: 'static>(app: App<S>) -> *mut c_void {
         "rune::ios::view must be called on the UIKit main thread"
     );
     let frame = CGRect::default();
-    let view = create_rune_view(
-        BoxedApp::new(crate::platform::target_hooks::PreparedIosApp::from_app(app)),
-        frame,
-    );
+    let mut incoming = None;
+    let prepared = crate::platform::target_hooks::PreparedIosApp::from_app(app, &mut |sinks| {
+        incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+    });
+    let view = create_rune_view(BoxedApp::new(prepared, incoming.unwrap_or_default()), frame);
     Retained::into_raw(view).cast::<c_void>()
 }
 

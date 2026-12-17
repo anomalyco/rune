@@ -151,9 +151,9 @@ struct PendingApp<S: 'static> {
 
 struct TypedIosAppState<S: 'static> {
     pending: Option<PendingApp<S>>,
+    compositor: Option<Box<dyn Compositor<S>>>,
     rt: Option<Box<Runtime<S>>>,
     shared: Arc<Shared<S>>,
-    compositor: Option<Box<dyn Compositor<S>>>,
     on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     on_close: Option<fn(&mut S, &mut Tx)>,
@@ -188,6 +188,9 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
     }
 
     fn drop_runtime_and_pending(&mut self) {
+        // Match `LayerHost<S>`'s drop order (after `ErasedLayerHost` drops `core`): compositor,
+        // then runtime, then any unstarted pending app.
+        self.compositor = None;
         self.rt = None;
         self.pending = None;
     }
@@ -432,7 +435,6 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
 /// Prepared, type-erased iOS app ready to wrap in `platform::ios`'s `BoxedApp` (after
 /// `App::init` and `RemoteNotificationHost::from_app` have run).
 pub(crate) struct PreparedIosApp {
-    pub(crate) incoming: MobileIncomingSinks,
     pub(crate) color_scheme: ColorScheme,
     pub(crate) system_chrome: SystemChrome,
     pub(crate) keep_awake: bool,
@@ -461,8 +463,11 @@ pub(crate) struct PreparedIosApp {
 }
 
 impl PreparedIosApp {
-    pub(crate) fn from_app<S: 'static>(mut app: App<S>) -> Self {
-        let incoming = MobileIncomingSinks::from_app(&app);
+    pub(crate) fn from_app<S: 'static>(
+        mut app: App<S>,
+        subscribe: &mut dyn FnMut(MobileIncomingSinks),
+    ) -> Self {
+        subscribe(MobileIncomingSinks::from_app(&app));
         let remote_notifications = RemoteNotificationHost::from_app(&mut app);
         let color_scheme = app.color_scheme;
         let (system_chrome, keep_awake, inhibit_shortcuts) =
@@ -498,7 +503,6 @@ impl PreparedIosApp {
         #[cfg(feature = "accessibility")]
         let root_name = spec.title.to_owned();
         Self {
-            incoming,
             color_scheme,
             system_chrome,
             keep_awake,
@@ -543,13 +547,16 @@ impl PreparedIosApp {
     }
 }
 
+#[allow(clippy::type_complexity)]
+type IosAppInit = Box<dyn FnOnce(&mut dyn FnMut(MobileIncomingSinks)) -> PreparedIosApp>;
+
 /// Deferred, type-erased iOS [`App`] preserving `platform::ios`'s pre-`init` startup sequence
 /// (main-thread check, optional `embed::prewarm()`, and `incoming::prepare()` /
 /// `remote_notification::prepare()`).
 pub(crate) struct ErasedIosApp {
     pub(crate) cpu_first: CpuFirst,
     pub(crate) has_gpu: bool,
-    init: Box<dyn FnOnce() -> PreparedIosApp>,
+    init: IosAppInit,
 }
 
 impl ErasedIosApp {
@@ -557,11 +564,11 @@ impl ErasedIosApp {
         Self {
             cpu_first: app.cpu_first,
             has_gpu: app.gpu.is_some(),
-            init: Box::new(move || PreparedIosApp::from_app(app)),
+            init: Box::new(move |subscribe| PreparedIosApp::from_app(app, subscribe)),
         }
     }
 
-    pub(crate) fn prepare(self) -> PreparedIosApp {
-        (self.init)()
+    pub(crate) fn prepare(self, subscribe: &mut dyn FnMut(MobileIncomingSinks)) -> PreparedIosApp {
+        (self.init)(subscribe)
     }
 }

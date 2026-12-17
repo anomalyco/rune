@@ -649,7 +649,11 @@ mod native {
         }
         crate::open_url::incoming::prepare();
         crate::app::remote_notification::prepare();
-        let boxed = MainThreadApp(BoxedApp::new(app.prepare()));
+        let mut incoming = None;
+        let prepared = app.prepare(&mut |sinks| {
+            incoming = Some(crate::open_url::incoming::listen_mobile(sinks));
+        });
+        let boxed = MainThreadApp(BoxedApp::new(prepared, incoming.unwrap_or_default()));
         *crate::sync::lock_unpoisoned(&PENDING_APP) = Some(boxed);
         // Force class + protocol registration before UIKit looks up delegate classes by name.
         let _app_cls = app_delegate_objc_class();
