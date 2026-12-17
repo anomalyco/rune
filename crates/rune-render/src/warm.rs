@@ -92,7 +92,9 @@ impl WarmRenderer {
     #[inline]
     pub fn layers_fx(&self) -> &crate::layers::Layers {
         use crate::layers::LayersFxStateExt as _;
-        self.layers.fx_state_or_empty()
+        self.layers
+            .fx_state()
+            .expect("test-hooks initializes Layers FX slot")
     }
 
     #[doc(hidden)]
@@ -120,7 +122,9 @@ impl WarmRenderer {
     #[inline]
     pub fn effect_warm_fx(&self) -> &crate::effect_warm::EffectWarm {
         use crate::effect_warm::EffectWarmSlotFxExt as _;
-        self.effect_warm.state_or_empty()
+        self.effect_warm
+            .state_ref()
+            .expect("test-hooks initializes EffectWarm FX slot")
     }
 
     #[doc(hidden)]

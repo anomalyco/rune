@@ -293,7 +293,19 @@ impl Renderer {
             0,
         );
         Ok(WarmRenderer {
-            effect_warm: Default::default(),
+            effect_warm: {
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    use super::effect_warm::EffectWarmSlotFxExt as _;
+                    let mut slot = super::layers_core::EffectWarmSlot::default();
+                    let _ = slot.state_or_init();
+                    slot
+                }
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                {
+                    super::layers_core::EffectWarmSlot::default()
+                }
+            },
             first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "media")]
             surfaces_building: None,
@@ -334,9 +346,21 @@ impl Renderer {
             compact_glyphs_enabled: true,
             count: 0,
             span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
-            layers: super::layers_core::LayersCore::with_spare_policy(
-                super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info),
-            ),
+            layers: {
+                let policy =
+                    super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info);
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    use super::layers::LayersFxStateExt as _;
+                    let mut core = super::layers_core::LayersCore::with_spare_policy(policy);
+                    let _ = core.fx_state_or_init();
+                    core
+                }
+                #[cfg(not(any(test, feature = "test-hooks")))]
+                {
+                    super::layers_core::LayersCore::with_spare_policy(policy)
+                }
+            },
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
             backdrops: Vec::new(),

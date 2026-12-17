@@ -126,8 +126,6 @@ pub trait LayersFxStateExt {
     fn fx_state(&self) -> Option<&Layers>;
     fn fx_state_mut(&mut self) -> Option<&mut Layers>;
     fn fx_state_or_init(&mut self) -> &mut Layers;
-    #[cfg(any(test, feature = "test-hooks"))]
-    fn fx_state_or_empty(&self) -> &Layers;
 }
 
 impl LayersFxStateExt for crate::layers_core::LayersCore {
@@ -145,24 +143,6 @@ impl LayersFxStateExt for crate::layers_core::LayersCore {
     fn fx_state_or_init(&mut self) -> &mut Layers {
         self.fx.layers_or_init()
     }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[inline]
-    fn fx_state_or_empty(&self) -> &Layers {
-        self.fx.layers_ref().unwrap_or_else(empty_layers)
-    }
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-pub(crate) fn empty_layers() -> &'static Layers {
-    struct SyncEmpty(Layers);
-    // SAFETY: `Layers::default()` holds only empty `Vec`s, `None` options, primitive counters, an
-    // `AtomicBool`, and an empty `procwatch::Lease` (zero `!Sync` handles even on `wasm32`), and
-    // is exposed solely through a shared `&'static Layers` reference.
-    #[allow(unsafe_code)]
-    unsafe impl Sync for SyncEmpty {}
-    static EMPTY: std::sync::OnceLock<SyncEmpty> = std::sync::OnceLock::new();
-    &EMPTY.get_or_init(|| SyncEmpty(Layers::default())).0
 }
 
 /// Mirrors the core-visible subset of `plan` into `LayersCore::plan` without allocating when empty.

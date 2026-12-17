@@ -707,8 +707,6 @@ pub trait EffectWarmSlotFxExt {
     fn state_ref(&self) -> Option<&EffectWarm>;
     fn state_mut(&mut self) -> Option<&mut EffectWarm>;
     fn state_or_init(&mut self) -> &mut EffectWarm;
-    #[cfg(any(test, feature = "test-hooks"))]
-    fn state_or_empty(&self) -> &EffectWarm;
 }
 
 #[cfg(any(feature = "layer-effects", test))]
@@ -734,20 +732,21 @@ impl EffectWarmSlotFxExt for crate::layers_core::EffectWarmSlot {
             .is_some_and(|b| b.as_any().is::<EffectWarm>())
         {
             #[cfg(not(target_arch = "wasm32"))]
-            let init = EffectWarm {
-                wanted: self.wanted,
-                state: if self.consumed {
+            let init = {
+                let mut init = EffectWarm::default();
+                init.wanted = self.wanted;
+                init.state = if self.consumed {
                     State::Consumed
                 } else {
                     State::Idle
-                },
-                startup_shader_drop: if self.startup_dropped {
+                };
+                init.startup_shader_drop = if self.startup_dropped {
                     StartupShaderDrop::Dropped
                 } else {
                     StartupShaderDrop::Pending
-                },
-                timing: std::sync::Arc::clone(&self.timing),
-                ..EffectWarm::default()
+                };
+                init.timing = std::sync::Arc::clone(&self.timing);
+                init
             };
             #[cfg(target_arch = "wasm32")]
             let init = EffectWarm {
@@ -759,55 +758,6 @@ impl EffectWarmSlotFxExt for crate::layers_core::EffectWarmSlot {
             .as_deref_mut()
             .and_then(|b| b.as_any_mut().downcast_mut::<EffectWarm>())
             .expect("just inserted EffectWarm")
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[inline]
-    fn state_or_empty(&self) -> &EffectWarm {
-        if let Some(fx) = self.state_ref() {
-            return fx;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            struct SyncEmpty(EffectWarm);
-            // SAFETY: Each cached sentinel is initialized once with `State::Idle` or
-            // `State::Consumed` (never `State::Warming`, so no `mpsc::Receiver` or worker
-            // handle exists), empty collections, `None` callbacks, and a `Sync`
-            // `Arc<Mutex<_>>`, and is exposed solely through a shared `&'static EffectWarm`.
-            #[allow(unsafe_code)]
-            unsafe impl Sync for SyncEmpty {}
-            static EMPTY: [std::sync::OnceLock<SyncEmpty>; 4] = [
-                std::sync::OnceLock::new(),
-                std::sync::OnceLock::new(),
-                std::sync::OnceLock::new(),
-                std::sync::OnceLock::new(),
-            ];
-            let idx = (usize::from(self.consumed) << 1) | usize::from(self.startup_dropped);
-            let consumed = self.consumed;
-            let startup_dropped = self.startup_dropped;
-            &EMPTY[idx]
-                .get_or_init(|| {
-                    SyncEmpty(EffectWarm {
-                        state: if consumed {
-                            State::Consumed
-                        } else {
-                            State::Idle
-                        },
-                        startup_shader_drop: if startup_dropped {
-                            StartupShaderDrop::Dropped
-                        } else {
-                            StartupShaderDrop::Pending
-                        },
-                        ..EffectWarm::default()
-                    })
-                })
-                .0
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            static EMPTY: std::sync::OnceLock<EffectWarm> = std::sync::OnceLock::new();
-            EMPTY.get_or_init(EffectWarm::default)
-        }
     }
 }
 
