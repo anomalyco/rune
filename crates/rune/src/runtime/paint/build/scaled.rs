@@ -26,7 +26,17 @@ const MIN_SCALE_DIM: f32 = 1.0;
 /// Maximum backdrop-blur standard deviation supported by `rune_render::backdrop_blur::SIGMAS`.
 const MAX_BACKDROP_SIGMA: f32 = 156.2;
 
-pub use rune_render::ScaledPaint;
+/// Isolated scale-override paint payload bound to Rune's concrete surface handle.
+#[cfg(feature = "media")]
+pub type ScaledPaint = rune_render::ScaledPaint<crate::NativeSurface>;
+/// Isolated scale-override paint payload when the `media` feature is disabled.
+#[cfg(not(feature = "media"))]
+pub type ScaledPaint = rune_render::ScaledPaint;
+
+#[cfg(feature = "media")]
+type ScaledPaintParts = rune_render::ScaledPaintParts<crate::NativeSurface>;
+#[cfg(not(feature = "media"))]
+type ScaledPaintParts = rune_render::ScaledPaintParts;
 
 /// Returns the grayscale twin for a subpixel RGB `FontSmoothing` mode, or `None` when already
 /// grayscale.
@@ -420,8 +430,8 @@ impl Drop for ScaledGuard<'_> {
 }
 
 impl RuntimeCore {
-    fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> rune_render::ScaledPaintParts {
-        rune_render::ScaledPaintParts {
+    fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> ScaledPaintParts {
+        ScaledPaintParts {
             instances: Vec::new(),
             marks: Vec::new(),
             surfaces: Vec::new(),
@@ -463,7 +473,7 @@ impl RuntimeCore {
         // grayscale glyph masks, clone its outputs without re-walking the tree or re-rasterizing.
         let already_grayscale = !self.text.atlas.lcd && grayscale_twin(self.text.font_smoothing()).is_none();
         if scale.to_bits() == base_scale.to_bits() && already_grayscale {
-            return Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
+            return Ok(ScaledPaint::from_parts(ScaledPaintParts {
                 instances: self.instances.clone(),
                 marks: self.marks.clone(),
                 surfaces: self.surfaces.clone(),
@@ -623,7 +633,7 @@ impl RuntimeCore {
         out.translate_to_origin(&mut instances, &mut surfaces);
         let backdrop_pad = tight_backdrop_pad(&instances, out.size, max_pad);
 
-        Ok(ScaledPaint::from_parts(rune_render::ScaledPaintParts {
+        Ok(ScaledPaint::from_parts(ScaledPaintParts {
             instances,
             marks,
             surfaces,

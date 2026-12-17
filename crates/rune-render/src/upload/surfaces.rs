@@ -538,28 +538,6 @@ impl Renderer {
         }
     }
 
-    /// Imports `surface`'s current frame onto `device` as `wgpu::Texture` plane(s), reusing this
-    /// renderer's per-device importer and texture cache across frames (and sharing it with
-    /// `El::native_surface` draws when present).
-    ///
-    /// Returns `Ok(None)` when `surface` holds no frame, `Ok(Some(_))` with the imported plane
-    /// texture(s) and colour/orientation metadata, or `Err` if importing failed (also stored on
-    /// `NativeSurface::last_error`).
-    ///
-    /// Samples the surface's already-pushed frame mailbox; it does not drive a
-    /// `Player`-backed surface unless that surface is also drawn in the view tree.
-    #[cfg(feature = "media")]
-    pub fn surface_texture(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        surface: &crate::surface_hooks::DefaultSurface,
-    ) -> Result<Option<crate::surface_hooks::DefaultImportedSurface>, String> {
-        crate::surface_hooks::downcast_imported_surface(
-            self.import_surface_erased(device, queue, surface)?,
-        )
-    }
-
     /// Splits the instances into runs that bind the same atlas pages, and notes their effects
     /// and whether they hold a layer.
     pub fn batch(&mut self, instances: &[Instance]) {

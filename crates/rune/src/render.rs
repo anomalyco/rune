@@ -110,6 +110,8 @@ mod residency_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
+mod upload_surfaces_tests;
 #[cfg(test)]
 mod vs_clip_tests;
 #[cfg(test)]
@@ -196,6 +198,9 @@ pub(crate) use rune_render::{
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub(crate) use rune_render::flush_pipeline_cache_async;
+#[cfg(feature = "media")]
+pub(crate) type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
+#[cfg(not(feature = "media"))]
 pub(crate) use rune_render::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test)))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -284,13 +289,26 @@ pub(crate) use rune_render::{
     LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
     LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
     MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
-    ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark, end_layer,
+    ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark,
     f16_bits_to_f32,
     homography_bounds_f64, homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3,
     mul_homography_3x3, note_pipeline_compiled, pack_u64_f32, perspective_approx_affine,
     perspective_bounds, shader_consts, supports_clear, tiled_cache_resident, unpack_u64_f32,
     unturn_point_2x3, unturn_point_3x3, wgpu_pipeline_cache, word,
 };
+#[cfg(feature = "media")]
+#[inline]
+pub(crate) fn end_layer(
+    instances: &mut Vec<Instance>,
+    surfaces: &mut [PaintSurfaceDraw],
+    marks: &mut Vec<u32>,
+    start: usize,
+    surface_start: usize,
+) {
+    rune_render::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
+}
+#[cfg(not(feature = "media"))]
+pub(crate) use rune_render::end_layer;
 #[cfg(test)]
 pub(crate) use rune_render::{
     LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, blend_mode_state, blend_state,

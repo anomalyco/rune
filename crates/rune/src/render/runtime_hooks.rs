@@ -221,6 +221,7 @@ fn prepare_gpu_surfaces_impl(
 #[cold]
 #[inline(never)]
 fn register_gpu_surfaces_cold() {
+    super::facade::surface_backend::ensure_surface_backend_hooks();
     GPU_SURFACE_HOOK.register(GpuSurfaceHooks {
         build_gpu_surfaces: build_gpu_surfaces_impl,
         prepare_gpu_surfaces: prepare_gpu_surfaces_impl,
