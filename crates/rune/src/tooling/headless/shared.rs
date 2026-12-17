@@ -1,14 +1,11 @@
 //! Headless [`HostedWindow`](super::windows::HostedWindow) construction for secondary windows
 //! sharing an app's `S`.
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 #[cfg_attr(
     not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
@@ -119,6 +116,7 @@ impl super::windows::HostedWindow {
             app_options: built.options,
             keep_running: built.keep_running,
             on_top,
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             overlay_defaults: None,
             initial_gpu: None,
             frame_sink: None,

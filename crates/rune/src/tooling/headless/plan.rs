@@ -88,10 +88,7 @@ pub(super) fn run<S: 'static>(
     })
 }
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
-))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
 #[cfg_attr(
     not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
     allow(dead_code)

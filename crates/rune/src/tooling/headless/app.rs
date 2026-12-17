@@ -368,14 +368,11 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     }
 }
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 #[cfg_attr(
     not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
@@ -383,14 +380,11 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
 )]
 pub(super) struct ErasedHostedApp(pub(super) Box<dyn crate::window::tooling_hooks::HostedWindowBackend>);
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 impl HeadlessApp for ErasedHostedApp {
     fn rt(&self) -> &RuntimeCore { self.0.rt() }

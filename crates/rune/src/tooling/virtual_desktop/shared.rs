@@ -1,13 +1,10 @@
 //! Virtual desktop (`--desktop`) window construction for secondary windows sharing `S`.
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 impl super::window::Window {
     pub(super) fn from_erased_shared(
@@ -42,6 +39,11 @@ impl super::window::Window {
             super::window::WindowInit {
                 key: built.key,
                 shared_core: built.shared_core,
+                #[cfg(not(any(
+                    target_arch = "wasm32",
+                    target_os = "ios",
+                    target_os = "android"
+                )))]
                 overlay_defaults: None,
                 shortcuts_core: built.shortcuts_core,
                 shortcuts: built

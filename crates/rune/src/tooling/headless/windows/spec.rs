@@ -1,18 +1,16 @@
-//! Bridges [`crate::AnyWindowSpec`] (lowered via [`crate::window::tooling_hooks::ErasedHeadlessSpec`]
-//! on desktop) into [`HostedWindow`](super::HostedWindow) and standalone headless execution.
+//! Bridges [`crate::AnyWindowSpec`] (lowered via
+//! [`crate::window::tooling_hooks::ErasedHeadlessSpec`]) into
+//! [`HostedWindow`](super::HostedWindow) and standalone headless execution.
 //!
 //! The `impl crate::AnyWindowSpec` methods here are temporary inherent forwarders so out-of-fence
 //! `tooling.rs` and `tooling/headless.rs` keep their existing call sites unchanged until
 //! `rune-devtools` extraction migrates those calls to a local helper/extension trait.
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 #[cfg_attr(
     not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
@@ -24,18 +22,23 @@ mod active {
 
     use crate::app::{Args, StartError};
     use crate::runtime::{AppDriver, RuntimeCore};
+    use crate::tooling::HeadlessWake;
     use crate::window::tooling_hooks::{
         ErasedHeadlessSpec, HostedBuildRequest, HostedWindowSource,
     };
     use crate::window::{Life, Sight};
 
-    use super::super::super::HeadlessWake;
     use super::super::super::app::{ErasedHostedApp, HeadlessApp};
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     use super::super::super::headless_overlay_standalone;
     use super::super::super::plan as headless_plan;
     use super::super::super::run_headless_pool;
-    use super::super::super::signal_process_headless_ready;
     use super::super::{HostedWindow, OpenedGuard, inherited_headless_args};
+
+    fn notify_ready() {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::super::super::signal_process_headless_ready();
+    }
 
     const DEFAULT_HTML_TEMPLATE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>:root{--rune-sans:system-ui,sans-serif;--rune-mono:ui-monospace,monospace}body{margin:0}</style><!-- rune:css --></head><body><!-- rune:body --></body></html>";
 
@@ -175,6 +178,11 @@ mod active {
                 app_options: built.options,
                 keep_running,
                 on_top,
+                #[cfg(not(any(
+                    target_arch = "wasm32",
+                    target_os = "ios",
+                    target_os = "android"
+                )))]
                 overlay_defaults: built.overlay_defaults,
                 initial_gpu: built.initial_gpu,
                 frame_sink: built.frame_sink,
@@ -657,22 +665,22 @@ mod active {
             source.apply_physical_size(scale);
             if args.html.is_some() {
                 export_erased_html(source, &args)?;
-                signal_process_headless_ready();
+                notify_ready();
                 return Ok(());
             }
             if list_erased_discovery(source.as_mut(), &args).map_err(StartError::Headless)? {
-                signal_process_headless_ready();
+                notify_ready();
                 return Ok(());
             }
             if args.plan.is_some() {
                 headless_plan::run_erased(source, args, scale)?;
-                signal_process_headless_ready();
+                notify_ready();
                 return Ok(());
             }
             #[cfg(feature = "hot")]
             if args.snap_on_patch.is_some() {
                 hot_snap::snap_erased_window(source, args)?;
-                signal_process_headless_ready();
+                notify_ready();
                 return Ok(());
             }
         } else if args.html.is_some()
@@ -707,6 +715,7 @@ mod active {
                 ErasedHeadlessSpec::Shared(source) => {
                     Err(shared_standalone_headless_error(source.key()))
                 }
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 ErasedHeadlessSpec::Overlay(host) => headless_overlay_standalone(host, args, scale),
             }
         }
@@ -735,6 +744,7 @@ mod active {
                 ErasedHeadlessSpec::Shared(source) => Ok(HostedWindow::from_erased_shared(
                     source, args, selected, scale, dark, wake,
                 )),
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 ErasedHeadlessSpec::Overlay(host) => {
                     HostedWindow::from_overlay(host, args, selected, apply_scene, scale, dark, wake)
                 }
@@ -743,38 +753,26 @@ mod active {
     }
 }
 
-#[cfg(not(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(not(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 )))]
-#[cfg_attr(
-    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 #[cold]
 #[inline(never)]
 fn without_tooling_error() -> crate::app::StartError {
     crate::app::StartError::Window(crate::app::WITHOUT_TOOLING.into())
 }
 
-#[cfg(not(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(not(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 )))]
-#[cfg_attr(
-    not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 impl crate::AnyWindowSpec {
     pub(crate) fn headless(
         self,
@@ -791,7 +789,7 @@ impl crate::AnyWindowSpec {
         _: bool,
         _: f32,
         _: bool,
-        _: super::super::HeadlessWake,
+        _: crate::tooling::HeadlessWake,
     ) -> Result<super::HostedWindow, crate::app::StartError> {
         Err(without_tooling_error())
     }

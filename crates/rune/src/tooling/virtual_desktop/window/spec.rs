@@ -1,18 +1,16 @@
-//! Bridges [`crate::AnyWindowSpec`] (lowered via [`crate::window::tooling_hooks::ErasedHeadlessSpec`]
-//! on desktop) into virtual-desktop [`Member`](super::Member) instances.
+//! Bridges [`crate::AnyWindowSpec`] (lowered via
+//! [`crate::window::tooling_hooks::ErasedHeadlessSpec`]) into virtual-desktop
+//! [`Member`](super::Member) instances.
 //!
 //! The `impl crate::AnyWindowSpec` method here is a temporary inherent forwarder so out-of-fence
 //! `tooling/virtual_desktop.rs` keeps its existing `spec.desktop(...)` call site unchanged until
 //! `rune-devtools` extraction migrates it to a local helper/extension trait.
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
 mod active {
     use std::sync::Arc;
@@ -23,9 +21,9 @@ mod active {
         ErasedHeadlessSpec, HostedBuildRequest, HostedWindowBackend, HostedWindowSource,
     };
 
-    use super::super::{
-        DesktopApp, DesktopRenderArgs, Member, Window, WindowInit, inherited_window_args,
-    };
+    use crate::desktop::Window;
+
+    use super::super::{DesktopApp, DesktopRenderArgs, Member, WindowInit, inherited_window_args};
 
     pub(crate) struct ErasedDesktopApp(pub(crate) Box<dyn HostedWindowBackend>);
 
@@ -149,6 +147,11 @@ mod active {
             WindowInit {
                 key: built.key,
                 shared_core: built.shared_core,
+                #[cfg(not(any(
+                    target_arch = "wasm32",
+                    target_os = "ios",
+                    target_os = "android"
+                )))]
                 overlay_defaults: built.overlay_defaults,
                 shortcuts_core: built.shortcuts_core,
                 shortcuts: built
@@ -199,6 +202,7 @@ mod active {
                 ErasedHeadlessSpec::Shared(source) => Ok(Box::new(Window::from_erased_shared(
                     source, args, selected, scale,
                 ))),
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 ErasedHeadlessSpec::Overlay(host) => Ok(Box::new(
                     crate::desktop::DesktopOverlay::try_new(host, args, selected, scale)?,
                 )),
@@ -207,25 +211,19 @@ mod active {
     }
 }
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 ))]
-pub(super) use active::ErasedDesktopApp;
+pub(crate) use active::ErasedDesktopApp;
 
-#[cfg(not(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(
-        feature = "tooling",
-        feature = "hot",
-        all(debug_assertions, feature = "devtools"),
-        test,
-    ),
+#[cfg(not(any(
+    feature = "tooling",
+    feature = "hot",
+    all(debug_assertions, feature = "devtools"),
+    test,
 )))]
 impl crate::AnyWindowSpec {
     pub(crate) fn desktop(
@@ -233,7 +231,7 @@ impl crate::AnyWindowSpec {
         _: &crate::app::Args,
         _: bool,
         _: f32,
-    ) -> Result<Box<dyn super::Member>, crate::app::StartError> {
+    ) -> Result<Box<dyn crate::desktop::Member>, crate::app::StartError> {
         Err(crate::app::StartError::Window(
             crate::app::WITHOUT_TOOLING.into(),
         ))

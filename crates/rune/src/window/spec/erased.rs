@@ -119,9 +119,9 @@ impl AnyWindowSpec {
         self.0.try_resolve_args(inherited)
     }
 
-    /// Unpacks this spec into a non-generic desktop descriptor so headless and virtual-desktop
+    /// Unpacks this spec into a non-generic descriptor so headless and virtual-desktop
     /// hosting construct windows without `erased.rs` naming tooling or desktop modules.
-    #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
     pub(crate) fn into_headless_spec(self) -> crate::window::tooling_hooks::ErasedHeadlessSpec {
         self.0.into_headless_spec()
@@ -185,7 +185,7 @@ trait ErasedWindow {
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     #[cfg_attr(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test)), allow(dead_code))]
     fn try_resolve_args(&mut self, inherited: crate::app::Args) -> Result<crate::app::Args, crate::app::StartError>;
-    #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
     fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec;
     #[cfg(all(debug_assertions, not(target_arch = "wasm32"), not(target_os = "android")))]
     fn has_dev_state(&self) -> bool;
@@ -333,9 +333,9 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn try_resolve_args(&mut self, inherited: crate::app::Args) -> Result<crate::app::Args, crate::app::StartError> {
         self.spec.app.try_resolve_args(inherited)
     }
-    // A trait object's methods are all linked with it: omitting this slot outside desktop
+    // A trait object's methods are all linked with it: omitting this slot outside
     // tooling/devtools-debug builds keeps headless lowering out of release apps.
-    #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
     fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {
         crate::window::tooling_hooks::ErasedHeadlessSpec::Window(self)
     }
@@ -394,7 +394,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     fn try_resolve_args(&mut self, inherited: crate::app::Args) -> Result<crate::app::Args, crate::app::StartError> { Ok(inherited) }
-    #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test)))]
+    #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
     fn into_headless_spec(self: Box<Self>) -> crate::window::tooling_hooks::ErasedHeadlessSpec {
         crate::window::tooling_hooks::ErasedHeadlessSpec::Shared(self)
     }
@@ -522,10 +522,7 @@ pub(crate) fn validate(windows: &[AnyWindowSpec]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
-))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test)), allow(dead_code))]
 mod hosted {
     use std::path::PathBuf;
@@ -657,6 +654,7 @@ mod hosted {
         }
         fn has_compositor(&self) -> bool { self.comp.is_some() }
         fn compositor_supports_cpu(&self) -> bool { self.comp.as_ref().is_some_and(|c| c.supports_cpu()) }
+        #[cfg(not(target_arch = "wasm32"))]
         fn compositor_animating(&self) -> bool {
             self.comp.as_ref().is_some_and(|c| c.animating()) || self.rt.core().frame.compositor_redraw_requested()
         }
@@ -678,7 +676,9 @@ mod hosted {
         fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String> {
             self.comp.as_mut().and_then(|c| c.summary(device))
         }
+        #[cfg(not(target_arch = "wasm32"))]
         fn text_idle_owed(&self) -> bool { self.rt.text_idle_owed() }
+        #[cfg(not(target_arch = "wasm32"))]
         fn text_idle_turn(&mut self) -> bool { self.rt.text_idle_turn() }
     }
 
@@ -714,6 +714,7 @@ mod hosted {
             let Erased { spec: WindowSpec { key, mut app, options, .. }, handle, secondary } = *self;
             if req.sync_window_options { app.window_options = options.clone(); }
             let shared_defaults = SharedWindowDefaults::from_app(&app);
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             let overlay_defaults = req.attach_guards.then(|| crate::overlay::headless::overlay_defaults_from_app(&app));
             let observability = req.scope_observability.then(|| crate::frame::stage::new_host_observability(app.observability.take(), Some(&key)));
             let on_frame_observation = if req.take_observation_slot {
@@ -749,7 +750,7 @@ mod hosted {
                 None => HostRuntime::Owned(rt),
             };
             let app = Box::new(TypedHostedApp { rt, shared, shared_waker: req.waker, shared_defaults: Some(shared_defaults), comp, on_close_request, on_quit_request, on_close, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_url, on_open_files, on_share, on_services, settle_ready });
-            Ok(HostedBuiltWindow { key, app, handle, secondary, options, shared_core, shortcuts_core, shortcuts, menus, overlay_defaults, native, chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, inhibit_shortcuts, cpu_first, open, keep_running, min_size, initial_gpu, frame_sink, gpu_frame_sink, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr })
+            Ok(HostedBuiltWindow { key, app, handle, secondary, options, shared_core, shortcuts_core, shortcuts, menus, #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults, native, chrome, titlebar, fit_height, centered, color_scheme, resize_anchor, aspect_ratio, keep_awake, inhibit_shortcuts, cpu_first, open, keep_running, min_size, initial_gpu, frame_sink, gpu_frame_sink, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr })
         }
     }
 
@@ -779,7 +780,7 @@ mod hosted {
             let comp = spec.take_compositor();
             let on_ready = spec.on_ready.take().filter(|_| req.keep_on_ready).map(|mut f| Box::new(move |h: &WindowHandle| f(h)) as crate::app::OnWindow);
             let app = Box::new(TypedHostedApp { rt: HostRuntime::Shared(shared_rt), shared, shared_waker: req.waker, shared_defaults: Some(defaults), comp, on_close_request: spec.on_close_request, on_quit_request: None, on_close: spec.on_close, on_quit: None, on_quit_cleanup: None, keep_visible_during_quit_cleanup: false, on_reopen: None, on_power: None, on_clipboard_change: None, on_open_url: None, on_open_files: None, on_share: None, on_services: Default::default(), settle_ready: None });
-            HostedBuiltWindow { key: spec.key, app, handle: Some(handle), secondary: true, options: spec.options, shared_core, shortcuts_core, shortcuts: Some(shortcuts), menus: Some(menus), overlay_defaults: None, native: spec.macos_window, chrome: spec.chrome, titlebar: spec.titlebar, fit_height: spec.fit_content_height, centered: spec.placement.centered, color_scheme: spec.color_scheme, resize_anchor: spec.resize_anchor, aspect_ratio: spec.aspect_ratio, keep_awake: false, inhibit_shortcuts: spec.inhibit_shortcuts, cpu_first: crate::CpuFirst::Auto, open: true, keep_running: spec.keep_running, min_size: spec.min_size, initial_gpu: None, frame_sink: None, gpu_frame_sink: None, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr: String::new() }
+            HostedBuiltWindow { key: spec.key, app, handle: Some(handle), secondary: true, options: spec.options, shared_core, shortcuts_core, shortcuts: Some(shortcuts), menus: Some(menus), #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] overlay_defaults: None, native: spec.macos_window, chrome: spec.chrome, titlebar: spec.titlebar, fit_height: spec.fit_content_height, centered: spec.placement.centered, color_scheme: spec.color_scheme, resize_anchor: spec.resize_anchor, aspect_ratio: spec.aspect_ratio, keep_awake: false, inhibit_shortcuts: spec.inhibit_shortcuts, cpu_first: crate::CpuFirst::Auto, open: true, keep_running: spec.keep_running, min_size: spec.min_size, initial_gpu: None, frame_sink: None, gpu_frame_sink: None, on_ready, on_frame_encoded, observability, on_frame_observation, #[cfg(feature = "hot")] state_addr: String::new() }
         }
     }
 }

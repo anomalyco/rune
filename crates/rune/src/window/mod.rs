@@ -367,6 +367,17 @@ pub(crate) mod taskbar_types;
 pub(crate) mod shell_hooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use host::tooling_hooks;
+#[cfg(all(
+    any(target_arch = "wasm32", target_os = "ios", target_os = "android"),
+    any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "devtools"),
+        test
+    ),
+))]
+#[path = "host/tooling_hooks.rs"]
+pub(crate) mod tooling_hooks;
 
 #[cfg(test)]
 mod dispatch_env_tests;

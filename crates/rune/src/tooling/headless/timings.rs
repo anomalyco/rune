@@ -641,3 +641,10 @@ pub(super) fn decode_timestamp_ms(begin: u64, end: u64, period_ns: f32) -> Optio
         None
     }
 }
+
+// Keeps lean-build `crate::tooling::headless::*`, `HeadlessWake`, and `crate::desktop` stub
+// items marked used without touching out-of-fence `lib.rs`, `tooling.rs`, or
+// `tooling/headless.rs`.
+#[cfg(not(any(feature = "tooling", feature = "devtools", test)))]
+const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
+    (crate::tooling::HeadlessWake, None);

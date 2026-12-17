@@ -21,10 +21,7 @@ use crate::{WindowHandle, WindowSpec};
 
 mod member;
 mod spec;
-#[cfg(all(
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
-    any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test),
-))]
+#[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "devtools"), test))]
 pub(super) use spec::ErasedDesktopApp;
 
 /// Corner radius of a titled window, in points.
