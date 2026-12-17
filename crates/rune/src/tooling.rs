@@ -111,7 +111,7 @@ pub(crate) fn clear_tree_hook() { TREE_HOOK.with(|slot| *slot.borrow_mut() = Non
 
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[allow(dead_code)]
-pub(crate) fn apply_rune_tree_hook(tree: &mut Value) {
+pub(crate) fn apply_tree_hook(tree: &mut Value) {
     #[cfg(test)] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
     #[cfg(not(test))] let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(hook) = hook { hook(tree); }
@@ -119,7 +119,7 @@ pub(crate) fn apply_rune_tree_hook(tree: &mut Value) {
 
 /// Replaces non-finite `Value::Float` entries with `Value::Null` iteratively so
 /// `rune_json::to_string_pretty` / `rune_json::to_vec_pretty` cannot fail on `NaN` or infinity
-/// (for example values injected by a `set_tree_hook` callback), matching `serde_json`'s encoding.
+/// (for example values injected by a `set_tree_hook` callback), matching `Display`'s `null` encoding.
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 #[allow(dead_code)]
 pub(crate) fn sanitize_non_finite(root: &mut Value) {
@@ -135,19 +135,6 @@ pub(crate) fn sanitize_non_finite(root: &mut Value) {
             Value::Object(entries) => stack.extend(entries.iter_mut().map(|(_, v)| v)),
             _ => {}
         }
-    }
-}
-
-/// Transitional wrapper for `tooling/headless/windows/spec.rs` until DEP-18 PR-final.
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-#[allow(dead_code)]
-pub(crate) fn apply_tree_hook(tree: &mut serde_json::Value) {
-    #[cfg(test)] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
-    #[cfg(not(test))] let hook = TREE_HOOK.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(hook) = hook {
-        let mut val = rune_json::parse_owned(&tree.to_string()).unwrap_or(Value::Null);
-        hook(&mut val);
-        *tree = serde_json::from_str(&val.to_string()).unwrap_or_default();
     }
 }
 
@@ -224,20 +211,6 @@ pub(crate) use headless::*;
 #[cfg(test)] pub(crate) use trace::tree_json;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))] pub(crate) use trace::{FrameTiming, Trace, tree_json_core};
 
-/// Transitional direct accessor for `trace/tree.rs` (while `trace.rs` stays outside PR-A8's fence).
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
-#[allow(dead_code)]
-pub(crate) fn tree_rune_json_core(rt: &RuntimeCore, real_t: f64) -> Value {
-    Trace::tree_rune_json_core(rt, real_t)
-}
-
-/// Transitional test helper while `runtime/web/a11y/test_id_tests.rs` (PR-A6) expects `serde_json::Value`.
-#[cfg(test)]
-#[allow(dead_code)]
-#[inline(always)]
-pub(crate) fn tree_rune_json<S>(rt: &Runtime<S>, real_t: f64) -> Value {
-    tree_rune_json_core(rt.core(), real_t)
-}
 #[cfg(any(feature = "tooling", feature = "devtools", test))] use trace::r2;
 
 #[cfg(all(

@@ -297,7 +297,7 @@ impl Member for DesktopOverlay {
     fn backdrop_dark(&self) -> Option<bool> { self.overlay.rt().backdrop_dark() }
 
     fn tree(&self, t: f64) -> Value {
-        let mut tree = crate::tooling::tree_rune_json_core(self.overlay.rt(), t);
+        let mut tree = crate::tooling::tree_json_core(self.overlay.rt(), t);
         if let Some(placed) = self.overlay.placed() {
             tree["placed"] = placed;
         }

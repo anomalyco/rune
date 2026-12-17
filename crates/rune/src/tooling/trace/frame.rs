@@ -12,11 +12,6 @@ use crate::runtime::Runtime;
 use super::{FrameTiming, Trace, r2, r2_f64};
 
 impl Trace {
-    /// Transitional B13 accessor for `tooling.rs` while `trace.rs` stays outside PR-A8's fence.
-    pub(crate) fn tree_rune_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
-        super::tree::tree_rune_json_core(rt, real_t)
-    }
-
     fn id(&mut self, key: &str) -> u32 {
         if let Some(&id) = self.ids.get(key) {
             return id;

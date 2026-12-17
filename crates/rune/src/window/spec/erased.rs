@@ -706,11 +706,9 @@ mod hosted {
         fn fit_content_height(&self) -> bool { self.spec.app.fit_content_height }
         fn web_document(&self) -> bool { self.spec.app.web_document }
         fn scene_names(&self) -> Vec<&'static str> { self.spec.app.spec.scenes.iter().map(|(name, _)| *name).collect() }
-        // Transitional bridge until `window/host/tooling_hooks.rs` moves in DEP-18 PR-final.
-        fn take_story_manifest(&mut self) -> serde_json::Value {
+        fn take_story_manifest(&mut self) -> rune_json::Value {
             self.spec.app.playground.take().filter(Playground::is_enabled)
-                .and_then(|pg| serde_json::from_str(&pg.into_manifest(&self.spec.app.spec).to_string()).ok())
-                .unwrap_or_else(|| serde_json::json!([]))
+                .map_or_else(|| rune_json::Value::Array(Vec::new()), |pg| pg.into_manifest(&self.spec.app.spec))
         }
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> { self.spec.app.try_resolve_args(inherited) }
         fn build(self: Box<Self>, req: HostedBuildRequest<'_>, on_core: &mut dyn FnMut(&mut RuntimeCore)) -> Result<HostedBuiltWindow, StartError> {

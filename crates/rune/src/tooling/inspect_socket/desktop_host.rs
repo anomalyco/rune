@@ -334,7 +334,7 @@ impl InspectBridge {
                 let revision = host.inspect_rt().commit_generation();
                 let (rt, inspect) = host.inspect_rt_and_state_mut();
                 inspect.semantic_or_init::<SemanticTracker>().observe(rt, &PrivacyPolicy::Strict);
-                let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(rune_json::Value::Null);
+                let tree = tree_json_core(rt, rt.clock);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
             Method::TreeDiff(m) => self.dispatch_tree_diff(hosts, *m, reply),

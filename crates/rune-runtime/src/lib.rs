@@ -48,9 +48,6 @@ pub use rune_media::{NativeSurface, native_surface};
 #[cfg(feature = "hot")]
 #[doc(hidden)]
 pub use runtime::hot;
-#[cfg(any(feature = "json", target_arch = "wasm32", test))]
-#[doc(hidden)]
-pub use runtime::web::hooks::AsRuneJson;
 
 #[doc(hidden)]
 #[allow(unused_imports)]

@@ -349,29 +349,22 @@ mod active {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| crate::tooling::path_error(parent, &e))?;
                 }
-                let file = std::fs::File::create(path)
+                let bytes = rune_json::to_vec_pretty(&stories)
                     .map_err(|e| crate::tooling::path_error(path, &e))?;
-                let mut writer = std::io::BufWriter::new(file);
-                serde_json::to_writer_pretty(&mut writer, &stories)
-                    .map_err(|e| crate::tooling::path_error(path, &e))?;
-                writer
-                    .flush()
-                    .map_err(|e| crate::tooling::path_error(path, &e))?;
+                std::fs::write(path, bytes).map_err(|e| crate::tooling::path_error(path, &e))?;
             } else {
                 let stdout = std::io::stdout();
-                let mut writer = std::io::BufWriter::new(stdout.lock());
-                serde_json::to_writer_pretty(&mut writer, &stories).map_err(|e| e.to_string())?;
-                writer
-                    .write_all(b"\n")
-                    .and_then(|()| writer.flush())
-                    .map_err(|e| e.to_string())?;
+                let mut bytes = rune_json::to_vec_pretty(&stories).map_err(|e| e.to_string())?;
+                bytes.push(b'\n');
+                let mut writer = stdout.lock();
+                writer.write_all(&bytes).and_then(|()| writer.flush()).map_err(|e| e.to_string())?;
             }
             return Ok(true);
         }
         if args.list_scenes {
             let scenes = source.scene_names();
             if args.json {
-                println!("{}", serde_json::json!(scenes));
+                println!("{}", rune_json::json!(scenes));
             } else {
                 for name in scenes {
                     println!("{name}");
@@ -388,13 +381,13 @@ mod active {
         use std::sync::Arc;
         use std::time::{Duration, UNIX_EPOCH};
 
-        use serde_json::{Value, json};
+        use rune_json::{Value, json};
 
         use crate::app::{Args, StartError};
         use crate::render::{Gpu, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer};
         use crate::runtime::hot::atomic_write;
         use crate::runtime::{AppDriver, RuntimeCore};
-        use crate::tooling::{apply_tree_hook, path_error, tree_json_core};
+        use crate::tooling::{apply_tree_hook, path_error, sanitize_non_finite, tree_json_core};
         use crate::window::tooling_hooks::{HostedBuildRequest, HostedWindowSource};
 
         fn publish_snapshot(
@@ -424,7 +417,7 @@ mod active {
                 std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
             }
             std::fs::rename(&temp, png).map_err(|e| path_error(png, &e))?;
-            let json = serde_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
+            let json = rune_json::to_vec_pretty(tree).map_err(|e| path_error(png, &e))?;
             let json_path = png.with_extension("json");
             atomic_write(&json_path, &json).map_err(|e| path_error(&json_path, &e))
         }
@@ -440,13 +433,19 @@ mod active {
                 }
             }
             if let Some(scroll) = command.get("scroll") {
-                match serde_json::from_value::<[f32; 3]>(scroll.clone()) {
-                    Ok([x, y, dy]) if [x, y, dy].iter().all(|v| v.is_finite()) => {
-                        core.wheel(x, y, dy);
-                    }
-                    _ => eprintln!(
-                        "rune-hot: skipping scroll: expected three finite numbers [x,y,dy]"
-                    ),
+                let as_f32 = |v: &Value| match v {
+                    Value::Int(i) => Some(*i as f32),
+                    Value::Uint(u) => Some(*u as f32),
+                    Value::Float(f) if f.is_finite() => Some(*f as f32),
+                    _ => None,
+                };
+                let parsed = scroll.as_array().and_then(|arr| match arr {
+                    [x, y, dy] => Some([as_f32(x)?, as_f32(y)?, as_f32(dy)?]),
+                    _ => None,
+                });
+                match parsed {
+                    Some([x, y, dy]) if [x, y, dy].iter().all(|v| v.is_finite()) => core.wheel(x, y, dy),
+                    _ => eprintln!("rune-hot: skipping scroll: expected three finite numbers [x,y,dy]"),
                 }
             }
         }
@@ -495,8 +494,8 @@ mod active {
                 let mut requested = false;
                 if !first
                     && let Some(path) = &args.hot_control
-                    && let Ok(bytes) = std::fs::read(path)
-                    && let Ok(next) = serde_json::from_slice::<Value>(&bytes)
+                    && let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(next) = rune_json::parse_owned(&text)
                     && next != command
                 {
                     command = next;
@@ -580,21 +579,24 @@ mod active {
                     target.copy(&mut enc);
                     renderer.submit(&gpu.queue, enc);
                     let pixels = target.read(&gpu.device);
-                    let pixels_ns = crate::time::system_now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_nanos();
+                    let pixels_ns = u64::try_from(
+                        crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),
+                    )
+                    .unwrap_or(u64::MAX);
                     let mut tree = tree_json_core(core, core.clock);
+                    let scrolls: Vec<Value> = core.hot_scrolls().into_iter().map(|(k, v)| json!([k, v])).collect();
+                    let motion: Vec<Value> = core.hot_motion().into_iter().map(|(k, a, b)| json!([k, a, b])).collect();
                     tree["hot"] = json!({
                         "generation": generation,
                         "pid": std::process::id(),
                         "state": state_addr,
-                        "request": command["id"],
+                        "request": &command["id"],
                         "pixels_ns": pixels_ns,
-                        "scrolls": core.hot_scrolls(),
-                        "motion": core.hot_motion(),
+                        "scrolls": scrolls,
+                        "motion": motion,
                     });
                     apply_tree_hook(&mut tree);
+                    sanitize_non_finite(&mut tree);
                     match publish_snapshot(png, &pixels, &tree, (w, h)) {
                         Ok(()) => {
                             use std::io::Write as _;

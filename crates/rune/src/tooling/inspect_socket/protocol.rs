@@ -659,9 +659,7 @@ fn parse_input(mut params: Value) -> Result<Method, String> {
         Value::Array(vec![params])
     };
 
-    let legacy_list: serde_json::Value = serde_json::from_str(&list.to_string())
-        .map_err(|err| format!("parse error: {err}"))?;
-    let events = try_parse_script_bounded(legacy_list, Some(MAX_INPUT_EVENTS), false)?;
+    let events = try_parse_script_bounded(list, Some(MAX_INPUT_EVENTS), false)?;
     if paced && let (Some(first), Some(last)) = (events.first(), events.last()) {
         let span = (last.t - first.t).max(0.0);
         if !span.is_finite() || span > MAX_PACED_INPUT_SPAN_S {

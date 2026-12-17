@@ -24,18 +24,12 @@ pub(crate) fn parse_script(list: Value) -> Vec<Ev> {
 }
 
 pub(crate) fn try_parse_script(list: Value) -> Result<Vec<Ev>, String> {
-    try_parse_rune_script_bounded(list, None, true)
-}
-
-/// Transitional B13 wrapper for `inspect_socket` (PR-A7) until DEP-18 PR-final.
-pub(crate) fn try_parse_script_bounded(list: serde_json::Value, max_events: Option<usize>, allow_file_io: bool) -> Result<Vec<Ev>, String> {
-    let list = rune_json::parse_owned(&list.to_string()).map_err(|e| e.to_string())?;
-    try_parse_rune_script_bounded(list, max_events, allow_file_io)
+    try_parse_script_bounded(list, None, true)
 }
 
 /// Parses a script event array while charging every gesture/text expansion against `max_events`
 /// BEFORE allocating, and optionally forbidding filesystem reads (`allow_file_io == false`).
-pub(crate) fn try_parse_rune_script_bounded(
+pub(crate) fn try_parse_script_bounded(
     list: Value,
     max_events: Option<usize>,
     allow_file_io: bool,
