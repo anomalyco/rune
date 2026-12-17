@@ -92,7 +92,8 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
     }
     for lang in [
         None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("logs"),
-        Some("raw"), Some("math"), Some("MATH"), Some("terminal"),
+        Some("raw"), Some("math"), Some("MATH"), Some("terminal"), Some("rst"), Some("RST"),
+        Some("restructuredtext"), Some("asciidoc"), Some("adoc"),
     ] {
         if let Some(tag) = lang {
             assert!(!known(tag), "{tag:?}");
