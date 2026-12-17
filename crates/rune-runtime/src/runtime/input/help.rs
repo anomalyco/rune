@@ -17,7 +17,6 @@
 //! the pointer leaves. The look's fade (`HelpLook::fade`) plays as the tooltip opens and
 //! closes, the closing one fading out under the next.
 use super::*;
-#[cfg(any(test, feature = "test-helpers"))]
 
 #[doc(hidden)] pub mod cut;
 #[doc(hidden)] pub mod draw;

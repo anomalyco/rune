@@ -212,7 +212,9 @@ use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, Reve
 use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};
 
 #[doc(hidden)] pub use paint::blend::{apron_key, glyph, icon_inst, icon_inst_filtered, premul};
-use paint::blend::{glyph_or_image, placed_image_flags, rect_inst};
+use paint::blend::glyph_or_image;
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+use paint::blend::rect_inst;
 use paint::{exit_mask, state as paint_state, tracks as paint_tracks};
 use paint::state::AnotherFrame;
 use paint::soft_edges::{in_fade, inherit_fade};

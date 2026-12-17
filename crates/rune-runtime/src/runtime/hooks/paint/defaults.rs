@@ -16,6 +16,7 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::hooks::edit::{DEFAULT_EDIT_PAINT_HOOKS, EditPaintHooks};
 use crate::runtime::hooks::grid::{DEFAULT_GRID_PAINT_HOOKS, GridPaintHooks};
 use crate::runtime::paint as paint_mod;
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::runtime::paint::state::PaintState;
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
@@ -321,5 +322,5 @@ static IN_CRATE_GRID_PAINT_HOOKS: GridPaintHooks = GridPaintHooks {
 #[inline(always)] pub(super) fn in_crate_selection_paint_hooks() -> &'static SelectionPaintHooks { &IN_CRATE_SELECTION_PAINT_HOOKS }
 #[inline(always)] pub(super) fn in_crate_native_view_control() -> &'static NativeViewPaintControl { &IN_CRATE_NATIVE_VIEW_CONTROL }
 #[cfg(feature = "text-edit")]
-#[inline(always)] pub(super) fn in_crate_edit_paint() -> &'static EditPaintHooks { &IN_CRATE_EDIT_PAINT_HOOKS }
-#[inline(always)] pub(super) fn in_crate_grid_paint() -> &'static GridPaintHooks { &IN_CRATE_GRID_PAINT_HOOKS }
+#[inline(always)] pub(in crate::runtime::hooks) fn in_crate_edit_paint() -> &'static EditPaintHooks { &IN_CRATE_EDIT_PAINT_HOOKS }
+#[inline(always)] pub(in crate::runtime::hooks) fn in_crate_grid_paint() -> &'static GridPaintHooks { &IN_CRATE_GRID_PAINT_HOOKS }

@@ -578,10 +578,8 @@ impl RuntimeCore {
                     && self.idle_paint_base_eligible(true, true, false)
                     && hooks::paint::quiet_moved_clean(self)
                     && hooks::paint::quiet_loop_slots_eligible(self)));
-        hooks::paint::set_idle_stamp(
-            &mut self.paint,
-            eligible.then(|| self.compute_idle_paint_stamp()),
-        );
+        let stamp = eligible.then(|| self.compute_idle_paint_stamp());
+        hooks::paint::set_idle_stamp(&mut self.paint, stamp);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
