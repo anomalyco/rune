@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::fn_emit::FnCtx;
+use super::fn_emit::{FnCtx, LocalSlot};
 use super::*;
 
 /// Maximum constituent count that fits in `OpCompositeConstruct`'s 16-bit word count (`65535 - 3`).
@@ -124,7 +124,7 @@ fn has_large_array(module: &ValidatedModule, ty: &Type) -> bool {
 }
 
 impl<'a, 'b> FnCtx<'a, 'b> {
-    fn emit_index_loop(
+    pub(super) fn emit_index_loop(
         &mut self,
         len: u32,
         mut body: impl FnMut(&mut Self, u32) -> Result<(), WgslError>,
@@ -390,6 +390,155 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg("SPIR-V: cannot store runtime-sized array by value"))
             }
             _ => Ok(src_id),
+        }
+    }
+
+    fn emit_lvalue_base(&mut self, expr: &Expr) -> Result<(u32, Type), WgslError> {
+        if let Some((ptr_id, _, ty, _)) = self.emit_ptr_expr(expr)? {
+            return Ok((ptr_id, ty));
+        }
+        self.emit_lvalue(expr)
+    }
+
+    pub(in crate::wgsl::spv) fn emit_lvalue(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<(u32, Type), WgslError> {
+        match expr {
+            Expr::Ident(name) => {
+                if let Some(slot) = self.locals.get(name) {
+                    return match slot {
+                        LocalSlot::Var { ptr_id, ty } | LocalSlot::Ptr { ptr_id, ty, .. } => {
+                            Ok((*ptr_id, ty.clone()))
+                        }
+                        _ => Err(WgslError::msg(format!("SPIR-V: cannot assign to '{name}'"))),
+                    };
+                }
+                if let Some(g) = self.b.globals.get(name).cloned() {
+                    if g.wrapped_block {
+                        if g.storage_class == SC_UNIFORM && matches!(g.ty, Type::Mat(_, 2, _)) {
+                            return Err(WgslError::msg(
+                                "SPIR-V: split uniform matCx2 is not addressable",
+                            ));
+                        }
+                        let zero = self.b.intern_const_u32(0)?;
+                        let inner_spv = self.b.spv_type_for_sc(&g.ty, g.storage_class)?;
+                        let ptr_ty =
+                            self.b.intern_type(SpvType::Ptr(g.storage_class, Box::new(inner_spv)))?;
+                        let ac = self.b.alloc_id();
+                        push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, g.var_id, zero]);
+                        return Ok((ac, g.ty));
+                    }
+                    return Ok((g.var_id, g.ty));
+                }
+                Err(WgslError::msg(format!("SPIR-V: cannot assign to '{name}'")))
+            }
+            Expr::Unary { op: UnOp::Deref, expr } => {
+                let (ptr_id, _, ty, _) = self.emit_ptr_expr(expr)?.ok_or_else(|| {
+                    WgslError::msg("SPIR-V: cannot dereference non-pointer expression")
+                })?;
+                Ok((ptr_id, ty))
+            }
+            Expr::Member { base, field } => {
+                let (base_ptr, base_ty) = self.emit_lvalue_base(base)?;
+                let sc = self.lvalue_storage_class(base);
+                if let Type::Vec(n, s) = &base_ty
+                    && field.len() == 1
+                {
+                    let idx = match field.as_bytes()[0] {
+                        b'x' | b'r' => 0u32,
+                        b'y' | b'g' => 1,
+                        b'z' | b'b' => 2,
+                        b'w' | b'a' => 3,
+                        _ => {
+                            return Err(WgslError::msg(format!(
+                                "SPIR-V: member lvalue '.{field}' on {base_ty:?}"
+                            )));
+                        }
+                    };
+                    if idx >= u32::from(*n) {
+                        return Err(WgslError::msg(format!(
+                            "SPIR-V: vector component '.{field}' out of range for vec{n}"
+                        )));
+                    }
+                    let idx_id = self.b.intern_const_u32(idx)?;
+                    let elem_spv = self.b.spv_type_for_sc(&Type::Scalar(*s), sc)?;
+                    let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(elem_spv)))?;
+                    let ac = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
+                    return Ok((ac, Type::Scalar(*s)));
+                }
+                if let Type::Struct(sn) = &base_ty {
+                    let sl = self
+                        .b
+                        .module
+                        .struct_layout_for(sn, sc == SC_UNIFORM)
+                        .cloned()
+                        .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
+                    let (idx, fl) = sl
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name == *field)
+                        .ok_or_else(|| WgslError::msg(format!("unknown field '{sn}.{field}'")))?;
+                    if sc == SC_UNIFORM && matches!(fl.ty, Type::Mat(_, 2, _)) {
+                        return Err(WgslError::msg(
+                            "SPIR-V: split uniform matCx2 is not addressable",
+                        ));
+                    }
+                    let spv_idx = matrix::spv_struct_member_index(&sl, idx, sc == SC_UNIFORM);
+                    let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
+                    let fspv = self.b.spv_type_for_sc(&fl.ty, sc)?;
+                    let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(fspv)))?;
+                    let ac = self.b.alloc_id();
+                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
+                    return Ok((ac, fl.ty.clone()));
+                }
+                Err(WgslError::msg(format!("SPIR-V: member lvalue on {base_ty:?}")))
+            }
+            Expr::Index { base, index } => {
+                let (base_ptr, base_ty) = self.emit_lvalue_base(base)?;
+                let sc = self.lvalue_storage_class(base);
+                if sc == SC_UNIFORM && matches!(base_ty, Type::Mat(_, 2, _)) {
+                    return Err(WgslError::msg(
+                        "SPIR-V: split uniform matCx2 column uses value indexing",
+                    ));
+                }
+                let idx = self.emit_expr(index, Some(&Type::Scalar(Scalar::U32)))?;
+                let elem_ty = match &base_ty {
+                    Type::Array { elem, .. } => (**elem).clone(),
+                    Type::Vec(_, s) => Type::Scalar(*s),
+                    Type::Mat(_, r, s) => Type::Vec(*r, *s),
+                    other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
+                };
+                let espv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = elem_ty {
+                    SpvType::UniformMatCols(c)
+                } else {
+                    self.b.spv_type_for_sc(&elem_ty, sc)?
+                };
+                let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(espv)))?;
+                let ac = self.b.alloc_id();
+                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx.id]);
+                Ok((ac, elem_ty))
+            }
+            _ => Err(WgslError::msg("SPIR-V: invalid assignment target")),
+        }
+    }
+
+    pub(in crate::wgsl::spv) fn lvalue_storage_class(&self, expr: &Expr) -> u32 {
+        match expr {
+            Expr::Ident(n) => match self.locals.get(n) {
+                Some(LocalSlot::HandlePtr { .. }) => SC_UNIFORM_CONSTANT,
+                Some(LocalSlot::Ptr { sc, .. }) => *sc,
+                Some(_) => SC_FUNCTION,
+                None => self.b.globals.get(n).map_or(SC_FUNCTION, |g| g.storage_class),
+            },
+            Expr::Member { base, .. }
+            | Expr::Index { base, .. }
+            | Expr::Unary { op: UnOp::Deref | UnOp::AddrOf, expr: base } => {
+                self.lvalue_storage_class(base)
+            }
+            _ => SC_FUNCTION,
         }
     }
 }

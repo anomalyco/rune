@@ -12,6 +12,8 @@ use crate::wgsl::{WgslError, WgslStage};
 
 #[path = "flow.rs"]
 mod flow;
+pub(super) use self::flow::load_io_input;
+pub(crate) use self::flow::{emit_io_var, field_binding_is_flat};
 #[cfg(test)]
 pub(super) use self::flow::{DEC_CENTROID, DEC_INVARIANT, DEC_NO_PERSPECTIVE, OP_PHI};
 
@@ -42,6 +44,8 @@ pub(super) enum LocalSlot {
     Var { ptr_id: u32, ty: Type },
     /// `OpTypePointer UniformConstant` handle parameter (texture or sampler passed to helper fn).
     HandlePtr { ptr_id: u32, ty: Type, arrayed: bool, ms: bool },
+    /// `OpTypePointer` helper parameter or local pointer alias.
+    Ptr { ptr_id: u32, sc: u32, ty: Type, is_mem_obj: bool },
 }
 
 pub(super) enum OutputSink {
@@ -56,6 +60,7 @@ pub(super) struct FnCtx<'a, 'b> {
     pub(super) vars: Vec<u32>,
     pub(super) body: Vec<u32>,
     pub(super) locals: HashMap<String, LocalSlot>,
+    pub(super) param_ptr_roots: HashSet<u32>,
     pub(super) const_visiting: HashSet<String>,
     pub(super) const_memo: HashMap<String, Val>,
     pub(super) cur_label: u32,
@@ -79,6 +84,8 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
         let spt = if is_handle_type(&pt) {
             SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
+        } else if let Type::Ptr { space, inner, .. } = &pt {
+            ptr_wg::ptr_param_spv_type(b, *space, inner)?
         } else {
             b.spv_type_for(&pt, false)?
         };
@@ -95,15 +102,20 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let mut header = Vec::new();
     push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
+    let mut param_ptr_roots = HashSet::new();
     for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
         push_inst(&mut header, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
-        if is_handle_type(&pt) {
-            locals.insert(p.name.clone(), LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms });
+        let slot = if is_handle_type(&pt) {
+            LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
+        } else if let Type::Ptr { space, inner, .. } = pt {
+            param_ptr_roots.insert(pid);
+            LocalSlot::Ptr { ptr_id: pid, sc: ptr_wg::ptr_param_storage_class(space)?, ty: *inner, is_mem_obj: true }
         } else {
-            locals.insert(p.name.clone(), LocalSlot::Value(Val { id: pid, ty: pt }));
-        }
+            LocalSlot::Value(Val { id: pid, ty: pt })
+        };
+        locals.insert(p.name.clone(), slot);
     }
     let entry_label = b.alloc_id();
     push_inst(&mut header, OP_LABEL, &[entry_label]);
@@ -114,6 +126,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         vars: Vec::new(),
         body: Vec::new(),
         locals,
+        param_ptr_roots,
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
         cur_label: entry_label,
@@ -146,6 +159,7 @@ pub(crate) fn emit_entry_point(
     let mut interface_vars = Vec::new();
     let mut locals = HashMap::new();
     let mut preload = Vec::new();
+    let mut local_inv_idx_id = None;
 
     let ep_info = b.module.entry_point(&f.name).cloned();
 
@@ -177,9 +191,8 @@ pub(crate) fn emit_entry_point(
                     },
                 );
                 interface_vars.push(vid);
-                let fty_id = b.intern_type(b.spv_type_for(&fl.ty, false)?)?;
-                let loaded = b.alloc_id();
-                push_inst(&mut preload, OP_LOAD, &[fty_id, loaded, vid]);
+                let loaded = flow::load_io_input(b, &mut preload, vid, &fl.ty, binding)?;
+                if flow::is_local_inv_index(binding, &fl.ty) { local_inv_idx_id = Some(loaded); }
                 field_vals.push(loaded);
             }
             let st_id = b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
@@ -192,7 +205,7 @@ pub(crate) fn emit_entry_point(
             let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
             let binding = io
                 .and_then(|i| i.binding.clone())
-                .or_else(|| attr_to_binding(&p.attrs))
+                .or_else(|| flow::attr_to_binding(&p.attrs))
                 .ok_or_else(|| {
                     WgslError::msg(format!("entry param '{}' missing @location/@builtin", p.name))
                 })?;
@@ -210,9 +223,8 @@ pub(crate) fn emit_entry_point(
                 },
             );
             interface_vars.push(vid);
-            let fty_id = b.intern_type(b.spv_type_for(&pt, false)?)?;
-            let loaded = b.alloc_id();
-            push_inst(&mut preload, OP_LOAD, &[fty_id, loaded, vid]);
+            let loaded = flow::load_io_input(b, &mut preload, vid, &pt, &binding)?;
+            if flow::is_local_inv_index(&binding, &pt) { local_inv_idx_id = Some(loaded); }
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: loaded, ty: pt }));
         }
     }
@@ -241,7 +253,7 @@ pub(crate) fn emit_entry_point(
                 let decor = flow::IoDecor { interpolation: fl.interpolation, sampling: fl.sampling, invariant: fl.invariant };
                 flow::decorate_io_attrs(b, vid, SC_OUTPUT, stage, &fl.ty, decor);
                 interface_vars.push(vid);
-                fields.push(IoField { var_id: vid, ty: fl.ty.clone() });
+                fields.push(IoField { var_id: vid, ty: fl.ty.clone(), sample_mask: flow::is_sample_mask(binding) });
             }
             OutputSink::Struct { fields }
         }
@@ -249,7 +261,7 @@ pub(crate) fn emit_entry_point(
             let io = ep_info.as_ref().and_then(|e| e.output.as_ref());
             let binding = io
                 .and_then(|i| i.binding.clone())
-                .or_else(|| attr_to_binding(&f.return_attrs))
+                .or_else(|| flow::attr_to_binding(&f.return_attrs))
                 .ok_or_else(|| {
                     WgslError::msg(format!("entry '{}' return missing @location/@builtin", f.name))
                 })?;
@@ -258,9 +270,13 @@ pub(crate) fn emit_entry_point(
             let decor = flow::IoDecor { interpolation: io.and_then(|i| i.interpolation), sampling: io.and_then(|i| i.sampling), invariant: io.is_some_and(|i| i.invariant) };
             flow::decorate_io_attrs(b, vid, SC_OUTPUT, stage, other, decor);
             interface_vars.push(vid);
-            OutputSink::Single(IoField { var_id: vid, ty: other.clone() })
+            OutputSink::Single(IoField { var_id: vid, ty: other.clone(), sample_mask: flow::is_sample_mask(&binding) })
         }
     };
+
+    let wg_init = ptr_wg::prepare_workgroup_init(
+        b, f, stage, local_inv_idx_id, &mut interface_vars, &mut preload,
+    )?;
 
     // Emit OpEntryPoint + OpExecutionMode
     let exec_model = match stage {
@@ -297,6 +313,7 @@ pub(crate) fn emit_entry_point(
         vars: Vec::new(),
         body: preload,
         locals,
+        param_ptr_roots: HashSet::new(),
         const_visiting: HashSet::new(),
         const_memo: HashMap::new(),
         cur_label: entry_label,
@@ -306,6 +323,9 @@ pub(crate) fn emit_entry_point(
         terminated: false,
         loop_stack: Vec::new(),
     };
+    if let Some((li_val, wg_globals)) = wg_init {
+        ctx.emit_workgroup_zero_init(li_val, &wg_globals)?;
+    }
     ctx.emit_block(&f.body)?;
     if !ctx.terminated {
         push_inst(&mut ctx.body, OP_RETURN, &[]);
@@ -315,22 +335,6 @@ pub(crate) fn emit_entry_point(
     ctx.b.functions.extend_from_slice(&ctx.body);
     push_inst(&mut ctx.b.functions, OP_FUNCTION_END, &[]);
     Ok(())
-}
-
-fn attr_to_binding(attrs: &[Attribute]) -> Option<FieldBinding> {
-    for a in attrs {
-        if a.name == "builtin"
-            && let Some(AttrArg::Ident(b)) = a.args.first()
-        {
-            return Some(FieldBinding::Builtin(b.clone()));
-        }
-        if a.name == "location"
-            && let Some(AttrArg::Expr(Expr::Lit(Literal::Int(loc, _)))) = a.args.first()
-        {
-            return Some(FieldBinding::Location { location: *loc as u32, blend_src: None });
-        }
-    }
-    None
 }
 
 fn coerce_local_int(iv: LocalInt, hint: Option<&Type>) -> Option<LocalInt> {
@@ -401,6 +405,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 };
                 let slot = if !is_const && let Some(h) = self.handle_slot_for(init) {
                     h
+                } else if !is_const && let Some((ptr_id, sc, pty, is_mem_obj)) = self.emit_ptr_expr(init)? {
+                    if let Some(Type::Ptr { space, .. }) = &hint && ptr_wg::address_space_sc(*space) != sc {
+                        return Err(WgslError::msg(format!("SPIR-V: pointer binding '{name}' address space mismatch (expected {space:?})")));
+                    }
+                    LocalSlot::Ptr { ptr_id, sc, ty: pty, is_mem_obj }
+                } else if !is_const && matches!(hint, Some(Type::Ptr { .. })) {
+                    return Err(WgslError::msg(format!("SPIR-V: pointer binding '{name}' requires a pointer initializer")));
                 } else {
                     let v = self.emit_expr(init, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
@@ -430,6 +441,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(())
             }
             Stmt::Assign { lhs, op, rhs, .. } => {
+                self.reject_bare_ptr_target(lhs)?;
                 let (ptr_id, dst_ty) = self.emit_lvalue(lhs)?;
                 let rhs_hint = match (*op != AssignOp::Assign, &dst_ty) {
                     (true, Type::Vec(_, s) | Type::Mat(_, _, s)) => Type::Scalar(*s),
@@ -446,10 +458,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Ok(())
             }
             Stmt::PhonyAssign { rhs, .. } => {
-                let _ = self.emit_expr(rhs, None)?;
+                if self.emit_ptr_expr(rhs)?.is_none() { let _ = self.emit_expr(rhs, None)?; }
                 Ok(())
             }
             Stmt::IncrDecr { lhs, incr, .. } => {
+                self.reject_bare_ptr_target(lhs)?;
                 let (ptr_id, dst_ty) = self.emit_lvalue(lhs)?;
                 let dst_spv = self.b.intern_type(self.b.spv_type_for(&dst_ty, false)?)?;
                 let cur_id = self.b.alloc_id();
@@ -478,11 +491,10 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         push_inst(&mut self.body, OP_RETURN_VALUE, &[v.id]);
                     }
                     (OutputSink::Single(field), Some(e)) => {
-                        let target_ty = field.ty.clone();
-                        let target_var = field.var_id;
-                        let v = self.emit_expr(e, Some(&target_ty))?;
-                        let v = self.coerce(v, &target_ty)?;
-                        push_inst(&mut self.body, OP_STORE, &[target_var, v.id]);
+                        let field = field.clone();
+                        let v = self.emit_expr(e, Some(&field.ty))?;
+                        let v = self.coerce(v, &field.ty)?;
+                        flow::store_io_output(self.b, &mut self.body, &field, v.id)?;
                         push_inst(&mut self.body, OP_RETURN, &[]);
                     }
                     (OutputSink::Struct { fields, .. }, Some(e)) => {
@@ -493,7 +505,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             let fty_id = self.b.intern_type(self.b.spv_type_for(&field.ty, false)?)?;
                             let ext_id = self.b.alloc_id();
                             push_inst(&mut self.body, OP_COMPOSITE_EXTRACT, &[fty_id, ext_id, v.id, idx as u32]);
-                            push_inst(&mut self.body, OP_STORE, &[field.var_id, ext_id]);
+                            flow::store_io_output(self.b, &mut self.body, field, ext_id)?;
                         }
                         push_inst(&mut self.body, OP_RETURN, &[]);
                     }
@@ -582,6 +594,9 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, ptr_id]);
                             Ok(Val { id, ty })
                         }
+                        LocalSlot::Ptr { .. } => {
+                            Err(WgslError::msg(format!("SPIR-V: cannot use pointer '{name}' as a value")))
+                        }
                     };
                 }
                 if let Some(g) = self.b.globals.get(name).cloned() {
@@ -624,7 +639,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             // branchless logical op for initializers containing `&&` or `||`.
                             let log_op = self.b.module.ast.consts.iter()
                                 .find(|c| c.name == *name)
-                                .and_then(|c| expr_logical_op(&c.init));
+                                .and_then(|c| flow::expr_logical_op(&c.init));
                             let mut id = self.b.intern_const_bool(v)?;
                             if let Some((spv_op, identity)) = log_op {
                                 let bool_ty = self.b.intern_type(SpvType::Bool)?;
@@ -647,6 +662,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 Err(WgslError::msg(format!("SPIR-V: unknown identifier '{name}'")))
             }
+            Expr::Unary { op: UnOp::Deref, expr } => {
+                let (ptr_id, sc, ty, _) = self.emit_ptr_expr(expr)?.ok_or_else(|| {
+                    WgslError::msg("SPIR-V: cannot dereference non-pointer expression")
+                })?;
+                self.load_from_ptr(ptr_id, &ty, sc)
+            }
+            Expr::Unary { op: UnOp::AddrOf, .. } => {
+                Err(WgslError::msg("SPIR-V: unexpected address-of expression"))
+            }
             Expr::Unary { op, expr } => {
                 let v = self.emit_expr(expr, hint)?;
                 if *op == UnOp::Neg && let Type::Mat(c, r, _) = v.ty {
@@ -658,7 +682,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     UnOp::Neg => if is_float(&v.ty) { OP_F_NEGATE } else { OP_S_NEGATE },
                     UnOp::Not => OP_LOGICAL_NOT,
                     UnOp::BitNot => OP_NOT,
-                    _ => return Ok(v),
+                    UnOp::AddrOf | UnOp::Deref => unreachable!(),
                 };
                 push_inst(&mut self.body, spv_op, &[ty_id, id, v.id]);
                 Ok(Val { id, ty: v.ty })
@@ -688,7 +712,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 if let Some(val) = self.try_load_place(expr)? {
                     return Ok(val);
                 }
-                let bv = self.emit_expr(base, None)?;
+                let bv = self.emit_value_or_deref(base)?;
                 if let Type::Struct(sn) = &bv.ty {
                     let sl = self.b.module.struct_layout(sn).cloned()
                         .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
@@ -733,7 +757,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Ok(val);
                 }
                 // Value-based array index: spill to Function temporary and OpAccessChain
-                let bv = self.emit_expr(base, None)?;
+                let bv = self.emit_value_or_deref(base)?;
                 let idx = self.emit_expr(index, Some(&Type::Scalar(Scalar::U32)))?;
                 let elem_ty = match &bv.ty {
                     Type::Array { elem, .. } => (**elem).clone(),
@@ -760,33 +784,4 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             }
         }
     }
-}
-
-fn expr_logical_op(root: &Expr) -> Option<(u16, bool)> {
-    let mut stack = vec![root];
-    while let Some(expr) = stack.pop() {
-        match expr {
-            Expr::Binary { op: BinOp::LogAnd, .. } => return Some((OP_LOGICAL_AND, true)),
-            Expr::Binary { op: BinOp::LogOr, .. } => return Some((OP_LOGICAL_OR, false)),
-            Expr::Binary { left, right, .. } => {
-                stack.push(right);
-                stack.push(left);
-            }
-            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => stack.push(expr),
-            Expr::Index { base, index } => {
-                stack.push(index);
-                stack.push(base);
-            }
-            Expr::Call { template_args, args, .. } => {
-                for arg in template_args {
-                    if let TemplateArg::Expr(e) = arg {
-                        stack.push(e);
-                    }
-                }
-                stack.extend(args);
-            }
-            Expr::Lit(_) | Expr::Ident(_) => {}
-        }
-    }
-    None
 }

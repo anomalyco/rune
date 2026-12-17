@@ -460,7 +460,7 @@ fn cs_main() {
         ("barrier transitive helper in frag", "fn leaf() { workgroupBarrier(); } fn mid() { leaf(); } @fragment fn fs() -> @location(0) vec4<f32> { mid(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
         ("barrier helper in vert", "fn sync() { storageBarrier(); } @vertex fn vs() -> @builtin(position) vec4<f32> { sync(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
         ("barrier shared helper in compute+frag", "fn sync() { textureBarrier(); } @compute @workgroup_size(1) fn cs() { sync(); } @fragment fn fs() -> @location(0) vec4<f32> { sync(); return vec4<f32>(0.0); }", "only valid in compute shaders"),
-        ("workgroup atomic", "var<workgroup> wg: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicLoad(&wg); }", ""),
+        ("private atomic", "var<private> p: atomic<u32>; @compute @workgroup_size(1) fn f() { _ = atomicLoad(&p); }", ""),
     ] {
         let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
         assert!(err.message.contains(needle), "{label}: {err}");

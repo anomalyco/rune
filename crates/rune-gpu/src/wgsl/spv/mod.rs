@@ -15,9 +15,11 @@ mod fn_emit;
 mod image;
 mod layout;
 mod matrix;
+mod ptr_wg;
 mod texture;
+pub(crate) use fn_emit::{emit_io_var, field_binding_is_flat};
 use image::{PrivConstCtx, reject_runtime_array, validate_storage_runtime_array};
-pub(crate) use image::{emit_io_var, field_binding_is_flat, resolve_ast_type};
+pub(crate) use image::resolve_ast_type;
 pub(crate) use texture::{is_ast_depth_array_2d, is_ast_ms_2d, spv_sampled_scalar};
 use texture::storage_format_info;
 #[cfg(test)]
@@ -31,6 +33,8 @@ mod builtins_tests;
 mod soundness_tests;
 #[cfg(test)]
 mod texture_tests;
+#[cfg(test)]
+mod workgroup_ptr_tests;
 use fn_emit as expr;
 
 pub(crate) const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -147,6 +151,7 @@ pub(crate) const SC_UNIFORM_CONSTANT: u32 = 0;
 pub(crate) const SC_INPUT: u32 = 1;
 pub(crate) const SC_UNIFORM: u32 = 2;
 pub(crate) const SC_OUTPUT: u32 = 3;
+pub(crate) const SC_WORKGROUP: u32 = 4;
 pub(crate) const SC_PRIVATE: u32 = 6;
 pub(crate) const SC_FUNCTION: u32 = 7;
 pub(crate) const SC_PUSH_CONSTANT: u32 = 9;
@@ -166,6 +171,7 @@ pub(crate) const DEC_DESCRIPTOR_SET: u32 = 34;
 pub(crate) const DEC_OFFSET: u32 = 35;
 
 // Capabilities
+pub(crate) const CAP_SAMPLE_RATE_SHADING: u32 = 35;
 pub(crate) const CAP_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 49;
 pub(crate) const CAP_DERIVATIVE_CONTROL: u32 = 51;
 pub(crate) const CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT: u32 = 55;
@@ -178,7 +184,10 @@ const F16_BLOCK_ERR: &str =
 pub(crate) const BI_POSITION: u32 = 0;
 pub(crate) const BI_FRAG_COORD: u32 = 15;
 pub(crate) const BI_FRONT_FACING: u32 = 17;
+pub(crate) const BI_SAMPLE_ID: u32 = 18;
+pub(crate) const BI_SAMPLE_MASK: u32 = 20;
 pub(crate) const BI_FRAG_DEPTH: u32 = 22;
+pub(crate) const BI_NUM_WORKGROUPS: u32 = 24;
 pub(crate) const BI_WORKGROUP_ID: u32 = 26;
 pub(crate) const BI_LOCAL_INVOCATION_ID: u32 = 27;
 pub(crate) const BI_GLOBAL_INVOCATION_ID: u32 = 28;
@@ -275,6 +284,7 @@ pub(crate) struct GlobalHandle {
 pub(crate) struct IoField {
     pub(crate) var_id: u32,
     pub(crate) ty: Type,
+    pub(crate) sample_mask: bool,
 }
 
 pub(crate) struct SpvBuilder<'a> {
@@ -282,6 +292,7 @@ pub(crate) struct SpvBuilder<'a> {
     pub(crate) opts: &'a SpvOptions,
     next_id: u32,
     pub(crate) glsl_ext_id: u32,
+    pub(crate) need_sample_rate_shading: bool,
     pub(crate) need_image_query: bool,
     pub(crate) need_derivative_control: bool,
     pub(crate) need_storage_ext_formats: bool,
@@ -324,6 +335,7 @@ impl<'a> SpvBuilder<'a> {
             opts,
             next_id: 2, // id 1 reserved for GLSL.std.450 OpExtInstImport
             glsl_ext_id: 1,
+            need_sample_rate_shading: false,
             need_image_query: false,
             need_derivative_control: false,
             need_storage_ext_formats: false,
@@ -587,6 +599,7 @@ impl<'a> SpvBuilder<'a> {
     fn build(&mut self) -> Result<(), WgslError> {
         // 1. Emit global variables (Uniform, StorageBuffer, PushConstant, UniformConstant, Private).
         let module = self.module;
+        let reachable = self.opts.entry_point.as_deref().map(|ep| ptr_wg::collect_reachable(module, ep));
         let globals = module.globals().to_vec();
         let mut priv_consts = PrivConstCtx::default();
         for g in &globals {
@@ -667,6 +680,11 @@ impl<'a> SpvBuilder<'a> {
                     }
                     (SC_PRIVATE, inner, false)
                 }
+                AddressSpace::Workgroup => {
+                    if reachable.as_ref().is_some_and(|(_, rg)| !rg.contains(g.name.as_str())) { continue; }
+                    reject_runtime_array(module, &g.ty)?;
+                    (SC_WORKGROUP, self.spv_type_for(&g.ty, false)?, false)
+                }
                 _ => continue,
             };
             let ptr_ty = self.intern_type(SpvType::Ptr(sc, Box::new(block_ty)))?;
@@ -707,6 +725,7 @@ impl<'a> SpvBuilder<'a> {
         // 2. Emit helper functions first so entry points can call them.
         let funcs = self.module.ast.functions.clone();
         for f in topo_sorted_helpers(&funcs) {
+            if reachable.as_ref().is_some_and(|(rf, _)| !rf.contains(f.name.as_str())) { continue; }
             expr::emit_helper_fn(self, f)?;
         }
 
@@ -734,6 +753,7 @@ impl<'a> SpvBuilder<'a> {
         out.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, self.next_id, 0]);
         // Capabilities
         push_inst(&mut out, OP_CAPABILITY, &[1]); // Shader
+        if self.need_sample_rate_shading { push_inst(&mut out, OP_CAPABILITY, &[CAP_SAMPLE_RATE_SHADING]); }
         if self.need_storage_ext_formats {
             push_inst(&mut out, OP_CAPABILITY, &[CAP_STORAGE_IMAGE_EXTENDED_FORMATS]);
         }

@@ -9,8 +9,8 @@ use super::{GLSL_PACK_HALF_2X16, GLSL_UNPACK_HALF_2X16};
 use crate::wgsl::WgslError;
 use crate::wgsl::ast::{BinOp, Expr, FnDecl, Literal, Stmt, TemplateArg, TypeExpr, UnOp};
 use crate::wgsl::check::{Scalar, Type, ValidatedModule, parse_mat_alias, parse_mat_dims};
-use crate::wgsl::spv::fn_emit::{FnCtx, LocalSlot};
-use crate::wgsl::spv::matrix;
+use crate::wgsl::spv::fn_emit::FnCtx;
+use crate::wgsl::spv::{matrix, ptr_wg};
 use crate::wgsl::spv::{
     OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
@@ -21,8 +21,8 @@ use crate::wgsl::spv::{
     OP_S_GREATER_THAN, OP_S_GREATER_THAN_EQUAL, OP_S_LESS_THAN, OP_S_LESS_THAN_EQUAL, OP_S_REM,
     OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_U_DIV,
     OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, OP_U_MOD,
-    OP_VECTOR_SHUFFLE, SC_FUNCTION, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER, SC_UNIFORM,
-    SC_UNIFORM_CONSTANT, SpvType, StructLayoutMode, Val, push_inst, resolve_ast_type,
+    OP_VECTOR_SHUFFLE, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvType,
+    StructLayoutMode, Val, push_inst, resolve_ast_type,
 };
 
 pub(super) const OP_LOGICAL_EQUAL: u16 = 164;
@@ -81,7 +81,8 @@ fn is_half_val_ty(ty: &Type) -> bool {
 }
 
 fn type_is_half(ty: &Type) -> bool {
-    is_half_val_ty(ty) || matches!(ty, Type::Array { elem, .. } if type_is_half(elem))
+    is_half_val_ty(ty)
+        || matches!(ty, Type::Array { elem, .. } | Type::Ptr { inner: elem, .. } if type_is_half(elem))
 }
 
 fn type_expr_is_half(module: &ValidatedModule, expr: &TypeExpr) -> bool {
@@ -127,6 +128,9 @@ fn resolve_logical_type_at(module: &ValidatedModule, expr: &TypeExpr, depth: usi
                 _ => Type::Scalar(Scalar::F32),
             };
             Ok(Type::Array { elem: Box::new(elem), len: matrix::resolve_array_len(module, args.get(1))?, stride: 0 })
+        }
+        TypeExpr::Template { name, args } if name == "ptr" => {
+            ptr_wg::resolve_ptr_type(args, |t| resolve_logical_type_at(module, t, depth + 1))
         }
         TypeExpr::Template { name, args } => if let Some((c, r)) = parse_mat_dims(name) {
             let half = match args.first() {
@@ -666,132 +670,4 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok(Val { id, ty: ty.clone() })
     }
 
-    pub(in crate::wgsl::spv) fn emit_lvalue(
-        &mut self,
-        expr: &Expr,
-    ) -> Result<(u32, Type), WgslError> {
-        match expr {
-            Expr::Ident(name) => {
-                if let Some(slot) = self.locals.get(name) {
-                    return match slot {
-                        LocalSlot::Var { ptr_id, ty } => Ok((*ptr_id, ty.clone())),
-                        _ => Err(WgslError::msg(format!("SPIR-V: cannot assign to '{name}'"))),
-                    };
-                }
-                if let Some(g) = self.b.globals.get(name).cloned() {
-                    if g.wrapped_block {
-                        if g.storage_class == SC_UNIFORM && matches!(g.ty, Type::Mat(_, 2, _)) {
-                            return Err(WgslError::msg(
-                                "SPIR-V: split uniform matCx2 is not addressable",
-                            ));
-                        }
-                        let zero = self.b.intern_const_u32(0)?;
-                        let inner_spv = self.b.spv_type_for_sc(&g.ty, g.storage_class)?;
-                        let ptr_ty =
-                            self.b.intern_type(SpvType::Ptr(g.storage_class, Box::new(inner_spv)))?;
-                        let ac = self.b.alloc_id();
-                        push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, g.var_id, zero]);
-                        return Ok((ac, g.ty));
-                    }
-                    return Ok((g.var_id, g.ty));
-                }
-                Err(WgslError::msg(format!("SPIR-V: cannot assign to '{name}'")))
-            }
-            Expr::Member { base, field } => {
-                let (base_ptr, base_ty) = self.emit_lvalue(base)?;
-                let sc = self.lvalue_storage_class(base);
-                if let Type::Vec(n, s) = &base_ty
-                    && field.len() == 1
-                {
-                    let idx = match field.as_bytes()[0] {
-                        b'x' | b'r' => 0u32,
-                        b'y' | b'g' => 1,
-                        b'z' | b'b' => 2,
-                        b'w' | b'a' => 3,
-                        _ => {
-                            return Err(WgslError::msg(format!(
-                                "SPIR-V: member lvalue '.{field}' on {base_ty:?}"
-                            )));
-                        }
-                    };
-                    if idx >= u32::from(*n) {
-                        return Err(WgslError::msg(format!(
-                            "SPIR-V: vector component '.{field}' out of range for vec{n}"
-                        )));
-                    }
-                    let idx_id = self.b.intern_const_u32(idx)?;
-                    let elem_spv = self.b.spv_type_for_sc(&Type::Scalar(*s), sc)?;
-                    let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(elem_spv)))?;
-                    let ac = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
-                    return Ok((ac, Type::Scalar(*s)));
-                }
-                if let Type::Struct(sn) = &base_ty {
-                    let sl = self
-                        .b
-                        .module
-                        .struct_layout_for(sn, sc == SC_UNIFORM)
-                        .cloned()
-                        .ok_or_else(|| WgslError::msg(format!("unknown struct '{sn}'")))?;
-                    let (idx, fl) = sl
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| f.name == *field)
-                        .ok_or_else(|| WgslError::msg(format!("unknown field '{sn}.{field}'")))?;
-                    if sc == SC_UNIFORM && matches!(fl.ty, Type::Mat(_, 2, _)) {
-                        return Err(WgslError::msg(
-                            "SPIR-V: split uniform matCx2 is not addressable",
-                        ));
-                    }
-                    let spv_idx = matrix::spv_struct_member_index(&sl, idx, sc == SC_UNIFORM);
-                    let idx_id = self.b.intern_const_i32(spv_idx as i32)?;
-                    let fspv = self.b.spv_type_for_sc(&fl.ty, sc)?;
-                    let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(fspv)))?;
-                    let ac = self.b.alloc_id();
-                    push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx_id]);
-                    return Ok((ac, fl.ty.clone()));
-                }
-                Err(WgslError::msg(format!("SPIR-V: member lvalue on {base_ty:?}")))
-            }
-            Expr::Index { base, index } => {
-                let (base_ptr, base_ty) = self.emit_lvalue(base)?;
-                let sc = self.lvalue_storage_class(base);
-                if sc == SC_UNIFORM && matches!(base_ty, Type::Mat(_, 2, _)) {
-                    return Err(WgslError::msg(
-                        "SPIR-V: split uniform matCx2 column uses value indexing",
-                    ));
-                }
-                let idx = self.emit_expr(index, Some(&Type::Scalar(Scalar::U32)))?;
-                let elem_ty = match &base_ty {
-                    Type::Array { elem, .. } => (**elem).clone(),
-                    Type::Vec(_, s) => Type::Scalar(*s),
-                    Type::Mat(_, r, s) => Type::Vec(*r, *s),
-                    other => return Err(WgslError::msg(format!("SPIR-V: cannot index {other:?}"))),
-                };
-                let espv = if sc == SC_UNIFORM && let Type::Mat(c, 2, _) = elem_ty {
-                    SpvType::UniformMatCols(c)
-                } else {
-                    self.b.spv_type_for_sc(&elem_ty, sc)?
-                };
-                let ptr_ty = self.b.intern_type(SpvType::Ptr(sc, Box::new(espv)))?;
-                let ac = self.b.alloc_id();
-                push_inst(&mut self.body, OP_ACCESS_CHAIN, &[ptr_ty, ac, base_ptr, idx.id]);
-                Ok((ac, elem_ty))
-            }
-            _ => Err(WgslError::msg("SPIR-V: invalid assignment target")),
-        }
-    }
-
-    pub(in crate::wgsl::spv) fn lvalue_storage_class(&self, expr: &Expr) -> u32 {
-        match expr {
-            Expr::Ident(n) => match self.locals.get(n) {
-                Some(LocalSlot::HandlePtr { .. }) => SC_UNIFORM_CONSTANT,
-                Some(_) => SC_FUNCTION,
-                None => self.b.globals.get(n).map_or(SC_FUNCTION, |g| g.storage_class),
-            },
-            Expr::Member { base, .. } | Expr::Index { base, .. } => self.lvalue_storage_class(base),
-            _ => SC_FUNCTION,
-        }
-    }
 }
