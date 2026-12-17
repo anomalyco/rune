@@ -290,6 +290,36 @@ impl MetalPass {
             return Self::invalid(rec);
         };
         drop(d);
+        // Match `resolve_lazy_load_op` and `clear::mark_range_initialized`: defer `Shared`
+        // resolve targets via `pending_inits` (so dropped unsubmitted encoders never publish them
+        // and `prepare_pending_cpu_zeroes` observes earlier submissions in order), and commit
+        // `Private` resolve targets eagerly after `open_pass_encoder` succeeds so pre-recorded
+        // split encoders (`[A, B]`) do not bake a lazy-clear pass or `LoadOp::Clear` into `B`.
+        let mut rec_guard = None;
+        for attachment in desc.color_attachments.iter().flatten() {
+            if let Some(resolve) = attachment.resolve_target
+                && let Some(tex) = &resolve.raw.texture
+            {
+                let range = SubresourceRange::single(
+                    resolve.raw.range.base_mip,
+                    resolve.raw.range.base_layer,
+                );
+                if tex.is_shared() {
+                    rec_guard
+                        .get_or_insert_with(|| rec.lock())
+                        .record_pending_init(tex, range);
+                } else if let Some(lazy) = &tex.lazy_init
+                    && lazy.has_uninit()
+                {
+                    let effects = lazy.step(Event::WriteFull(range));
+                    debug_assert!(
+                        effects.is_empty(),
+                        "Event::WriteFull never emits lazy-clear effects"
+                    );
+                }
+            }
+        }
+        drop(rec_guard);
         let context = PassContext::new(
             &color_formats[..desc.color_attachments.len().min(MAX_COLOR_ATTACHMENTS)],
             ds_format,
@@ -306,3 +336,7 @@ impl MetalPass {
         Self::new(rec, Some(raw), context, compact_xr, keep, bindings, occlusion)
     }
 }
+
+#[cfg(test)]
+#[path = "begin_tests.rs"]
+mod tests;
