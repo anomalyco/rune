@@ -507,11 +507,6 @@ impl<S: 'static> ErasedPlayground<S> {
     }
 }
 
-/// Transitional alias kept until `App::playground` and `WindowSpec::playground` accept
-/// `impl Into<ErasedPlayground<S>>` and `crate::playground::Playground<S>` becomes nominal.
-#[cfg_attr(all(debug_assertions, feature = "json", not(any(feature = "devtools", test))), doc(hidden))]
-pub type Playground<S> = ErasedPlayground<S>;
-
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
     allow(dead_code)

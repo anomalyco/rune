@@ -47,7 +47,7 @@ pub(crate) fn export<S: 'static>(mut app: crate::app::App<S>, window_key: &str, 
     let (fit_height, document) = (app.fit_content_height, app.web_document);
     let (playground, attach_playground) = (app.playground.take(), app.attach_playground);
     if args.playground.is_some()
-        && !(playground.as_ref().is_some_and(crate::Playground::is_enabled) && attach_playground.is_some())
+        && !(playground.as_ref().is_some_and(crate::app::tooling_hooks::ErasedPlayground::is_enabled) && attach_playground.is_some())
     {
         return Err(StartError::Headless("--playground requires an enabled App::playground".into()));
     }

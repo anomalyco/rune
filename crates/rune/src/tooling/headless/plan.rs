@@ -80,7 +80,7 @@ pub(super) fn run<S: 'static>(
     args: Args,
     scale: f32,
 ) -> Result<(), StartError> {
-    let has_playground = app.playground.as_ref().is_some_and(crate::Playground::is_enabled)
+    let has_playground = app.playground.as_ref().is_some_and(crate::app::tooling_hooks::ErasedPlayground::is_enabled)
         && app.attach_playground.is_some();
     let spec_size = app.spec.size;
     run_with_window(has_playground, spec_size, args, scale, |init_args, default_scale, default_dark, wake| {

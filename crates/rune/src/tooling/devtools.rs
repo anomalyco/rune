@@ -24,7 +24,14 @@ pub(crate) mod playground {
     use std::marker::PhantomData;
 
     /// Uninhabited zero-sized placeholder for `App::playground` when `devtools` is off.
-    pub(crate) use crate::app::tooling_hooks::Playground;
+    pub(crate) struct Playground<S: 'static>(crate::app::tooling_hooks::ErasedPlayground<S>);
+
+    impl<S: 'static> From<Playground<S>> for crate::app::tooling_hooks::ErasedPlayground<S> {
+        #[inline(always)]
+        fn from(playground: Playground<S>) -> Self {
+            playground.0
+        }
+    }
 
     // Keep `lib.rs`'s `crate::Playground` and `crate::playground` re-exports consumed in lean
     // builds without touching `lib.rs` ahead of the `rune-devtools` extraction.

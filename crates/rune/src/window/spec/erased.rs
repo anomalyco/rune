@@ -530,7 +530,7 @@ mod hosted {
     use std::time::Duration;
 
     use crate::app::shared_runtime::{HostRuntime, SharedWindowDefaults, shared_runtime_for_spec};
-    use crate::app::tooling_hooks::Playground;
+    use crate::app::tooling_hooks::ErasedPlayground;
     use crate::app::{Args, QuitCleanupHook, QuitRequestHook, Shared, StartError, WindowRequests, runtime_for_configured};
     use crate::compose::Compositor;
     use crate::el::Tx;
@@ -702,13 +702,13 @@ mod hosted {
             }
         }
         fn has_playground(&self) -> bool {
-            self.spec.app.playground.as_ref().is_some_and(Playground::is_enabled) && self.spec.app.attach_playground.is_some()
+            self.spec.app.playground.as_ref().is_some_and(ErasedPlayground::is_enabled) && self.spec.app.attach_playground.is_some()
         }
         fn fit_content_height(&self) -> bool { self.spec.app.fit_content_height }
         fn web_document(&self) -> bool { self.spec.app.web_document }
         fn scene_names(&self) -> Vec<&'static str> { self.spec.app.spec.scenes.iter().map(|(name, _)| *name).collect() }
         fn take_story_manifest(&mut self) -> rune_json::Value {
-            self.spec.app.playground.take().filter(Playground::is_enabled)
+            self.spec.app.playground.take().filter(ErasedPlayground::is_enabled)
                 .map_or_else(|| rune_json::Value::Array(Vec::new()), |pg| pg.into_manifest(&self.spec.app.spec))
         }
         fn try_resolve_args(&mut self, inherited: Args) -> Result<Args, StartError> { self.spec.app.try_resolve_args(inherited) }
