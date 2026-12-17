@@ -111,6 +111,34 @@ pub fn map_surface_color_space(
     }
 }
 
+/// Validates `(format, space)` against the DXGI swapchain capabilities reported by
+/// `build_surface_capabilities`, returning the non-sRGB swapchain `DXGI_FORMAT` and matching
+/// `DXGI_COLOR_SPACE_TYPE` before any queue drain or swapchain mutation.
+pub(super) fn validate_surface_format_and_color_space(
+    format: types::TextureFormat,
+    space: types::SurfaceColorSpace,
+) -> Result<(DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE), SurfaceError> {
+    use types::{SurfaceColorSpaces as Scs, TextureFormat as Tf};
+    let (non_srgb, supported) = match format {
+        Tf::Bgra8UnormSrgb | Tf::Bgra8Unorm => (DXGI_FORMAT_B8G8R8A8_UNORM, Scs::SRGB),
+        Tf::Rgba8UnormSrgb | Tf::Rgba8Unorm => (DXGI_FORMAT_R8G8B8A8_UNORM, Scs::SRGB),
+        Tf::Rgb10a2Unorm => (DXGI_FORMAT_R10G10B10A2_UNORM, Scs::SRGB | Scs::BT2100_PQ),
+        Tf::Rgba16Float => (DXGI_FORMAT_R16G16B16A16_FLOAT, Scs::SRGB | Scs::EXTENDED_SRGB_LINEAR),
+        other => {
+            return Err(SurfaceError::Other(format!(
+                "TextureFormat::{other:?} is not supported by DXGI swapchains"
+            )));
+        }
+    };
+    let color_space = map_surface_color_space(space)?;
+    if space.to_color_spaces().is_some_and(|flag| !supported.contains(flag)) {
+        return Err(SurfaceError::Other(format!(
+            "SurfaceColorSpace::{space:?} is not supported for DXGI swapchain format {format:?}"
+        )));
+    }
+    Ok((non_srgb, color_space))
+}
+
 pub(super) fn map_alpha_mode(
     mode: types::CompositeAlphaMode,
     is_composition: bool,
@@ -478,5 +506,79 @@ mod tests {
 
         state.on_drop_unpresented();
         assert_eq!(state.begin_acquire(true), Ok(false));
+    }
+
+    #[test]
+    fn validate_surface_format_and_color_space_matches_capabilities() {
+        use super::{
+            build_surface_capabilities, map_surface_color_space,
+            validate_surface_format_and_color_space,
+        };
+        use crate::types::{SurfaceColorSpace as Cs, TextureFormat as Tf};
+        use crate::win_com::dxgi::{
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        };
+
+        let all_spaces = [
+            Cs::Auto,
+            Cs::Srgb,
+            Cs::ExtendedSrgbLinear,
+            Cs::DisplayP3,
+            Cs::Bt2100Pq,
+            Cs::Bt2100Hlg,
+            Cs::ExtendedSrgb,
+            Cs::ExtendedDisplayP3,
+        ];
+        for (tearing, ext) in [(false, false), (true, true)] {
+            let caps = build_surface_capabilities(tearing, ext);
+            for fc in &caps.format_capabilities {
+                for space in all_spaces {
+                    let expected = space == Cs::Auto
+                        || space.to_color_spaces().is_some_and(|flag| fc.color_spaces.contains(flag));
+                    let res = validate_surface_format_and_color_space(fc.format, space);
+                    assert_eq!(res.is_ok(), expected, "format={:?} space={space:?} res={res:?}", fc.format);
+                }
+            }
+        }
+
+        assert_eq!(
+            validate_surface_format_and_color_space(Tf::Bgra8UnormSrgb, Cs::Auto),
+            Ok((DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
+        );
+        assert_eq!(
+            validate_surface_format_and_color_space(Tf::Rgba8UnormSrgb, Cs::Srgb),
+            Ok((DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))
+        );
+        assert_eq!(
+            validate_surface_format_and_color_space(Tf::Rgb10a2Unorm, Cs::Bt2100Pq),
+            Ok((DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020))
+        );
+        assert_eq!(
+            validate_surface_format_and_color_space(Tf::Rgba16Float, Cs::ExtendedSrgbLinear),
+            Ok((DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))
+        );
+
+        for (fmt, space) in [
+            (Tf::Bgra8UnormSrgb, Cs::ExtendedSrgbLinear),
+            (Tf::Bgra8Unorm, Cs::Bt2100Pq),
+            (Tf::Rgba8UnormSrgb, Cs::ExtendedSrgbLinear),
+            (Tf::Rgba8Unorm, Cs::Bt2100Pq),
+            (Tf::Rgb10a2Unorm, Cs::ExtendedSrgbLinear),
+            (Tf::Rgba16Float, Cs::Bt2100Pq),
+            (Tf::Depth32Float, Cs::Auto),
+            (Tf::Bc1RgbaUnorm, Cs::Srgb),
+            (Tf::NV12, Cs::Auto),
+        ] {
+            assert!(
+                matches!(validate_surface_format_and_color_space(fmt, space), Err(SurfaceError::Other(_))),
+                "expected Err for {fmt:?} + {space:?}"
+            );
+        }
+
+        assert_eq!(map_surface_color_space(Cs::Auto), Ok(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+        assert!(matches!(map_surface_color_space(Cs::DisplayP3), Err(SurfaceError::Other(_))));
     }
 }

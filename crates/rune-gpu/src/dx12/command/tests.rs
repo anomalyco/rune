@@ -238,11 +238,11 @@ fn inferred_view_dimension_and_srv_uav_array_slice_descriptors() {
 
     // Storage UAVs use Texture2DArray for D2Array or non-zero layer slices.
     assert_eq!(
-        build_uav_desc(Tf::Rgba8Unorm, Tvd::D2, 0, 0, 1).ViewDimension,
+        build_uav_desc(1, Tf::Rgba8Unorm, Tvd::D2, 0, 0, 1, 1).expect("2D uav").ViewDimension,
         D3D12_UAV_DIMENSION_TEXTURE2D
     );
     for dim in [Tvd::D2Array, Tvd::D2] {
-        let uav = build_uav_desc(Tf::Rgba8Unorm, dim, 1, 1, 1);
+        let uav = build_uav_desc(1, Tf::Rgba8Unorm, dim, 1, 1, 1, 1).expect("2D array uav");
         assert_eq!(uav.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
         // SAFETY: `ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY` verified above.
         let arr = unsafe { uav.Anonymous.Texture2DArray };
@@ -668,4 +668,148 @@ fn raw_transitions_reject_combined_exclusive_write_states() {
     );
     assert_eq!(device.error_gen(), before);
     assert_eq!(enc.pending_barriers.len(), 2);
+}
+
+#[test]
+fn uav_desc_supports_1d_3d_and_skips_invalid_formats_and_msaa() {
+    use super::clear::{
+        D3D12_UAV_DIMENSION_TEXTURE1D, D3D12_UAV_DIMENSION_TEXTURE3D, build_tex3d_uav,
+        build_uav_desc,
+    };
+    use crate::types::{TextureFormat as Tf, TextureViewDimension as Tvd};
+    use crate::win_com::dxgi::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    let uav_1d = build_uav_desc(1, Tf::Rgba8Unorm, Tvd::D1, 2, 0, 1, 1).expect("1D uav");
+    assert_eq!(uav_1d.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert_eq!(uav_1d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE1D);
+
+    let uav_3d = build_uav_desc(1, Tf::Rgba8Unorm, Tvd::D3, 1, 0, 1, 8).expect("3D uav");
+    assert_eq!(uav_3d.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+    assert_eq!(uav_3d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
+
+    for (mip, depth, expected_w) in [(0, 8, 8), (1, 8, 4), (3, 8, 1), (5, 8, 1), (1, 7, 3), (32, 8, 1)] {
+        let p = build_tex3d_uav(mip, depth);
+        assert_eq!((p.MipSlice, p.FirstWSlice, p.WSize), (mip, 0, expected_w));
+    }
+
+    for sample_count in [0, 2, 4] {
+        assert!(build_uav_desc(sample_count, Tf::Rgba8Unorm, Tvd::D2, 0, 0, 1, 1).is_none());
+    }
+    for fmt in [
+        Tf::Rgba8UnormSrgb,
+        Tf::Bgra8UnormSrgb,
+        Tf::Depth32Float,
+        Tf::Depth24PlusStencil8,
+        Tf::Stencil8,
+        Tf::Bc1RgbaUnorm,
+        Tf::Bc7RgbaUnorm,
+        Tf::NV12,
+        Tf::P010,
+    ] {
+        assert!(build_uav_desc(1, fmt, Tvd::D2, 0, 0, 1, 1).is_none(), "expected None for {fmt:?}");
+    }
+}
+
+#[test]
+fn rtv_1d_and_uav_1d_3d_srgb_skip_on_warp() {
+    use super::clear::{D3D12_RTV_DIMENSION_TEXTURE1D, build_rtv_desc};
+    use crate::dx12::{Dx12Error, Dx12Instance};
+    use crate::types::{
+        DeviceDescriptor, Extent3d, InstanceFlags, RequestAdapterOptions, TextureDescriptor,
+        TextureDimension as Td, TextureFormat as Tf, TextureUsages, TextureViewDescriptor,
+        TextureViewDimension as Tvd,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_1d_3d_srgb_views"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    let tex1d = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 16, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: Td::D1,
+            format: Tf::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[] as &[Tf],
+        })
+        .expect("create 1D texture");
+    let rtv1d = build_rtv_desc(&tex1d, Tf::Rgba8Unorm, Tvd::D1, 1, 0, 1);
+    assert_eq!(rtv1d.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE1D);
+    let v1d = tex1d
+        .create_view(&TextureViewDescriptor {
+            dimension: Some(Tvd::D1),
+            base_mip_level: 1,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+        .expect("create 1D view");
+    assert!(v1d.rtv().is_some() && v1d.srv().is_some() && v1d.uav().is_some());
+    assert!(matches!(
+        tex1d.create_view(&TextureViewDescriptor { dimension: Some(Tvd::D2), ..Default::default() }),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+
+    let tex3d = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 8, height: 8, depth_or_array_layers: 8 },
+            mip_level_count: 4,
+            sample_count: 1,
+            dimension: Td::D3,
+            format: Tf::Rgba8Unorm,
+            usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[] as &[Tf],
+        })
+        .expect("create 3D texture");
+    let v3d = tex3d
+        .create_view(&TextureViewDescriptor {
+            dimension: Some(Tvd::D3),
+            base_mip_level: 2,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+        .expect("create 3D view");
+    assert!(v3d.srv().is_some() && v3d.uav().is_some());
+    assert!(matches!(
+        tex3d.create_view(&TextureViewDescriptor { base_array_layer: 1, ..Default::default() }),
+        Err(Dx12Error::InvalidArgument(_))
+    ));
+
+    let tex2d = device
+        .create_texture(&TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: Td::D2,
+            format: Tf::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[Tf::Rgba8UnormSrgb] as &[Tf],
+        })
+        .expect("create typeless 2D texture");
+    let srgb = tex2d
+        .create_view(&TextureViewDescriptor { format: Some(Tf::Rgba8UnormSrgb), ..Default::default() })
+        .expect("create sRGB view");
+    assert!(srgb.rtv().is_some() && srgb.srv().is_some() && srgb.uav().is_none());
+    let linear = tex2d
+        .create_view(&TextureViewDescriptor { format: Some(Tf::Rgba8Unorm), ..Default::default() })
+        .expect("create linear view");
+    assert!(linear.rtv().is_some() && linear.srv().is_some() && linear.uav().is_some());
 }
