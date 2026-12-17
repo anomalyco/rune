@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::HashMap as FxHashMap;
-use rune_image::{SvgDiagnostic, SvgLimits};
+use rune_image::SvgLimits;
 
 use super::{DynamicIconError, DynamicIconId, DynamicIconLimits, OwnedIcon};
 

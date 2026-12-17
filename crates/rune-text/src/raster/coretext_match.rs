@@ -4,7 +4,7 @@
 use super::macos::smoothing::ApplePipeline;
 pub use rune_text_types::raster::{FontSmoothing, user_font_smoothing_queried};
 pub(crate) use rune_text_types::raster::{
-    Coverage, Look, OutlineHint, cached_smoothing_allowed_by_user,
+    Coverage, OutlineHint, cached_smoothing_allowed_by_user,
 };
 
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]

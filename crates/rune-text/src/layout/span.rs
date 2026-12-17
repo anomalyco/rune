@@ -12,14 +12,14 @@ pub type PillChip = rune_text_types::PillChip<rune_image::pixels::Pixels>;
 pub use rune_text_types::span::{
     CertifiedSpans, ColorSpan, DecorationLine, DecorationStyle, INLINE_BOX, Ink, InlineAlign,
     InlineBox, InlineBoxRun, LineHeightMode, LineWidgetHeight, LineWidgetRun, Link, LinkPaint,
-    PillMetrics, Replace, SPAN_RADIUS, Span, SpanBox, SpanBoxRun, SpanFamily, SpanProof,
+    PillMetrics, Replace, Span, SpanBox, SpanBoxRun, SpanFamily, SpanProof,
     SpanProofStats, SpanStyle, TextDecoration, TextHighlight, flatten_color_spans, flatten_spans,
     is_hidden_size, parse_css_features, push_feature, record_spans_converted, replaced_pill_index,
     reset_span_proof_stats, span_proof_stats,
 };
 pub(crate) use rune_text_types::span::{
     HIDDEN_SIZE, PILL_BARE, PILL_BOX, SPAN_BOX, flatten_span_styles, is_slice_sorted_disjoint,
-    layout_spans, merge_features, pill_index, record_spans_scanned, resolve_layout_spans,
+    layout_spans, merge_features, pill_index, resolve_layout_spans,
 };
 
 /// Static OpenType ligature-enable slice used when `trak` tracking correction requires re-enabling

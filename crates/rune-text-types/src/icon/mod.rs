@@ -23,7 +23,7 @@ static OWNED_COVERAGE_HOOK: OnceLock<OwnedCoverageHook> = OnceLock::new();
 /// Registers the rasterizer hook backing [`OwnedIcon::coverage`] and [`OwnedIcon::coverage_scaled`].
 #[doc(hidden)]
 pub fn register_owned_coverage_hook(hook: OwnedCoverageHook) {
-    let _ = OWNED_COVERAGE_HOOK.set(hook);
+    OWNED_COVERAGE_HOOK.set(hook).ok();
 }
 
 /// An SVG icon body as found in `@opencode/ui`'s catalog, drawn in its element's colour.

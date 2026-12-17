@@ -351,9 +351,7 @@ fn find_matching_svg_close(body: &str, mut pos: usize) -> Option<usize> {
         // Ignore a stray `<` not immediately followed by an XML 1.0 `NameStartChar` so malformed
         // text such as `<title>a < b</title>`, `1<2</svg>`, or `1<·2</svg>` does not swallow a
         // closing tag.
-        let Some(first) = rem[1..].chars().next() else {
-            return None;
-        };
+        let first = rem[1..].chars().next()?;
         if !is_xml_name_start(first) {
             pos += 1;
             continue;

@@ -5,9 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune_core::Affinity;
-use rune_core::tok::TextStyle;
 
-use super::dir::{Direction, Flow, TextDir};
+use super::dir::{Direction, Flow};
 use super::engine::{Alignment, BrokenParagraph};
 use super::locales::Language;
 use super::styles::LineHeightMode;

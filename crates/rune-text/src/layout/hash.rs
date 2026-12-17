@@ -17,7 +17,6 @@ pub use rune_text_types::hash::{
 };
 pub(crate) use rune_text_types::hash::{
     KeyHasher, break_key, mix_code_block, mix_family_features_hash, plain_layout_keys,
-    text_hash_with_proof,
 };
 
 #[doc(hidden)]

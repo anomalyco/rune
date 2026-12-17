@@ -27,7 +27,7 @@ static USER_SMOOTHING_QUERIED: AtomicBool = AtomicBool::new(false);
 /// (for example browser `navigator.platform` detection on `wasm32-unknown-unknown`).
 #[doc(hidden)]
 pub fn register_classic_smoothing_hook(hook: fn() -> FontSmoothing) {
-    let _ = CLASSIC_SMOOTHING_HOOK.set(hook);
+    CLASSIC_SMOOTHING_HOOK.set(hook).ok();
 }
 
 /// Registers the macOS `AppleFontSmoothing` preference reader (invoked lazily on first
@@ -36,14 +36,14 @@ pub fn register_classic_smoothing_hook(hook: fn() -> FontSmoothing) {
 pub fn register_user_smoothing_hook(_hook: fn() -> bool) {
     #[cfg(target_os = "macos")]
     {
-        let _ = USER_SMOOTHING_HOOK.set(_hook);
+        USER_SMOOTHING_HOOK.set(_hook).ok();
     }
 }
 
 /// Registers the renderer dual-source blending query backing [`FontSmoothing::support`].
 #[doc(hidden)]
 pub fn register_dual_source_hook(hook: fn() -> Option<bool>) {
-    let _ = DUAL_SOURCE_HOOK.set(hook);
+    DUAL_SOURCE_HOOK.set(hook).ok();
 }
 
 /// Updates the outline-shader availability code (`0` untried, `1` drawn, `2` unavailable)

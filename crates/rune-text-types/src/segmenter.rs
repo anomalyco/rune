@@ -15,7 +15,7 @@ static WORDS_HOOK: OnceLock<fn(&str) -> Vec<usize>> = OnceLock::new();
 /// Registers the platform dictionary-backed [`words`] implementation.
 #[doc(hidden)]
 pub fn register_words_hook(hook: fn(&str) -> Vec<usize>) {
-    let _ = WORDS_HOOK.set(hook);
+    WORDS_HOOK.set(hook).ok();
 }
 
 /// Where each of `text`'s words ends, in order, ending at `text.len()` (empty for `""`), using

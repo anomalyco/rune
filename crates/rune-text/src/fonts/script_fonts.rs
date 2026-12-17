@@ -12,7 +12,6 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use rune_unicode::{Script as UScript, has_script_extension, script, script_extensions};
-use super::locale::Script;
 
 use crate::{TextSystem, fonts::fallback, measure};
 
