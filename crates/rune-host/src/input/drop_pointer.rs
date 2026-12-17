@@ -2,7 +2,8 @@
 //! a position on every platform (macOS has no `draggingUpdated:`, and Windows and X11 drop
 //! the point they're given), and no pointer moves arrive while the drag lasts. The host
 //! samples the system pointer instead, when the drag enters, each frame while it's over the
-//! window, and when it drops. Linux samples it over X11 only, with the `x11` feature.
+//! window, and when it drops. On Linux, Wayland reads the window's tracked entered-pointer
+//! position and X11 queries the server with the `x11` feature.
 use winit::window::Window;
 
 #[derive(Default)]
@@ -31,9 +32,24 @@ impl DropPointer {
         self.sample_window(window).map(|(x, y)| (x / zoom, y / zoom))
     }
 
+    /// Samples `window`'s pointer in logical window points for a one-shot query.
+    /// On Wayland, reads the tracked entered-pointer position directly without calling
+    /// `DropPointer::new()` (`rune_x11::connect(None)`).
+    #[doc(hidden)] pub fn sample_window_once(window: &Window) -> Option<(f32, f32)> {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let Some(pos) = wayland_pointer_position(window) {
+            return pos;
+        }
+        Self::new().sample_window(window)
+    }
+
     /// The pointer over `window`'s content, in window points.
     #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     #[doc(hidden)] pub fn sample_window(&self, window: &Window) -> Option<(f32, f32)> {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        if let Some(pos) = wayland_pointer_position(window) {
+            return pos;
+        }
         #[cfg(target_os = "macos")]
         {
             let view = crate::platform::macos::content_view(window)?;
@@ -59,6 +75,26 @@ impl DropPointer {
         #[allow(unreachable_code)]
         { let _ = window; None }
     }
+}
+
+/// Whether `window` is backed by Wayland (`false` on non-Wayland backends and other platforms).
+#[doc(hidden)] pub fn is_wayland_window(window: &Window) -> bool {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        use winit::platform::wayland::WindowExtWayland;
+        return window.is_wayland();
+    }
+    #[allow(unreachable_code)]
+    { let _ = window; false }
+}
+
+/// Returns `Some(pos)` on Wayland (`None` inside when no pointer is entered) and `None` elsewhere.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn wayland_pointer_position(window: &Window) -> Option<Option<(f32, f32)>> {
+    use winit::platform::wayland::WindowExtWayland;
+    window.is_wayland().then(|| {
+        window.wayland_pointer_position().map(|(x, y)| (x as f32, y as f32))
+    })
 }
 
 /// A screen point in physical pixels, in `window`'s content in points. `None` when the window

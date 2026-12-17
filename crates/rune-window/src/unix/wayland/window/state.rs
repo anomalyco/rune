@@ -29,9 +29,7 @@ use rune_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
 use rune_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use crate::cursor::Cursor;
-#[cfg(feature = "wayland-full")]
-use crate::dpi::LogicalPosition;
-use crate::dpi::LogicalSize;
+use crate::dpi::{LogicalPosition, LogicalSize};
 #[cfg(feature = "wayland-full")]
 use crate::icon::Icon;
 #[cfg(feature = "wayland-full")]
@@ -49,11 +47,12 @@ use super::configure::{
     resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
-/// Snapshot of an entered pointer's identity and latest serials needed by window requests.
+/// Snapshot of an entered pointer's identity, logical position, and latest serials.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowPointerRef {
     pub(crate) pointer: WlPointer,
     pub(crate) seat: WlSeat,
+    pub(crate) position: LogicalPosition<f64>,
     #[cfg(feature = "wayland-full")]
     pub(crate) latest_enter_serial: Option<u32>,
     pub(crate) latest_button_serial: u32,
@@ -290,9 +289,23 @@ impl WaylandWindowState {
         self.entered_pointers.retain(|p| p.pointer != *pointer);
     }
 
+    pub(crate) fn update_pointer_position(
+        &mut self,
+        pointer: &WlPointer,
+        position: LogicalPosition<f64>,
+    ) {
+        if let Some(idx) = self.entered_pointers.iter().position(|p| p.pointer == *pointer) {
+            let mut pref = self.entered_pointers.remove(idx);
+            pref.position = position;
+            self.entered_pointers.push(pref);
+        }
+    }
+
     pub(crate) fn update_pointer_button_serial(&mut self, pointer: &WlPointer, serial: u32) {
-        if let Some(p) = self.entered_pointers.iter_mut().find(|p| p.pointer == *pointer) {
-            p.latest_button_serial = serial;
+        if let Some(idx) = self.entered_pointers.iter().position(|p| p.pointer == *pointer) {
+            let mut pref = self.entered_pointers.remove(idx);
+            pref.latest_button_serial = serial;
+            self.entered_pointers.push(pref);
         }
     }
 
