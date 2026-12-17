@@ -6,9 +6,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) const DEST: &str = "org.freedesktop.portal.Desktop";
 pub(crate) const PATH: &str = "/org/freedesktop/portal/desktop";
 pub(crate) const REGISTRY_INTERFACE: &str = "org.freedesktop.host.portal.Registry";
 pub(crate) const REGISTRY_METHOD: &str = "Register";
+const DBUS_NAME: &str = "org.freedesktop.DBus";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -71,6 +73,31 @@ pub(crate) fn is_unavailable_error_name(name: &str) -> bool {
     )
 }
 
+/// Whether an `org.freedesktop.DBus::NameOwnerChanged(name, old_owner, new_owner)` signal means
+/// the portal instance serving an in-flight request disappeared or was replaced.
+///
+/// Checks both `name == DEST` and `sender == Some("org.freedesktop.DBus")` because client-side
+/// well-known sender matching also accepts unique bus names. When `active_owner` is known (from
+/// the request RPC reply's `sender` header), only transitions away from that exact owner count,
+/// ignoring D-Bus auto-activation (`"" -> ":1.x"`) and restarts that finished before the request
+/// was routed. When `active_owner` is absent, falls back to any loss or replacement of a
+/// non-empty owner.
+fn portal_owner_lost(
+    active_owner: Option<&str>,
+    sender: Option<&str>,
+    name: &str,
+    old_owner: &str,
+    new_owner: &str,
+) -> bool {
+    if name != DEST || sender != Some(DBUS_NAME) {
+        return false;
+    }
+    match active_owner.filter(|owner| !owner.is_empty()) {
+        Some(active) => old_owner == active && new_owner != active,
+        None => !old_owner.is_empty() && old_owner != new_owner,
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus {
     use std::collections::HashMap;
@@ -79,16 +106,16 @@ mod dbus {
     use std::time::Duration;
 
     use rune_dbus::{
-        Connection, EncodeBody, Error, MatchRule, ObjectPath, SubscriptionId, Value, VarDict,
-        Wakeup,
+        Connection, EncodeBody, Error, MatchRule, ObjectPath, PollSource, SubscriptionId, Value,
+        VarDict, Wakeup, fdo, poll_until,
     };
 
     use super::{
-        PATH, REGISTRY_INTERFACE, REGISTRY_METHOD, is_unavailable_error_name, registry_app_id,
-        request_path,
+        DBUS_NAME, DEST, PATH, REGISTRY_INTERFACE, REGISTRY_METHOD, is_unavailable_error_name,
+        portal_owner_lost, registry_app_id, request_path,
     };
 
-    pub(crate) const DEST: &str = "org.freedesktop.portal.Desktop";
+    const DBUS_PATH: &str = "/org/freedesktop/DBus";
     const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
     const REGISTRY_TIMEOUT: Duration = Duration::from_secs(5);
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -192,6 +219,84 @@ mod dbus {
             .member("Response")
     }
 
+    pub(super) fn owner_watch_rule() -> MatchRule {
+        MatchRule::signal()
+            .sender(DBUS_NAME)
+            .path(DBUS_PATH)
+            .interface(DBUS_NAME)
+            .member("NameOwnerChanged")
+            .arg(0, DEST)
+    }
+
+    fn map_wait_error(err: Error) -> RequestError {
+        match err {
+            Error::TimedOut => RequestError::TimedOut,
+            Error::Cancelled => RequestError::Cancelled,
+            err if err.is_disconnect() => RequestError::Disconnected,
+            err => RequestError::Dbus(err),
+        }
+    }
+
+    fn drain_owner_lost(
+        conn: &Connection,
+        owner_sub: Option<SubscriptionId>,
+        active_owner: Option<&str>,
+    ) -> bool {
+        let Some(owner_sub) = owner_sub else { return false };
+        while let Some(msg) = conn.try_next_signal(owner_sub) {
+            if let Ok((name, old_owner, new_owner)) = msg.decode_body::<(String, String, String)>()
+                && portal_owner_lost(
+                    active_owner,
+                    msg.header.sender.as_deref(),
+                    &name,
+                    &old_owner,
+                    &new_owner,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn wait_response(
+        conn: &Connection,
+        response_sub: SubscriptionId,
+        owner_sub: Option<SubscriptionId>,
+        active_owner: Option<&str>,
+        timeout: Option<Duration>,
+        cancel_fd: Option<BorrowedFd<'_>>,
+    ) -> Result<(u32, VarDict), RequestError> {
+        let deadline = timeout.and_then(|t| rune_core::time::now().checked_add(t));
+        loop {
+            if let Some(message) = conn.try_next_signal(response_sub) {
+                return message.decode_body::<(u32, VarDict)>().map_err(RequestError::Dbus);
+            }
+            if drain_owner_lost(conn, owner_sub, active_owner) {
+                return Err(RequestError::Disconnected);
+            }
+            conn.pump_incoming().map_err(map_wait_error)?;
+            if let Some(message) = conn.try_next_signal(response_sub) {
+                return message.decode_body::<(u32, VarDict)>().map_err(RequestError::Dbus);
+            }
+            if drain_owner_lost(conn, owner_sub, active_owner) {
+                return Err(RequestError::Disconnected);
+            }
+            let mut sources = [
+                PollSource::read(conn.as_fd()),
+                PollSource::optional_read(cancel_fd),
+            ];
+            let active = if cancel_fd.is_some() { 2 } else { 1 };
+            let ready = poll_until(&mut sources[..active], deadline).map_err(map_wait_error)?;
+            if !ready {
+                return Err(RequestError::TimedOut);
+            }
+            if active == 2 && sources[1].is_readable() {
+                return Err(RequestError::Cancelled);
+            }
+        }
+    }
+
     /// Registers the process's application id (`rune::set_app_id`) with
     /// `org.freedesktop.host.portal.Registry.Register` on a freshly opened portal connection.
     /// Must run before any other portal call on `conn`; errors (older portals without `Registry`,
@@ -217,9 +322,11 @@ mod dbus {
     }
 
     /// Runs a standard XDG portal `Request`/`Response` round-trip synchronously: subscribes to the
-    /// predicted `org.freedesktop.portal.Request::Response` signal before invoking `method`, falls
-    /// back to the returned path on pre-`handle_token` portals, honours `cancel_fd` at every step,
-    /// and calls `Request::Close` on cancellation or timeout.
+    /// predicted `org.freedesktop.portal.Request::Response` signal and `NameOwnerChanged` for
+    /// [`DEST`] before invoking `method`, falls back to the returned path on pre-`handle_token`
+    /// portals, honours `cancel_fd` at every step, returns [`RequestError::Disconnected`] if the
+    /// serving portal loses or changes bus ownership before `Response` arrives, and calls
+    /// `Request::Close` on non-disconnect failures.
     pub(crate) fn request<B: EncodeBody>(
         conn: &Connection,
         interface: &str,
@@ -237,16 +344,30 @@ mod dbus {
         let unique = conn.unique_name().ok_or(RequestError::Unavailable)?;
         let mut req_path = request_path(unique, token).ok_or(RequestError::Unavailable)?;
 
-        // Subscribe before calling: a portal can emit `Response` before the method returns.
+        // Subscribe before calling: a portal can emit `Response` or crash before the method returns.
         let initial_sub = conn
             .subscribe(response_rule(&req_path), timeouts.rpc)
             .map_err(map_rpc_error)?;
         let mut sub_guard = SubGuard::new(conn, initial_sub);
 
+        // Watch `NameOwnerChanged` for the portal name before calling; degrade cleanly if a strict
+        // bus proxy rejects `AddMatch` (`AccessDenied` / unavailable), while still failing on
+        // disconnects or timeouts.
+        let owner_guard = match conn.subscribe(owner_watch_rule(), timeouts.rpc) {
+            Ok(sub) => Some(SubGuard::new(conn, sub)),
+            Err(err) if err.is_disconnect() => return Err(RequestError::Disconnected),
+            Err(err)
+                if err.error_name() == Some(fdo::ERR_ACCESS_DENIED) || is_unavailable(&err) =>
+            {
+                None
+            }
+            Err(err) => return Err(map_rpc_error(err)),
+        };
+
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(RequestError::Cancelled);
         }
-        let handle: ObjectPath = match conn.call_with_options(
+        let reply = match conn.call_message_with_options(
             Some(DEST),
             PATH,
             Some(interface),
@@ -256,30 +377,43 @@ mod dbus {
             cancel_fd,
             false,
         ) {
-            Ok(handle) => handle,
+            Ok(reply) => reply,
             Err(Error::Cancelled) => {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::Cancelled);
             }
             Err(Error::TimedOut) => {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::TimedOut);
             }
             Err(err) => return Err(map_rpc_error(err)),
         };
+        let handle: ObjectPath = reply.decode_body().map_err(map_rpc_error)?;
+        let active_owner = reply.header.sender.clone();
 
         if handle.as_str() != req_path {
             // Portals older than `handle_token` support pick their own request object path.
             req_path = handle.into_inner();
             if cancel.is_some_and(CancelToken::is_cancelled) {
+                drop(owner_guard);
+                drop(sub_guard);
                 close_request(conn, &req_path, close_timeout);
                 return Err(RequestError::Cancelled);
             }
             let fallback_sub = match conn.subscribe(response_rule(&req_path), timeouts.rpc) {
                 Ok(sub) => sub,
                 Err(err) => {
-                    close_request(conn, &req_path, close_timeout);
-                    return Err(map_rpc_error(err));
+                    drop(owner_guard);
+                    drop(sub_guard);
+                    let mapped = map_wait_error(err);
+                    if !matches!(mapped, RequestError::Disconnected) {
+                        close_request(conn, &req_path, close_timeout);
+                    }
+                    return Err(mapped);
                 }
             };
             sub_guard.replace(fallback_sub);
@@ -287,17 +421,20 @@ mod dbus {
 
         if cancel.is_some_and(CancelToken::is_cancelled) {
             drop(sub_guard);
+            drop(owner_guard);
             close_request(conn, &req_path, close_timeout);
             return Err(RequestError::Cancelled);
         }
-        let result = match conn.wait_signal(sub_guard.id(), timeouts.response, cancel_fd) {
-            Ok(message) => message.decode_body::<(u32, VarDict)>().map_err(RequestError::Dbus),
-            Err(Error::TimedOut) => Err(RequestError::TimedOut),
-            Err(Error::Cancelled) => Err(RequestError::Cancelled),
-            Err(err) if err.is_disconnect() => Err(RequestError::Disconnected),
-            Err(err) => Err(RequestError::Dbus(err)),
-        };
+        let result = wait_response(
+            conn,
+            sub_guard.id(),
+            owner_guard.as_ref().map(SubGuard::id),
+            active_owner.as_deref(),
+            timeouts.response,
+            cancel_fd,
+        );
         drop(sub_guard);
+        drop(owner_guard);
         if result.is_err() && !matches!(result, Err(RequestError::Disconnected)) {
             close_request(conn, &req_path, close_timeout);
         }
@@ -340,8 +477,7 @@ mod dbus {
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 pub(crate) use dbus::{
-    CancelToken, DEST, RequestError, RequestTimeouts, is_unavailable, register_app_id, request,
-    spawn,
+    CancelToken, RequestError, RequestTimeouts, is_unavailable, register_app_id, request, spawn,
 };
 
 #[cfg(test)]
