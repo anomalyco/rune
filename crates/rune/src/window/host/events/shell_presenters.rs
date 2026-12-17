@@ -332,7 +332,7 @@ impl FileDialogSlot {
         self.virtual_dialogs
     }
     #[inline]
-    fn get_mut(&mut self) -> Option<&mut dyn FileDialogPresenter> {
+    fn get_mut(&mut self) -> Option<&mut (dyn FileDialogPresenter + 'static)> {
         if self.inner.is_none() {
             let &new_presenter = lazy_host(
                 &FILE_DIALOG_HOST,
@@ -456,7 +456,7 @@ impl PopupMenuSlot {
         Self { wake, inner: None }
     }
     #[inline]
-    fn get_mut(&mut self) -> Option<&mut dyn PopupMenuPresenter> {
+    fn get_mut(&mut self) -> Option<&mut (dyn PopupMenuPresenter + 'static)> {
         if self.inner.is_none() {
             let new_presenter = lazy_host(
                 &POPUP_MENU_HOST,
