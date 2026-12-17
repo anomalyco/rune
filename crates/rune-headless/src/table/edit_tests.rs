@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use rune::machine::Effects;
 use rune::{
-    Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text, text_input,
+    Cx, El, Env, Ime, Key, KeyEvent, Mods, Runtime, col, row, text, text_input,
 };
 
 use super::*;
@@ -448,4 +448,80 @@ fn grid_edit_state_intersects_copy_cut_clear_and_paste_when_rows_shrink() {
         |_| panic!("deleted paste origin must not invoke cell reader"),
     )
     .is_empty());
+}
+
+#[test]
+fn grid_edit_state_handle_editor_key_preview_passes_keys_to_editor_during_ime_preedit() {
+    struct App {
+        grid: GridEditState,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().size(200.0, 100.0)
+    }
+
+    let mut grid = GridEditState::new().key("ime-grid");
+    grid.select_cell(CellCoord::new(0, 0));
+    let mut rt = Runtime::new(App { grid }, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|a, tx| {
+        assert!(a.grid.begin_edit(CellCoord::new(0, 0), "orig", None, Some("r0"), Some(tx)));
+        a.grid.editor_mut().ime(&Ime::Preedit("nihon".into(), Some((5, 5)), Vec::new()));
+        assert!(a.grid.editor().preedit().is_some());
+        assert!(a.grid.editor().is_composing());
+
+        for ev in [
+            KeyEvent::from(Key::Enter),
+            KeyEvent { key: Key::Enter, mods: Mods::SHIFT },
+            KeyEvent::from(Key::Escape),
+            KeyEvent::from(Key::Tab),
+            KeyEvent { key: Key::Tab, mods: Mods::SHIFT },
+        ] {
+            let outcome =
+                a.grid.handle_editor_key_preview(&ev, 3, 2, None, |i| format!("r{i}"), tx);
+            assert_eq!(outcome, GridEditorKeyOutcome::PassToEditor);
+            assert!(a.grid.is_editing());
+            assert_eq!(a.grid.editing_cell(), Some(CellCoord::new(0, 0)));
+            assert!(a.grid.editor().preedit().is_some());
+        }
+
+        // Once composition commits, Enter commits the draft and advances to the next row.
+        a.grid.editor_mut().ime(&Ime::Commit("日本".into()));
+        assert!(a.grid.editor().preedit().is_none());
+        let committed = a.grid.handle_editor_key_preview(
+            &KeyEvent::from(Key::Enter),
+            3,
+            2,
+            None,
+            |i| format!("r{i}"),
+            tx,
+        );
+        assert_eq!(
+            committed,
+            GridEditorKeyOutcome::Committed(GridCommitOutcome {
+                edit: Some(GridCellEdit {
+                    coord: CellCoord::new(0, 0),
+                    previous: "orig".into(),
+                    value: "日本".into(),
+                }),
+                moved_to: CellCoord::new(1, 0),
+            })
+        );
+        assert!(!a.grid.is_editing());
+        assert_eq!(a.grid.active_cell(), Some(CellCoord::new(1, 0)));
+
+        // Escape still cancels cleanly when not composing.
+        assert!(a.grid.begin_edit(CellCoord::new(1, 0), "row1", None, Some("r1"), Some(tx)));
+        let cancelled = a.grid.handle_editor_key_preview(
+            &KeyEvent::from(Key::Escape),
+            3,
+            2,
+            None,
+            |i| format!("r{i}"),
+            tx,
+        );
+        assert_eq!(cancelled, GridEditorKeyOutcome::Consumed);
+        assert!(!a.grid.is_editing());
+    });
 }

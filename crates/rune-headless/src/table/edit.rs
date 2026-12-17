@@ -354,6 +354,9 @@ impl GridEditState {
     /// Handles `on_key_preview` events on the inline cell editor while in
     /// [`GridEditPhase::Editing`]:
     ///
+    /// - While IME composition (`self.editor.is_composing()`) is active, returns
+    ///   [`GridEditorKeyOutcome::PassToEditor`] so `Enter`, `Escape`, and `Tab` stay with the
+    ///   editor/IME instead of committing or cancelling the cell edit.
     /// - `Escape` cancels the edit and restores focus to the grid.
     /// - `Enter` / `Shift+Enter` validates, commits, and steps down / up one row.
     /// - `Tab` / `Shift+Tab` validates, commits, and steps to the next / previous cell (wrapping
@@ -369,7 +372,7 @@ impl GridEditState {
         row_id: impl Fn(usize) -> String,
         tx: &mut Tx,
     ) -> GridEditorKeyOutcome {
-        if !self.is_editing() {
+        if !self.is_editing() || self.editor.is_composing() {
             return GridEditorKeyOutcome::PassToEditor;
         }
         let plain_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;

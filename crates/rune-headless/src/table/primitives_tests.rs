@@ -586,3 +586,58 @@ fn table_guards_overflow_non_finite_widths_treegrid_bounds_and_tsv_fill_cap() {
         4
     );
 }
+
+#[test]
+fn tsv_fill_paste_enforces_byte_budget_and_preserves_in_budget_fills() {
+    // 2 cells just above the 32 MiB byte budget must return empty without cloning.
+    let over_half = "a".repeat(tsv::MAX_TSV_FILL_BYTES / 2 + 1);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(0, 1))),
+            2,
+            2,
+            &over_half,
+        )
+        .is_empty()
+    );
+
+    // 1 KiB cell pasted across the max cell count (1_048_576 cells = ~1 GiB) must return empty.
+    let one_kib = "b".repeat(1024);
+    assert!(
+        plan_tsv_paste_in_range(
+            CellCoord::new(0, 0),
+            Some((CellCoord::new(0, 0), CellCoord::new(1023, 1023))),
+            1024,
+            1024,
+            &one_kib,
+        )
+        .is_empty()
+    );
+
+    // 2 cells landing exactly on MAX_TSV_FILL_BYTES still succeed.
+    let exact_half = "c".repeat(tsv::MAX_TSV_FILL_BYTES / 2);
+    let exact = plan_tsv_paste_in_range(
+        CellCoord::new(0, 0),
+        Some((CellCoord::new(0, 0), CellCoord::new(0, 1))),
+        2,
+        2,
+        &exact_half,
+    );
+    assert_eq!(exact.len(), 2);
+    assert_eq!(exact[0].0, CellCoord::new(0, 0));
+    assert_eq!(exact[1].0, CellCoord::new(0, 1));
+    assert_eq!(exact[0].1.len(), exact_half.len());
+    assert_eq!(exact[1].1.len(), exact_half.len());
+
+    // Empty-string 1x1 fill-paste ("\"\"") has zero string payload bytes and fills normally.
+    let empty_fill = plan_tsv_paste_in_range(
+        CellCoord::new(0, 0),
+        Some((CellCoord::new(0, 0), CellCoord::new(1, 2))),
+        3,
+        4,
+        "\"\"",
+    );
+    assert_eq!(empty_fill.len(), 6);
+    assert!(empty_fill.iter().all(|(_, v)| v.is_empty()));
+}

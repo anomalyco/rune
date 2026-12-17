@@ -1,0 +1,3 @@
+- Fixed two `rune-headless::table` editing and TSV fill-paste bugs:
+  - `GridEditState::handle_editor_key_preview` now returns `GridEditorKeyOutcome::PassToEditor` while IME composition (`self.editor.is_composing()`) is active, so `Enter`, `Escape`, and `Tab` stay with the editor/IME instead of committing or cancelling the cell edit.
+  - `plan_tsv_paste_in_range` now enforces a `32 MiB` total string payload byte budget (`MAX_TSV_FILL_BYTES`) alongside `MAX_TSV_FILL_CELLS` and uses fallible `try_reserve_exact` / `try_reserve` reservations instead of panicking/OOM-aborting on oversized `1 × 1` fill-pastes.
