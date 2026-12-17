@@ -28,6 +28,24 @@ use hold::{LONG_PRESS, sanitize_long_press};
 #[doc(hidden)] pub use raw::RawTouchAction;
 use super::*;
 
+/// Snapshot of visibly observable state an active single-finger scroll pan can mutate on
+/// `TouchPhase::Moved`, letting web skip redundant redraws on zero-delta off-axis/clamped moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct TouchPanPose {
+    #[doc(hidden)] pub scroll: NodeId,
+    #[doc(hidden)] pub horizontal: bool,
+    #[doc(hidden)] pub offset_bits: u64,
+    #[doc(hidden)] pub has_press: bool,
+    #[doc(hidden)] pub hover_dirty: bool,
+    #[doc(hidden)] pub needs_commit: bool,
+    #[doc(hidden)] pub keyboard_dismiss: bool,
+    #[doc(hidden)] pub scroll_active: bool,
+    #[doc(hidden)] pub pending_pose: bool,
+    #[doc(hidden)] pub scene_mutation_gen: u64,
+    #[doc(hidden)] pub touch_seq: u64,
+    #[doc(hidden)] pub store_active_len: usize,
+}
+
 pub use rune_el::runtime::touch::TouchPhase;
 
 /// What touches are doing: the touch contact state machine, its hold timer sub-machine, and
@@ -205,6 +223,23 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn touch_pan_active_for(&self, id: u64) -> bool {
         self.touch_pan_viewport(Some(id)).is_some()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn touch_pan_pose(&self, id: u64) -> Option<TouchPanPose> {
+        let scroll = self.touch_pan_viewport(Some(id))?;
+        let Mode::Pan { horizontal, .. } = self.pointer.touch.state.single()?.mode else { return None };
+        let st = self.scroll.scrolls.get(&scroll)?;
+        let offset = if horizontal { st.x.offset } else { st.offset };
+        Some(TouchPanPose {
+            scroll, horizontal, offset_bits: (offset + 0.0).to_bits(),
+            has_press: self.pointer.press.path().is_some(), hover_dirty: self.pointer.hover_dirty,
+            needs_commit: self.needs_commit(), keyboard_dismiss: self.keyboard_dismiss_requested(),
+            scroll_active: !matches!(st.mode, ScrollMode::Rest(_)) || st.coast() != 0.0 || st.x.coast() != 0.0,
+            pending_pose: self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pending_pose_wheel),
+            scene_mutation_gen: self.scene.mutation_gen(),
+            touch_seq: self.scene.store().touch_seq(), store_active_len: self.scene.store().active_len(),
+        })
     }
 
     #[inline]
