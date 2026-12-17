@@ -491,7 +491,14 @@ pub(crate) mod dynamic {
                 self.limits.max_bytes - bytes,
                 on_evict,
             );
-            let Ok(slot) = u32::try_from(self.entries.len()) else {
+            // Reuse the lowest vacant slot so live entries never share a slot after eviction or
+            // removal; by pigeonhole, `0..=len` always contains one while `len <= u32::MAX`.
+            let Ok(max_slot) = u32::try_from(self.entries.len()) else {
+                return Err(DynamicIconError::ZeroCapacity);
+            };
+            let Some(slot) = (0..=max_slot)
+                .find(|&candidate| self.entries.iter().all(|(id, _)| id.slot() != candidate))
+            else {
                 return Err(DynamicIconError::ZeroCapacity);
             };
             let generation = loop {
