@@ -552,10 +552,12 @@ const _: () = {
     assert!(std::mem::size_of::<TileKey>() <= 24);
     assert!(std::mem::size_of::<TilePlacement>() <= 32);
     assert!(std::mem::size_of::<RetainedTileInfo>() <= 56);
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    assert!(std::mem::size_of::<TiledCandidate>() <= 64);
-    #[cfg(any(test, feature = "test-hooks"))]
-    assert!(std::mem::size_of::<TiledCandidate>() <= 72);
+    // `TileGrid` lives in `rune-paint` and gains its test-only `cols`/`rows` whenever
+    // `rune-paint/test-hooks` is enabled anywhere in the build graph (e.g. by the
+    // `rune-render-core/test-hooks` dev-dependency), independent of this crate's own features.
+    // Bound the fields this crate adds and let `rune-paint` bound `TileGrid` itself, so the
+    // production candidate still stays within 64 bytes.
+    assert!(std::mem::size_of::<TiledCandidate>() <= std::mem::size_of::<TileGrid>() + 28);
 };
 
 #[derive(Default)]

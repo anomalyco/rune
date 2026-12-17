@@ -40,9 +40,7 @@ use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Class, Retained, YES, lookup
     /// `macos-backdrop` is compiled in, enabled, and available at runtime; `Popover` and
     /// `Sidebar` stay as requested.
     #[cfg(any(test, feature = "test-hooks"))]
-    fn resolve(self, _material: SystemMaterial) -> SystemMaterial {
-        unreachable!("test-only hook")
-    }
+    fn resolve(self, material: SystemMaterial) -> SystemMaterial;
 
     /// Resolves the native material for a specific draw `(material, params)`, taking both
     /// tone-filter availability and any runtime failure latch into account.

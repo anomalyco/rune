@@ -238,6 +238,14 @@ pub struct TileGrid {
     pub row_end: u32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    assert!(std::mem::size_of::<TileGrid>() <= 36);
+    #[cfg(any(test, feature = "test-hooks"))]
+    assert!(std::mem::size_of::<TileGrid>() <= 44);
+};
+
 impl TileGrid {
     /// Returns the tile edge length usable under `max_dim` (64-px aligned, up to [`CACHE_TILE_SIZE`]).
     #[inline]
