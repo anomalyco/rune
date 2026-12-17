@@ -547,6 +547,7 @@ impl TextSystem {
             Pooled(bool, usize, usize),
         }
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
+        let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some(entry) = self.layouts.get_mut(&prev)
         {
@@ -590,6 +591,7 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
+                removed = Some((sk_remove, crate::layout::id::of(&old.value)));
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
                 let (stage2_floor, owned_s1) = self.layouts.split_moved_stage1(&old, &shaped);
@@ -631,14 +633,14 @@ impl TextSystem {
             };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
-        let same_commit_rebreak = if !fit
+        let eligible_for_rebreak = !fit
             && !pretty
             && !indented
             && !has_indented_blocks
             && spec.line_layouts.is_empty()
             && no_wrap.is_empty()
-            && max_width.is_some_and(|w| w > 0.0)
-        {
+            && max_width.is_some_and(|w| w > 0.0);
+        let same_commit_rebreak = if eligible_for_rebreak {
             self.try_rebreak_incremental_same_commit(
                 g, shape_key, spec, scale, max_width, align, &shaped, target,
             )
@@ -672,6 +674,8 @@ impl TextSystem {
         let new_id = crate::layout::id::stamp(&l);
         if let Some((slot_idx, top2)) = same_commit_rebreak {
             self.finish_same_commit_rebreak(slot_idx, key, new_id, top2);
+        } else if let Some((old_key, Some(old_id))) = removed {
+            self.rebind_moved_rebreak(old_key, old_id, key, new_id, eligible_for_rebreak);
         }
         let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
         let entry = match source {

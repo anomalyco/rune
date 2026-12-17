@@ -772,6 +772,16 @@ impl TextSystem {
         }
     }
 
+    /// Rebinds an evicted `Source::Moved` slot `(old_key, old_id)` to `(new_key, new_id)` when
+    /// `eligible`, clearing stale `top2_width` and any `same_commit_diff` referencing it.
+    pub(super) fn rebind_moved_rebreak(&mut self, old_key: u64, old_id: LayoutId, new_key: u64, new_id: LayoutId, eligible: bool) {
+        for slot in self.incremental_edit.slots.iter_mut().flatten() {
+            let hit = slot.layout_id == old_id || slot.last_key == old_key;
+            if hit || slot.same_commit_diff.is_some_and(|s| s.prev_definite_key == old_key || s.prev_definite_layout_id == old_id) { slot.same_commit_diff = None; }
+            if eligible && old_id != 0 && new_id != 0 && slot.layout_id == old_id { slot.last_key = new_key; slot.layout_id = new_id; slot.top2_width = None; }
+        }
+    }
+
     /// Rebinds any [`IncrementalEditCache`] slot referencing `old` to `new` after a fractional-`y`
     /// re-break restamps a paragraph's [`LayoutId`].
     pub(crate) fn rebind_incremental_layout_id(&mut self, old: LayoutId, new: LayoutId) {
