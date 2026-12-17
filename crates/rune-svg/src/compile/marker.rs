@@ -251,10 +251,10 @@ fn parse_orient(raw: Option<&str>) -> MarkerOrient {
     if s == "auto-start-reverse" {
         return MarkerOrient::AutoStartReverse;
     }
-    let deg = if let Some(n) = s.strip_suffix("rad") {
-        n.trim().parse::<f32>().ok().map(f32::to_degrees)
-    } else if let Some(n) = s.strip_suffix("grad") {
+    let deg = if let Some(n) = s.strip_suffix("grad") {
         n.trim().parse::<f32>().ok().map(|v| v * 0.9)
+    } else if let Some(n) = s.strip_suffix("rad") {
+        n.trim().parse::<f32>().ok().map(f32::to_degrees)
     } else if let Some(n) = s.strip_suffix("turn") {
         n.trim().parse::<f32>().ok().map(|v| v * 360.0)
     } else {

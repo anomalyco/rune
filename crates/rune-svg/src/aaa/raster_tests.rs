@@ -464,9 +464,8 @@ fn flatten_without_leading_move_to_uses_transformed_origin() {
     assert_eq!(pb_bounds.finish(), Some((10.0, 20.0, 14.0, 24.0)));
 }
 
-#[test]
-fn scan_row_crossing_probe_cap_and_event_limit_preserve_in_bounds_coverage() {
-    let plan = RenderPlan {
+fn single_row_plan() -> RenderPlan {
+    RenderPlan {
         placement: Placement {
             left: 0,
             top: 0,
@@ -481,7 +480,12 @@ fn scan_row_crossing_probe_cap_and_event_limit_preserve_in_bounds_coverage() {
         crisp_edges: false,
         embolden_aux: false,
         cell_accumulation: false,
-    };
+    }
+}
+
+#[test]
+fn scan_row_crossing_probe_cap_preserves_in_bounds_coverage() {
+    let plan = single_row_plan();
     let mut scan = ScanScratch::default();
     let hourglass = [[2.0, 0.0, 4.0, 1.0], [2.0, 1.0, 4.0, 0.0]];
     let mut base = vec![0u8; 8];
@@ -501,14 +505,26 @@ fn scan_row_crossing_probe_cap_and_event_limit_preserve_in_bounds_coverage() {
     let mut out = vec![0u8; 8];
     rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
     assert_eq!(out, base);
+}
 
-    // Exceed MAX_ROW_Y_EVENTS with additional crossings and verify in-bounds output stays intact.
-    for k in 0..70 {
-        let x = 300.0 + k as f32 * 2.0;
-        segs.push([x, 0.0, x + 1.0, 1.0]);
-        segs.push([x, 1.0, x + 1.0, 0.0]);
+#[test]
+fn scan_row_y_event_limit_preserves_in_bounds_coverage() {
+    let plan = single_row_plan();
+    let mut scan = ScanScratch::default();
+    let hourglass = [[2.0, 0.0, 4.0, 1.0], [2.0, 1.0, 4.0, 0.0]];
+    let mut base = vec![0u8; 8];
+    rasterize_segments(&hourglass, &plan, &mut scan, &mut base, None);
+    assert!(base[2] > 0 && base[2] == base[3]);
+
+    // Separate row without probe-heavy edges: 8 canceling pairs intersecting at (32, 0.5) yield
+    // 112 pairwise crossings, hitting MAX_ROW_Y_EVENTS before MAX_ROW_CROSSING_PROBES.
+    let mut segs = hourglass.to_vec();
+    for k in 0..8 {
+        let dx = k as f32;
+        segs.push([16.0 + dx, 0.0, 48.0 - dx, 1.0]);
+        segs.push([48.0 - dx, 1.0, 16.0 + dx, 0.0]);
     }
-    let mut out_many = vec![0u8; 8];
-    rasterize_segments(&segs, &plan, &mut scan, &mut out_many, None);
-    assert_eq!(out_many, base);
+    let mut out = vec![0u8; 8];
+    rasterize_segments(&segs, &plan, &mut scan, &mut out, None);
+    assert_eq!(out, base);
 }

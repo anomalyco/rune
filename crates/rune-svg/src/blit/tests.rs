@@ -540,14 +540,17 @@ fn svg_dimensions_and_cover_reject_scale_and_translation_overflow() {
     assert_eq!(tiny.render(&RenderOptions::default()).unwrap_err().as_str(), expected);
     assert_eq!(render_compiled_svg_cover_pixmap(&tiny, 8, &opts).unwrap_err().as_str(), expected);
 
+    let tiny_38_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-38" height="1e-38"/>"#;
+    assert_eq!(render_svg_rgba(tiny_38_svg, 100, &opts).unwrap_err().as_str(), expected);
+    let tiny_38 = compile_svg(tiny_38_svg, &opts).unwrap();
     assert_eq!(
-        render_svg_rgba(
-            br#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-38" height="1e-38"/>"#,
-            100,
-            &opts,
-        )
-        .unwrap_err()
-        .as_str(),
+        tiny_38
+            .render(&RenderOptions {
+                target_px: [100, 100],
+                ..RenderOptions::default()
+            })
+            .unwrap_err()
+            .as_str(),
         expected
     );
     assert_eq!(
@@ -586,6 +589,16 @@ fn marker_orient_overflow_and_large_coordinate_bisect() {
         let (tf, _, _) = marker_transform(&doc, doc.root, placement, 1.0, [10.0, 10.0], 12.0).unwrap();
         assert_eq!(tf, Transform::IDENTITY, "orient={raw}");
     }
+    let doc_grad = XmlDoc::parse(
+        r#"<marker orient="100grad" markerWidth="4" markerHeight="4"/>"#,
+        &mut CompileBudget::root(),
+    )
+    .unwrap();
+    let (tf_grad, _, _) = marker_transform(&doc_grad, doc_grad.root, placement, 1.0, [10.0, 10.0], 12.0).unwrap();
+    let (sin90, cos90) = std::f32::consts::FRAC_PI_2.sin_cos();
+    assert!((tf_grad.xx - cos90).abs() < 1e-5 && (tf_grad.xy - sin90).abs() < 1e-5);
+    assert!((tf_grad.yx + sin90).abs() < 1e-5 && (tf_grad.yy - cos90).abs() < 1e-5);
+    assert_eq!((tf_grad.x, tf_grad.y), (0.0, 0.0));
     let mut budget = CompileBudget::root();
     let doc = XmlDoc::parse(r#"<marker orient="auto" markerWidth="4" markerHeight="4"/>"#, &mut budget).unwrap();
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {

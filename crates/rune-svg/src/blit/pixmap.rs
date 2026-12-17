@@ -353,8 +353,10 @@ impl Pixmap {
 
     #[inline]
     fn pixel_clamped(&self, x: i32, y: i32) -> [u8; 4] {
-        let cx = x.clamp(0, self.width as i32 - 1) as usize;
-        let cy = y.clamp(0, self.height as i32 - 1) as usize;
+        let max_x = self.width.min(i32::MAX as u32) as i32 - 1;
+        let max_y = self.height.min(i32::MAX as u32) as i32 - 1;
+        let cx = x.clamp(0, max_x) as usize;
+        let cy = y.clamp(0, max_y) as usize;
         let idx = (cy * self.width as usize + cx) * 4;
         [
             self.data[idx],

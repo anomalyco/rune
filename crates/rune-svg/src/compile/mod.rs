@@ -623,11 +623,12 @@ impl CompiledSvg {
         } else if let Some(vb) = self.root_view_box {
             view_box_transform(vb, 0.0, 0.0, w as f32, h as f32, self.root_par)
         } else {
-            let sx = (f64::from(w) / f64::from(iw.max(1e-6))) as f32;
-            let sy = (f64::from(h) / f64::from(ih.max(1e-6))) as f32;
-            if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0
-                || !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0
-            {
+            if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
+                return Err(SvgError::new("SVG has invalid or zero dimensions"));
+            }
+            let sx = (f64::from(w) / f64::from(iw)) as f32;
+            let sy = (f64::from(h) / f64::from(ih)) as f32;
+            if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
                 return Err(SvgError::new("SVG has invalid or zero dimensions"));
             }
             Transform::new(sx, 0.0, 0.0, sy, 0.0, 0.0)
