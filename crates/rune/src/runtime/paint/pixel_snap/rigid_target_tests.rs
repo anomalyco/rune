@@ -437,9 +437,9 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let scroll_id = rt.tree.nodes[scroll_idx].id;
     assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
-    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
-    rt.wheel(150.0, 160.0, 80.0);
+    rt.wheel(150.0, 160.0, 160.0);
     rt.frame(1.0 / 60.0);
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
@@ -933,5 +933,64 @@ fn keep_deadband_scales_with_device_quantum_and_preserves_unit_floor() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
+    use crate::render::KIND_RECT;
+    use crate::Live;
+
+    struct State {
+        lead_h: f32,
+        open: bool,
+        frac: Live<f32>,
+    }
+    const RED: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut fold = col().key("fold").w_full().fold_glide(rune_motion::Spring::new(0.20, 0.0))
+            .child(el().key("hdr").w_full().h(20.0));
+        if s.open {
+            fold = fold.child(el().key("body").w_full().h(40.0));
+        }
+        let target = el().key("frac-row").w_full().h(100.0).live_h_frac(&s.frac).fill(RED);
+        let stack = col().key("stack").w_full().growth(GrowthSpec::default()).children([fold, target]);
+        let content = col().w_full().child(el().key("lead").w_full().h(s.lead_h)).child(stack);
+        col().key("scroll").size(200.0, 400.0).scroll(ScrollSpec::stick_bottom()).child(content)
+    }
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let mut rt = Runtime::new(
+            State { lead_h: 20.0, open: true, frac: Live::new(0.5) },
+            view,
+            (200.0, 400.0),
+            Env::new(true, scale),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            s.lead_h = 80.0;
+            s.open = false;
+            tx.animated();
+        });
+        let mut saw_moving_growth_row = false;
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+            let row_idx = rt.tree.nodes.iter().position(|n| n.named("frac-row")).unwrap();
+            let row_id = rt.tree.nodes[row_idx].id;
+            if rt.core().paint.row_h_at(row_idx) >= 0.0 && rt.core().scene.rest(row_id).is_some() {
+                saw_moving_growth_row = true;
+            }
+            let rect = rt.instances.iter().find(|i| {
+                i.params[1] == KIND_RECT && i.fill[0] > 0.99 && i.fill[1] < 0.01 && i.fill[2] < 0.01
+            }).unwrap_or_else(|| panic!("scale={scale}: missing frac-row rect instance"));
+            let want_h_px = 50.0 * scale;
+            assert!(
+                (rect.rect[3] - want_h_px).abs() <= 1.0 + 1e-3,
+                "scale={scale}: expected painted height ~{want_h_px} px (50 pt), got {} px",
+                rect.rect[3]
+            );
+        }
+        assert!(saw_moving_growth_row, "scale={scale}: expected animating growth_row in scroll");
     }
 }

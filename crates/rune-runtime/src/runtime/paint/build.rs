@@ -446,7 +446,15 @@ impl PaintBuildCoreExt for RuntimeCore {
             let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
             let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
             let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
-            let rest = if snaps && animating && !steps { self.scene.rest(n.id) } else { None };
+            let rest = if snaps && animating && !steps {
+                self.scene.rest(n.id).or_else(|| {
+                    pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh)).in_scroll
+                        .then(|| motion_cold::in_scroll_rest_fallback(&self.scene, n.id, s))
+                        .flatten()
+                })
+            } else {
+                None
+            };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
@@ -527,7 +535,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
                 self.paint.pixel_snap.layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
-            let r_paint_exact = sp.r_paint_exact;
+            let mut r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer_with_shift(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
@@ -546,7 +554,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                         row_h, exact_snap, unscaled, is_flight, flight_dest_none: flight_dest.is_none(),
                         has_children, rest, size_frac, off_d_rest, off_d_now, off_travel,
                         parent_off_shift, parent_off_travel, pinh: &pinh, pcold: pcold_snap, s, rigid, eff_shift,
-                        r_paint_exact, sp_unscaled_px: sp.unscaled_px, raw_edges, press_off_by,
+                        r_paint_exact: &mut r_paint_exact, sp_unscaled_px: sp.unscaled_px, raw_edges, press_off_by,
                         frac_rest_edges, self_origin_px, self_delta_px, cap_thin, snap_layer, sc, marquee_snap,
                     },
                 )
