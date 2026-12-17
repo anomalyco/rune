@@ -10,7 +10,7 @@ use rune::{El, Icon, Tx, col, el, icon, row, text};
 use rune_headless::CalendarNavAction;
 
 pub use self::field::DateField;
-use crate::{DateValue, Kit, State, Weekday, glyphs};
+use crate::{DateValue, FocusRingMetrics, Kit, State, Weekday, glyphs};
 pub use rune_headless::{
     CalendarDay, CalendarMonth, CalendarRangeState, DateFieldState, DateLabels, DatePickerEffect,
     DatePickerEvent, DatePickerPhase, DatePickerState, DatePopoverPhase, DateRange, DateSegment,
@@ -160,6 +160,7 @@ impl DatePicker {
             text_faint: rune::Color,
             text_contrast: rune::Color,
             border_focus: rune::Color,
+            focus_ring: FocusRingMetrics,
             hover: rune::Color,
             pressed: rune::Color,
             contrast_hover: rune::Color,
@@ -202,6 +203,7 @@ impl DatePicker {
             text_faint: k.c.text_faint,
             text_contrast: k.c.text_contrast,
             border_focus: k.c.border_focus,
+            focus_ring: k.focus_ring_metrics_or(FocusRingMetrics { width: 2.0, offset: 1.0 }),
             hover: k.c.hover,
             pressed: k.c.pressed,
             contrast_hover: k.on(k.c.contrast_hover, k.c.bg_contrast),
@@ -353,7 +355,7 @@ impl DatePicker {
                     (day_tok.text_base, day_tok.ui_compact)
                 };
                 if !d.widget_disabled {
-                    cell = cell.focus_ring(2.0, 1.0, day_tok.border_focus);
+                    cell = cell.focus_ring(day_tok.focus_ring.width, day_tok.focus_ring.offset, day_tok.border_focus);
                 }
                 let day = d.day.date.day();
                 let label = match DAY_LABELS.get(usize::from(day)) {

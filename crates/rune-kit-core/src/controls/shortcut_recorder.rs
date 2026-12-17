@@ -116,7 +116,8 @@ fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> E
         Keybind::new(&labels).build(k)
     };
     let field = row().w(width).h(k.text_size(32.0)).px(8.0).center_y().radius(k.radius.md).fill(k.c.bg_base);
-    k.focus_ring(field.border(1.0, border).child(inner.a11y_hidden()), 2.0, 2.0)
+    let fr = k.focus_ring_metrics();
+    k.focus_ring(field.border(1.0, border).child(inner.a11y_hidden()), fr.width, fr.offset)
 }
 
 fn wrap_field(k: &Kit, key: &str, width: f32, state: &ShortcutRecorderState, message: Message, control: El) -> El {

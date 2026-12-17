@@ -4,7 +4,7 @@ use rune::{Color, El, el, icon, row, text};
 
 use super::super::actions::{compose_help_with_shortcut, format_shortcut};
 use super::{ResolvedWidth, SegmentGlyph, SegmentedControl};
-use crate::{Acts, Kit, SegmentedLook, State, headless};
+use crate::{Acts, FocusRingMetrics, Kit, SegmentedLook, State, headless};
 
 fn surface_ring(e: El, width: f32, color: Color, flat: bool) -> El {
     if width > 0.0 && color.a > 0.0 {
@@ -112,6 +112,7 @@ impl SegmentedControl {
             }
             _ => {}
         }
+        let focus_ring = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
         let mut seg_items = Vec::with_capacity(count);
         let mut extras = self.segments.into_iter();
         for (i, mut l) in self.labels.into_iter().enumerate() {
@@ -241,7 +242,7 @@ impl SegmentedControl {
             if let Some(trailing) = extra.trailing {
                 seg = seg.child(trailing);
             }
-            let mut seg = k.focus_ring_state(seg, 2.0, -2.0, st == State::Focus);
+            let mut seg = k.focus_ring_state(seg, focus_ring.width, focus_ring.offset, st == State::Focus);
             if uses_grid {
                 seg = seg.grid_cell(i);
             }
