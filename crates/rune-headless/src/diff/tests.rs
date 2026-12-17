@@ -683,3 +683,101 @@ fn strip_ansi_handles_dcs_sos_pm_apc_nf_fp_fs_and_unquote_c_escapes() {
     assert_eq!(files[0].old_path.as_deref(), Some("x\x07y\x08z"));
     assert_eq!(files[0].new_path.as_deref(), Some("p\x0cq\x0br"));
 }
+
+#[test]
+fn diff_state_clears_highlights_and_selection_guards_logo_rtl_and_bounds() {
+    let fd = FileDiff::from_texts_with_context("f.rs", "l1\nl2\nl3\n", "l1\nL2\nl3\n", 1);
+    let mut st = DiffState::new(vec![fd.clone()]);
+
+    // `set_files` clears stale highlights.
+    st.set_highlights(vec![DiffHighlight {
+        file: 0,
+        side: Side::New,
+        line_number: 2,
+        range: 0..2,
+        key: "hl-0".into(),
+        active: true,
+    }]);
+    assert_eq!(st.highlights_for(0, Side::New, 2).count(), 1);
+    st.set_files(vec![fd]);
+    assert_eq!(st.highlights_for(0, Side::New, 2).count(), 0);
+
+    // `apply_cursor_row` clears selection when `!extend`, including when clamped at a boundary.
+    assert_eq!(st.handle_key(&key(Key::Down), 10), DiffKeyAction::Handled);
+    assert!(matches!(
+        st.handle_key(&shift(Key::Down), 10),
+        DiffKeyAction::SelectionChanged(Some(_))
+    ));
+    assert_eq!(
+        st.handle_key(&key(Key::Down), 10),
+        DiffKeyAction::SelectionChanged(None)
+    );
+    assert_eq!(st.selection(), None);
+
+    assert_eq!(st.handle_key(&key(Key::Home), 10), DiffKeyAction::Handled);
+    assert!(matches!(
+        st.handle_key(&shift(Key::Home), 10),
+        DiffKeyAction::SelectionChanged(Some(_))
+    ));
+    assert!(st.step_line(-1, false));
+    assert_eq!(st.selection(), None);
+
+    // `Shift+Logo+Down` is ignored and preserves cursor and selection.
+    let before_cursor = st.cursor();
+    let shift_logo_down = KeyEvent {
+        key: Key::Down,
+        mods: Mods {
+            shift: true,
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(st.handle_key(&shift_logo_down, 10), DiffKeyAction::Ignored);
+    assert_eq!(st.cursor(), before_cursor);
+    assert_eq!(st.selection(), None);
+
+    // `handle_key_with_rtl` reverses `Left`/`Right` split-side switching when `rtl` is true.
+    st.set_mode(DiffMode::Split);
+    st.set_cursor(Some(DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 2,
+        side: Side::New,
+    }));
+    assert_eq!(
+        st.handle_key_with_rtl(&key(Key::Right), 10, true),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::Old));
+    assert_eq!(
+        st.handle_key_with_rtl(&key(Key::Left), 10, true),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::New));
+    assert_eq!(
+        st.handle_key_with_rtl(&key(Key::Left), 10, false),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::Old));
+
+    // `set_selection` filters out-of-bounds `file`, `hunk`, or `line` endpoints to `None`.
+    let valid = DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 0,
+        side: Side::New,
+    };
+    for bad in [
+        DiffLineRef { file: 1, ..valid },
+        DiffLineRef { hunk: 1, ..valid },
+        DiffLineRef { line: 99, ..valid },
+    ] {
+        st.set_selection(Some(DiffLineRange::single(valid)));
+        assert!(st.selection().is_some());
+        st.set_selection(Some(DiffLineRange { anchor: valid, focus: bad }));
+        assert_eq!(st.selection(), None);
+        st.set_selection(Some(DiffLineRange::single(valid)));
+        st.set_selection(Some(DiffLineRange { anchor: bad, focus: valid }));
+        assert_eq!(st.selection(), None);
+    }
+}
