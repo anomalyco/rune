@@ -130,9 +130,9 @@ fn char_script_tag_and_script_runs_preserve_marks_and_extensions() {
 #[test]
 fn script_runs_include_cjk_common_punctuation_and_preserve_neighboring_cjk_script() {
     let hani_only = build_script_map([(b"Hani", "UserZH")]);
-    let slice_runs = |s: &str, map: &super::ScriptFallbackMap| -> Vec<(&str, [u8; 4])> {
+    fn slice_runs<'a>(s: &'a str, map: &super::ScriptFallbackMap) -> Vec<(&'a str, [u8; 4])> {
         script_runs(s, map).into_iter().map(|(r, t)| (&s[r], t)).collect()
-    };
+    }
     assert_eq!(slice_runs("hi 测试？，。！：； end", &hani_only), vec![("测试？，。！：；", *b"Hani")]);
     assert_eq!(slice_runs("hello？world", &hani_only), vec![("？", *b"Hani")]);
     assert_eq!(slice_runs("？", &hani_only), vec![("？", *b"Hani")]);
