@@ -62,7 +62,7 @@ pub(super) fn apply_sgr(style: &mut AnsiStyle, params: &[u8]) {
 }
 
 fn apply_colon_sgr(style: &mut AnsiStyle, seg: &[u8]) {
-    let mut parts = [None; 8];
+    let mut parts = [None; 10];
     let mut count = 0;
     for sub in seg.split(|&b| b == b':') {
         if count >= parts.len() {
@@ -126,10 +126,11 @@ fn parse_colon_color(rest: &[Option<u16>]) -> Option<AnsiColor> {
             u8::try_from(idx).ok().map(AnsiColor::Indexed)
         }
         2 => {
-            // ISO-8613-6 allows `2:colorspace:r:g:b` (with optional empty colorspace `2::r:g:b`)
-            // as well as the 4-part shorthand `2:r:g:b`.
+            // ISO-8613-6 allows `2:colorspace:r:g:b` (with optional empty colorspace `2::r:g:b`
+            // and optional trailing tolerance fields) as well as the 4-part shorthand `2:r:g:b`;
+            // all three RGB channel values are required.
             let (r, g, b) = if rest.len() >= 5 {
-                (rest[2].unwrap_or(0), rest[3].unwrap_or(0), rest[4].unwrap_or(0))
+                (rest[2]?, rest[3]?, rest[4]?)
             } else if rest.len() == 4 {
                 (rest[1]?, rest[2]?, rest[3]?)
             } else {

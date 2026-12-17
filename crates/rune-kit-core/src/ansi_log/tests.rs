@@ -731,3 +731,90 @@ fn log_view_invalidates_row_memo_and_enforces_per_row_span_budget() {
     assert!(row_runs.iter().any(|r| r.display.as_ref() == "HEAD B1 C1"));
     assert!(row_runs.iter().any(|r| r.display.as_ref() == "R2A R2B R2C"));
 }
+
+#[test]
+fn push_flushes_incomplete_utf8_from_push_bytes_in_order() {
+    let mut log = AnsiLog::new();
+    log.push_bytes(&[0xE2, 0x82]);
+    assert!(log.has_pending_escape());
+    assert_eq!(log.pending_escape_bytes(), 2);
+    log.push("ok");
+    assert!(!log.has_pending_escape());
+    assert_eq!(log.plain_text(), "\u{FFFD}ok");
+    // A trailing continuation byte must not splice with the already-flushed prefix.
+    log.push_bytes(&[0xAC]);
+    log.finish();
+    assert_eq!(log.plain_text(), "\u{FFFD}ok\u{FFFD}");
+
+    // Empty `push("")` remains a no-op and does not split an in-flight UTF-8 sequence.
+    let mut empty_mid = AnsiLog::new();
+    empty_mid.push_bytes(&[0xE2, 0x82]);
+    empty_mid.push("");
+    assert!(empty_mid.has_pending_escape());
+    assert_eq!(empty_mid.plain_text(), "");
+    empty_mid.push_bytes(&[0xAC]);
+    empty_mid.finish();
+    assert_eq!(empty_mid.plain_text(), "€");
+
+    // Replacement character inherits the active style prior to escapes in the new `push`.
+    let mut styled = AnsiLog::new();
+    styled.push_bytes(b"\x1b[32m\xF0\x9F");
+    styled.push("\x1b[31mred");
+    styled.finish();
+    let line = styled.line(0).expect("line 0");
+    assert_eq!(line.text(), "\u{FFFD}red");
+    let runs = line.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(&line.text()[runs[0].start..runs[0].end], "\u{FFFD}");
+    assert_eq!(runs[0].style.fg, Some(AnsiColor::Indexed(2)));
+    assert_eq!(&line.text()[runs[1].start..runs[1].end], "red");
+    assert_eq!(runs[1].style.fg, Some(AnsiColor::Indexed(1)));
+
+    // Trailing incomplete UTF-8 still flushes cleanly on `finish()` alone.
+    let mut tail = AnsiLog::new();
+    tail.push_bytes(b"hi\xE2");
+    tail.finish();
+    assert_eq!(tail.plain_text(), "hi\u{FFFD}");
+    assert!(!tail.has_pending_escape());
+}
+
+#[test]
+fn colon_sgr_truecolor_handles_nine_parts_and_rejects_omitted_channels() {
+    let valid = AnsiLog::parse(concat!(
+        "\x1b[38:2::1:2:3;48:2:0:10:20:30:0:5:1;58:2:1:40:50:60:0:0:0ma",
+        "\x1b[38:2::0:0:0mb",
+        "\x1b[38:2:7:8:9mc",
+        "\x1b[38:2:0:11:22:33:0:0:0:9md",
+    ));
+    let runs = valid.line(0).expect("line 0").runs();
+    assert_eq!(runs.len(), 4);
+    assert_eq!(runs[0].style.fg, Some(AnsiColor::Rgb(1, 2, 3)));
+    assert_eq!(runs[0].style.bg, Some(AnsiColor::Rgb(10, 20, 30)));
+    assert_eq!(runs[0].style.underline_color, Some(AnsiColor::Rgb(40, 50, 60)));
+    assert_eq!(runs[1].style.fg, Some(AnsiColor::Rgb(0, 0, 0)));
+    assert_eq!(runs[2].style.fg, Some(AnsiColor::Rgb(7, 8, 9)));
+    assert_eq!(runs[3].style.fg, Some(AnsiColor::Rgb(11, 22, 33)));
+
+    let invalid_cases = [
+        "\x1b[38:2::::m",
+        "\x1b[48:2::::m",
+        "\x1b[58:2::::m",
+        "\x1b[38:2::10::30m",
+        "\x1b[38:2::10:20:m",
+        "\x1b[38:2:0::20:30m",
+        "\x1b[38:2:10:20:m",
+        "\x1b[38:2:0:10:20::0:0:0m",
+        "\x1b[38:2::256:0:0m",
+    ];
+    let mut seeded = AnsiLog::new();
+    seeded.push("\x1b[31;42;58;5;3m");
+    for seq in invalid_cases {
+        seeded.push(seq);
+        assert_eq!(seeded.active_style().fg, Some(AnsiColor::Indexed(1)), "seq={seq:?}");
+        assert_eq!(seeded.active_style().bg, Some(AnsiColor::Indexed(2)), "seq={seq:?}");
+        assert_eq!(seeded.active_style().underline_color, Some(AnsiColor::Indexed(3)), "seq={seq:?}");
+    }
+
+    let plain = AnsiLog::parse("\x1b[38:2::::mplain");
+    assert!(plain.line(0).expect("line 0").is_plain());
+}

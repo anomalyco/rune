@@ -164,6 +164,7 @@ impl CodeLayoutSnapshot {
             style: opts.style,
             measurer,
             display: display.into_owned().into_boxed_str(),
+            folded_source: (folds.has_collapsed() || !byte_map.is_empty()).then(|| Box::from(source)),
             line_starts: starts.into_boxed_slice(),
             line_ends,
             visible_lines: visible_lines.into_boxed_slice(),
@@ -267,25 +268,34 @@ impl CodeLayoutSnapshot {
         self.rows.visible_lines.get(vis_idx).copied()
     }
 
-    /// Maps an authored UTF-8 `byte` offset (clamped to `source_len`) to 0-based `(line, col)`.
+    fn floor_source_char_boundary(&self, byte: usize) -> usize {
+        let clamped = byte.min(self.source_len());
+        let source: &str = self.rows.folded_source.as_deref().unwrap_or(&self.rows.display);
+        source.floor_char_boundary(clamped)
+    }
+
+    /// Maps an authored UTF-8 `byte` offset (clamped to `source_len` and floored to a valid char
+    /// boundary) to 0-based `(line, col)`.
     pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
         if self.rows.line_starts.is_empty() {
             return (0, 0);
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let next = self.rows.line_starts.partition_point(|&s| s <= clamped);
         let line = next.saturating_sub(1);
         (line, clamped.saturating_sub(self.rows.line_starts[line]))
     }
 
     /// Maps a 0-based `(line, col)` pair to an authored UTF-8 byte offset, clamping `line` to the
-    /// last line and `col` to that line's content end (so out-of-range columns stay on `line`).
+    /// last line and `col` to that line's content end (floored to a valid char boundary so
+    /// out-of-range columns stay on `line`).
     pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
         if self.rows.line_starts.is_empty() {
             return 0;
         }
         let idx = line.min(self.rows.line_starts.len() - 1);
-        self.rows.line_starts[idx].saturating_add(col).min(self.rows.line_ends[idx])
+        let raw = self.rows.line_starts[idx].saturating_add(col).min(self.rows.line_ends[idx]);
+        self.floor_source_char_boundary(raw)
     }
 
     /// Maps an authored byte offset to a displayed byte offset across collapsed folds in
@@ -314,13 +324,14 @@ impl CodeLayoutSnapshot {
         Some(rows[next.saturating_sub(1).min(rows.len() - 1)])
     }
 
-    /// Returns the rendered [`VisualRow`] holding authored UTF-8 `byte` (clamped to `source_len`;
+    /// Returns the rendered [`VisualRow`] holding authored UTF-8 `byte` (clamped to `source_len`
+    /// and floored to a valid char boundary;
     /// bytes inside a collapsed fold body snap to the first visual row of the enclosing header).
     pub fn visual_row_for_byte(&self, byte: usize) -> Option<VisualRow> {
         if self.rows.visual_rows.is_empty() {
             return None;
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let (src_line, _) = self.byte_to_line_col(clamped);
         let metrics = self.visible_line_for_source(src_line)?;
         if self.folds.is_line_hidden(src_line) {
@@ -345,13 +356,14 @@ impl CodeLayoutSnapshot {
     }
 
     /// Text-local `[x, y]` coordinates in points for authored UTF-8 `byte` (clamped to
-    /// `source_len`; bytes inside a collapsed fold body snap to the start of the enclosing fold
+    /// `source_len` and floored to a valid char boundary; bytes inside a collapsed fold body snap
+    /// to the start of the enclosing fold
     /// header's first visual row).
     pub fn position_for_byte(&self, byte: usize) -> [f32; 2] {
         if self.rows.visual_rows.is_empty() {
             return [0.0, 0.0];
         }
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let Some(row) = self.visual_row_for_byte(clamped) else {
             return [0.0, 0.0];
         };
@@ -416,9 +428,10 @@ impl CodeLayoutSnapshot {
         self.visual_row_for_line_col(line, col).map_or(0.0, |r| r.y)
     }
 
-    /// Builds a [`SourceAnchor`] for authored UTF-8 `byte` with `pixel_offset`.
+    /// Builds a [`SourceAnchor`] for authored UTF-8 `byte` (clamped to `source_len` and floored
+    /// to a valid char boundary) with `pixel_offset`.
     pub fn anchor_for_byte(&self, byte: usize, pixel_offset: f32) -> SourceAnchor {
-        let clamped = byte.min(self.source_len());
+        let clamped = self.floor_source_char_boundary(byte);
         let (line, col) = self.byte_to_line_col(clamped);
         let offset = if pixel_offset.is_finite() { pixel_offset } else { 0.0 };
         SourceAnchor { line, col, byte: clamped, pixel_offset: offset }

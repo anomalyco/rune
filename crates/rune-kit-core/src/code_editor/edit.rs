@@ -6,10 +6,13 @@ use rune::{BudgetScope, Caret, InputBudget, Key, KeyEvent, TextEdit};
 
 use super::brackets::{handle_auto_close_backspace, handle_auto_close_char};
 
+/// Maximum column width accepted for [`IndentStyle::Spaces`].
+const MAX_INDENT_SPACES: usize = 256;
+
 /// Indentation inserted by `Tab` and auto-indent, and removed by `Shift+Tab`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndentStyle {
-    /// Insert up to `n` ASCII spaces (minimum 1; defaults to 4).
+    /// Insert up to `n` ASCII spaces (clamped to `1..=256`; defaults to 4).
     Spaces(usize),
     /// Insert a literal tab character (`\t`), with `Shift+Tab` removing one tab or up to 4 spaces.
     Tabs,
@@ -22,10 +25,18 @@ impl Default for IndentStyle {
 }
 
 impl IndentStyle {
-    /// Column width of one indentation stop (clamped to at least 1).
+    /// Column width of one indentation stop (clamped to `1..=256`).
     pub const fn width(self) -> usize {
         match self {
-            Self::Spaces(n) => if n == 0 { 1 } else { n },
+            Self::Spaces(n) => {
+                if n == 0 {
+                    1
+                } else if n > MAX_INDENT_SPACES {
+                    MAX_INDENT_SPACES
+                } else {
+                    n
+                }
+            }
             Self::Tabs => 4,
         }
     }
@@ -37,7 +48,7 @@ impl IndentStyle {
             Self::Spaces(2) => Cow::Borrowed("  "),
             Self::Spaces(4) => Cow::Borrowed("    "),
             Self::Spaces(8) => Cow::Borrowed("        "),
-            Self::Spaces(n) => Cow::Owned(" ".repeat(n.max(1))),
+            Self::Spaces(n) => Cow::Owned(" ".repeat(n.clamp(1, MAX_INDENT_SPACES))),
         }
     }
 }
@@ -405,7 +416,7 @@ pub fn indent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
     for (block_start, block_end) in runs {
         let slice = &edit.text[block_start..block_end];
         let lines = slice.bytes().filter(|&b| b == b'\n').count() + 1;
-        let mut out = String::with_capacity(slice.len() + lines * ulen);
+        let mut out = String::with_capacity(slice.len().saturating_add(lines.saturating_mul(ulen)));
         let mut offset = block_start;
         for (idx, line) in slice.split('\n').enumerate() {
             if idx > 0 {
@@ -433,12 +444,13 @@ pub fn indent_selection(edit: &mut TextEdit, style: IndentStyle) -> bool {
             // Preserve a non-empty selection starting at column 0; shift collapsed carets and
             // interior selection endpoints along with their line's text.
             let (new_a, new_b) = if e.start == e.end {
-                let shift = line_starts.partition_point(|&ls| ls <= e.start) * ulen;
-                (e.start + shift, e.start + shift)
+                let shift = line_starts.partition_point(|&ls| ls <= e.start).saturating_mul(ulen);
+                let pos = e.start.saturating_add(shift);
+                (pos, pos)
             } else {
-                let shift_a = line_starts.partition_point(|&ls| ls < e.start) * ulen;
-                let shift_b = line_starts.partition_point(|&ls| ls < e.end) * ulen;
-                (e.start + shift_a, e.end + shift_b)
+                let shift_a = line_starts.partition_point(|&ls| ls < e.start).saturating_mul(ulen);
+                let shift_b = line_starts.partition_point(|&ls| ls < e.end).saturating_mul(ulen);
+                (e.start.saturating_add(shift_a), e.end.saturating_add(shift_b))
             };
             let c = e.to_caret(new_a, new_b);
             if e.primary {
@@ -591,14 +603,14 @@ fn single_caret_indent(text: &str, caret: usize, style: IndentStyle) -> Cow<'sta
     match style {
         IndentStyle::Tabs => Cow::Borrowed("\t"),
         IndentStyle::Spaces(raw) => {
-            let tab_w = raw.max(1);
+            let tab_w = raw.clamp(1, MAX_INDENT_SPACES);
             let line_start = line_start_of(text, caret);
             let mut col = 0usize;
             for c in text[line_start..caret].chars() {
                 if c == '\t' {
-                    col += tab_w - (col % tab_w);
+                    col = col.saturating_add(tab_w - (col % tab_w));
                 } else {
-                    col += 1;
+                    col = col.saturating_add(1);
                 }
             }
             let spaces = tab_w - (col % tab_w);
