@@ -9,7 +9,12 @@
 //! and ISOBMFF container). SVG is handled separately before this check. The same Chrome list
 //! applies in Safari and Firefox so an app accepts and refuses the same formats in every
 //! browser instead of relying on browser-specific decoders such as TIFF, HEIC/HEIF or JPEG 2000.
-use super::{ImageError, ImageLimits, RasterFormat, avif, jxl};
+use super::{ImageError, ImageLimits, RasterFormat};
+
+pub(crate) mod bmff;
+pub(crate) mod exr_probe;
+pub(crate) mod jxl_probe;
+pub(crate) mod ktx2_probe;
 /// Maximum file prefix (in bytes) scanned for AVIF sequence (`avis`) container metadata.
 pub(super) const MAX_AVIS_SCAN_BYTES: usize = 256 * 1024;
 /// Maximum number of frames accepted in a web AVIF sequence (`avis`).
@@ -40,7 +45,7 @@ pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
 
 #[cfg_attr(not(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))), allow(dead_code))]
 pub(super) fn check_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    if crate::exr::is_exr(bytes) || crate::heif::is_heif(bytes) {
+    if exr_probe::is_exr(bytes) || bmff::is_heif(bytes) {
         return Err(ImageError(
             "unsupported image format (web accepts only formats Chrome decodes)".into(),
         ));
@@ -68,19 +73,18 @@ pub(crate) fn probe_with_limits(
         check_ico(bytes, limits).map(|dims| (RasterFormat::Ico, dims))
     } else if let Some(kind) = avif_kind(bytes) {
         match kind {
-            AvifKind::Still => avif::dimensions_with_limits(bytes, limits),
+            AvifKind::Still => bmff::avif_dimensions_with_limits(bytes, limits),
             AvifKind::Sequence => check_avis(bytes, limits),
         }
         .map(|dims| (RasterFormat::Avif, dims))
-    } else if jxl::is_jxl(bytes) {
-        jxl::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
-    } else if crate::heif::is_heif(bytes) {
-        crate::heif::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
-    } else if crate::exr::is_exr(bytes) {
-        crate::exr::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
-    } else if crate::ktx2::is_ktx2(bytes) {
-        crate::ktx2::probe_dimensions_with_limits(bytes, limits)
-            .map(|dims| (RasterFormat::Ktx2, dims))
+    } else if jxl_probe::is_jxl(bytes) {
+        jxl_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Jxl, dims))
+    } else if bmff::is_heif(bytes) {
+        bmff::heif_dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Heif, dims))
+    } else if exr_probe::is_exr(bytes) {
+        exr_probe::dimensions_with_limits(bytes, limits).map(|dims| (RasterFormat::Exr, dims))
+    } else if ktx2_probe::is_ktx2(bytes) {
+        ktx2_probe::probe_ktx2_dimensions(bytes, limits).map(|dims| (RasterFormat::Ktx2, dims))
     } else {
         Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
     }

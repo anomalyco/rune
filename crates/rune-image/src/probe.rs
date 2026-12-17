@@ -193,8 +193,7 @@ fn upright_size_for_validated(format: RasterFormat, bytes: &[u8], w: u32, h: u32
         RasterFormat::Gif | RasterFormat::Bmp | RasterFormat::Ico | RasterFormat::Exr => {
             Some([w, h])
         }
-        RasterFormat::Avif => crate::avif::upright_size(bytes, w, h),
-        RasterFormat::Heif => crate::heif::upright_size(bytes, w, h),
+        RasterFormat::Avif | RasterFormat::Heif => header::bmff::upright_size(bytes, w, h),
         // JPEG XL (ImageMetadata orientation) and KTX2 require deeper codestream inspection that
         // can vary by decoder; omit upright_size.
         RasterFormat::Jxl | RasterFormat::Ktx2 => None,
