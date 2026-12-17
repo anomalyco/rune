@@ -30,6 +30,11 @@ fn sanitize_non_neg(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
+#[inline]
+pub(super) fn finite_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 /// App-owned sortable list state (`SortableState::new()`), driven by an explicit state machine.
 #[derive(Debug, PartialEq)]
 pub struct SortableState {
@@ -211,11 +216,17 @@ impl SortableState {
                     | SortablePhase::PointerDragging { start_point, .. } => start_point[0],
                     _ => return false,
                 };
+                if !pointer_x.is_finite() || !start_x.is_finite() {
+                    return true;
+                }
                 (pointer_x - start_x).abs() > max
             }
             SortableCancelXPolicy::ContainerBounds(margin) => {
                 if !matches!(self.phase, SortablePhase::Pressed { .. } | SortablePhase::PointerDragging { .. }) {
                     return false;
+                }
+                if !pointer_x.is_finite() {
+                    return true;
                 }
                 let bounds = bounds_x.or_else(|| {
                     self.dragged_rect
@@ -287,6 +298,11 @@ impl SortableState {
         item_rect: Option<[f32; 4]>,
         scroll_offset: f32,
     ) {
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return;
+        }
+        let grab_offset = [finite_or_zero(grab_offset[0]), finite_or_zero(grab_offset[1])];
+        let scroll_offset = finite_or_zero(scroll_offset);
         self.guard = ReleaseGuard::new(point);
         self.start_scroll_offset = scroll_offset;
         self.current_scroll_offset = scroll_offset;

@@ -161,8 +161,15 @@ impl LiveSwipeSlot {
 #[derive(Default)]
 struct SwipeSlotMap(HashMap<String, Rc<LiveSwipeSlot>>);
 
+fn rest_swipe_slots(map: &mut SwipeSlotMap, _commit_gen: u64) {
+    map.0.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
+    if map.0.is_empty() {
+        map.0.shrink_to_fit();
+    }
+}
+
 fn live_slot(key: &str) -> Rc<LiveSwipeSlot> {
-    let slot = rune::runtime_slot(SwipeSlotMap::default, None);
+    let slot = rune::runtime_slot(SwipeSlotMap::default, Some(rest_swipe_slots));
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
     if let Some(existing) = map.get(key) {
@@ -274,7 +281,8 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
         let rtl = self.direction == Direction::Rtl;
         let reduced = self.reduced_motion || self.state.reduced_motion();
         let cfg = *self.state.config();
-        let action_w = self.action_width.unwrap_or(cfg.action_width);
+        let raw_w = self.action_width.unwrap_or(cfg.action_width);
+        let action_w = if raw_w.is_finite() && raw_w > 0.0 { raw_w } else { DEFAULT_ACTION_WIDTH };
         let leading_w = self.leading.len() as f32 * action_w;
         let trailing_w = self.trailing.len() as f32 * action_w;
         let allow_lead_full = self.leading_full_swipe.unwrap_or(cfg.leading_full_swipe) && first_is_enabled(&self.leading);
@@ -400,7 +408,8 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
                 .drag_threshold(f32::INFINITY)
                 .on_drag_handler(drag_handler);
 
-            if self.context_menu {
+            let context_menu = self.context_menu;
+            if context_menu {
                 let (sec_lens, sec_id) = (Rc::clone(lens), self.id.clone());
                 content = content.on_secondary_press_local_handler(PointerHandler::from_erased(
                     move |state: StateAccess<'_>, ev: PointerEvent, _| {
@@ -410,25 +419,29 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
                         }
                     },
                 ));
-                let (key_lens, key_id, key_slot) = (Rc::clone(lens), self.id.clone(), Rc::clone(&slot));
-                root_el = root_el.on_key_handler(KeyHandler::from_erased(
-                    move |state: StateAccess<'_>, ev: &KeyEvent, _| {
-                        if is_context_menu_key(ev) {
-                            let r = key_slot.rect.get();
-                            let pt = [r[0] + (r[2] * 0.5).min(48.0), r[1] + r[3] * 0.5];
-                            if let Some(swipe) = key_lens(state) {
-                                drop(swipe.open_context_menu(key_id.clone(), pt));
-                            }
-                            return true;
-                        }
-                        if ev.key == Key::Escape && let Some(swipe) = key_lens(state) && swipe.is_open(&key_id) {
-                            drop(swipe.close_row(key_id.clone()));
-                            return true;
-                        }
-                        false
-                    },
-                ));
             }
+            let (key_lens, key_id, key_slot) = (Rc::clone(lens), self.id.clone(), Rc::clone(&slot));
+            root_el = root_el.on_key_handler(KeyHandler::from_erased(
+                move |state: StateAccess<'_>, ev: &KeyEvent, _| {
+                    if context_menu && is_context_menu_key(ev) {
+                        let r = key_slot.rect.get();
+                        let pt = [r[0] + (r[2] * 0.5).min(48.0), r[1] + r[3] * 0.5];
+                        if let Some(swipe) = key_lens(state) {
+                            drop(swipe.open_context_menu(key_id.clone(), pt));
+                        }
+                        return true;
+                    }
+                    if ev.key == Key::Escape
+                        && ev.mods == rune::Mods::NONE
+                        && let Some(swipe) = key_lens(state)
+                        && swipe.is_open(&key_id)
+                    {
+                        drop(swipe.close_row(key_id.clone()));
+                        return true;
+                    }
+                    false
+                },
+            ));
         }
 
         root_el.child(content)

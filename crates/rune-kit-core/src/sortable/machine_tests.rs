@@ -602,3 +602,109 @@ fn auto_scroll_velocity_matches_drag_auto_scroll_ramp_and_bounds() {
     assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 0.0, 50.0, 300.0), None);
     assert_eq!(auto_scroll_velocity(&cfg, 300.0, 100.0, 200.0, 50.0, 0.0), None);
 }
+
+#[test]
+fn pointer_down_cancel_x_and_slop_guard_non_finite_coordinates() {
+    let mut layout = mixed_height_flat_layout();
+    let mut state = SortableState::new().cancel_outside_x(80.0);
+
+    // 1. Non-finite PointerDown coordinates are ignored while idle.
+    for bad_pt in [
+        [f32::NAN, 12.0],
+        [50.0, f32::NAN],
+        [f32::INFINITY, 12.0],
+        [50.0, f32::NEG_INFINITY],
+    ] {
+        state.step(
+            SortableEvent::PointerDown {
+                item_id: "a".into(),
+                item_label: "Short".into(),
+                group: None,
+                index: 0,
+                point: bad_pt,
+                grab_offset: [10.0, 10.0],
+            },
+            &layout,
+        );
+        assert_eq!(state.phase(), &SortablePhase::Idle, "bad point {bad_pt:?} must not enter Pressed");
+        assert!(!state.is_held());
+    }
+
+    // 2. Finite PointerDown sanitizes non-finite grab_offset and scroll_offset to 0.0.
+    layout.scroll_offset = f32::NAN;
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "a".into(),
+            item_label: "Short".into(),
+            group: None,
+            index: 0,
+            point: [50.0, 12.0],
+            grab_offset: [f32::NAN, f32::INFINITY],
+        },
+        &layout,
+    );
+    assert_eq!(state.start_scroll_offset(), 0.0);
+    assert_eq!(state.current_scroll_offset(), 0.0);
+    assert!(matches!(state.phase(), SortablePhase::Pressed { grab_offset, .. } if *grab_offset == [0.0, 0.0]));
+
+    // Subsequent non-finite PointerDown does not overwrite the valid Pressed state.
+    state.step(
+        SortableEvent::PointerDown {
+            item_id: "b".into(),
+            item_label: "Tall card".into(),
+            group: None,
+            index: 1,
+            point: [f32::NAN, 40.0],
+            grab_offset: [5.0, 5.0],
+        },
+        &layout,
+    );
+    assert!(matches!(state.phase(), SortablePhase::Pressed { item_id, .. } if item_id == "a"));
+
+    // 3. is_outside_cancel_x treats non-finite pointer_x or start_x as outside.
+    assert!(state.is_outside_cancel_x(f32::NAN, Some([0.0, 200.0])));
+    assert!(state.is_outside_cancel_x(f32::INFINITY, Some([0.0, 200.0])));
+    assert!(!state.is_outside_cancel_x(60.0, Some([0.0, 200.0])));
+
+    let mut bounds_state = SortableState::new().cancel_outside_bounds_x(20.0);
+    bounds_state.begin_pointer_down(
+        "a".into(),
+        "Short".into(),
+        None,
+        0,
+        [50.0, 12.0],
+        [0.0, 0.0],
+        None,
+        f32::NEG_INFINITY,
+    );
+    assert_eq!(bounds_state.start_scroll_offset(), 0.0);
+    assert!(bounds_state.is_outside_cancel_x(f32::NAN, Some([0.0, 200.0])));
+    assert!(bounds_state.is_outside_cancel_x(f32::NAN, None));
+    assert!(!bounds_state.is_outside_cancel_x(50.0, Some([0.0, 200.0])));
+
+    // 4. Corrupted non-finite start_point in Pressed fails closed in slop check and is_outside_cancel_x.
+    state.phase = SortablePhase::Pressed {
+        item_id: "a".into(),
+        item_label: "Short".into(),
+        from_group: None,
+        from_index: 0,
+        start_point: [f32::NAN, 12.0],
+        grab_offset: [0.0, 0.0],
+    };
+    assert!(state.is_outside_cancel_x(50.0, Some([0.0, 200.0])));
+    layout.scroll_offset = 0.0;
+    state.step(SortableEvent::PointerMove { point: [50.0, 90.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(!state.is_active(), "non-finite start_point must not promote Pressed to PointerDragging");
+
+    // 5. Extreme finite start_point -> point distance avoids f32 overflow and crosses slop.
+    state.phase = SortablePhase::Pressed {
+        item_id: "a".into(),
+        item_label: "Short".into(),
+        from_group: None,
+        from_index: 0,
+        start_point: [-f32::MAX, 0.0],
+        grab_offset: [0.0, 0.0],
+    };
+    state.step(SortableEvent::PointerMove { point: [f32::MAX, 80.0], dt_secs: 0.0, repeat: false }, &layout);
+    assert!(state.is_active());
+}

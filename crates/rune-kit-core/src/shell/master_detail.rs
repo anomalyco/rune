@@ -11,6 +11,16 @@ const DEFAULT_MASTER_WIDTH: f32 = 240.0;
 const DEFAULT_DETAIL_MIN_WIDTH: f32 = 340.0;
 const DEFAULT_GAP: f32 = 16.0;
 
+/// Computes the stacking breakpoint in `f64` so finite extreme pane widths saturate to
+/// `f32::MAX` instead of overflowing to `+inf` (which `should_stack` rejects as non-finite).
+fn stack_threshold(master_width: f32, gap: f32, detail_min_width: f32) -> f32 {
+    let finite_non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    (f64::from(finite_non_neg(master_width))
+        + f64::from(finite_non_neg(gap))
+        + f64::from(finite_non_neg(detail_min_width)))
+    .min(f64::from(f32::MAX)) as f32
+}
+
 /// Returns whether a measured container `width` falls strictly below `threshold`
 /// (`master_width + gap + detail_min_width`), triggering the stacked layout.
 pub(crate) fn should_stack(width: f32, threshold: f32) -> bool {
@@ -107,7 +117,7 @@ impl MasterDetail {
         let container_key = self.key.unwrap_or_else(|| DEFAULT_KEY.to_owned());
         let master_key = [container_key.as_str(), "-master"].concat();
         let detail_key = [container_key.as_str(), "-detail"].concat();
-        let threshold = self.master_width + self.gap + self.detail_min_width;
+        let threshold = stack_threshold(self.master_width, self.gap, self.detail_min_width);
         let stacked = memo::layout_with(&container_key, move |r| should_stack(r[2], threshold))
             .unwrap_or(false);
 

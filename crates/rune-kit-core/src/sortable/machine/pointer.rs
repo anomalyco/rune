@@ -133,10 +133,13 @@ impl SortableState {
         if let SortablePhase::Pressed { item_id, item_label, from_group, from_index, start_point, grab_offset } =
             &mut self.phase
         {
+            if !start_point[0].is_finite() || !start_point[1].is_finite() {
+                return Effects::none();
+            }
             self.guard.drag_heard(point);
-            let dx = point[0] - start_point[0];
-            let dy = point[1] - start_point[1];
-            if dx.hypot(dy) < SLOP {
+            let dx = f64::from(point[0]) - f64::from(start_point[0]);
+            let dy = f64::from(point[1]) - f64::from(start_point[1]);
+            if dx.hypot(dy) < f64::from(SLOP) {
                 return Effects::none();
             }
             if self.dragged_rect.is_none_or(|r| r[3] <= 0.0) {

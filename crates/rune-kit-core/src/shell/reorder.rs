@@ -5,6 +5,11 @@ use crate::grip::Grip;
 /// Points the pointer travels before a press on a row becomes a drag.
 const SLOP: f32 = 4.0;
 
+fn row_pitch(h: f32, gap: f32) -> f32 {
+    let h_clean = if h.is_finite() { h.max(0.0) } else { 0.0 };
+    (f64::from(h_clean) + f64::from(gap)).clamp(1.0, f64::from(f32::MAX)) as f32
+}
+
 /// How a dragged row's pointer offset chooses its landing slot.
 ///
 /// The default is [`ReorderLanding::Nearest`]. Pass [`ReorderLanding::HalfRow`] to
@@ -56,8 +61,11 @@ impl Reorder {
         Reorder::default()
     }
     /// Points between the rows (the list's gap), so a row steps aside by its height plus this.
+    /// Negative values clamp to `0.0`; non-finite values are ignored.
     pub fn gap(mut self, points: f32) -> Self {
-        self.gap = points.max(0.0);
+        if points.is_finite() {
+            self.gap = points.max(0.0);
+        }
         self
     }
     /// Sets how the dragged row's vertical offset chooses its landing slot (default
@@ -88,7 +96,11 @@ impl Reorder {
     /// assert_eq!(reorder.target(), None);
     /// ```
     pub fn cancel_outside_x(mut self, max_dx: f32) -> Self {
-        self.cancel_x = Some(max_dx.max(0.0));
+        if max_dx.is_finite() {
+            self.cancel_x = Some(max_dx.max(0.0));
+        } else if max_dx == f32::INFINITY {
+            self.cancel_x = None;
+        }
         self
     }
     /// Pointer travel in points before a press on a row becomes a drag (default `4.0`). Negative
@@ -214,10 +226,10 @@ impl Reorder {
                 return;
             }
             _ if !dy.is_finite() || dy.abs() <= slop => return,
-            Some(&Lift::Pressed { index }) => (index, (h + self.gap).max(1.0)),
-            None => (index, (h + self.gap).max(1.0)),
+            Some(&Lift::Pressed { index }) => (index, row_pitch(h, self.gap)),
+            None => (index, row_pitch(h, self.gap)),
         };
-        let outside = self.cancel_x.is_some_and(|max| dx.abs() > max);
+        let outside = self.cancel_x.is_some_and(|max| !dx.is_finite() || dx.abs() > max);
         let to = if outside || count == 0 || from >= count {
             None
         } else {

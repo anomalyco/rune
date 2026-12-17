@@ -237,3 +237,33 @@ fn stacked_layout_in_auto_height_parent_never_collapses_detail() {
     assert_close(d[3], 210.0, "auto-height stacked detail keeps natural height");
     assert_close(d[1], 136.0, "auto-height stacked detail y = 120 + 16");
 }
+
+#[test]
+fn overflowing_threshold_saturates_to_f32_max_and_still_stacks() {
+    assert_eq!(stack_threshold(240.0, 16.0, 340.0), 596.0);
+    assert_eq!(stack_threshold(2.0e38, 0.0, 2.0e38), f32::MAX);
+    assert_eq!(stack_threshold(f32::MAX, f32::MAX, f32::MAX), f32::MAX);
+    assert_eq!(stack_threshold(f32::NAN, f32::INFINITY, -10.0), 0.0);
+    assert!(should_stack(800.0, stack_threshold(f32::MAX, f32::MAX, f32::MAX)));
+    assert!(!should_stack(f32::MAX, stack_threshold(f32::MAX, f32::MAX, f32::MAX)));
+
+    fn huge_detail_view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let md = MasterDetail::new(el().key("m").h(80.0), el().key("d").h(120.0))
+            .key("huge")
+            .master_width(240.0)
+            .detail_min_width(f32::MAX)
+            .gap(16.0)
+            .build(&k);
+        col().w_full().h_full().child(md)
+    }
+
+    let mut rt = Runtime::new((), huge_detail_view, (800.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let m = rect_of(&rt, "huge-master");
+    let d = rect_of(&rt, "huge-detail");
+    assert_close(m[2], 800.0, "huge threshold stacks master to full width");
+    assert_close(d[2], 800.0, "huge threshold stacks detail to full width");
+    assert!(d[1] > m[1], "detail sits below master when stacked");
+}
