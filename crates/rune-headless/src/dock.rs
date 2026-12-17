@@ -6,10 +6,19 @@
 //! losing the underlying split tree, ratio clamping, deterministic per-leaf and opt-in workspace
 //! outer-edge drop-zone hit-testing, and optional `serde` serialization (`feature = "serde"`).
 
+use std::collections::HashSet;
+use std::hash::Hash;
+
+mod node;
+#[cfg(feature = "serde")]
+#[path = "dock/serde.rs"]
+mod serde_impl;
 #[cfg(test)]
 #[path = "dock_tests.rs"]
 mod tests;
 mod zone;
+
+use node::drop_node_iter;
 
 pub use zone::{
     DockDropTarget, DockOutcome, DockZoneConfig, hit_test_leaf, hit_test_outer_edge, preview_rect, resolve_drop_target,
@@ -27,6 +36,11 @@ pub const DEFAULT_EDGE_FRACTION: f32 = 0.25;
 pub const DEFAULT_LEAF_SPLIT_RATIO: f32 = 0.5;
 /// Default fraction given to the incoming pane when docking onto a workspace outer edge (`0.25`).
 pub const DEFAULT_OUTER_EDGE_FRACTION: f32 = 0.25;
+/// Maximum nested [`DockNode::Split`] depth accepted when deserializing a dock tree (`128`).
+///
+/// A single leaf has depth `0`; `MAX_DOCK_DEPTH` nested splits succeed, and deeper inputs fail
+/// during deserialization before unbounded call-stack recursion can occur.
+pub const MAX_DOCK_DEPTH: usize = 128;
 
 /// Split axis of an internal [`DockNode::Split`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -142,8 +156,12 @@ impl std::ops::Deref for DockPath {
 }
 
 /// A node in a binary docking split tree.
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+///
+/// Traversals, [`Clone`], and [`PartialEq`] are iterative. With `feature = "serde"`,
+/// `Deserialize` rejects nesting deeper than [`MAX_DOCK_DEPTH`]. Dropping deeply nested
+/// hand-built trees iteratively is handled by owning them inside [`DockLayout`].
+#[derive(Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub enum DockNode<Id> {
     /// A single leaf pane identifier.
     Leaf(Id),
@@ -151,155 +169,7 @@ pub enum DockNode<Id> {
     Split { axis: DockAxis, ratio: f32, first: Box<DockNode<Id>>, second: Box<DockNode<Id>> },
 }
 
-impl<Id> DockNode<Id> {
-    /// Returns the total number of leaves in this subtree.
-    pub fn pane_count(&self) -> usize {
-        match self {
-            Self::Leaf(_) => 1,
-            Self::Split { first, second, .. } => first.pane_count() + second.pane_count(),
-        }
-    }
-
-    /// Appends references to all leaves in left-to-right / top-to-bottom order.
-    pub fn visit_panes<'a>(&'a self, out: &mut Vec<&'a Id>) {
-        match self {
-            Self::Leaf(id) => out.push(id),
-            Self::Split { first, second, .. } => {
-                first.visit_panes(out);
-                second.visit_panes(out);
-            }
-        }
-    }
-
-    /// Appends `(leaf_id, [x, y, w, h])` for each leaf subdivided inside `bounds`.
-    pub fn leaf_rects<'a>(&'a self, bounds: [f32; 4], out: &mut Vec<(&'a Id, [f32; 4])>) {
-        let [x, y, raw_w, raw_h] = bounds;
-        let w = if raw_w.is_finite() { raw_w.max(0.0) } else { 0.0 };
-        let h = if raw_h.is_finite() { raw_h.max(0.0) } else { 0.0 };
-        match self {
-            Self::Leaf(id) => out.push((id, [x, y, w, h])),
-            Self::Split { axis, ratio, first, second } => {
-                let r = clamp_dock_ratio(*ratio, 0.0, 1.0);
-                let (a, b) = match axis {
-                    DockAxis::Horizontal => ([x, y, w * r, h], [x + w * r, y, (w - w * r).max(0.0), h]),
-                    DockAxis::Vertical => ([x, y, w, h * r], [x, y + h * r, w, (h - h * r).max(0.0)]),
-                };
-                first.leaf_rects(a, out);
-                second.leaf_rects(b, out);
-            }
-        }
-    }
-
-    /// Returns `true` when `id` appears as a leaf in this subtree.
-    pub fn contains(&self, id: &Id) -> bool where Id: PartialEq {
-        match self {
-            Self::Leaf(leaf) => leaf == id,
-            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
-        }
-    }
-
-    fn clamp_ratios(&mut self, min: f32, max: f32) {
-        if let Self::Split { ratio, first, second, .. } = self {
-            *ratio = clamp_dock_ratio(*ratio, min, max);
-            first.clamp_ratios(min, max);
-            second.clamp_ratios(min, max);
-        }
-    }
-
-    fn find_path(&self, id: &Id, out: &mut Vec<DockBranch>) -> bool where Id: PartialEq {
-        match self {
-            Self::Leaf(leaf) => leaf == id,
-            Self::Split { first, second, .. } => {
-                out.push(DockBranch::First);
-                if first.find_path(id, out) { return true; }
-                out.pop();
-                out.push(DockBranch::Second);
-                if second.find_path(id, out) { return true; }
-                out.pop();
-                false
-            }
-        }
-    }
-
-    fn leaf_mut(&mut self, id: &Id) -> Option<&mut Id> where Id: PartialEq {
-        match self {
-            Self::Leaf(leaf) => (leaf == id).then_some(leaf),
-            Self::Split { first, second, .. } => first.leaf_mut(id).or_else(|| second.leaf_mut(id)),
-        }
-    }
-
-    fn swap_leaves(&mut self, a: &Id, b: &Id) -> bool where Id: PartialEq {
-        let Self::Split { first, second, .. } = self else { return false };
-        match (first.contains(a), first.contains(b)) {
-            (true, true) => first.swap_leaves(a, b),
-            (false, false) => second.swap_leaves(a, b),
-            (true, false) => match (first.leaf_mut(a), second.leaf_mut(b)) {
-                (Some(pa), Some(pb)) => { std::mem::swap(pa, pb); true }
-                _ => false,
-            },
-            (false, true) => match (first.leaf_mut(b), second.leaf_mut(a)) {
-                (Some(pb), Some(pa)) => { std::mem::swap(pa, pb); true }
-                _ => false,
-            },
-        }
-    }
-
-    fn split_leaf(self, target: &Id, incoming: Id, edge: DockEdge, ratio_in: f32) -> Result<Self, (Self, Id)>
-    where
-        Id: PartialEq,
-    {
-        match self {
-            Self::Leaf(leaf) if &leaf == target => Ok(wrap_split(Self::Leaf(leaf), incoming, edge, ratio_in)),
-            Self::Leaf(leaf) => Err((Self::Leaf(leaf), incoming)),
-            Self::Split { axis, ratio, first, second } => match first.split_leaf(target, incoming, edge, ratio_in) {
-                Ok(f) => Ok(Self::Split { axis, ratio, first: Box::new(f), second }),
-                Err((f, inc)) => match second.split_leaf(target, inc, edge, ratio_in) {
-                    Ok(s) => Ok(Self::Split { axis, ratio, first: Box::new(f), second: Box::new(s) }),
-                    Err((s, inc)) => Err((Self::Split { axis, ratio, first: Box::new(f), second: Box::new(s) }, inc)),
-                },
-            },
-        }
-    }
-
-    fn remove_leaf(self, id: &Id) -> (Option<Self>, bool) where Id: PartialEq {
-        match self {
-            Self::Leaf(leaf) if &leaf == id => (None, true),
-            Self::Leaf(leaf) => (Some(Self::Leaf(leaf)), false),
-            Self::Split { axis, ratio, first, second } => {
-                let (nf, rf) = first.remove_leaf(id);
-                if rf {
-                    let kept = match nf { Some(f) => Self::Split { axis, ratio, first: Box::new(f), second }, None => *second };
-                    return (Some(kept), true);
-                }
-                let (ns, rs) = second.remove_leaf(id);
-                let node = match (nf, ns) {
-                    (Some(f), Some(s)) => Some(Self::Split { axis, ratio, first: Box::new(f), second: Box::new(s) }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                };
-                (node, rs)
-            }
-        }
-    }
-
-    fn retain_leaves<F: FnMut(&Id) -> bool>(self, keep: &mut F) -> (Option<Self>, usize) {
-        match self {
-            Self::Leaf(id) => if keep(&id) { (Some(Self::Leaf(id)), 0) } else { (None, 1) },
-            Self::Split { axis, ratio, first, second } => {
-                let (nf, df) = first.retain_leaves(keep);
-                let (ns, ds) = second.retain_leaves(keep);
-                let node = match (nf, ns) {
-                    (Some(f), Some(s)) => Some(Self::Split { axis, ratio, first: Box::new(f), second: Box::new(s) }),
-                    (Some(only), None) | (None, Some(only)) => Some(only),
-                    (None, None) => None,
-                };
-                (node, df + ds)
-            }
-        }
-    }
-}
-
-fn wrap_split<Id>(existing: DockNode<Id>, incoming: Id, edge: DockEdge, incoming_ratio: f32) -> DockNode<Id> {
+pub(super) fn wrap_split<Id>(existing: DockNode<Id>, incoming: Id, edge: DockEdge, incoming_ratio: f32) -> DockNode<Id> {
     let r = clamp_dock_ratio(incoming_ratio, DEFAULT_MIN_RATIO, DEFAULT_MAX_RATIO);
     let axis = edge.axis().unwrap_or(DockAxis::Horizontal);
     let inc = DockNode::Leaf(incoming);
@@ -315,8 +185,9 @@ fn wrap_split<Id>(existing: DockNode<Id>, incoming: Id, edge: DockEdge, incoming
 ///
 /// Removing a leaf collapses its parent split to the surviving sibling; removing the last leaf
 /// yields an empty root (`is_empty() == true`) for cross-window moves. Maximizing a pane keeps
-/// the underlying split tree intact. Enable the optional `serde` feature to derive `Serialize` and
-/// `Deserialize`, and call [`DockLayout::sanitize`] after loading untrusted data.
+/// the underlying split tree intact, and dropping a layout frees its tree iteratively. Enable the
+/// optional `serde` feature for `Serialize` and depth-bounded `Deserialize` (capped at
+/// [`MAX_DOCK_DEPTH`]), and call [`DockLayout::sanitize`] after loading untrusted data.
 #[cfg(feature = "serde")]
 fn default_none<T>() -> Option<T> { None }
 
@@ -327,6 +198,14 @@ pub struct DockLayout<Id> {
     root: Option<DockNode<Id>>,
     #[cfg_attr(feature = "serde", serde(default = "default_none", skip_serializing_if = "Option::is_none"))]
     maximized: Option<Id>,
+}
+
+impl<Id> Drop for DockLayout<Id> {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            drop_node_iter(root);
+        }
+    }
 }
 
 impl<Id> Default for DockLayout<Id> {
@@ -374,12 +253,7 @@ impl<Id> DockLayout<Id> {
         Some(cur)
     }
     fn node_at_mut(&mut self, path: &[DockBranch]) -> Option<&mut DockNode<Id>> {
-        let mut cur = self.root.as_mut()?;
-        for branch in path {
-            let DockNode::Split { first, second, .. } = cur else { return None };
-            cur = match branch { DockBranch::First => first, DockBranch::Second => second };
-        }
-        Some(cur)
+        self.root.as_mut()?.at_path_mut(path)
     }
     /// Returns the split ratio at `path`, or `None` if `path` does not address a split node.
     pub fn split_ratio(&self, path: &[DockBranch]) -> Option<f32> {
@@ -397,10 +271,15 @@ impl<Id> DockLayout<Id> {
     }
     /// Resets the split ratio at `path` to [`DEFAULT_SPLIT_RATIO`] (`0.5`).
     pub fn reset_ratio(&mut self, path: &[DockBranch]) -> bool { self.set_ratio(path, DEFAULT_SPLIT_RATIO) }
+    fn replace_root(&mut self, next: Option<DockNode<Id>>) {
+        if let Some(old) = std::mem::replace(&mut self.root, next) {
+            drop_node_iter(old);
+        }
+    }
     /// Replaces the entire tree with a single root leaf `id` and clears any maximized state.
-    pub fn set_root(&mut self, id: Id) { self.root = Some(DockNode::Leaf(id)); self.maximized = None; }
+    pub fn set_root(&mut self, id: Id) { self.replace_root(Some(DockNode::Leaf(id))); self.maximized = None; }
     /// Removes all panes and clears any maximized state.
-    pub fn clear(&mut self) { self.root = None; self.maximized = None; }
+    pub fn clear(&mut self) { self.replace_root(None); self.maximized = None; }
     /// Clears the maximized pane without modifying the underlying split tree.
     pub fn restore(&mut self) -> Option<Id> { self.maximized.take() }
     /// Computes `[x, y, w, h]` rectangles for every leaf in the underlying split tree.
@@ -560,14 +439,24 @@ impl<Id: PartialEq> DockLayout<Id> {
     }
     /// Clamps ratios to `[DEFAULT_MIN_RATIO, DEFAULT_MAX_RATIO]`, prunes duplicate leaves
     /// (keeping first occurrence), and clears orphaned `maximized` state.
-    pub fn sanitize(&mut self) where Id: Clone {
+    pub fn sanitize(&mut self) where Id: Eq + Hash {
         self.sanitize_with_bounds(DEFAULT_MIN_RATIO, DEFAULT_MAX_RATIO);
     }
     /// Like [`Self::sanitize`], using explicit ratio bounds `[min, max]` inside `0.0..=1.0`.
-    pub fn sanitize_with_bounds(&mut self, min: f32, max: f32) where Id: Clone {
-        let mut seen: Vec<Id> = Vec::new();
-        let _removed = self.retain(|id| {
-            if seen.iter().any(|prev| prev == id) { false } else { seen.push(id.clone()); true }
+    pub fn sanitize_with_bounds(&mut self, min: f32, max: f32) where Id: Eq + Hash {
+        let keep_mask: Vec<bool> = {
+            let mut panes = Vec::new();
+            if let Some(root) = &self.root {
+                root.visit_panes(&mut panes);
+            }
+            let mut seen = HashSet::with_capacity(panes.len());
+            panes.into_iter().map(|id| seen.insert(id)).collect()
+        };
+        let mut idx = 0usize;
+        let _removed = self.retain(|_| {
+            let keep = keep_mask.get(idx).copied().unwrap_or(false);
+            idx += 1;
+            keep
         });
         if let Some(root) = &mut self.root { root.clamp_ratios(min, max); }
         if let Some(m) = &self.maximized && !self.contains(m) { self.maximized = None; }
