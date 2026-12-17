@@ -2,9 +2,10 @@
 //!
 //! When a web build with `embedded-sans` registers the bundled cut-Inter faces as a fallback
 //! (because the app did not supply its own `"Inter"`), full Inter faces are fetched after Frame 1
-//! only once shaped text actually uses a cut-Inter face or falls through to any other face
-//! (another registered font, `.notdef`, or `platform_face`) on a run whose explicit un-suffixed
-//! family names `"Inter"`.
+//! only once a cut-Inter run contains a code point outside `scripts/web-fonts.sh`'s `first`
+//! subset (excluding `\t`/`\n`/`\r`), or once shaped text falls through to any other face (another
+//! registered font, `.notdef`, or `platform_face`) on a run whose explicit un-suffixed family
+//! names `"Inter"`.
 
 #[cfg(any(
     all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
     all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     any(test, feature = "test-hooks"),
 ))]
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 use crate::fonts::FontState;
 use crate::fonts::shaped_runs::ShapedLayoutRuns;
@@ -122,9 +123,9 @@ pub fn embedded_inter() -> bool {
 }
 
 impl FontState {
-    /// Inspects a freshly shaped `layout` and latches full-Inter demand if any visible run used a
-    /// bundled cut-Inter face or fell through to any other face while the caller explicitly named
-    /// `"Inter"`.
+    /// Inspects a freshly shaped `layout` and latches full-Inter demand if any visible cut-Inter
+    /// run contains a character outside the `web/first` subset or fell through to any other face
+    /// while the caller explicitly named `"Inter"`.
     #[cfg(any(
         all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
         any(test, feature = "test-hooks"),
@@ -197,8 +198,11 @@ impl FontState {
         let mut demanded = false;
         layout.for_each_visible_run(|range, _font_size, blob, _index| {
             if crate::fonts::default_fonts::is_embedded_inter_blob_id(blob.id()) {
-                demanded = true;
-                return ControlFlow::Break(());
+                if run_needs_full_inter(text, range) {
+                    demanded = true;
+                    return ControlFlow::Break(());
+                }
+                return ControlFlow::Continue(());
             }
             // Run resolved to a non-Inter face (another registered font such as bundled
             // IBM Plex Mono, `.notdef`, or web `platform_face`): promote to full Inter
@@ -278,6 +282,69 @@ impl FontState {
     }
 }
 
+/// Exact inclusive Unicode ranges from `first='...'` in `scripts/web-fonts.sh`, matching the
+/// three bundled `assets/web/first/Inter-{Regular,Medium,SemiBold}.ttf` faces (the same three
+/// weights shipped in `FILES`, subset with `--layout-features='*'`).
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
+    any(test, feature = "test-hooks"),
+))]
+const EMBEDDED_INTER_FIRST_RANGES: &[(u32, u32)] = &[
+    (0x0020, 0x007E),
+    (0x00A0, 0x017F),
+    (0x0192, 0x0192),
+    (0x0218, 0x021B),
+    (0x02C6, 0x02DD),
+    (0x0370, 0x03FF),
+    (0x0400, 0x045F),
+    (0x0490, 0x0491),
+    (0x2000, 0x206F),
+    (0x20AC, 0x20AC),
+    (0x2122, 0x2122),
+    (0x2190, 0x2193),
+    (0x21A9, 0x21A9),
+    (0x21E7, 0x21E7),
+    (0x2212, 0x2212),
+    (0x2303, 0x2303),
+    (0x2318, 0x2318),
+    (0x2325, 0x2325),
+    (0x232B, 0x232B),
+    (0x238B, 0x238B),
+    (0x23CE, 0x23CE),
+    (0xFFFD, 0xFFFD),
+];
+
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
+    any(test, feature = "test-hooks"),
+))]
+#[inline]
+fn is_embedded_inter_first_char(c: char) -> bool {
+    if matches!(c, '\t' | '\n' | '\r') {
+        return true;
+    }
+    let cp = c as u32;
+    EMBEDDED_INTER_FIRST_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp))
+}
+
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
+    any(test, feature = "test-hooks"),
+))]
+#[inline]
+fn run_needs_full_inter(text: &str, range: Range<usize>) -> bool {
+    if range.start == usize::MAX && range.end == 0 {
+        return false;
+    }
+    let Some(slice) = text.get(range) else {
+        return true;
+    };
+    if slice.is_ascii() {
+        return !slice.bytes().all(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E));
+    }
+    slice.chars().any(|c| !is_embedded_inter_first_char(c))
+}
+
 #[cfg(any(
     all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
     any(test, feature = "test-hooks"),
@@ -287,4 +354,61 @@ fn css_list_names_inter(list: &str) -> bool {
         || crate::fonts::css::FontFamilyName::parse_css_list(list)
             .flatten()
             .any(|f| matches!(f, crate::fonts::css::FontFamilyName::Named(name) if name.eq_ignore_ascii_case("Inter")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{EMBEDDED_INTER_FIRST_RANGES, is_embedded_inter_first_char, run_needs_full_inter};
+
+    #[test]
+    fn embedded_inter_first_ranges_match_web_fonts_script() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/web-fonts.sh");
+        let contents = std::fs::read_to_string(&script)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", script.display()));
+        let spec = contents
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("first="))
+            .map(|raw| raw.trim_matches(|c| c == '\'' || c == '"'))
+            .expect("scripts/web-fonts.sh must define first='...'");
+        let parsed: Vec<(u32, u32)> = spec
+            .split(',')
+            .map(|tok| {
+                let hex = tok.trim().strip_prefix("U+").expect("U+ prefix");
+                match hex.split_once('-') {
+                    Some((lo, hi)) => (
+                        u32::from_str_radix(lo, 16).expect("lo hex"),
+                        u32::from_str_radix(hi, 16).expect("hi hex"),
+                    ),
+                    None => {
+                        let cp = u32::from_str_radix(hex, 16).expect("cp hex");
+                        (cp, cp)
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(parsed.as_slice(), EMBEDDED_INTER_FIRST_RANGES);
+    }
+
+    #[test]
+    fn run_needs_full_inter_covers_first_subset_and_rejects_outside_chars() {
+        let covered = "Hello\n\r\tcafé Ω Привет € → ⌘ \u{FFFD}";
+        assert!(!run_needs_full_inter(covered, 0..covered.len()));
+        assert!(!run_needs_full_inter(covered, 0..0));
+        assert!(!run_needs_full_inter(covered, std::ops::Range { start: usize::MAX, end: 0 }));
+        assert!(!run_needs_full_inter("abc", 0..0));
+        assert!(run_needs_full_inter("é", 1..1));
+        assert!(run_needs_full_inter("abc", 99..99));
+        assert!(run_needs_full_inter("abc", 0..99));
+        assert!(run_needs_full_inter("a\x0bb", 0..3));
+        assert!(run_needs_full_inter("a\x0cb", 0..3));
+        assert!(!is_embedded_inter_first_char('\x0b'));
+        assert!(!is_embedded_inter_first_char('\x0c'));
+        assert!(!is_embedded_inter_first_char('\u{1EBF}'));
+        assert!(!is_embedded_inter_first_char('\u{1F00}'));
+        assert!(!is_embedded_inter_first_char('\u{0301}'));
+        assert!(run_needs_full_inter("e\u{0301}", 0.."e\u{0301}".len()));
+        assert!(run_needs_full_inter("Ti\u{1EBF}ng", 0.."Ti\u{1EBF}ng".len()));
+    }
 }
