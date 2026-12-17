@@ -333,7 +333,7 @@ impl BrokenParagraph {
             height: 0.0,
             height_f64: 0.0,
             alignment: Alignment::Start,
-            redacted: false,
+            redacted: Cell::new(false),
             max_width: None,
         }
     }
@@ -362,7 +362,7 @@ impl BrokenParagraph {
         self.height = 0.0;
         self.height_f64 = 0.0;
         self.alignment = Alignment::Start;
-        self.redacted = false;
+        self.redacted.set(false);
         self.max_width = None;
         prev
     }

@@ -535,6 +535,7 @@ impl TextSystem {
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
                     dir: para_dir, language: spec.language,
+                    redacted: spec.redacted,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
                 self.reshape_dirty_para(pl, i, &para_in, scale, max_width, align, a == b, line, primary, spans_vec.is_empty());
@@ -569,6 +570,9 @@ impl TextSystem {
         let clean = is_paragraph_base_clean(&new_layout, para_in.content, primary, no_spans);
         let paras = Rc::make_mut(&mut pl.paragraphs);
         let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
+        if para_in.redacted {
+            old_layout.redacted.set(true);
+        }
         self.layouts.recycle_owned_layout(old_layout);
         let p = &mut paras[i];
         (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
@@ -641,7 +645,7 @@ impl TextSystem {
         let Some(lz) = laid.lazy.clone() else { return (false, false) };
         if laid.scale.to_bits() != lz.scale.to_bits() { return (false, false); }
         let check_dir = if lz.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(lz.start_flow) };
-        let check_spec = TextInput { wrap_anywhere: lz.wrap_anywhere, element_features: &lz.element_features, mono_tab_columns: lz.mono_tab_columns, dir: check_dir, ..TextInput::plain("", &[], lz.style) };
+        let check_spec = TextInput { wrap_anywhere: lz.wrap_anywhere, element_features: &lz.element_features, mono_tab_columns: lz.mono_tab_columns, dir: check_dir, redacted: lz.redacted, ..TextInput::plain("", &[], lz.style) };
         let primary = match verified_primary {
             Some(pf) => pf,
             None => match self.can_retain_across_fallback(laid, &check_spec, lz.scale) { Some(pf) => pf, None => return (false, false) },

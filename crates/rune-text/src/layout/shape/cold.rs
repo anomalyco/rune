@@ -547,7 +547,7 @@ impl TextSystem {
             .then(|| self.layouts.take_recycled_shaped(text.len()))
             .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
-        layout.redacted = is_secret;
+        layout.redacted.set(is_secret);
         let no_quant = crate::layout::mono_cells::MonoQuant::EMPTY;
         self.engine_scratch.analyze_paragraph(
             text,

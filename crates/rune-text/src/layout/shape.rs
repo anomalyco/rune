@@ -468,6 +468,9 @@ impl TextSystem {
         };
         let g = self.generation;
         if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if spec.redacted {
+                l.redacted.set(true);
+            }
             self.layouts.remove_culled_shape(shape_key);
             if self.shape_index.evict_debt() > 0 {
                 self.shape_index.entry(shape_key).or_insert(key);
@@ -551,6 +554,9 @@ impl TextSystem {
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some(entry) = self.layouts.get_mut(&prev)
         {
+            if spec.redacted {
+                entry.value.redacted.set(true);
+            }
             if plain_single && entry.fits_single_line(max_width) {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
@@ -591,6 +597,9 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
+                if spec.redacted {
+                    old.value.redacted.set(true);
+                }
                 removed = Some((sk_remove, crate::layout::id::of(&old.value)));
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
@@ -646,7 +655,7 @@ impl TextSystem {
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
         if spec.redacted {
-            target.redacted = true;
+            target.redacted.set(true);
         }
         let eligible_for_rebreak = !fit
             && !pretty

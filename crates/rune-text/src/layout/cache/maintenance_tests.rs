@@ -599,6 +599,17 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
     text.end_commit();
     assert_eq!(text.layouts.recycled_count(), 12, "evicted redacted layout must not enter LayoutPool");
     assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    let plain_then_red = "plain-then-redacted-hit-never-pooled";
+    let ptr_sk = crate::shape_key(plain_then_red, &[], style, 1.0, false, &[]);
+    let ptr_spec = crate::TextInput::plain(plain_then_red, &[], style);
+    drop(text.layout_input(&ptr_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    let mut ptr_red_spec = crate::TextInput::plain(plain_then_red, &[], style);
+    ptr_red_spec.redacted = true;
+    drop(text.layout_input(&ptr_red_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    text.end_commit();
+    text.supersede(ptr_sk);
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 11, "evicted layout tainted by redacted hit must not return to LayoutPool");
 
     // Overflowing RECYCLE_POOL_MAX_BYTES with medium layouts must stay strictly within both caps.
     let body = "overflow pool payload ".repeat(24);

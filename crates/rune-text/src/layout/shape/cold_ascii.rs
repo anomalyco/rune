@@ -468,7 +468,7 @@ impl TextSystem {
             .then(|| self.layouts.take_recycled_shaped(text.len()))
             .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
-        layout.redacted = is_secret;
+        layout.redacted.set(is_secret);
         let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
         let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
         default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);

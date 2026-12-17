@@ -112,7 +112,7 @@ impl BrokenParagraphPool {
         mut rc: Rc<BrokenParagraph>,
         max_bytes: usize,
     ) -> usize {
-        if rc.redacted {
+        if rc.redacted.get() {
             return 0;
         }
         let Some(layout) = Rc::get_mut(&mut rc) else {
@@ -139,7 +139,7 @@ impl BrokenParagraphPool {
         mut rc: Rc<BrokenParagraph>,
         _cost: usize,
     ) -> bool {
-        if rc.redacted {
+        if rc.redacted.get() {
             return false;
         }
         let Some(layout) = Rc::get_mut(&mut rc) else {
@@ -282,7 +282,7 @@ impl Cache<Rc<BrokenParagraph>> {
     /// [`Self::clear_ephemeral`] so the slot is always `None` outside an active streaming pass.
     #[inline]
     pub(crate) fn put_ephemeral(&mut self, mut rc: Rc<BrokenParagraph>) {
-        if rc.redacted {
+        if rc.redacted.get() {
             return;
         }
         if let Some(layout) = Rc::get_mut(&mut rc) {

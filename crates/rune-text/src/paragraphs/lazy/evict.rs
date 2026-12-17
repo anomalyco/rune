@@ -615,6 +615,7 @@ impl TextSystem {
         } else if let Some(mut lz) = old_lazy {
             let m = Rc::make_mut(&mut lz);
             (m.cost_stats, m.waiting_stats) = (cost_stats, waiting_stats);
+            m.redacted |= meta.redacted;
             m.has_fixed_wrap_runs |= stats.any_fixed_wrap_added;
             let prev_wc = m.wrap_cache.take();
             m.wrap_cache = finish_layout_wrap_cache(prev_wc, wc_stamp.map(|s| (s, s)), None, wrap_stage);
@@ -628,7 +629,7 @@ impl TextSystem {
                 style: meta.style, scale: pl.scale, wrap_anywhere: meta.wrap_anywhere,
                 cache_key, style_key, forced: meta.forced, start_flow,
                 element_features: meta.element_features.clone(), mono_tab_columns: meta.mono_tab_columns,
-                byte_order: meta.byte_order, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
+                byte_order: meta.byte_order, redacted: meta.redacted, has_fixed_wrap_runs: stats.any_fixed_wrap_added, ascii, cost_stats, waiting_stats, wrap_cache,
             }))
         };
         #[cfg(debug_assertions)]
@@ -644,7 +645,7 @@ impl TextSystem {
         self.paragraphs.insert(cache_key, Entry::new(laid.clone(), g, cost, whole).with_promoted(promoted));
         if in_last { self.last_paragraphs = Some(laid.clone()); }
         if retired.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
-            self.layouts.enqueue_retired_vec(retired, true);
+            self.layouts.enqueue_retired_vec(retired, !meta.redacted);
         } else {
             for old_p in retired { self.layouts.recycle_owned_layout(old_p.layout); }
         }

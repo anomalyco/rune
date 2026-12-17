@@ -428,6 +428,7 @@ impl TextSystem {
                         (blank_l.clone(), *blank_h, *blank_w)
                     } else {
                         let mut l = o.layout.clone();
+                        if spec.redacted { l.redacted.set(true); }
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { words } else { "" };
                         line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut l, text, &[], crate::CodeBlockLayout::DEFAULT, 0.0, spec.hanging_indent, &[], style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         crate::layout::id::stamp(&l);

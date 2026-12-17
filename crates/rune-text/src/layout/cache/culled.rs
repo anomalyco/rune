@@ -280,7 +280,7 @@ impl TextSystem {
             TextLayout::Paragraphs(_) | TextLayout::Custom(_) => return,
         };
         let shape_key = rc.cache_shape_key.get();
-        if shape_key == 0 || rc.redacted || !rc.has_styles_or_lines() {
+        if shape_key == 0 || rc.redacted.get() || !rc.has_styles_or_lines() {
             return;
         }
         self.layouts

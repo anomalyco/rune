@@ -71,6 +71,7 @@ pub(in crate::paragraphs) struct LazyMeta {
     pub(in crate::paragraphs) byte_order: bool,
     pub(in crate::paragraphs) by_line: bool,
     pub(in crate::paragraphs) allow_fixed_wrap: bool,
+    pub(in crate::paragraphs) redacted: bool,
 }
 
 impl Keyed {
@@ -168,6 +169,7 @@ impl Keyed {
                     && m.wrap_anywhere == spec.wrap_anywhere
                     && m.mono_tab_columns == spec.mono_tab_columns
                     && m.byte_order == spec.is_byte_order()
+                    && m.redacted == spec.redacted
                     && &*m.element_features == spec.element_features
             })
             .cloned()
@@ -181,6 +183,7 @@ impl Keyed {
                     byte_order: spec.is_byte_order(),
                     by_line: spec.by_line,
                     allow_fixed_wrap,
+                    redacted: spec.redacted,
                 }))
             });
     }

@@ -282,7 +282,7 @@ pub struct BrokenParagraph {
     pub(crate) height_f64: f64,
     pub alignment: Alignment,
     /// `true` when built for `Keep::Secret` or `TextInput::redacted`; never pooled or parked.
-    pub(crate) redacted: bool,
+    pub(crate) redacted: Cell<bool>,
     pub max_width: Option<f32>,
 }
 
@@ -307,7 +307,7 @@ impl Clone for BrokenParagraph {
             height: self.height,
             height_f64: self.height_f64,
             alignment: self.alignment,
-            redacted: self.redacted,
+            redacted: Cell::new(self.redacted.get()),
             max_width: self.max_width,
         }
     }
