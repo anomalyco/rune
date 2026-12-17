@@ -1,4 +1,4 @@
-//! Regression checks ensuring `rune-text` and `rune-text-fonts` browser-only `wasm-bindgen` JS
+//! Regression checks ensuring `rune-text`, `rune-text-fonts`, and `rune-text-raster` browser-only `wasm-bindgen` JS
 //! snippets and `web-sys` dependencies stay gated behind the default-on `web-browser` feature.
 
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         text_manifest.lines().any(|l| {
             l.trim_start().starts_with(
-                r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-types/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
+                r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text-fonts/web-browser", "rune-text-raster/web-browser", "rune-text-types/web-browser", "dep:wasm-bindgen"]"#,
             )
         }),
         "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
@@ -45,7 +45,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
         .split("\n[")
         .next()
         .unwrap_or("");
-    for dep in ["js-sys = {", "wasm-bindgen = {", "web-sys = {"] {
+    for dep in ["wasm-bindgen = {"] {
         let line = browser_section
             .lines()
             .find(|l| l.trim_start().starts_with(dep))
@@ -94,6 +94,37 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             !brotli_line.contains("optional = true"),
             "wasm32 dependency `rune-brotli` must remain non-optional in rune-text-fonts: {brotli_line}"
         );
+    }
+
+    let raster_manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-text-raster/Cargo.toml");
+    if raster_manifest_path.is_file() {
+        let raster_manifest =
+            std::fs::read_to_string(&raster_manifest_path).expect("read crates/rune-text-raster/Cargo.toml");
+        let raster_default = raster_manifest
+            .lines()
+            .find(|l| l.trim_start().starts_with("default = ["))
+            .expect("rune-text-raster default feature line");
+        assert!(
+            raster_default.contains(r#""web-browser""#),
+            "feature `web-browser` must be enabled by default in rune-text-raster: {raster_default}"
+        );
+        let raster_browser = raster_manifest
+            .split(r#"[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]"#)
+            .nth(1)
+            .expect("rune-text-raster wasm32-unknown-unknown dependencies section")
+            .split("\n[")
+            .next()
+            .unwrap_or("");
+        for dep in ["js-sys = {", "wasm-bindgen = {", "web-sys = {"] {
+            let line = raster_browser
+                .lines()
+                .find(|l| l.trim_start().starts_with(dep))
+                .unwrap_or_else(|| panic!("missing wasm32 dependency `{dep}` in rune-text-raster"));
+            assert!(
+                line.contains("optional = true"),
+                "wasm32 dependency `{dep}` must be optional in rune-text-raster: {line}"
+            );
+        }
     }
 
     let rune_manifest =
@@ -159,11 +190,8 @@ fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     assert_crate_wasm_bindgen_gated(
         &src_root,
-        &["raster/coretext_match.rs", "segmenter/web.rs"],
-        &[
-            ("raster/coretext_match.rs", "mod web_platform {"),
-            ("segmenter.rs", "mod web;"),
-        ],
+        &["segmenter/web.rs"],
+        &[("segmenter.rs", "mod web;")],
     );
     let fonts_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-text-fonts/src");
     if fonts_src.is_dir() {
@@ -174,6 +202,14 @@ fn all_wasm_bindgen_js_snippets_are_gated_by_web_browser() {
                 ("fonts/collate.rs", "mod web;"),
                 ("fonts.rs", "pub mod platform_face;"),
             ],
+        );
+    }
+    let raster_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-text-raster/src");
+    if raster_src.is_dir() {
+        assert_crate_wasm_bindgen_gated(
+            &raster_src,
+            &["raster/coretext_match.rs"],
+            &[("raster/coretext_match.rs", "mod web_platform {")],
         );
     }
 }

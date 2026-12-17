@@ -47,6 +47,7 @@ members = [
     "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-text-fonts",
+    "crates/rune-text-raster",
     "crates/rune-text-types",
     "crates/rune-time",
     "crates/rune-toml",
@@ -165,6 +166,7 @@ default-members = [
     "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-text-fonts",
+    "crates/rune-text-raster",
     "crates/rune-transfer",
     "crates/rune-vector",
     "crates/rune-vk-ffi",
@@ -264,6 +266,7 @@ rune-staging = { path = "crates/rune-staging" }
 rune-svg = { path = "crates/rune-svg", default-features = false }
 rune-text = { path = "crates/rune-text", default-features = false }
 rune-text-fonts = { path = "crates/rune-text-fonts", default-features = false }
+rune-text-raster = { path = "crates/rune-text-raster", default-features = false }
 rune-text-types = { path = "crates/rune-text-types" }
 rune-time = { path = "crates/rune-time" }
 rune-toml = { path = "crates/rune-toml" }
@@ -440,6 +443,9 @@ codegen-units = 8
 [profile.release.package.rune-text-fonts]
 codegen-units = 8
 
+[profile.release.package.rune-text-raster]
+codegen-units = 8
+
 [profile.release.package.rune-render]
 codegen-units = 8
 
@@ -522,6 +528,8 @@ codegen-units = 1
 codegen-units = 1
 [profile.release-lean.package.rune-text-fonts]
 codegen-units = 1
+[profile.release-lean.package.rune-text-raster]
+codegen-units = 1
 [profile.release-lean.package.rune-render]
 codegen-units = 1
 [profile.release-lean.package.rune-image]
@@ -567,6 +575,9 @@ incremental = false
 codegen-units = 16
 
 [profile.perf.package.rune-text-fonts]
+codegen-units = 16
+
+[profile.perf.package.rune-text-raster]
 codegen-units = 16
 
 [profile.perf.package.rune-render]
