@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
+use rune::{Cx, Direction, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
 
 use super::*;
 
@@ -651,4 +651,203 @@ fn diff_state_guards_collapse_gap_bounds_step_overflow_and_empty_selection() {
         DiffKeyAction::Handled
     );
     assert_eq!(nst.cursor(), Some(first_cur));
+}
+
+#[test]
+fn set_files_clears_highlights_and_set_selection_validates_bounds() {
+    let f0 = FileDiff::from_texts_with_context("a.rs", "a0\na1\n", "a0\nA1\n", 1);
+    let mut st = DiffState::new(vec![f0]);
+    st.set_highlights(vec![DiffHighlight {
+        file: 0,
+        side: Side::New,
+        line_number: 2,
+        range: 0..2,
+        key: "hl-old".into(),
+        active: true,
+    }]);
+    assert_eq!(st.highlights_for(0, Side::New, 2).count(), 1);
+
+    // Replacing files clears stale highlights alongside collapse, fold, cursor, and selection.
+    let f1 = FileDiff::from_texts_with_context("b.rs", "b0\nb1\n", "b0\nB1\n", 1);
+    st.set_files(vec![f1]);
+    assert_eq!(st.highlights_for(0, Side::New, 2).count(), 0);
+
+    // Valid selection endpoints are accepted.
+    let valid_start = DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 0,
+        side: Side::New,
+    };
+    let valid_end = DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 1,
+        side: Side::Old,
+    };
+    let valid_range = DiffLineRange {
+        anchor: valid_start,
+        focus: valid_end,
+    };
+    st.set_selection(Some(valid_range));
+    assert_eq!(st.selection(), Some(valid_range));
+
+    // Out-of-bounds file, hunk, or line on either endpoint clears selection.
+    for bad in [
+        DiffLineRef { file: 1, hunk: 0, line: 0, side: Side::New },
+        DiffLineRef { file: 0, hunk: 1, line: 0, side: Side::New },
+        DiffLineRef { file: 0, hunk: 0, line: 99, side: Side::New },
+    ] {
+        st.set_selection(Some(valid_range));
+        st.set_selection(Some(DiffLineRange { anchor: bad, focus: valid_end }));
+        assert_eq!(st.selection(), None);
+
+        st.set_selection(Some(valid_range));
+        st.set_selection(Some(DiffLineRange { anchor: valid_start, focus: bad }));
+        assert_eq!(st.selection(), None);
+    }
+
+    // Endpoints in a collapsed file are rejected, matching `set_cursor`.
+    st.set_file_collapsed(0, true);
+    st.set_selection(Some(valid_range));
+    assert_eq!(st.selection(), None);
+}
+
+#[test]
+fn plain_navigation_clears_selection_and_logo_mod_is_rejected() {
+    let fd = FileDiff::from_texts_with_context("f.rs", "l1\nl2\nl3\n", "l1\nL2\nl3\n", 1);
+    let mut st = DiffState::new(vec![fd]);
+
+    // Move to first line and extend selection with Shift+Down.
+    assert_eq!(st.handle_key(&key(Key::Down), 10), DiffKeyAction::Handled);
+    assert!(matches!(
+        st.handle_key(&shift(Key::Down), 10),
+        DiffKeyAction::SelectionChanged(Some(_))
+    ));
+    assert!(st.selection().is_some());
+
+    // Shift+Logo+Down and plain Logo+Down are ignored without changing cursor or selection.
+    let cur_before = st.cursor();
+    let sel_before = st.selection();
+    let shift_logo = KeyEvent {
+        key: Key::Down,
+        mods: Mods {
+            shift: true,
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    let plain_logo = KeyEvent {
+        key: Key::Down,
+        mods: Mods {
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(st.handle_key(&shift_logo, 10), DiffKeyAction::Ignored);
+    assert_eq!(st.handle_key(&plain_logo, 10), DiffKeyAction::Ignored);
+    assert_eq!(st.cursor(), cur_before);
+    assert_eq!(st.selection(), sel_before);
+
+    // macOS Cmd+C carries `{ cmd: true, logo: true }` and still copies the active selection.
+    let mac_copy = KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    };
+    assert_eq!(
+        st.handle_key(&mac_copy, 10),
+        DiffKeyAction::CopyText("l1\nl2".into())
+    );
+
+    // Plain Down (extend == false) moves cursor, clears selection, and emits SelectionChanged(None).
+    assert_eq!(
+        st.handle_key(&key(Key::Down), 10),
+        DiffKeyAction::SelectionChanged(None)
+    );
+    assert_eq!(st.selection(), None);
+    assert_ne!(st.cursor(), cur_before);
+
+    // Subsequent plain Down with no active selection emits Handled.
+    assert_eq!(st.handle_key(&key(Key::Down), 10), DiffKeyAction::Handled);
+
+    // Even when clamped at the last line, `step_line(..., false)` clears selection and returns true.
+    assert!(st.step_line(100, true));
+    assert!(st.selection().is_some());
+    assert!(st.step_line(1, false));
+    assert_eq!(st.selection(), None);
+    assert!(!st.step_line(1, false));
+}
+
+#[test]
+fn split_left_right_respects_rtl_direction_in_state_and_builder() {
+    let fd = FileDiff::from_texts_with_context("x.rs", "old\n", "new\n", 1);
+    let mut st = DiffState::new(vec![fd.clone()]);
+    st.set_mode(DiffMode::Split);
+    st.set_cursor(Some(DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 1,
+        side: Side::New,
+    }));
+
+    // LTR / Auto: Left -> Old, Right -> New.
+    assert_eq!(
+        st.handle_key_with_direction(&key(Key::Left), 10, Direction::Ltr),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::Old));
+    assert_eq!(
+        st.handle_key_with_direction(&key(Key::Right), 10, Direction::Auto),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::New));
+
+    // RTL: Right -> Old, Left -> New.
+    assert_eq!(
+        st.handle_key_with_direction(&key(Key::Right), 10, Direction::Rtl),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::Old));
+    assert_eq!(
+        st.handle_key_with_direction(&key(Key::Left), 10, Direction::Rtl),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(st.cursor().map(|c| c.side), Some(Side::New));
+
+    // HeadlessDiff forwards `tx.key_direction()` from an ancestor `.dir(Direction::Rtl)`.
+    struct App {
+        diff: DiffState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col().dir(Direction::Rtl).size(320.0, 140.0).child(
+            HeadlessDiff::new("rtl-diff")
+                .container(col().size(320.0, 140.0))
+                .state(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                .render_row(|_: &App, _, _| row().size(300.0, 20.0))
+                .build(&s.diff),
+        )
+    }
+
+    let mut diff = DiffState::new(vec![fd]);
+    diff.set_mode(DiffMode::Split);
+    diff.set_cursor(Some(DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 1,
+        side: Side::New,
+    }));
+    let mut rt = Runtime::new(App { diff }, view, (340.0, 160.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.key(key(Key::Tab));
+    rt.frame(0.016);
+    rt.key(key(Key::Right));
+    rt.frame(0.032);
+    assert_eq!(rt.state.diff.cursor().map(|c| c.side), Some(Side::Old));
+    rt.key(key(Key::Left));
+    rt.frame(0.048);
+    assert_eq!(rt.state.diff.cursor().map(|c| c.side), Some(Side::New));
 }

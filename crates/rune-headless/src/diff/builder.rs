@@ -206,7 +206,8 @@ impl HeadlessDiff {
             let page = self.page_step;
             let on_action = self.on_action;
             root = root.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
-                let action = state_mut(s.reborrow()).handle_key(ev, page);
+                let action =
+                    state_mut(s.reborrow()).handle_key_with_direction(ev, page, tx.key_direction());
                 if action == DiffKeyAction::Ignored {
                     return false;
                 }

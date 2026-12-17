@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use rune::{Key, KeyEvent};
+use rune::{Direction, Key, KeyEvent};
 
 use super::rows::{
     DiffHighlight, DiffKeyAction, DiffLineRange, DiffLineRef, DiffMode, DiffVisibleRow,
@@ -47,13 +47,14 @@ impl DiffState {
         &self.files
     }
 
-    /// Replaces the diff files and resets collapse, fold, cursor, and selection state.
+    /// Replaces the diff files and resets collapse, fold, cursor, selection, and highlight state.
     pub fn set_files(&mut self, files: Vec<FileDiff>) {
         self.files = files;
         self.collapsed_files.clear();
         self.expanded_gaps.clear();
         self.cursor = None;
         self.selection = None;
+        self.highlights.clear();
         self.rebuild_rows();
     }
 
@@ -340,18 +341,20 @@ impl DiffState {
         self.cursor
     }
 
+    fn is_valid_line_ref(&self, r: DiffLineRef) -> bool {
+        !self.is_file_collapsed(r.file)
+            && self
+                .files
+                .get(r.file)
+                .and_then(|f| f.hunks.get(r.hunk))
+                .and_then(|h| h.lines.get(r.line))
+                .is_some()
+    }
+
     /// Sets or clears the active line cursor (clears if target does not exist or its file is
     /// collapsed).
     pub fn set_cursor(&mut self, cursor: Option<DiffLineRef>) {
-        self.cursor = cursor.filter(|c| {
-            !self.is_file_collapsed(c.file)
-                && self
-                    .files
-                    .get(c.file)
-                    .and_then(|f| f.hunks.get(c.hunk))
-                    .and_then(|h| h.lines.get(c.line))
-                    .is_some()
-        });
+        self.cursor = cursor.filter(|&c| self.is_valid_line_ref(c));
         if let Some(c) = self.cursor {
             self.preferred_side = c.side;
         }
@@ -379,9 +382,11 @@ impl DiffState {
         self.selection
     }
 
-    /// Sets or clears the active line selection.
+    /// Sets or clears the active line selection (clears if either endpoint does not exist or its
+    /// file is collapsed).
     pub fn set_selection(&mut self, range: Option<DiffLineRange>) {
-        self.selection = range;
+        self.selection =
+            range.filter(|r| self.is_valid_line_ref(r.anchor) && self.is_valid_line_ref(r.focus));
     }
 
     /// Clears the active line selection.
@@ -440,8 +445,11 @@ impl DiffState {
                 anchor,
                 focus: next,
             });
+            true
+        } else {
+            let cleared = self.selection.take().is_some();
+            prev != Some(next) || cleared
         }
-        prev != Some(next) || extend
     }
 
     fn move_cursor_to_nav_pos(&mut self, nav_pos: usize, extend: bool) -> bool {
@@ -635,19 +643,35 @@ impl DiffState {
 
     // ---- Keyboard handling ----
 
-    /// Handles diff keyboard navigation, selection, hunk jumping, commenting, and copy:
-    /// - `Up` / `Down` (`+ Shift` extends selection)
-    /// - `PageUp` / `PageDown` (`+ Shift` extends selection)
-    /// - `Home` / `End` (`+ Shift` extends selection)
-    /// - `Left` / `Right` (switches active column side in [`DiffMode::Split`])
+    /// Handles diff keyboard navigation, selection, hunk jumping, commenting, and copy in
+    /// [`Direction::Ltr`].
+    ///
+    /// Use [`Self::handle_key_with_direction`] to mirror `Left`/`Right` split-side switching under
+    /// [`Direction::Rtl`].
+    pub fn handle_key(&mut self, ev: &KeyEvent, page_step: usize) -> DiffKeyAction {
+        self.handle_key_with_direction(ev, page_step, Direction::Ltr)
+    }
+
+    /// Handles diff keyboard navigation, selection, hunk jumping, commenting, and copy, mirroring
+    /// `Left` / `Right` split-side switching under [`Direction::Rtl`]:
+    /// - `Up` / `Down` (`+ Shift` extends selection; without `Shift` clears active selection)
+    /// - `PageUp` / `PageDown` (`+ Shift` extends selection; without `Shift` clears active selection)
+    /// - `Home` / `End` (`+ Shift` extends selection; without `Shift` clears active selection)
+    /// - `Left` / `Right` (switches active column side in [`DiffMode::Split`], mirrored in RTL)
     /// - `]` / `[` (jumps to next / previous hunk)
     /// - `Space` (toggles selection on the active cursor line)
     /// - `Enter` (emits [`DiffKeyAction::Comment`] for active selection or cursor line)
     /// - `Escape` (clears active selection)
     /// - `Cmd/Ctrl+C` (emits [`DiffKeyAction::CopyText`] for active selection or cursor line)
-    pub fn handle_key(&mut self, ev: &KeyEvent, page_step: usize) -> DiffKeyAction {
+    pub fn handle_key_with_direction(
+        &mut self,
+        ev: &KeyEvent,
+        page_step: usize,
+        dir: Direction,
+    ) -> DiffKeyAction {
         let page = page_step.clamp(1, isize::MAX as usize) as isize;
-        let extend = ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
+        let extend =
+            ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
         let plain =
             !ev.mods.shift && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
 
@@ -662,6 +686,7 @@ impl DiffState {
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
                 if plain || extend =>
             {
+                let prev_selection = self.selection;
                 match ev.key {
                     Key::Up => self.step_line(-1, extend),
                     Key::Down => self.step_line(1, extend),
@@ -670,18 +695,19 @@ impl DiffState {
                     Key::Home => self.move_cursor_to_nav_pos(0, extend),
                     _ => self.move_cursor_to_nav_pos(usize::MAX, extend),
                 };
-                if extend {
+                if extend || self.selection != prev_selection {
                     DiffKeyAction::SelectionChanged(self.selection)
                 } else {
                     DiffKeyAction::Handled
                 }
             }
-            Key::Left if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(Side::Old);
-                DiffKeyAction::Handled
-            }
-            Key::Right if plain && self.mode == DiffMode::Split => {
-                self.switch_split_side(Side::New);
+            Key::Left | Key::Right if plain && self.mode == DiffMode::Split => {
+                let rtl = matches!(dir, Direction::Rtl);
+                let side = match (&ev.key, rtl) {
+                    (Key::Left, false) | (Key::Right, true) => Side::Old,
+                    _ => Side::New,
+                };
+                self.switch_split_side(side);
                 DiffKeyAction::Handled
             }
             Key::Text(s) if plain && s == "]" => match self.next_hunk() {
