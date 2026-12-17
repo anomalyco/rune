@@ -185,11 +185,12 @@ impl PaintKeep {
 
     #[inline]
     pub(in crate::runtime::paint) fn copy_scene_stamps(&mut self, i: usize, o: usize, len: usize) {
-        if !self.cur_scene_stamps.is_empty()
-            && i + len <= self.cur_scene_stamps.len()
-            && o + len <= self.prev_scene_stamps.len()
-        {
-            self.cur_scene_stamps[i..i + len].copy_from_slice(&self.prev_scene_stamps[o..o + len]);
+        if !self.cur_scene_stamps.is_empty() && i + len <= self.cur_scene_stamps.len() {
+            if o + len <= self.prev_scene_stamps.len() {
+                self.cur_scene_stamps[i..i + len].copy_from_slice(&self.prev_scene_stamps[o..o + len]);
+            } else {
+                self.cur_scene_stamps[i..i + len].fill(SceneStamp::NONE);
+            }
         }
     }
 
@@ -337,7 +338,8 @@ impl RuntimeCore {
     }
 
     /// Records every mounted growth-row virtual list's current `scene_origin()` and sizes
-    /// `cur_scene_stamps` lazily (staying 0-cap when no growth-row virtual list is mounted).
+    /// `cur_scene_stamps` lazily (staying 0-cap when no growth-row virtual list is mounted),
+    /// clearing active slots to `SceneStamp::NONE` so stale stamps never leak across swaps.
     pub(super) fn prepare_virtual_origins(&mut self, n: usize) {
         let k = &mut self.paint.keep;
         k.cur_virtual_origins.clear();
@@ -356,10 +358,10 @@ impl RuntimeCore {
                 }
             }
         }
-        if k.cur_virtual_origins.is_empty() {
-            k.cur_scene_stamps.clear();
-        } else {
-            resize_no_zerofill(&mut k.cur_scene_stamps, n, SceneStamp::NONE);
+        k.cur_scene_stamps.clear();
+        if !k.cur_virtual_origins.is_empty() {
+            reserve_twin_headroom(&mut k.cur_scene_stamps, n, 64);
+            k.cur_scene_stamps.resize(n, SceneStamp::NONE);
         }
     }
 
