@@ -66,6 +66,25 @@ impl LayoutRaw {
             .ok()
             .map(|i| &entries[i])
     }
+
+    /// Returns `(group, binding, count)` for every binding-array entry visible to
+    /// `STAGES[stage_index]` in ascending `(group, binding)` order, or an empty slice if none.
+    pub(super) fn stage_binding_arrays(&self, stage_index: usize) -> Box<[(u32, u32, u32)]> {
+        let Some(&stage) = STAGES.get(stage_index) else {
+            return Box::default();
+        };
+        let mut out = Vec::new();
+        for (group, entries) in self.groups.iter().enumerate() {
+            for entry in entries.iter() {
+                if entry.visibility.contains(stage)
+                    && let Some(count) = entry.count
+                {
+                    out.push((group as u32, entry.binding, count.get()));
+                }
+            }
+        }
+        if out.is_empty() { Box::default() } else { out.into_boxed_slice() }
+    }
 }
 
 pub(crate) struct BindGroup {

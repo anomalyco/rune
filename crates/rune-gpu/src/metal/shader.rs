@@ -24,6 +24,8 @@ use rune_objc::metal::MTLCompileOptions;
 use rune_objc::metal::{MTLFunction, MTLLibrary};
 use rune_objc::{AnyObject, NSString};
 
+mod stage_cache;
+pub(super) use stage_cache::StageCache;
 use super::layout::LayoutRaw;
 use super::{Obj, Shared, builtin, send_sync};
 
@@ -60,7 +62,7 @@ pub(super) struct ResourceBinding {
 ///
 /// Variant names and `Debug` output match `naga::ShaderStage` byte-for-byte so [`builtin::key`]
 /// produces identical hashes with or without `naga`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum ShaderStage {
     Vertex,
     Fragment,
@@ -487,7 +489,7 @@ fn compile_shader_with_hooks(
             let Some(hooks) = hooks else {
                 return Err(CompileError::internal(missing_wgsl_compiler_error(&ir.label)));
             };
-            (hooks.compile_stage)(shared, ir, parsed, &point, layout, stage_index, points)
+            stage_cache::compile_cached(shared, ir, parsed, &point, layout, stage_index, points, hooks)
         }
         ShaderModule::Library { library, entries } => {
             let library = library.as_ref().map_err(|e| CompileError::internal(format!("metallib: {e}")))?;
