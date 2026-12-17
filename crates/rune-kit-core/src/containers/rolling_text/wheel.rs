@@ -14,7 +14,8 @@ use rune::{Beat, Easing, Spring};
 /// rolling-number's spring over `duration` seconds: `x(t) = target + (d + (v + 10d)·t)·e^(−10t)`
 /// with `t` in durations, critically damped at `ω = 10 / duration`.
 pub(crate) fn spring(duration: f32) -> Spring {
-    Spring::new(duration.max(1e-3) * TAU / 10.0, 0.0)
+    let d = if duration.is_finite() { duration.clamp(1e-3, 10.0) } else { super::RollingText::DURATION };
+    Spring::new(d * TAU / 10.0, 0.0)
 }
 
 /// The duration a spring of this period stands for (the inverse of [`spring`]).
@@ -192,6 +193,9 @@ pub(crate) enum Roll {
 /// smear's, or none when the roll never gets fast enough to smear. Built once per roll length
 /// and duration (in 10 ms steps) and kept for the life of the thread, at most 256 of them.
 pub(crate) fn blur_beats(roll: Roll, duration: f32) -> (Option<&'static [Beat]>, Option<&'static [Beat]>) {
+    if !duration.is_finite() || duration <= 0.0 {
+        return (None, None);
+    }
     type Beats = (Option<&'static [Beat]>, Option<&'static [Beat]>);
     type BeatsCache = HashMap<(Roll, u32), Beats, BuildHasherDefault<rune_motion::Fx>>;
     thread_local! {

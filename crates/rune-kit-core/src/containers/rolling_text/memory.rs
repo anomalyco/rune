@@ -22,6 +22,8 @@ pub(crate) const MAX_LABELS: usize = 512;
 pub(crate) const MAX_BYTES: usize = 256 * 1024;
 /// LCS only runs while `old × new` middle graphemes fit this budget; longer middles just cross.
 const LCS_BUDGET: usize = 48 * 48;
+/// Maximum face index span (`hi - lo`) emitted for a single wheel reel so builds stay O(1).
+const MAX_WHEEL_SPAN: i64 = 64;
 
 /// A wheel keeps one offset track for its entire lifetime. Rune owns
 /// velocity. Read its last painted travel, never a list of inputs:
@@ -54,17 +56,31 @@ pub(crate) struct Track {
 }
 
 impl Track {
-    fn position(&self) -> Option<f32> {
+    pub(super) fn position(&self) -> Option<f32> {
         let [_, top, _, h] = self.slot.get();
         let [_, y, _, height] = self.reel.get();
-        (h > 0.0 && height > 0.0).then(|| (top - y) / h)
+        (top.is_finite() && y.is_finite() && h.is_finite() && height.is_finite() && h >= 0.5 && height >= 0.5)
+            .then(|| (top - y) / h)
+            .filter(|pos| pos.is_finite())
     }
 }
 
 impl Wheel {
-    fn new(digit: u8) -> Self {
+    pub(super) fn new(digit: u8) -> Self {
         let base = i64::from(digit);
         Self { base, target: base, moved: 0, lag: 0.0, rolls: 0, delay: 0.0, painted: 0.0, advance: 0.0, pending: (base, base), track: None }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_state(mut self, painted: f32, pending: (i64, i64)) -> Self {
+        self.painted = painted;
+        self.pending = pending;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn painted(&self) -> f32 {
+        self.painted
     }
 
     pub fn span(&self) -> (i64, i64) {
@@ -72,40 +88,64 @@ impl Wheel {
             return (self.target, self.target);
         }
         // Include both ends of a delayed departure, plus room to brake or overshoot.
-        let from = self.base + self.painted.round() as i64;
-        (from.min(self.pending.0) - 2, from.max(self.pending.1) + 2)
+        let painted = if self.painted.is_finite() {
+            self.painted.clamp(i64::MIN as f32, i64::MAX as f32).round() as i64
+        } else {
+            self.target.saturating_sub(self.base)
+        };
+        let from = self.base.saturating_add(painted);
+        let lo = from.min(self.pending.0).min(self.target).saturating_sub(2);
+        let hi = from.max(self.pending.1).max(self.target).saturating_add(2);
+        if hi.saturating_sub(lo) > MAX_WHEEL_SPAN {
+            let half = MAX_WHEEL_SPAN / 2;
+            (self.target.saturating_sub(half), self.target.saturating_add(half))
+        } else {
+            (lo, hi)
+        }
     }
 
-    fn retarget(&self, digit: u8, trend: i32, delay: f32, reduced: bool) -> Self {
+    pub(super) fn retarget(&self, digit: u8, trend: i32, delay: f32, reduced: bool) -> Self {
         if reduced {
             // A face's layout position is relative to the same base for its
             // lifetime. Changing the base would animate the face inside a
             // reel whose offset just snapped to rest.
-            let painted = (i64::from(digit) - self.base) as f32;
+            let painted = i64::from(digit).saturating_sub(self.base) as f32;
             return Self { base: self.base, painted, ..Self::new(digit) };
         }
         let mut next = self.clone();
+        let prev_painted = if self.painted.is_finite() {
+            self.painted
+        } else {
+            self.target.saturating_sub(self.base) as f32
+        };
+        if !next.advance.is_finite() {
+            next.advance = 0.0;
+        }
         let mut target = wheel::roll_target(self.target, i64::from(digit), trend);
         if target == self.target {
+            next.painted = prev_painted;
             return next;
         }
-        next.painted = self.track.as_ref().and_then(Track::position).unwrap_or(self.painted);
-        let advance = next.painted - self.painted;
-        let advanced = advance.abs() > 1e-4;
+        let min_painted = self.pending.0.min(self.target).saturating_sub(self.base) as f32 - 20.0;
+        let max_painted = self.pending.1.max(self.target).saturating_sub(self.base) as f32 + 20.0;
+        let raw_painted = self.track.as_ref().and_then(Track::position).unwrap_or(prev_painted);
+        next.painted = raw_painted.clamp(min_painted, max_painted);
+        let advance = next.painted - prev_painted;
+        let advanced = advance.is_finite() && advance.abs() > 1e-4;
         if advanced { next.advance = advance; }
-        next.lag = (self.target - self.base) as f32 - next.painted;
+        next.lag = self.target.saturating_sub(self.base) as f32 - next.painted;
         if next.lag.abs() <= 0.01 { next.advance = 0.0; }
-        next.moved = (target - self.target) as i32;
-        let from = self.base + next.painted.round() as i64;
-        let ahead = target - from;
+        next.moved = target.saturating_sub(self.target).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let from = self.base.saturating_add(next.painted.round() as i64);
+        let ahead = target.saturating_sub(from);
         // On reversal the old runway can put the requested face almost
         // a lap ahead. Brake toward its nearer copy instead of racing on.
-        let remaining = (target - self.base) as f32 - next.painted;
+        let remaining = target.saturating_sub(self.base) as f32 - next.painted;
         if next.advance * (next.moved as f32) < 0.0 && remaining * next.advance.signum() > 5.0 {
-            target -= 10 * ahead.signum();
-        } else if ahead.abs() > 14 {
+            target = target.saturating_sub(10 * ahead.signum());
+        } else if ahead.saturating_abs() > 14 {
             // Keep enough runway to coast through repeated pulls.
-            target = from + ahead.signum() * (5 + (ahead.abs() - 5) % 10);
+            target = from.saturating_add(ahead.signum() * (5 + (ahead.saturating_abs() - 5) % 10));
         }
         // Multiple commits can arrive before the first paint, or while waiting
         // out a cascade delay. Retire old bounds only once the reel actually moves.
@@ -115,6 +155,7 @@ impl Wheel {
         next.rolls += 1;
         // A delay lets the old curve keep accelerating after we solve the new
         // one from the painted pose. Stagger departures, never retargets.
+        let delay = if delay.is_finite() { delay.max(0.0) } else { 0.0 };
         next.delay = if next.advance == 0.0 { delay } else { 0.0 };
         next.track.get_or_insert_with(|| Track {
             slot: rune::Live::new([0.0; 4]),
@@ -124,7 +165,7 @@ impl Wheel {
     }
 
     pub fn travel(&self) -> f32 {
-        (self.target - self.base) as f32 - self.painted
+        self.target.saturating_sub(self.base) as f32 - self.painted
     }
 
     /// A cubic with zero end velocity brakes monotonically for v·duration ≤ 3·distance.

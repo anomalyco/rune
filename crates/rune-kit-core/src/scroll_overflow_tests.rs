@@ -217,3 +217,96 @@ fn chevrons_are_non_focusable_and_absent_from_accessibility_tree() {
     assert!(!has_key(&tree, "overflow-start"), "overflow-start leaked into a11y tree: {tree}");
     assert!(!has_key(&tree, "overflow-end"), "overflow-end leaked into a11y tree: {tree}");
 }
+
+fn scroll_pos(offset: [f32; 2], viewport_x: f32, max_x: f32, source: ScrollSource) -> ScrollPos {
+    let mut pos = ScrollPos::default();
+    pos.offset = offset;
+    pos.viewport[0] = viewport_x;
+    pos.max[0] = max_x;
+    pos.source = source;
+    pos
+}
+
+fn test_edges() -> Edges {
+    Edges { pos: Cell::new(ScrollPos::default()), aim: Cell::new(None), shown: [Live::new(0.0), Live::new(0.0)] }
+}
+
+#[test]
+fn non_finite_scroll_pos_and_chevron_inputs_are_sanitized() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(hidden_edges(scroll_pos([bad, bad], 300.0, 100.0, ScrollSource::None)), [0.0, 100.0]);
+        assert_eq!(hidden_edges(scroll_pos([50.0, 0.0], 300.0, bad, ScrollSource::None)), [0.0, 0.0]);
+    }
+    assert_eq!(hidden_edges(scroll_pos([50.0, 0.0], 300.0, -25.0, ScrollSource::None)), [0.0, 0.0]);
+    assert_eq!(hidden_edges(scroll_pos([-20.0, 0.0], 300.0, 100.0, ScrollSource::None)), [0.0, 100.0]);
+    assert_eq!(hidden_edges(scroll_pos([140.0, 0.0], 300.0, 100.0, ScrollSource::None)), [100.0, 0.0]);
+
+    let edges = test_edges();
+    edges.aim.set(Some(f32::NAN));
+    edges.follow(scroll_pos([f32::NAN, f32::INFINITY], f32::NAN, -10.0, ScrollSource::Programmatic));
+    let stored = edges.pos.get();
+    assert_eq!((stored.offset[0], stored.offset[1], stored.viewport[0], stored.max[0]), (0.0, 0.0, 0.0, 0.0));
+    assert_eq!(edges.aim.get(), None);
+
+    let mut tx = Tx::default();
+    edges.pos.set(scroll_pos([0.0, f32::NAN], 200.0, 500.0, ScrollSource::None));
+    for bad_chevron in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -12.0] {
+        edges.aim.set(None);
+        edges.page(true, bad_chevron, "strip", &mut tx);
+        assert_eq!(edges.aim.get(), Some(200.0));
+    }
+
+    edges.aim.set(None);
+    edges.page(true, f32::MAX, "strip", &mut tx);
+    assert_eq!(edges.aim.get(), Some(100.0));
+
+    edges.pos.set(scroll_pos([f32::NAN, f32::NEG_INFINITY], f32::INFINITY, 300.0, ScrollSource::None));
+    edges.aim.set(Some(f32::NAN));
+    edges.page(true, WIDTH, "strip", &mut tx);
+    assert_eq!(edges.aim.get(), Some(0.0));
+
+    edges.pos.set(scroll_pos([100.0, 0.0], 200.0, 300.0, ScrollSource::None));
+    edges.aim.set(Some(999.0));
+    edges.page(false, WIDTH, "strip", &mut tx);
+    assert_eq!(edges.aim.get(), Some(300.0 - (200.0 - 2.0 * WIDTH)));
+}
+
+#[test]
+fn follow_clears_aim_on_reversal_and_clamps_aim_when_max_shrinks() {
+    let edges = test_edges();
+    let mut tx = Tx::default();
+    edges.follow(scroll_pos([0.0, 0.0], 300.0, 700.0, ScrollSource::None));
+    edges.page(true, WIDTH, "strip", &mut tx);
+    assert_eq!(edges.aim.get(), Some(244.0));
+
+    // Moving toward `aim` or drifting within 1.0 pt preserves the active aim.
+    edges.follow(scroll_pos([80.0, 0.0], 300.0, 700.0, ScrollSource::Programmatic));
+    assert_eq!(edges.aim.get(), Some(244.0));
+    edges.follow(scroll_pos([79.5, 0.0], 300.0, 700.0, ScrollSource::Programmatic));
+    assert_eq!(edges.aim.get(), Some(244.0));
+
+    // A programmatic jump farther from `aim` by > 1.0 pt clears `aim`.
+    edges.follow(scroll_pos([10.0, 0.0], 300.0, 700.0, ScrollSource::Programmatic));
+    assert_eq!(edges.aim.get(), None);
+
+    // Non-programmatic updates always clear `aim`.
+    for source in [ScrollSource::None, ScrollSource::Direct, ScrollSource::Momentum, ScrollSource::EdgeReturn] {
+        edges.aim.set(Some(244.0));
+        edges.follow(scroll_pos([120.0, 0.0], 300.0, 700.0, source));
+        assert_eq!(edges.aim.get(), None);
+    }
+
+    // Shrinking `max_x` clamps `aim` to `Some(max_x)` while gliding, and clears within 0.5 pt.
+    edges.aim.set(Some(500.0));
+    edges.follow(scroll_pos([150.0, 0.0], 300.0, 300.0, ScrollSource::Programmatic));
+    assert_eq!(edges.aim.get(), Some(300.0));
+    edges.follow(scroll_pos([299.6, 0.0], 300.0, 300.0, ScrollSource::Programmatic));
+    assert_eq!(edges.aim.get(), None);
+
+    // Non-finite `aim` is cleared even on programmatic updates.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        edges.aim.set(Some(bad));
+        edges.follow(scroll_pos([200.0, 0.0], 300.0, 700.0, ScrollSource::Programmatic));
+        assert_eq!(edges.aim.get(), None);
+    }
+}
