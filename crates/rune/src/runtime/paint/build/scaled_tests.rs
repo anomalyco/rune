@@ -554,3 +554,192 @@ fn frame_draw_ui_at_scale_renders_3x_offscreen_and_1x_window_on_same_encoder() {
     );
     assert_eq!(rt.env.scale, 1.0);
 }
+
+#[test]
+fn paint_at_scale_and_subtree_capture_isolate_paint_keep_dot_cycles() {
+    use crate::runtime::paint::PaintSlotExt as _;
+    use crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind;
+    use crate::{CaretStyle, Cycle, DotCycle, DotCycleDot, TextEdit, col, row, text_input};
+    use std::time::Duration;
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+    const ANIM_DOTS: &[DotCycleDot] = &[
+        DotCycleDot {
+            x: 2.0,
+            y: 2.0,
+            size: 2.0,
+            radius: 0.48,
+            still: 0.5,
+            cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }),
+        },
+        DotCycleDot {
+            x: 8.0,
+            y: 2.0,
+            size: 2.0,
+            radius: 0.48,
+            still: 0.8,
+            cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.8, fps: 30.0 }),
+        },
+    ];
+    const STATIC_DOTS: &[DotCycleDot] = &[
+        DotCycleDot { x: 2.0, y: 2.0, size: 2.0, radius: 0.48, still: 0.6, cycle: None },
+        DotCycleDot { x: 8.0, y: 2.0, size: 2.0, radius: 0.48, still: 0.9, cycle: None },
+    ];
+
+    struct State {
+        header: String,
+        edit: TextEdit,
+        spacer_h: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let anim = el()
+            .key("anim-spin")
+            .size(16.0, 16.0)
+            .pixel_snap(false)
+            .dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: 30.0,
+                dots: ANIM_DOTS,
+                essential: false,
+            });
+        let held = el()
+            .key("static-spin")
+            .size(16.0, 16.0)
+            .pixel_snap(false)
+            .dot_cycle(DotCycle {
+                view: 16.0,
+                color: Color::WHITE,
+                fps: 1.0,
+                dots: STATIC_DOTS,
+                essential: false,
+            });
+        let field = text_input(&s.edit, font_px(14.0))
+            .key("field")
+            .size(180.0, 28.0)
+            .caret(Color::WHITE, Color::WHITE)
+            .caret_blink(true)
+            .caret_style(CaretStyle::new().width(2.0).pulse(Duration::from_secs(1)))
+            .on_edit(|st: &mut State| &mut st.edit);
+        let mut stack = col()
+            .key("root")
+            .size(280.0, 260.0)
+            .child(
+                row()
+                    .key("header")
+                    .h(24.0)
+                    .child(text(s.header.clone()).font(font_px(14.0)).color(Color::WHITE)),
+            )
+            // Single-child opacity layer folds during `end_paint_layer`, verifying isolated walks
+            // cannot run `CyclePaint::layer_folded` against live slot indices.
+            .child(
+                el().key("fold")
+                    .opacity(0.5)
+                    .size(20.0, 10.0)
+                    .child(el().size(20.0, 10.0).fill(Color::WHITE)),
+            )
+            .child(field)
+            .child(el().key("spacer").h(s.spacer_h));
+        for i in 0..8usize {
+            stack = stack.child(
+                el().key(format!("pad-{i}"))
+                    .size(40.0, 8.0)
+                    .fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
+            );
+        }
+        stack.child(row().key("spin-row").h(24.0).gap(6.0).child(anim).child(held))
+    }
+
+    let make_rt = |copies: bool| {
+        let mut edit = TextEdit::new("hello");
+        edit.focused = true;
+        let mut rt = Runtime::new(
+            State { header: "initial".into(), edit, spacer_h: 8.0 },
+            view,
+            (280.0, 260.0),
+            Env::new(true, 1.25),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.window_focus(true);
+        if copies {
+            rt.set_paint_keep_copies(true);
+        }
+        rt.frame(0.0);
+        rt
+    };
+
+    let snapshot = |rt: &Runtime<State>| {
+        let k = rt.core().paint.keep.or_init();
+        let kept_dots: Vec<(usize, usize, usize)> = k
+            .dot_cycles
+            .iter()
+            .map(|kd| match &kd.kind {
+                KeptDotKind::Gpu(g) => (kd.node, g.slot.first_inst, g.slot.count),
+                KeptDotKind::Ca(c) => (kd.node, c.after_instance, 0),
+            })
+            .collect();
+        let cycle_dots: Vec<(usize, usize, usize, u32)> = k
+            .cycles
+            .dot_cycles
+            .iter()
+            .map(|s| (s.node, s.first_inst, s.count, s.scale.to_bits()))
+            .collect();
+        (
+            k.recording,
+            kept_dots,
+            cycle_dots,
+            k.cycles.dot_cycle_count,
+            k.cycles.slots.len(),
+            k.cycles.caret_pulse.is_some(),
+            rt.core().paint.fast.get().is_some_and(|f| f.had_painted_loop),
+            rt.core().motion.raw_loop_wake(),
+        )
+    };
+
+    let mut rt = make_rt(true);
+    let before = snapshot(&rt);
+    assert!(before.0, "live frame must leave PaintKeep::recording active");
+    assert_eq!(before.1.len(), 2, "expected 1 animated + 1 static KeptDotCycle");
+    assert_eq!(before.2.len(), 1, "expected 1 steppable CyclePaint DotCycleSlot");
+    assert_eq!(before.3, 1, "expected dot_cycle_count == 1");
+    assert!(before.5, "expected live CaretPulseSlot");
+
+    let _ = rt.paint_at_scale(1.0).expect("paint_at_scale 1.0x");
+    assert_eq!(snapshot(&rt), before, "paint_at_scale must isolate PaintKeep and CyclePaint");
+
+    let _ = rt.paint_subtree_at_scale("spin-row", 1.0).expect("paint_subtree_at_scale");
+    assert_eq!(snapshot(&rt), before, "paint_subtree_at_scale must isolate PaintKeep and CyclePaint");
+
+    let _ = rt.core_mut().prepare_subtree_capture("spin-row").expect("prepare_subtree_capture");
+    assert_eq!(snapshot(&rt), before, "prepare_subtree_capture must isolate PaintKeep and CyclePaint");
+
+    {
+        let mut carry = rt.core_mut().carry_paint(true);
+        let k = carry.paint.keep.or_insert();
+        assert!(!k.recording, "carry_paint must pause PaintKeep::recording");
+        k.cycles.dot_cycle_count += 5;
+        k.cycles.caret_pulse = None;
+    }
+    assert_eq!(snapshot(&rt), before, "carry_paint(true) must restore PaintKeep and CyclePaint");
+
+    // Mutate only the header and advance the clock so `PaintKeep` copies `spin-row` and runs
+    // `keep_copy_dot_cycles` -> `DotCycleSlot::apply` without panicking on leaked indices.
+    rt.update(|s, _| s.header = "updated".into());
+    rt.frame(0.25);
+    assert!(
+        rt.core().paint.keep.or_init().last_kept > 0,
+        "unchanged spin-row must be copied by PaintKeep"
+    );
+
+    // Shift `spin-row` vertically so `shift_px != [0.0, 0.0]` resamples both kept dot cycles.
+    rt.update(|s, _| s.spacer_h = 28.0);
+    rt.frame(0.25);
+
+    let mut fresh = make_rt(false);
+    fresh.update(|s, _| s.header = "updated".into());
+    fresh.frame(0.25);
+    fresh.update(|s, _| s.spacer_h = 28.0);
+    fresh.frame(0.25);
+    assert_eq!(instance_bytes(&rt.instances), instance_bytes(&fresh.instances));
+}

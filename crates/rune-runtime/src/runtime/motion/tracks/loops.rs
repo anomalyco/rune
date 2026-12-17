@@ -132,6 +132,11 @@ impl MotionState {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn set_raw_loop_wake(&mut self, wake: Option<(f64, f64)>) {
+        self.loop_wake = wake;
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn set_loop_wake(&mut self, wake: (f64, f64)) {
         self.loop_wake = Some(wake);
     }
