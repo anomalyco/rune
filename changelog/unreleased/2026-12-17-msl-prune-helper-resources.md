@@ -1,0 +1,1 @@
+- Scope Metal (WGSL→MSL) helper function parameters in `rune-wgsl` to only the module-scope globals (`uniform`, `storage`, textures/samplers, `texture_external`, `immediate`, `private`, `workgroup`) and `_mslBufferSizes` buffer transitively referenced by each helper or its callees, avoiding forwarding every entry-point resource to every helper (#9173).

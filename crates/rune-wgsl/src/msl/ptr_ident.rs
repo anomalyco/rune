@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use super::bindings::{PrivateGlobal, collect_reachable_from_fn};
+use super::bindings::PrivateGlobal;
 use super::ext_sizes::scalar_of_type;
 use super::helpers::{
     assign_op_str, builtin_attr_name, entry_stage, msl_global_param, msl_scalar,
@@ -175,23 +175,6 @@ pub(super) fn write_msl_tex_dims_helpers(out: &mut String, dims2: &str, dims3: &
     )
     .ok();
     out.push('\n');
-}
-
-/// Maps helpers transitively referencing `workgroup_globals` to their reachable subset.
-pub(super) fn collect_helper_workgroups(
-    module: &ValidatedModule,
-    helper_names: &HashSet<String>,
-    workgroup_globals: &[(String, Type)],
-) -> HashMap<String, Vec<(String, Type)>> {
-    let mut map = HashMap::new();
-    if workgroup_globals.is_empty() { return map; }
-    for h in helper_names {
-        let (_, reach_g) = collect_reachable_from_fn(module, h);
-        let wgs: Vec<_> =
-            workgroup_globals.iter().filter(|(n, _)| reach_g.contains(n)).cloned().collect();
-        if !wgs.is_empty() { map.insert(h.clone(), wgs); }
-    }
-    map
 }
 
 /// Emits `struct _mslBufferSizes { uint size0; ... };`.
@@ -547,8 +530,8 @@ impl<'a> MslWriter<'a> {
         args: &[Expr],
         emitted: Vec<String>,
     ) -> String {
-        let (callee_globals, callee_privates, callee_workgroups, pass_sizes) = match &self.fn_scopes {
-            Some(scopes) => match scopes.get(callee) {
+        let (callee_globals, callee_privates, callee_workgroups, pass_sizes) =
+            match self.fn_scopes.get(callee) {
                 Some(sc) => (
                     sc.globals.as_slice(),
                     sc.private_globals.as_slice(),
@@ -556,14 +539,7 @@ impl<'a> MslWriter<'a> {
                     sc.sizes_buffer.is_some(),
                 ),
                 None => (&[][..], &[][..], &[][..], false),
-            },
-            None => (
-                self.globals.as_slice(),
-                self.private_globals.as_slice(),
-                self.helper_workgroups.get(callee).map_or(&[][..], Vec::as_slice),
-                self.sizes_buffer.is_some() && self.array_len_fns.contains(callee),
-            ),
-        };
+            };
         let mut full = Vec::with_capacity(
             emitted.len()
                 + callee_globals.len()

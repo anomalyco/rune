@@ -449,6 +449,17 @@ impl<'a> MslWriter<'a> {
                     callee.as_bytes()[3] - b'0',
                     resolve_vec_scalar(self.args_scalar_class(args), expected),
                 )),
+                "array" => {
+                    let elem = match template_args.first() {
+                        Some(TemplateArg::Type(t)) => self.resolve_type_expr(t),
+                        _ => {
+                            let elem_exp = preferred_scalar(self.args_scalar_class(args), expected);
+                            args.first().and_then(|a| self.resolve_msl_expr_type(a, elem_exp))
+                        }
+                    }?;
+                    let len = self.resolve_array_ctor_len(template_args, args.len());
+                    Some(Type::Array { elem: Box::new(elem), len, stride: 0 })
+                }
                 "arrayLength" | "textureNumLayers" | "textureNumLevels" | "textureNumSamples"
                 | "pack2x16float" | "pack2x16snorm" | "pack2x16unorm" | "pack4x8snorm"
                 | "pack4x8unorm" => Some(Type::Scalar(Scalar::U32)),
@@ -698,7 +709,18 @@ impl<'a> MslWriter<'a> {
                     .map(|t| self.msl_type_resolved(&t))
                     .unwrap_or_else(|| infer_msl_elem_type(args.first())),
             };
-            return format!("metal::array<{elem_ty}, {}>{{{}}}", emitted.len(), emitted.join(", "));
+            return match (
+                self.resolve_array_ctor_len(template_args, emitted.len()),
+                template_args.get(1),
+            ) {
+                (Some(n), _) => format!("metal::array<{elem_ty}, {n}>{{{}}}", emitted.join(", ")),
+                (None, Some(TemplateArg::Expr(e))) => format!(
+                    "metal::array<{elem_ty}, {}>{{{}}}",
+                    self.emit_expr(e),
+                    emitted.join(", ")
+                ),
+                _ => format!("metal::array<{elem_ty}, {}>{{{}}}", emitted.len(), emitted.join(", ")),
+            };
         }
         let a: Vec<String> = args
             .iter()

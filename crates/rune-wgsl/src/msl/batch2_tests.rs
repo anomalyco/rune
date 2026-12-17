@@ -160,10 +160,10 @@ fn cs_ptr() {
         "uint inc_atomic(device atomic_uint* p",
         "thread Pair* const lp = (&local_pair);",
         "(*lp).a = 4.0f;",
-        "read_rta(ro_arr,",
-        "read_rta(ro_buf.tail,",
+        "read_rta(ro_arr)",
+        "read_rta(ro_buf.tail)",
         "const auto rta_alias = rw_arr;",
-        "write_rta(rw_arr, total,",
+        "write_rta(rw_arr, total)",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
@@ -318,8 +318,9 @@ fn relay(u: f32) -> vec4<f32> {
     assert!(relay_sig.contains("float u"), "relay sig:\n{relay_sig}");
     assert!(relay_sig.contains("constant float4& _rune_glob_u_0"), "relay sig:\n{relay_sig}");
     assert!(relay_sig.contains("constant float4& tint"), "relay sig:\n{relay_sig}");
+    assert!(!relay_sig.contains("ext"), "relay must not take unused ext:\n{relay_sig}");
     assert!(
-        out.source.contains("read_u(_rune_glob_u_0, tint,"),
+        out.source.contains("read_u(_rune_glob_u_0, tint)"),
         "relay must forward renamed global u:\n{}",
         out.source
     );
@@ -330,7 +331,7 @@ fn relay(u: f32) -> vec4<f32> {
         "fs sig:\n{fs_sig}"
     );
     assert!(
-        out.source.contains("relay(u, _rune_glob_u_0, _rune_glob_tint_0,"),
+        out.source.contains("relay(u, _rune_glob_u_0, _rune_glob_tint_0)"),
         "fs_main must forward renamed globals:\n{}",
         out.source
     );
@@ -525,13 +526,13 @@ fn cs_fixed() {
         "p[1u] = (v + 1.0f);",
         "float read_fixed(const device float* p",
         "return (p[0u] + p[1u]);",
-        "write_fixed(fixed_g, 2.0f,",
-        "write_fixed(holder.arr.data(), 3.0f,",
+        "write_fixed(fixed_g, 2.0f)",
+        "write_fixed(holder.arr.data(), 3.0f)",
         "device float* const local_p = holder.arr.data();",
         "local_p[2u] = 4.0f;",
         "const auto g_p = fixed_ro;",
-        "read_fixed(fixed_ro,",
-        "read_fixed(ro_holder.arr.data(),",
+        "read_fixed(fixed_ro)",
+        "read_fixed(ro_holder.arr.data())",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
@@ -710,7 +711,7 @@ fn main() {
         "(_r_kernel + _r_kernel_0)",
         "_r_device{1.0f}",
         "_r_device_0{2.0f}",
-        "main_(d1, d2, _r_thread, _r_thread_0, out)",
+        "main_(d1, d2, _r_thread, _r_thread_0)",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
@@ -756,23 +757,219 @@ fn cs_other() {
     let out = compile_to_msl(src, &opts).expect("compile filtered workgroup helper MSL");
     assert_eq!(
         fn_signature(&out.source, "uint wg_leaf("),
-        "uint wg_leaf(uint delta, device uint* out_buf, threadgroup uint& shared)"
+        "uint wg_leaf(uint delta, threadgroup uint& shared)"
     );
     assert_eq!(
         fn_signature(&out.source, "uint wg_mid("),
-        "uint wg_mid(uint delta, device uint* out_buf, threadgroup uint& shared)"
+        "uint wg_mid(uint delta, threadgroup uint& shared)"
     );
     assert_eq!(
         fn_signature(&out.source, "uint wg_shadow("),
-        "uint wg_shadow(uint shared, device uint* out_buf, threadgroup uint& _rune_wg_shared_0)"
+        "uint wg_shadow(uint shared, threadgroup uint& _rune_wg_shared_0)"
     );
-    assert_eq!(fn_signature(&out.source, "uint plain("), "uint plain(uint x, device uint* out_buf)");
-    assert!(out.source.contains("wg_leaf(delta, out_buf, shared)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_leaf(shared, out_buf, _rune_wg_shared_0)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_mid(2u, out_buf, shared)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("wg_shadow(3u, out_buf, shared)"), "MSL:\n{}", out.source);
-    assert!(out.source.contains("plain(4u, out_buf)"), "MSL:\n{}", out.source);
+    assert_eq!(fn_signature(&out.source, "uint plain("), "uint plain(uint x)");
+    assert!(out.source.contains("wg_leaf(delta, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_leaf(shared, _rune_wg_shared_0)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_mid(2u, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("wg_shadow(3u, shared)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("plain(4u)"), "MSL:\n{}", out.source);
     assert!(!out.source.contains("unused_wg"), "unused workgroup leaked:\n{}", out.source);
     assert!(!out.source.contains("cs_other"), "unused entry point leaked:\n{}", out.source);
     verify_msl_with_xcrun("issue_8518_filtered_wg_forward", &out.source);
+}
+
+#[test]
+fn issue_9173_helper_params_prune_to_transitive_globals() {
+    let src = r#"
+@group(0) @binding(0) var<uniform> u: vec4<f32>;
+@group(0) @binding(1) var<storage, read> buf: array<u32>;
+@group(0) @binding(2) var<storage, read> other_buf: array<u32>;
+@group(0) @binding(3) var tex: texture_2d<f32>;
+@group(0) @binding(4) var smp: sampler;
+@group(0) @binding(5) var ext: texture_external;
+var<immediate> imm: vec4<f32>;
+var<private> acc: f32 = 1.0;
+
+fn pure_add(x: f32) -> f32 {
+    return x + 1.0;
+}
+
+fn leaf_tex(uv: vec2<f32>) -> vec4<f32> {
+    return textureSample(tex, smp, uv);
+}
+
+fn leaf_priv(v: f32) -> f32 {
+    acc = acc + v + imm.x;
+    return acc;
+}
+
+fn leaf_ext() -> u32 {
+    return textureDimensions(ext).x;
+}
+
+fn mid_chain(uv: vec2<f32>) -> vec4<f32> {
+    return leaf_tex(uv) + u;
+}
+
+fn diamond_left() -> f32 {
+    return pure_add(u.x) + f32(buf[0u]);
+}
+
+fn diamond_right() -> f32 {
+    return pure_add(u.y) + f32(other_buf[0u]);
+}
+
+fn diamond_top() -> f32 {
+    return diamond_left() + diamond_right();
+}
+
+fn len_buf() -> u32 {
+    return arrayLength(&buf);
+}
+
+fn len_caller() -> u32 {
+    return len_buf();
+}
+
+@fragment fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let c = mid_chain(uv);
+    let s = pure_add(uv.x) + leaf_priv(uv.y) + f32(leaf_ext() + len_caller()) + diamond_top();
+    return c + vec4<f32>(s, 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile #9173 pruned helper MSL");
+    assert_eq!(fn_signature(&out.source, "float pure_add("), "float pure_add(float x)");
+    assert_eq!(
+        fn_signature(&out.source, "float4 leaf_tex("),
+        "float4 leaf_tex(float2 uv, texture2d<float> tex, sampler smp)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "float leaf_priv("),
+        "float leaf_priv(float v, constant float4& imm, thread float& acc)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "uint leaf_ext("),
+        "uint leaf_ext(texture2d<float> ext_p0, texture2d<float> ext_p1, texture2d<float> ext_p2, constant _RuneExtTexParams& ext_params)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "float4 mid_chain("),
+        "float4 mid_chain(float2 uv, constant float4& u, texture2d<float> tex, sampler smp)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "float diamond_left("),
+        "float diamond_left(constant float4& u, const device uint* buf)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "float diamond_right("),
+        "float diamond_right(constant float4& u, const device uint* other_buf)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "float diamond_top("),
+        "float diamond_top(constant float4& u, const device uint* buf, const device uint* other_buf)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "uint len_buf("),
+        "uint len_buf(const device uint* buf, constant _mslBufferSizes& _buffer_sizes)"
+    );
+    assert_eq!(
+        fn_signature(&out.source, "uint len_caller("),
+        "uint len_caller(const device uint* buf, constant _mslBufferSizes& _buffer_sizes)"
+    );
+    assert!(out.source.contains("pure_add(uv.x)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("leaf_tex(uv, tex, smp)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("mid_chain(uv, u, tex, smp)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("diamond_top(u, buf, other_buf)"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("len_caller(buf, _buffer_sizes)"), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("issue_9173_prune_helper_globals", &out.source);
+}
+
+#[test]
+fn issue_9173_helper_shadowing_skips_unused_and_forwards_callee_globals() {
+    let src = r#"
+@group(0) @binding(0) var<uniform> unused_u: vec4<f32>;
+@group(0) @binding(1) var<uniform> used_u: vec4<f32>;
+var<private> unused_p: f32 = 1.0;
+var<private> used_p: f32 = 2.0;
+
+fn touch_used() -> f32 {
+    used_p = used_p + used_u.x;
+    return used_p;
+}
+
+fn shadow_only_unused(unused_u: f32) -> f32 {
+    let unused_p = unused_u + 1.0;
+    return unused_p;
+}
+
+fn shadow_callee_used(used_u: f32, used_p: f32) -> f32 {
+    return touch_used() + used_u + used_p;
+}
+
+@fragment fn fs_main(@location(0) x: f32) -> @location(0) vec4<f32> {
+    unused_p = unused_p + x;
+    let a = shadow_only_unused(x);
+    let b = shadow_callee_used(x, x);
+    return unused_u + vec4<f32>(a + b + unused_p, 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile #9173 shadowing MSL");
+    assert_eq!(
+        fn_signature(&out.source, "float shadow_only_unused("),
+        "float shadow_only_unused(float unused_u)"
+    );
+    assert!(!out.source.contains("_rune_glob_unused_u"), "MSL:\n{}", out.source);
+    assert!(!out.source.contains("_rune_priv_unused_p"), "MSL:\n{}", out.source);
+    assert_eq!(
+        fn_signature(&out.source, "float shadow_callee_used("),
+        "float shadow_callee_used(float used_u, float used_p, constant float4& _rune_glob_used_u_0, thread float& _rune_priv_used_p_0)"
+    );
+    assert!(
+        out.source.contains("touch_used(_rune_glob_used_u_0, _rune_priv_used_p_0)"),
+        "MSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("shadow_callee_used(x, x, used_u, used_p)"),
+        "MSL:\n{}",
+        out.source
+    );
+    verify_msl_with_xcrun("issue_9173_shadow_globals", &out.source);
+}
+
+#[test]
+fn issue_9173_loop_continuing_shadowing_prunes_and_hoists_local() {
+    let src = r#"
+@group(0) @binding(0) var<uniform> shadow_g: u32;
+
+fn sum_loop() -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        let shadow_g: u32 = 1u;
+        if (i == 2u) { continue; }
+        acc += i;
+        continuing {
+            i += shadow_g;
+            break if i >= 4u;
+        }
+    }
+    return acc;
+}
+
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(sum_loop() + shadow_g), 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile #9173 loop continuing MSL");
+    assert_eq!(fn_signature(&out.source, "uint sum_loop("), "uint sum_loop()");
+    let do_pos = out.source.find("do {").expect("missing do {");
+    let decl_pos = out.source.find("uint shadow_g = {};").expect("missing hoisted shadow_g");
+    assert!(decl_pos < do_pos, "shadow_g must hoist above do block:\n{}", out.source);
+    assert!(out.source.contains("shadow_g = 1u;"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("i += shadow_g;"), "MSL:\n{}", out.source);
+    assert!(out.source.contains("(sum_loop() + shadow_g)"), "MSL:\n{}", out.source);
+    verify_msl_with_xcrun("issue_9173_loop_continuing_shadow", &out.source);
 }

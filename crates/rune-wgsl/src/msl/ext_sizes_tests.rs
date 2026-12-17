@@ -156,7 +156,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         "_rune_ext_sample_clamp_to_edge(ext_p0_1, ext_p1, ext_p2, ext_params, smp, uv)",
         "_rune_ext_load(ext_p0_1, ext_p1, ext_p2, ext_params, int2(0, 0))",
         "_rune_sample2d_clamp_to_edge(tex2d, smp, uv)",
-        "read_ext(pos.xy, u, ext_p0_1, ext_p1, ext_p2, ext_params, tex2d, smp)",
+        "read_ext(pos.xy, ext_p0_1, ext_p1, ext_p2, ext_params, tex2d, smp)",
         "const auto ext_p0 = 1.0f;",
     ] {
         assert!(
@@ -297,9 +297,9 @@ fn fs_plain() -> @location(0) vec4<f32> {
     for expected in [
         "struct _mslBufferSizes {\n    uint size0;\n    uint size1;\n    uint size2;\n};",
         "uint count;\n    uint8_t _pad_0[12];\n    float4 tail[1];\n};",
-        "uint leaf_len(const device uint* items, const device Buf& buf, device uint* out_buf, constant _mslBufferSizes& _buffer_sizes)",
-        "uint mid_len(const device uint* items, const device Buf& buf, device uint* out_buf, constant _mslBufferSizes& _buffer_sizes)",
-        "uint no_len(const device uint* items, const device Buf& buf, device uint* out_buf)",
+        "uint leaf_len(const device uint* items, constant _mslBufferSizes& _buffer_sizes)",
+        "uint mid_len(const device uint* items, const device Buf& buf, constant _mslBufferSizes& _buffer_sizes)",
+        "uint no_len(const device uint* items)",
         "constant _mslBufferSizes& _buffer_sizes [[buffer(10)]]",
         "threadgroup metal::array<uint, 256>* _tg_local_ids [[threadgroup(0)]]",
         "threadgroup atomic_uint* _tg_local_n [[threadgroup(1)]]",
@@ -307,8 +307,8 @@ fn fs_plain() -> @location(0) vec4<f32> {
         "threadgroup atomic_uint& local_n = *_tg_local_n;",
         "uint(_buffer_sizes.size0 / sizeof(uint))",
         "uint((_buffer_sizes.size1 - 16u) / sizeof(float4))",
-        "leaf_len(items, buf, out_buf, _buffer_sizes)",
-        "mid_len(items, buf, out_buf, _buffer_sizes)",
+        "leaf_len(items, _buffer_sizes)",
+        "mid_len(items, buf, _buffer_sizes)",
         "if (li == 0u) {",
         "for (uint _rune_zi_0 = 0u; _rune_zi_0 < 256u; _rune_zi_0++) {",
         "local_ids[_rune_zi_0] = 0u;",
@@ -483,12 +483,12 @@ fn relay(v: texture_external, uv: vec2<f32>) -> vec4<f32> {
 "#;
     let out = compile_to_msl(src, &MslOptions::default()).expect("compile ext tex param MSL");
     for expected in [
-        "float4 leaf(texture2d<float> t_p0_1, texture2d<float> t_p1, texture2d<float> t_p2, constant _RuneExtTexParams& t_params, float t_p0, float2 uv, texture2d<float> ext_p0_1, texture2d<float> ext_p1, texture2d<float> ext_p2, constant _RuneExtTexParams& ext_params, sampler smp, constant float4& ext_p0)",
+        "float4 leaf(texture2d<float> t_p0_1, texture2d<float> t_p1, texture2d<float> t_p2, constant _RuneExtTexParams& t_params, float t_p0, float2 uv, sampler smp)",
         "_rune_ext_sample_clamp_to_edge(t_p0_1, t_p1, t_p2, t_params, smp, uv)",
         "_rune_ext_dims(t_p0_1, t_params)",
-        "leaf(v_p0, v_p1, v_p2, v_params, 1.0f, uv, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+        "leaf(v_p0, v_p1, v_p2, v_params, 1.0f, uv, smp)",
         "_rune_ext_load(v_p0, v_p1, v_p2, v_params, int2(0, 0))",
-        "relay(ext_p0_1, ext_p1, ext_p2, ext_params, p.xy, ext_p0_1, ext_p1, ext_p2, ext_params, smp, ext_p0)",
+        "relay(ext_p0_1, ext_p1, ext_p2, ext_params, p.xy, smp)",
     ] {
         assert!(out.source.contains(expected), "missing `{expected}` in MSL:\n{}", out.source);
     }
@@ -558,4 +558,53 @@ struct Buf {
     assert_eq!(out.source.matches("uint((_buffer_sizes.size1 - 16u) / sizeof(float4))").count(), 2, "MSL:\n{}", out.source);
     assert!(!out.source.contains("arrayLength"), "MSL:\n{}", out.source);
     verify_msl_with_xcrun("ext_sizes_rta_ptr_aliases", &out.source);
+}
+
+#[test]
+fn issue_9173_loop_continuing_hoists_inferred_and_nested_arrays() {
+    let src = r#"
+const LEN: u32 = 2u;
+fn sum_arrays() -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = 0u;
+    loop {
+        let explicit_a = array<u32, 2>(1u, 2u);
+        let inferred_a = array(3u, 4u);
+        let nested_a = array(array(1u, 2u), array(3u, 4u));
+        let zero_a = array<u32, LEN>();
+        if (i == 1u) { continue; }
+        acc += i;
+        continuing {
+            i += explicit_a[0u];
+            acc += inferred_a[1u] + nested_a[1u][0u] + zero_a[0u];
+            break if i >= 2u;
+        }
+    }
+    return acc;
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(sum_arrays()), 0.0, 0.0, 1.0);
+}
+"#;
+    let opts = MslOptions { entry_point: Some("fs_main".to_owned()), ..Default::default() };
+    let out = compile_to_msl(src, &opts).expect("compile hoisted inferred arrays MSL");
+    let do_pos = out.source.find("do {").expect("missing do {");
+    for decl in [
+        "metal::array<uint, 2> explicit_a = {};",
+        "metal::array<uint, 2> inferred_a = {};",
+        "metal::array<metal::array<uint, 2>, 2> nested_a = {};",
+        "metal::array<uint, 2> zero_a = {};",
+    ] {
+        let pos = out.source.find(decl).unwrap_or_else(|| panic!("missing `{decl}`:\n{}", out.source));
+        assert!(pos < do_pos, "`{decl}` must hoist above do block:\n{}", out.source);
+    }
+    for assign in [
+        "explicit_a = metal::array<uint, 2>{1u, 2u};",
+        "inferred_a = metal::array<uint, 2>{3u, 4u};",
+        "nested_a = metal::array<metal::array<uint, 2>, 2>{metal::array<uint, 2>{1u, 2u}, metal::array<uint, 2>{3u, 4u}};",
+        "zero_a = metal::array<uint, 2>{};",
+    ] {
+        assert!(out.source.contains(assign), "missing `{assign}`:\n{}", out.source);
+    }
+    verify_msl_with_xcrun("issue_9173_hoisted_inferred_arrays", &out.source);
 }

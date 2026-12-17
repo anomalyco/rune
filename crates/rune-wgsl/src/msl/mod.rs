@@ -18,6 +18,7 @@ mod bindings;
 mod ext_sizes;
 #[cfg(test)]
 mod ext_sizes_tests;
+mod helper_scope;
 mod helpers;
 mod ptr_ident;
 mod stage_in;
@@ -27,9 +28,10 @@ use bindings::{
     resolve_globals, resolve_scoped_globals,
 };
 use ext_sizes::{MslHelperNames, RtaAlias, scalar_of_type};
+use helper_scope::collect_helper_scopes;
 use helpers::*;
 use ptr_ident::{
-    build_module_idents, collect_helper_workgroups, existing_local_idx_param,
+    build_module_idents, existing_local_idx_param,
     msl_workgroup_type_size, write_msl_fmod_assign_helpers, write_msl_mat_mul_assign_helpers,
     write_msl_tex_dims_helpers, write_sizes_struct,
 };
@@ -118,7 +120,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) globals: Vec<GlobalSlot>,
     pub(super) workgroup_globals: Vec<(String, Type)>,
     pub(super) wg_ptr_names: HashMap<String, String>,
-    pub(super) private_globals: Vec<PrivateGlobal>,
+    private_globals: Vec<PrivateGlobal>,
     pub(super) private_arg_names: HashMap<String, String>,
     pub(super) wg_arg_names: HashMap<String, String>,
     pub(super) global_arg_names: HashMap<String, String>,
@@ -128,8 +130,7 @@ pub(super) struct MslWriter<'a> {
     pub(super) module_idents: HashMap<String, String>,
     pub(super) module_ident_owners: HashMap<String, String>,
     pub(super) emit_error: RefCell<Option<WgslError>>,
-    pub(super) fn_scopes: Option<HashMap<String, FnScope>>,
-    pub(super) helper_workgroups: HashMap<String, Vec<(String, Type)>>,
+    fn_scopes: HashMap<String, FnScope>,
     pub(super) helper_names: HashSet<String>,
     pub(super) struct_names: HashSet<String>,
     pub(super) io_structs: HashMap<String, WgslStage>,
@@ -170,28 +171,29 @@ pub(super) struct MslWriter<'a> {
 
 impl<'a> MslWriter<'a> {
     fn new(module: &'a ValidatedModule, opts: &'a MslOptions) -> Result<Self, WgslError> {
-        let (resolved, fn_scopes) =
+        let (resolved, scoped) =
             if opts.entry_point.is_none() && has_duplicate_group_binding(module) {
                 let (r, s) = resolve_scoped_globals(module, opts)?;
                 (r, Some(s))
             } else {
                 (resolve_globals(module, opts)?, None)
             };
+        let struct_names = module.structs().keys().cloned().collect();
+        let IoStructRoles {
+            io_structs, vs_out_structs, frag_out_structs, conflicting_io_structs, helper_names,
+        } = collect_io_struct_roles(module, resolved.reachable_fns.as_ref());
+        let fn_scopes =
+            scoped.unwrap_or_else(|| collect_helper_scopes(module, &resolved, &helper_names));
         let ResolvedGlobals {
             globals,
             workgroup_globals,
             private_globals,
-            reachable_fns,
+            reachable_fns: _,
             sized_bindings,
             sized_indices,
             sizes_buffer,
             array_len_fns,
         } = resolved;
-
-        let struct_names = module.structs().keys().cloned().collect();
-        let IoStructRoles {
-            io_structs, vs_out_structs, frag_out_structs, conflicting_io_structs, helper_names,
-        } = collect_io_struct_roles(module, reachable_fns.as_ref());
         let (module_idents, module_ident_owners) = build_module_idents(module);
         let f16_consts = collect_f16_consts(module);
         let mut names = MslHelperNames::allocate(module);
@@ -205,11 +207,6 @@ impl<'a> MslWriter<'a> {
         let ext_global_names = alloc_ext_tex_globals(&globals, &mut names);
         let (buffer_structs, uniform_only_structs, shared_uniform_structs) =
             collect_struct_usage(module, &io_structs);
-        let helper_workgroups = if fn_scopes.is_none() {
-            collect_helper_workgroups(module, &helper_names, &workgroup_globals)
-        } else {
-            HashMap::new()
-        };
         Ok(Self {
             module,
             opts,
@@ -228,7 +225,6 @@ impl<'a> MslWriter<'a> {
             module_ident_owners,
             emit_error: RefCell::new(None),
             fn_scopes,
-            helper_workgroups,
             helper_names,
             struct_names,
             io_structs,
@@ -451,27 +447,24 @@ impl<'a> MslWriter<'a> {
                 write!(self.out, "{ty} {pname}{attr}").ok();
             }
         }
-        let (fn_globals, fn_privates, fn_workgroups, fn_sizes_buf) = match &self.fn_scopes {
-            Some(scopes) => match scopes.get(&f.name) {
-                Some(sc) => (
+        let (fn_globals, fn_privates, fn_workgroups, fn_sizes_buf) =
+            if let Some(sc) = self.fn_scopes.get(&f.name) {
+                (
                     sc.globals.clone(),
                     sc.private_globals.clone(),
                     sc.workgroup_globals.clone(),
                     sc.sizes_buffer,
-                ),
-                None => (Vec::new(), Vec::new(), Vec::new(), None),
-            },
-            None => (
-                self.globals.clone(),
-                self.private_globals.clone(),
-                if stage.is_some() {
-                    self.workgroup_globals.clone()
-                } else {
-                    self.helper_workgroups.get(&f.name).cloned().unwrap_or_default()
-                },
-                self.sizes_buffer,
-            ),
-        };
+                )
+            } else if stage.is_some() {
+                (
+                    self.globals.clone(),
+                    self.private_globals.clone(),
+                    self.workgroup_globals.clone(),
+                    self.sizes_buffer,
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), None)
+            };
         self.write_global_params(&fn_globals, stage.is_some(), &mut first);
         if stage.is_none() {
             for pg in &fn_privates {
@@ -688,17 +681,7 @@ impl<'a> MslWriter<'a> {
             Stmt::Loop { body, continuing, .. } => {
                 writeln!(self.out, "{pad}while (true) {{").ok();
                 if let Some(cont) = continuing {
-                    writeln!(self.out, "{pad}    bool _rune_cont = false;").ok();
-                    writeln!(self.out, "{pad}    do {{").ok();
-                    self.continuing_stack.push(LoopFrame::Continuing);
-                    self.write_scoped_stmts(body, indent + 2, wrap_ret);
-                    self.continuing_stack.pop();
-                    writeln!(self.out, "{pad}        _rune_cont = true;").ok();
-                    writeln!(self.out, "{pad}    }} while (false);").ok();
-                    writeln!(self.out, "{pad}    if (!_rune_cont) {{ break; }}").ok();
-                    self.continuing_stack.push(LoopFrame::Plain);
-                    self.write_scoped_stmts(cont, indent + 1, wrap_ret);
-                    self.continuing_stack.pop();
+                    self.write_loop_with_continuing(body, cont, indent, wrap_ret);
                 } else {
                     self.continuing_stack.push(LoopFrame::Plain);
                     self.write_scoped_stmts(body, indent + 1, wrap_ret);

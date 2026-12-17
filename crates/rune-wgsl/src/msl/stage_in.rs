@@ -727,7 +727,8 @@ impl<'a> MslWriter<'a> {
                         Some(TemplateArg::Type(t)) => self.resolve_type_expr(t),
                         _ => args.first().and_then(|a| self.resolve_expr_type(a)),
                     }?;
-                    Some(Type::Array { elem: Box::new(elem), len: None, stride: 0 })
+                    let len = self.resolve_array_ctor_len(template_args, args.len());
+                    Some(Type::Array { elem: Box::new(elem), len, stride: 0 })
                 }
                 "vec2" | "vec3" | "vec4" => {
                     let n = callee.as_bytes()[3] - b'0';

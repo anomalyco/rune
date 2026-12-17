@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::helper_scope::collect_helper_scopes;
 use super::helpers::{entry_stage, msl_ident};
 use super::{GlobalSlot, MslBindTarget, MslOptions};
 use crate::WgslError;
@@ -75,7 +76,19 @@ pub(super) fn resolve_scoped_globals(
     }
     let array_len_fns =
         if sized_bindings.is_empty() { HashSet::new() } else { collect_array_length_fns(module) };
+    let sizes_buffer = (!sized_bindings.is_empty()).then_some(0);
+    let resolved = ResolvedGlobals {
+        globals: all_globals,
+        workgroup_globals: all_workgroups,
+        private_globals: all_privates,
+        reachable_fns: None,
+        sized_bindings,
+        sized_indices,
+        sizes_buffer,
+        array_len_fns,
+    };
     let mut scopes = HashMap::new();
+    let mut helper_names = HashSet::new();
     for f in &module.ast.functions {
         if entry_stage(&f.attrs).is_some() {
             let mut ep_opts = opts.clone();
@@ -91,31 +104,10 @@ pub(super) fn resolve_scoped_globals(
                 },
             );
         } else {
-            let (_, reach_g) = collect_reachable_from_fn(module, &f.name);
-            let globals =
-                all_globals.iter().filter(|g| reach_g.contains(&g.name)).cloned().collect();
-            let workgroup_globals =
-                all_workgroups.iter().filter(|(n, _)| reach_g.contains(n)).cloned().collect();
-            let private_globals =
-                all_privates.iter().filter(|pg| reach_g.contains(&pg.name)).cloned().collect();
-            let sizes_buffer = array_len_fns.contains(&f.name).then_some(0);
-            scopes.insert(
-                f.name.clone(),
-                FnScope { globals, workgroup_globals, private_globals, sizes_buffer },
-            );
+            helper_names.insert(f.name.clone());
         }
     }
-    let sizes_buffer = (!sized_bindings.is_empty()).then_some(0);
-    let resolved = ResolvedGlobals {
-        globals: all_globals,
-        workgroup_globals: all_workgroups,
-        private_globals: all_privates,
-        reachable_fns: None,
-        sized_bindings,
-        sized_indices,
-        sizes_buffer,
-        array_len_fns,
-    };
+    scopes.extend(collect_helper_scopes(module, &resolved, &helper_names));
     Ok((resolved, scopes))
 }
 
@@ -405,7 +397,7 @@ pub(super) fn alloc_slot(
     Err(WgslError::msg(format!("exhausted all 256 MSL {kind} binding slots (0..=255)")))
 }
 
-pub(super) fn collect_reachable_from_fn(
+fn collect_reachable_from_fn(
     module: &ValidatedModule,
     fn_name: &str,
 ) -> (HashSet<String>, HashSet<String>) {
@@ -418,11 +410,16 @@ pub(super) fn collect_reachable_from_fn(
         known_globals,
         visited_fns: HashSet::new(),
         reachable_globals: HashSet::new(),
+        direct_callees: Vec::new(),
+        follow_calls: true,
     };
     if let Some(&decl) = walker.fns.get(fn_name) {
         walker.visit_fn(decl);
     }
-    (walker.visited_fns, walker.reachable_globals)
+    (
+        walker.visited_fns.into_iter().map(str::to_owned).collect(),
+        walker.reachable_globals.into_iter().map(str::to_owned).collect(),
+    )
 }
 
 fn collect_reachable(
@@ -437,16 +434,18 @@ fn collect_reachable(
     }
 }
 
-struct ReachabilityWalker<'a> {
-    fns: HashMap<&'a str, &'a FnDecl>,
-    known_globals: HashSet<&'a str>,
-    visited_fns: HashSet<String>,
-    reachable_globals: HashSet<String>,
+pub(super) struct ReachabilityWalker<'a> {
+    pub(super) fns: HashMap<&'a str, &'a FnDecl>,
+    pub(super) known_globals: HashSet<&'a str>,
+    pub(super) visited_fns: HashSet<&'a str>,
+    pub(super) reachable_globals: HashSet<&'a str>,
+    pub(super) direct_callees: Vec<&'a str>,
+    pub(super) follow_calls: bool,
 }
 
 impl<'a> ReachabilityWalker<'a> {
-    fn visit_fn(&mut self, decl: &'a FnDecl) {
-        if !self.visited_fns.insert(decl.name.clone()) {
+    pub(super) fn visit_fn(&mut self, decl: &'a FnDecl) {
+        if !self.visited_fns.insert(decl.name.as_str()) {
             return;
         }
         let mut params = HashSet::with_capacity(decl.params.len());
@@ -457,7 +456,7 @@ impl<'a> ReachabilityWalker<'a> {
         self.visit_block(&decl.body, &mut scopes);
     }
 
-    fn visit_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>) {
+    pub(super) fn visit_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>) {
         scopes.push(HashSet::new());
         for stmt in stmts {
             self.visit_stmt(stmt, scopes);
@@ -515,10 +514,14 @@ impl<'a> ReachabilityWalker<'a> {
                 self.visit_block(body, scopes);
             }
             Stmt::Loop { body, continuing, .. } => {
-                self.visit_block(body, scopes);
+                scopes.push(HashSet::new());
+                for s in body {
+                    self.visit_stmt(s, scopes);
+                }
                 if let Some(cont) = continuing {
                     self.visit_block(cont, scopes);
                 }
+                scopes.pop();
             }
             Stmt::Switch { selector, cases, .. } => {
                 self.visit_expr(selector, scopes);
@@ -538,7 +541,7 @@ impl<'a> ReachabilityWalker<'a> {
             Expr::Lit(_) => {}
             Expr::Ident(name) => {
                 if !is_shadowed(scopes, name) && self.known_globals.contains(name.as_str()) {
-                    self.reachable_globals.insert(name.clone());
+                    self.reachable_globals.insert(name.as_str());
                 }
             }
             Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
@@ -557,8 +560,12 @@ impl<'a> ReachabilityWalker<'a> {
                 for arg in args {
                     self.visit_expr(arg, scopes);
                 }
-                if let Some(&target) = self.fns.get(callee.as_str()) {
-                    self.visit_fn(target);
+                if self.follow_calls {
+                    if let Some(&target) = self.fns.get(callee.as_str()) {
+                        self.visit_fn(target);
+                    }
+                } else {
+                    self.direct_callees.push(callee.as_str());
                 }
             }
         }
