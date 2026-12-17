@@ -70,6 +70,7 @@ fn srgb_blend_bilinear_filters_in_srgb_while_linear_blend_keeps_linear_light() {
         ("translucent white/black", [255, 255, 255, 128, 0, 0, 0, 255], 64, None),
     ];
 
+    crate::gpu::register_wgsl_compiler();
     let gpu = Gpu::test_headless();
     let cache = ImageCache::new(Arc::new(|| {}));
 
@@ -326,6 +327,7 @@ fn srgb_blend_scaled_image_of_vector_line_matches_vector_coverage() {
     let premul = cache.rgba(SW, SH, src_rgba);
     premul.wait().expect("decodes premultiplied rasterized line");
 
+    crate::gpu::register_wgsl_compiler();
     let gpu = Gpu::test_headless();
     let vec_gpu_mean = gpu.as_ref().map(|gpu| {
         let mut ren = Renderer::try_create(&gpu.device, OFFSCREEN_FORMAT, false).expect("srgb renderer");

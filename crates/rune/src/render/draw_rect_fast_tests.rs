@@ -356,6 +356,7 @@ fn build_rect_pinned_slots(
     renderer: &super::Renderer,
     format: rune_gpu::TextureFormat,
 ) -> Vec<Option<rune_gpu::RenderPipeline>> {
+    crate::gpu::register_wgsl_compiler();
     let compile_pipe = |wgsl: &str, label: &str, blend: Option<rune_gpu::BlendState>| {
         let shader = super::dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some(label),

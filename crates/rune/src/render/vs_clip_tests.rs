@@ -405,6 +405,7 @@ fn gpu_vs_clip_matches_cpu_and_unclipped_across_cards_shadows_images_glyphs_and_
 #[test]
 fn gpu_vs_clip_image_fast_and_backdrop_composite_preserve_interior_bits_and_drop_outside() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (160u32, 128u32);
     let clear = [0.1, 0.14, 0.2, 1.0];

@@ -630,6 +630,7 @@ fn fading_isolated_layer_reuses_target_and_invalidates_on_content_or_atlas_chang
 #[test]
 fn pinned_layer_composite_matches_uber_shader_pixels() {
     let Some(gpu) = Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [4.0, 4.0, 40.0, 24.0];

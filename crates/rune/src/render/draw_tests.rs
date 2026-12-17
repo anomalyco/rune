@@ -656,6 +656,7 @@ fn prepare_rebatches_when_image_fast_classification_changes() {
 #[test]
 fn pinned_image_fast_and_pinned_image_match_uber_shader_pixels() {
     let Some(gpu) = super::Gpu::test_headless() else { return };
+    crate::gpu::register_wgsl_compiler();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let (w, h) = (160u32, 144u32);
 

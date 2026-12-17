@@ -96,6 +96,7 @@ fn install_image_fast_pipeline(
     renderer: &mut Renderer,
     format: rune_gpu::TextureFormat,
 ) {
+    crate::gpu::register_wgsl_compiler();
     let shader = dxbc::Shaders::one(device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some("test plain_view image_fast"),
         source: rune_gpu::ShaderSource::Wgsl(variant::image_fast_wgsl().into()),
