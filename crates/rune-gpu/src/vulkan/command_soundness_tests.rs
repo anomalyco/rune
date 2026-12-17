@@ -639,11 +639,11 @@ fn main() {
     {
         let mut rp = occ_enc
             .begin_render_pass(&RenderPassDesc {
-                color_attachments: &[ColorAttachment {
+                color_attachments: &[Some(ColorAttachment {
                     view: raw_rt_view,
                     resolve_target: None,
                     ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
-                }],
+                })],
                 depth_stencil_attachment: None,
             })
             .expect("begin raw rp");
@@ -872,8 +872,8 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
         let mut bad_enc = device.0.create_command_encoder().expect("bad_enc");
         for second in [&vb, &vn] {
             let atts = [
-                ColorAttachment { view: &va, resolve_target: None, ops },
-                ColorAttachment { view: second, resolve_target: None, ops },
+                Some(ColorAttachment { view: &va, resolve_target: None, ops }),
+                Some(ColorAttachment { view: second, resolve_target: None, ops }),
             ];
             assert!(bad_enc.begin_render_pass(&RenderPassDesc { color_attachments: &atts, depth_stencil_attachment: None }).is_err());
             assert!(bad_enc.pending_post_pass_transitions.is_empty());
@@ -929,7 +929,7 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
 
     {
         let mut rp = enc.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment { view: &rt_view, resolve_target: None, ops }],
+            color_attachments: &[Some(ColorAttachment { view: &rt_view, resolve_target: None, ops })],
             depth_stencil_attachment: None,
         }).expect("begin rp");
         assert_eq!(rp.encoder.active_render_extent, Some((4, 4)));
@@ -967,4 +967,33 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
     );
     queue.0.submit(vec![enc.finish().expect("finish enc")]).expect("submit enc");
     device.poll(PollType::wait_indefinitely()).expect("poll b06");
+}
+
+#[test]
+fn live_sparse_render_pass_key_and_3d_self_copy_layout() {
+    use super::pipeline::{ColorAttachmentKey, RenderPassKey, get_or_create_render_pass};
+    let Some((device, _queue)) = open_test_device() else { return };
+    for (samples, has_resolve) in [(1, false), (4, true)] {
+        let key = RenderPassKey {
+            color_attachments: vec![None, Some(ColorAttachmentKey {
+                format: TextureFormat::Rgba8Unorm, samples, load_op: 1, store_op: 0, has_resolve,
+                initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            })],
+            depth_stencil: None,
+        };
+        get_or_create_render_pass(&device.0.shared, &key).expect("sparse render pass");
+    }
+    let mut enc = device.0.create_command_encoder().expect("enc");
+    let too_many: Vec<Option<ColorAttachment<'_>>> = (0..=device.0.shared.limits.max_color_attachments).map(|_| None).collect();
+    assert!(matches!(enc.begin_render_pass(&RenderPassDesc { color_attachments: &too_many, depth_stencil_attachment: None }), Err(VulkanError::InvalidArgument(_))));
+    assert!(matches!(enc.begin_render_pass(&RenderPassDesc { color_attachments: &[None], depth_stencil_attachment: None }), Err(VulkanError::InvalidArgument(_))));
+    let vol = device.create_texture(&exports::TextureDescriptor {
+        label: Some("vol3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 }, mip_level_count: 1, sample_count: 1,
+        dimension: TextureDimension::D3, format: TextureFormat::Rgba8Unorm, usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let raw_vol = vol.raw.as_ref().expect("vol");
+    let (z0, z1, z2) = (Origin3d { x: 0, y: 0, z: 0 }, Origin3d { x: 0, y: 0, z: 1 }, Origin3d { x: 0, y: 0, z: 2 });
+    assert!(matches!(enc.copy_texture_to_texture(raw_vol, 0, z0, TextureAspect::All, raw_vol, 0, z1, TextureAspect::All, Extent3d { width: 4, height: 4, depth_or_array_layers: 2 }), Err(VulkanError::InvalidArgument(_))));
+    enc.copy_texture_to_texture(raw_vol, 0, z0, TextureAspect::All, raw_vol, 0, z2, TextureAspect::All, Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }).expect("disjoint 3d copy");
+    assert_eq!(enc.local_images.get(&(Arc::as_ptr(&raw_vol.inner).addr(), 0, 0)).expect("3d state").2.layout, vk::ImageLayout::GENERAL);
 }

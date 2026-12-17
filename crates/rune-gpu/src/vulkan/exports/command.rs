@@ -322,7 +322,7 @@ impl CommandEncoder {
         };
         let mut color_atts = Vec::with_capacity(desc.color_attachments.len());
         for slot in desc.color_attachments {
-            let Some(att) = slot else { continue };
+            let Some(att) = slot else { color_atts.push(None); continue; };
             let Some(view) = &att.view.raw else {
                 self.active_pass.store(false, Ordering::Release);
                 return RenderPass::invalid(Arc::clone(&self.enc), hub);
@@ -337,7 +337,7 @@ impl CommandEncoder {
                 },
                 None => None,
             };
-            color_atts.push(ColorAttachment { view, resolve_target, ops: att.ops });
+            color_atts.push(Some(ColorAttachment { view, resolve_target, ops: att.ops }));
         }
         let ds_att = match &desc.depth_stencil_attachment {
             Some(ds) => match &ds.view.raw {

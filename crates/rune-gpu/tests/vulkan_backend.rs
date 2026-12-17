@@ -614,8 +614,8 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         let mut bad_rp = device.create_command_encoder().expect("bad_rp");
         let res = bad_rp.begin_render_pass(&RenderPassDesc {
             color_attachments: &[
-                ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
-                ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } },
+                Some(ColorAttachment { view: &view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
+                Some(ColorAttachment { view: &small_view, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store } }),
             ],
             depth_stencil_attachment: None,
         });
@@ -630,10 +630,10 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     let mut enc = device.create_command_encoder().expect("enc");
     {
         let _rp = enc.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("begin_render_pass");
     }
@@ -739,10 +739,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_later = device.create_command_encoder().expect("enc_later");
     {
         let _rp = enc_later.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::GREEN), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_later");
     }
@@ -755,10 +755,10 @@ fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
     let mut enc_earlier = device.create_command_encoder().expect("enc_earlier");
     {
         let _rp = enc_earlier.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp_earlier");
     }
@@ -804,10 +804,10 @@ fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
     let mut enc0 = device.create_command_encoder().expect("enc0");
     {
         let _rp = enc0.begin_render_pass(&RenderPassDesc {
-            color_attachments: &[ColorAttachment {
+            color_attachments: &[Some(ColorAttachment {
                 view: &view, resolve_target: None,
                 ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
-            }],
+            })],
             depth_stencil_attachment: None,
         }).expect("rp0");
     }

@@ -11,11 +11,8 @@ use super::{VulkanError, check_same_device, copy_check::{CopyTextureMeta, build_
 use super::buffer::{UploadRef, UploadSlab, VulkanBuffer};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
-use super::pipeline::{
-    ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
-    RenderPassKey, VulkanComputePipeline, VulkanRenderPipeline, get_or_create_render_pass,
-    load_op_code, store_op_code,
-};
+use super::pipeline::{ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
+    RenderPassKey, VulkanComputePipeline, VulkanRenderPipeline, get_or_create_render_pass, load_op_code, store_op_code};
 use super::swapchain::VulkanSurfaceTexture;
 use crate::types::{BufferUsages, Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
 
@@ -134,12 +131,7 @@ pub(crate) struct SubresourceTransition {
 
 /// Resources touched by a recorded command buffer; kept alive until `submit()` finishes stamping
 /// `last_used_serial` (and then dropped outside `submit_lock`, zero `Arc` cycle!).
-pub(crate) type DeferredMapEntry = (
-    VulkanBuffer,
-    crate::types::MapMode,
-    core::ops::Range<u64>,
-    Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>,
-);
+pub(crate) type DeferredMapEntry = (VulkanBuffer, crate::types::MapMode, core::ops::Range<u64>, Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>);
 
 #[derive(Default)]
 pub(crate) struct EncoderUses {
@@ -183,7 +175,7 @@ pub struct DepthStencilAttachment<'a> {
 }
 
 pub struct RenderPassDesc<'a> {
-    pub color_attachments: &'a [ColorAttachment<'a>],
+    pub color_attachments: &'a [Option<ColorAttachment<'a>>],
     pub depth_stencil_attachment: Option<DepthStencilAttachment<'a>>,
 }
 
@@ -270,11 +262,7 @@ impl VulkanCommandEncoder {
 
     #[must_use] pub const fn raw_handle(&self) -> vk::CommandBuffer { self.active }
 
-    pub(crate) fn record_query_reset(
-        &mut self,
-        qs: &super::query::VulkanQuerySet,
-        range: core::ops::Range<u32>,
-    ) {
+    pub(crate) fn record_query_reset(&mut self, qs: &super::query::VulkanQuerySet, range: core::ops::Range<u32>) {
         let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
         for i in range.start..range.end {
             if let Some(s) = slots.get_mut(i as usize) { *s = false; }
@@ -288,11 +276,7 @@ impl VulkanCommandEncoder {
         self.uses.query_ops.push(super::query::QueryStateOp::Write { query_set: qs.clone(), index });
     }
 
-    pub(crate) fn is_query_range_written(
-        &mut self,
-        qs: &super::query::VulkanQuerySet,
-        range: &core::ops::Range<u32>,
-    ) -> bool {
+    pub(crate) fn is_query_range_written(&mut self, qs: &super::query::VulkanQuerySet, range: &core::ops::Range<u32>) -> bool {
         let slots = self.local_queries.entry(Arc::as_ptr(&qs.inner).addr()).or_insert_with(|| qs.snapshot_written());
         (range.start..range.end).all(|i| slots.get(i as usize).copied().unwrap_or(false))
     }
@@ -489,6 +473,7 @@ impl VulkanCommandEncoder {
     }
 
     pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
+        if desc.color_attachments.len() > self.shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color attachments exceed max_color_attachments")); }
         let mut color_keys = Vec::with_capacity(desc.color_attachments.len());
         let mut fb_views = Vec::with_capacity(desc.color_attachments.len() + 1);
         let mut clears = Vec::with_capacity(desc.color_attachments.len() + 1);
@@ -496,16 +481,17 @@ impl VulkanCommandEncoder {
         let mut staged_views = Vec::with_capacity(desc.color_attachments.len() + 1);
         let (mut expected_extent, mut expected_samples) = (None, None);
 
-        for att in desc.color_attachments {
+        for att_opt in desc.color_attachments {
+            let Some(att) = att_opt else { color_keys.push(None); continue; };
             validate::check_render_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples)?;
             validate::stage_view_transition(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, &mut staged_transitions);
-            color_keys.push(ColorAttachmentKey {
+            color_keys.push(Some(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
                 load_op: load_op_code(&att.ops.load), store_op: store_op_code(att.ops.store),
                 has_resolve: att.resolve_target.is_some(),
                 initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            });
+            }));
             fb_views.push(att.view.raw());
             staged_views.push(att.view);
             let c = match att.ops.load { LoadOp::Clear(color) => color, _ => Color::TRANSPARENT };
