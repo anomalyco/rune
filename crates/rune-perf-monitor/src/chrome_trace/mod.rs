@@ -387,7 +387,7 @@ impl ChromeTraceRecorder {
                 );
             }
             FrameObservation::GpuTime(gt) => {
-                let Some((anchor_ns, stats)) = self.lookup_encoded(gt.seq) else {
+                let Some((anchor_ns, stats)) = self.take_encoded(gt.seq) else {
                     self.unmatched_gpu_times = self.unmatched_gpu_times.saturating_add(1);
                     return;
                 };
@@ -485,13 +485,16 @@ impl ChromeTraceRecorder {
         self.recent_encoded_next = (self.recent_encoded_next + 1) % RECENT_ENCODED_CAP;
     }
 
-    fn lookup_encoded(&self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
-        self.recent_encoded
-            .iter()
-            .copied()
-            .flatten()
-            .rev()
-            .find_map(|(s, ts, gs)| (s == seq).then_some((ts, gs)))
+    fn take_encoded(&mut self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
+        let mut found = None;
+        for k in 0..RECENT_ENCODED_CAP {
+            let idx = (self.recent_encoded_next + RECENT_ENCODED_CAP - 1 - k) % RECENT_ENCODED_CAP;
+            if self.recent_encoded[idx].is_some_and(|(s, _, _)| s == seq) {
+                let entry = self.recent_encoded[idx].take().map(|(_, ts, gs)| (ts, gs));
+                found = found.or(entry);
+            }
+        }
+        found
     }
 
     #[inline]
@@ -576,7 +579,7 @@ impl ChromeTraceRecorder {
             return;
         }
         let ts_ns = self.rel_ns(at);
-        if outcome == FrameOutcome::Drawn {
+        if outcome == FrameOutcome::Drawn && gpu_stats.and_then(|g| g.gpu_us).is_none() {
             self.record_encoded_ts(seq, ts_ns, gpu_stats);
         }
         let input_to_frame_us = input_to_frame.map(|d| nanos_to_us_round_u64(d.as_nanos()));

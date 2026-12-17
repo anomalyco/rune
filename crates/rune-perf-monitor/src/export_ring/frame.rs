@@ -322,7 +322,7 @@ impl ExportFrame {
             draw_calls_raw: p.draw_calls,
             target_lag_ten_us,
             outcome: p.outcome,
-            host_span_len: p.host_span_len,
+            host_span_len: span_len as u8,
             top_system_idx: p.top_system_idx,
             render_passes_raw: p.render_passes,
             damage_pct_raw,
@@ -623,7 +623,9 @@ impl ExportFrame {
         self.host_span_len = span_len as u8;
         self.omitted_host_us_raw = pack_u24(merged.omitted_us, &mut saturated);
         self.poll_count = merged.poll_count;
-        if merged.top_system.is_some() && merged.top_system_us > self.top_system_us() {
+        if merged.top_system.is_some()
+            && (self.top_system_idx == 0 || merged.top_system_us > self.top_system_us())
+        {
             let idx = intern_top_system_into(top_systems, merged.top_system, &mut saturated);
             self.top_system_idx = idx;
             self.top_system_us_raw = if idx == 0 {

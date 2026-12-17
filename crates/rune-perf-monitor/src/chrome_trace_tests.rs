@@ -822,3 +822,141 @@ fn window_monitor_records_pipeline_and_layer_events_into_chrome_trace() {
         && e.get("name").as_str() == "layer_target_alloc"
         && e.get("args").get("bytes").as_f64() == (320 * 180 * 4) as f64));
 }
+
+#[test]
+fn inline_and_duplicate_gpu_times_do_not_emit_duplicate_spans_and_wrap_takes_newest() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(64);
+    rec.set_recording(true);
+
+    // Drawn seq 1 already carries inline gpu_us, so no async anchor may be buffered.
+    rec.record_encoded_parts(
+        t(base, 1_000_000),
+        1,
+        FrameOutcome::Drawn,
+        None,
+        Some(0.4),
+        Some(0.2),
+        Some(120.0),
+        None,
+        None,
+        Some(FrameGpuStats::new(Some(640), 4, 1, 20, None)),
+    );
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 1, gpu_us: 900 }));
+    assert_eq!(rec.unmatched_gpu_times(), 1);
+
+    // Drawn seq 2 awaits async GpuTime: first consumes anchor, duplicate is counted unmatched.
+    rec.record_encoded_parts(
+        t(base, 2_000_000),
+        2,
+        FrameOutcome::Drawn,
+        None,
+        Some(0.4),
+        Some(0.2),
+        Some(120.0),
+        None,
+        None,
+        Some(FrameGpuStats::new(None, 8, 2, 50, None)),
+    );
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 2, gpu_us: 1_200 }));
+    assert_eq!(rec.unmatched_gpu_times(), 1);
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 2, gpu_us: 1_500 }));
+    assert_eq!(rec.unmatched_gpu_times(), 2);
+
+    // Undrawn seq 3 never buffers an async GPU anchor.
+    rec.record_encoded_parts(
+        t(base, 3_000_000),
+        3,
+        FrameOutcome::Skipped,
+        Some(FrameSkip::Timeout),
+        None,
+        None,
+        Some(120.0),
+        None,
+        None,
+        None,
+    );
+    rec.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 3, gpu_us: 500 }));
+    assert_eq!(rec.unmatched_gpu_times(), 3);
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let gpu: Vec<(f64, f64)> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X" && e.get("cat").as_str() == "gpu")
+        .map(|e| (e.get("args").get("seq").as_f64(), e.get("dur").as_f64()))
+        .collect();
+    assert_eq!(gpu, vec![(1.0, 640.0), (2.0, 1_200.0)]);
+
+    // Wrap the 64-slot ring so an older seq 7 sits at index 10 and a newer seq 7 sits at index 2.
+    let mut wrap = ChromeTraceRecorder::new(256);
+    wrap.set_recording(true);
+    for i in 0..10u64 {
+        wrap.record_encoded_parts(
+            t(base, i * 1_000_000),
+            1_000 + i,
+            FrameOutcome::Drawn,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    wrap.record_encoded_parts(
+        t(base, 10_000_000),
+        7,
+        FrameOutcome::Drawn,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    for i in 0..55u64 {
+        wrap.record_encoded_parts(
+            t(base, (11 + i) * 1_000_000),
+            2_000 + i,
+            FrameOutcome::Drawn,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    wrap.record_encoded_parts(
+        t(base, 90_000_000),
+        7,
+        FrameOutcome::Drawn,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    wrap.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 7, gpu_us: 333 }));
+    assert_eq!(wrap.unmatched_gpu_times(), 0);
+    // Duplicate GpuTime must not match the older superseded seq 7 slot left behind at index 10.
+    wrap.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 7, gpu_us: 444 }));
+    assert_eq!(wrap.unmatched_gpu_times(), 1);
+    let wroot = JsonParser::parse(&wrap.snapshot().to_json_string()).expect("valid JSON");
+    let wgpu: Vec<&Json> = wroot
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X" && e.get("cat").as_str() == "gpu")
+        .collect();
+    assert_eq!(wgpu.len(), 1);
+    assert_eq!(wgpu[0].get("ts").as_f64(), 90_000.0);
+    assert_eq!(wgpu[0].get("dur").as_f64(), 333.0);
+}

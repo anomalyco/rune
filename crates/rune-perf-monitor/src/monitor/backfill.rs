@@ -417,7 +417,9 @@ impl WindowMonitor {
             },
         };
 
-        if let Some(HostAttribution::Available(base)) = self.last_host_attribution {
+        if matches!(self.last_attempt, super::LastAttempt::Drawn(last) if last == seq)
+            && let Some(HostAttribution::Available(base)) = self.last_host_attribution
+        {
             self.last_host_attribution = Some(HostAttribution::Available(
                 crate::spans::merge_summaries(base, extra),
             ));
@@ -427,15 +429,16 @@ impl WindowMonitor {
                 crate::spans::merge_summaries(base, extra),
             ));
         }
+        let mut grew = false;
         if let Some((s, sum_slot)) = self.frame_host_spans.last_mut()
             && *s == seq
         {
             *sum_slot = Some(sum_slot.map_or(extra, |base| {
                 crate::spans::merge_summaries(base, extra)
             }));
+        } else if self.frames.last().is_some_and(|f| f.seq == seq) {
+            grew |= self.frame_host_spans.push((seq, Some(extra)));
         }
-
-        let mut grew = false;
         let updated_export = self.export_ring.active_mut().and_then(|ring| {
             let (held, ring_grew) = ring.backfill_host_spans(seq, extra);
             grew |= ring_grew;

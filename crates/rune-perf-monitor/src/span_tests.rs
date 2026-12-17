@@ -477,3 +477,133 @@ fn nested_runtime_sub_stages_do_not_double_count_and_reduce_rt_uninstr_us() {
     assert_eq!(export.frames[0].runtime_uninstrumented_us(), 800);
     assert_eq!(export.frames[1].runtime_uninstrumented_us(), 100);
 }
+
+#[test]
+fn backfill_guards_last_host_attribution_inserts_missing_slot_and_preserves_zero_us_top_system() {
+    let table = HostSpanTable::new(&["view", "a11y"]).unwrap();
+    let s_view = HostSpanId::new(0).unwrap();
+    let mut mon = WindowMonitor::new(MonitorConfig::default())
+        .unwrap()
+        .with_host_span_table(table);
+    mon.set_visible(true);
+    let spans = mon.host_spans();
+    let base = rune::time::now();
+
+    // Drawn seq 1 with a view span.
+    mon.observe_stage_parts(t(base, 0), FrameStage::Redraw, StageBoundary::Begin, Some(1));
+    mon.observe_stage_parts(t(base, 10), FrameStage::Runtime, StageBoundary::Begin, Some(1));
+    spans.record_host_span_at(s_view, t(base, 20), t(base, 220), || {});
+    mon.observe_stage_parts(t(base, 250), FrameStage::Runtime, StageBoundary::End, Some(1));
+    mon.observe_stage_parts(t(base, 300), FrameStage::Redraw, StageBoundary::End, Some(1));
+    mon.observe_encoded_parts(t(base, 350), 1, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
+
+    // While last_attempt is Drawn(1), backfill updates both last_host_attribution and drawn attribution.
+    let mut early = HostSpanSummary::default();
+    early.poll_count = 1;
+    mon.record_post_frame_a11y_spans(Some(1), early);
+    let Some(HostAttribution::Available(after_early)) = mon.last_host_attribution() else {
+        panic!("expected Available last_host_attribution for drawn seq 1");
+    };
+    assert_eq!(after_early.poll_count, 1);
+
+    // Subsequent Unchanged seq 2 replaces last_host_attribution; late backfill for seq 1 must not mutate it.
+    mon.observe_stage_parts(t(base, 400), FrameStage::Redraw, StageBoundary::Begin, Some(2));
+    mon.observe_stage_parts(t(base, 410), FrameStage::Runtime, StageBoundary::Begin, Some(2));
+    spans.record_host_span_at(s_view, t(base, 420), t(base, 470), || {});
+    mon.observe_stage_parts(t(base, 480), FrameStage::Runtime, StageBoundary::End, Some(2));
+    mon.observe_stage_parts(t(base, 500), FrameStage::Redraw, StageBoundary::End, Some(2));
+    mon.observe_encoded_parts(t(base, 550), 2, FrameOutcome::Unchanged, None, None, None, None);
+    let last_before = mon.last_host_attribution();
+    assert!(matches!(last_before, Some(HostAttribution::Available(_))));
+
+    let a11y_idx = crate::stages::stage_index(FrameStage::A11y).unwrap() as u8;
+    let mut late = HostSpanSummary::default();
+    late.entries[0] = HostSpanEntry { stage_idx: a11y_idx, span_id: 1, us: 400 };
+    late.len = 1;
+    mon.record_post_frame_a11y_spans(Some(1), late);
+    assert_eq!(mon.last_host_attribution(), last_before);
+    let Some(HostAttribution::Available(drawn)) = mon.last_drawn_host_attribution() else {
+        panic!("expected Available last_drawn_host_attribution");
+    };
+    assert!(drawn.entries().iter().any(|e| e.stage_idx == a11y_idx && e.span_id == 1 && e.us == 400));
+
+    // Empty table with unavailable attribution omits frame_host_spans on encode; backfill inserts and syncs gauge.
+    let mut empty_mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    empty_mon.set_visible(true);
+    // Keep seq 1 as held_peak so host_spans_for_seq(2) reads frame_host_spans directly.
+    empty_mon.observe_encoded_parts(t(base, 1_000), 1, FrameOutcome::Drawn, Some(10.0), Some(0.0), None, None);
+    empty_mon.observe_encoded_parts(t(base, 2_000), 2, FrameOutcome::Drawn, Some(1.0), Some(0.0), None, None);
+    assert_eq!(empty_mon.host_spans_for_seq(2), None);
+    let before_bytes = empty_mon.retained_bytes();
+    let mut zero_sys = HostSpanSummary::default();
+    zero_sys.poll_count = 3;
+    zero_sys.top_system = Some("fast_sys");
+    zero_sys.top_system_us = 0;
+    empty_mon.record_post_frame_a11y_spans(Some(2), zero_sys);
+    assert_eq!(empty_mon.host_spans_for_seq(2), Some(zero_sys));
+    assert!(empty_mon.retained_bytes() > before_bytes);
+    if procwatch::gauges_enabled() {
+        assert_eq!(empty_mon.cached_gauge_bytes(), empty_mon.retained_bytes());
+    }
+    let mut more_polls = HostSpanSummary::default();
+    more_polls.poll_count = 2;
+    empty_mon.record_post_frame_a11y_spans(Some(2), more_polls);
+    assert_eq!(empty_mon.host_spans_for_seq(2).unwrap().poll_count, 5);
+
+    // merge_summaries accepts a 0-us top_system when base has None, keeps winner on ties, replaces when slower.
+    let merged = crate::spans::merge_summaries(HostSpanSummary::default(), zero_sys);
+    assert_eq!(merged.top_system, Some("fast_sys"));
+    assert_eq!(merged.top_system_us, 0);
+    let mut tie_sys = HostSpanSummary::default();
+    tie_sys.top_system = Some("tie_sys");
+    assert_eq!(crate::spans::merge_summaries(merged, tie_sys).top_system, Some("fast_sys"));
+    let mut slow_sys = HostSpanSummary::default();
+    slow_sys.top_system = Some("slow_sys");
+    slow_sys.top_system_us = 5;
+    let merged_slow = crate::spans::merge_summaries(merged, slow_sys);
+    assert_eq!((merged_slow.top_system, merged_slow.top_system_us), (Some("slow_sys"), 5));
+
+    // ExportFrame::from_parts clamps host_span_len and merge_host_spans accepts 0-us top_system when idx == 0.
+    let mut frame = ExportFrame::from_parts(crate::export_ring::ExportFrameParts {
+        seq: 9,
+        at_us: 100,
+        outcome: FrameOutcome::Drawn,
+        work_us: Some(500),
+        pacing_us: 0,
+        input_to_frame_us: None,
+        poll_count: 0,
+        flags: EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID,
+        ui_alloc_bytes: 0,
+        ui_alloc_count: 0,
+        ui_net_alloc_bytes: 0,
+        stages_us: [0; EXPORT_STAGE_COUNT],
+        host_spans: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
+        host_span_len: 200,
+        omitted_host_us: 0,
+        runtime_uninstrumented_us: 0,
+        top_system_idx: 0,
+        top_system_us: 0,
+        gpu_us: None,
+        draw_calls: 0,
+        render_passes: 0,
+        damage_pct: None,
+        exec_path: FrameExecPath::Unknown,
+        whole_why_idx: 0,
+        paint_passes: 0,
+        pacing_code: FramePacingCode::Unknown,
+        present_wait_us: None,
+        present_dt_us: None,
+        target_lag_us: None,
+    });
+    assert_eq!(frame.host_span_len, EXPORT_TOP_SPANS as u8);
+    assert_eq!(frame.host_spans_iter().len(), EXPORT_TOP_SPANS);
+    let mut top_systems = Vec::new();
+    frame.merge_host_spans(zero_sys, &mut top_systems);
+    assert_eq!(frame.top_system_idx(), 1);
+    assert_eq!(frame.top_system_from(&top_systems), Some("fast_sys"));
+    assert_eq!(frame.top_system_us(), 0);
+    frame.merge_host_spans(tie_sys, &mut top_systems);
+    assert_eq!(frame.top_system_from(&top_systems), Some("fast_sys"));
+    frame.merge_host_spans(slow_sys, &mut top_systems);
+    assert_eq!((frame.top_system_from(&top_systems), frame.top_system_us()), (Some("slow_sys"), 5));
+}
