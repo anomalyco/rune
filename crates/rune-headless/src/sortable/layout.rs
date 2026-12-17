@@ -281,6 +281,10 @@ fn resolve_items_in_group(
     let mut remaining_seen = 0usize;
     for it in &group_items {
         let dragged = is_dragged(&it.id);
+        if !rect_is_finite(it.rect) {
+            if !dragged { remaining_seen += 1; }
+            continue;
+        }
         let (start, len) = axis.rect_span(it.rect);
         let end = start + len;
 
