@@ -425,7 +425,13 @@ impl RowStorage {
                     note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
                     return;
                 }
-                target = self.merged_row_count(&staged, max_rows.min(avail_rows));
+                let full_target = self.merged_row_count(&staged, max_rows);
+                target = full_target.min(avail_rows);
+                if target == 0 || (target < full_target && target < self.len()) {
+                    drop(staged);
+                    note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
+                    return;
+                }
             }
             let old_live = self.allocated_bytes();
             let mut merged = Vec::new();
@@ -482,8 +488,13 @@ impl RowStorage {
                 note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
                 return;
             }
-            target = self.merged_row_count(&staged, max_chunked).min(max_ptr_chunks.saturating_mul(CHUNK_ROWS));
-            if target == 0 { drop(staged); note_merge_peak(fixed.saturating_add(self.allocated_bytes())); return; }
+            let full_target = self.merged_row_count(&staged, max_chunked);
+            target = full_target.min(max_ptr_chunks.saturating_mul(CHUNK_ROWS));
+            if target == 0 || (target < full_target && target < self.len()) {
+                drop(staged);
+                note_merge_peak(fixed.saturating_add(self.allocated_bytes()));
+                return;
+            }
         }
         let old_live = self.allocated_bytes();
         let base_limit = row_budget.saturating_sub(old_live);
@@ -539,7 +550,7 @@ impl RowStorage {
         let end = j + (target - b.len).min(staged.len() - j);
         if !b.full && end > j { b.push_staged_range(&mut staged, j, end, true, base_limit); }
         let res = b.finish(base_limit.saturating_sub(staged.allocated_bytes()));
-        if !res.is_empty() { *self = res; }
+        if !res.is_empty() && (res.len() == target || res.len() >= self.len()) { *self = res; }
     }
 
     pub(super) fn plan_splice_budget(&self, kept_rows: usize, ins_len: usize, row_data_budget: usize, max_bytes: usize) -> (usize, usize) {
