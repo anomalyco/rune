@@ -1,6 +1,6 @@
 //! Lazy `OnceLock` hook table and shared POD/callback aliases decoupling `crate::app` from
 //! desktop-shell modules (`power`, `spotlight`, `desktop_pointer`, `session_lock`, `open_url`,
-//! and `shortcuts`).
+//! `shortcuts`, and `native_menu`).
 //!
 //! `PowerEvent`, `OnPower`, `OnSpotlightOpen`, `OnOpenArgs`, and the four `AppHandle` URL-scheme
 //! futures live here (re-exported verbatim from `crate::app`, `crate::power`, `crate::spotlight`,
@@ -27,10 +27,15 @@ use rune_el::open_url::scheme::{
     Slot, UrlSchemeError, UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, poll_slot,
 };
 
-// Temporary type-preserving bridge re-exports while these items remain in `session_lock` and
-// `shortcuts` (outside `app`/`input` prep slices); replace with lowered PODs and type-erased
-// handles once `session_lock.rs`, `shortcuts/service/**`, and `Shared::shortcuts` callers switch
-// over.
+// Temporary type-preserving bridge re-exports while these items remain in `session_lock`,
+// `shortcuts`, and `native_menu` (outside `app`/`input` prep slices); replace with lowered PODs
+// and type-erased handles once `session_lock.rs`, `shortcuts/service/**`, `Shared::shortcuts`,
+// and `Shared::menus` callers switch over.
+pub(crate) use crate::native_menu::{
+    app_menu_item as menu_app_item, app_menu_title as menu_app_title,
+    handle_set_app_menu_title as menu_set_app_menu_title, handle_set_menu as menu_set,
+    handle_take_errors as menu_errors,
+};
 pub(crate) use crate::shortcuts::{
     Hub as ShortcutsHub, app_allow_unmodified as shortcut_allow_unmodified,
     app_pending_phase as shortcut_pending_phase, app_pending_press as shortcut_pending_press,
