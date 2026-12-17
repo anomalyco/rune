@@ -2,7 +2,6 @@
 
 mod lifecycle;
 
-#[cfg(test)]
 use std::rc::Rc;
 use std::sync::Arc;
 
