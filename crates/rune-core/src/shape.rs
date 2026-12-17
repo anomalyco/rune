@@ -13,6 +13,7 @@
 mod area;
 mod diagram;
 mod gradient;
+mod live;
 mod path;
 mod planar;
 mod stroke;
@@ -26,6 +27,9 @@ pub use diagram::{
     PathFallbackReason,
 };
 pub use gradient::{Gradient, GradientKind, RadialRadius, rounded_rect_points};
+// Temporary re-export for `live` and `vector` until `rune-shape` is extracted (`W0-7E PR B3`).
+#[doc(hidden)]
+pub use live::LiveShape;
 pub use path::{Path, PathSample};
 #[doc(hidden)]
 pub use path::{PathSampler, Subpath};

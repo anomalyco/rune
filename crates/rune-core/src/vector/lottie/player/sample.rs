@@ -2,8 +2,8 @@
 
 use rune_motion::{AnimLoop, AnimPlayback};
 
-use crate::live::{Live, LiveShape};
-use crate::shape::Shape;
+use crate::live::Live;
+use crate::shape::{LiveShape, Shape};
 use crate::vector::scene::VectorFit;
 use crate::vector::track::TrackActivity;
 

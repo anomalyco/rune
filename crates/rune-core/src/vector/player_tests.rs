@@ -3,8 +3,8 @@ use std::sync::Arc;
 use rune_motion::{AnimPlayback, AnimRate};
 
 use crate::color::Color;
-use crate::live::{Live, LiveShape};
-use crate::shape::Op;
+use crate::live::Live;
+use crate::shape::{LiveShape, Op};
 
 use super::*;
 

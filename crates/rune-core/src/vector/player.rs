@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock};
 
-use crate::live::{Live, LiveShape};
-use crate::shape::Shape;
+use crate::live::Live;
+use crate::shape::{LiveShape, Shape};
 
 use super::scene::{VectorFit, VectorScene};
 use super::track::TrackActivity;

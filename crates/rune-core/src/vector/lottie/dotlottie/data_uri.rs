@@ -7,7 +7,7 @@ use super::super::limits::LottieError;
 
 /// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) if present.
 #[inline]
-pub(in crate::vector::lottie) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+pub(in super::super) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)
 }
 
@@ -17,7 +17,7 @@ pub(in crate::vector::lottie) fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
 /// - `Ok(Some((mime, bytes)))` for a valid supported image data URI within `max_bytes`
 /// - `Ok(None)` for non-`data:` strings or unsupported/non-base64 MIME types
 /// - `Err(LottieError::ImageAssetLimitExceeded)` when the decoded payload exceeds `max_bytes`
-pub(in crate::vector::lottie) fn decode_data_uri_image(
+pub(in super::super) fn decode_data_uri_image(
     uri: &str,
     max_bytes: usize,
 ) -> Result<Option<(String, Arc<[u8]>)>, LottieError> {

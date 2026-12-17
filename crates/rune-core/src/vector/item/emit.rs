@@ -22,7 +22,7 @@ enum Sampled<'a> {
 }
 
 impl VectorShape {
-    pub(in crate::vector) fn evaluate(
+    pub(in super::super) fn evaluate(
         &self,
         t: f64,
         parent_xform: Affine2,
