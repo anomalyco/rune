@@ -902,3 +902,24 @@ fn commit_without_validate_or_change_does_not_fire_on_cancel() {
     assert!(!rt.state.rec.is_recording());
     assert_eq!(rt.state.events, ["begin"]);
 }
+
+#[test]
+fn recorder_treats_meta_and_hyper_as_modifiers() {
+    #[derive(Default)]
+    struct App { rec: ShortcutRecorderState }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        ShortcutRecorder::new("rec", &s.rec, el().size(200.0, 32.0), |s: &mut App| &mut s.rec).build()
+    }
+    let mut rt = Runtime::new(App::default(), view, (240.0, 80.0), Env { system_dark: false, scale: 1.0 });
+    rt.frame(0.0);
+    let (x, y) = rt.find("rec").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    for code in [Code::Meta, Code::Hyper] {
+        rt.physical_input(key_input(code, Mods::default(), true, false));
+        rt.frame(0.0);
+        assert!(rt.state.rec.is_recording(), "{code:?} must stay recording");
+        assert!(rt.state.rec.error().is_none(), "{code:?} must not be rejected as a bare key");
+    }
+}

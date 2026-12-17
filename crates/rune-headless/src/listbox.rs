@@ -632,13 +632,18 @@ impl Menu {
         "Called when the anchored menu is dismissed via Escape or outside press."
     );
 
-    /// Wires `expanded`, `has_popup(Menu)`, and `controls` onto a menu trigger element.
+    /// Wires `expanded`, `has_popup(Menu)`, and (while `open` is `true`) `controls` onto a menu
+    /// trigger element.
+    ///
+    /// Keeps `self.listbox.key` (`{key}-menu` by default) for inline menus and split-overlay
+    /// callers such as `rune-kit-core`. When passed to [`Self::build_anchored`], `Popover`
+    /// replaces `controls` (single `Option<Box<str>>`) with `{key}-content` while open.
     pub fn wire_trigger(&self, trigger: El) -> El {
-        trigger
+        let t = trigger
             .expanded(self.open)
             .has_popup(HasPopup::Menu)
-            .controls(self.listbox.key.clone())
-            .press_on_return()
+            .press_on_return();
+        if self.open { t.controls(self.listbox.key.clone()) } else { t }
     }
 
     /// Builds the trigger in place and mounts the menu as an anchored modal overlay in `layer`

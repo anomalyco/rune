@@ -340,6 +340,8 @@ fn is_modifier(key: PhysicalKeyCode) -> bool {
             | AltRight
             | SuperLeft
             | SuperRight
+            | Meta
+            | Hyper
             | Fn
             | FnLock
     )
@@ -356,10 +358,11 @@ pub fn shortcut_error_message(error: &ShortcutError, shortcut: Option<&Shortcut>
             "The shortcut couldn't be cleared.".into()
         };
     };
-    let chord = shortcut.keycaps().join(if cfg!(target_os = "macos") { "" } else { "+" });
+    let apple = cfg!(any(target_os = "macos", target_os = "ios"));
+    let chord = shortcut.keycaps().join(if apple { "" } else { "+" });
     match error {
         ShortcutError::InvalidAccelerator(_) if shortcut.require_modifier().is_err() => {
-            if cfg!(target_os = "macos") {
+            if apple {
                 "Add ⌘, ⌃ or ⌥.".into()
             } else {
                 "Add Ctrl, Alt or Super.".into()
