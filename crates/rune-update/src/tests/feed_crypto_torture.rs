@@ -875,3 +875,98 @@ fn tauri_flat_json_github_anomaly_store_fault_plan_and_install_lock() {
     );
     std::fs::remove_dir_all(&corrupt_dir).ok();
 }
+
+#[test]
+fn redirect_origin_comparison_and_sensitive_header_stripping() {
+    for (a, b) in [
+        ("https://cdn.example.com/a", "https://cdn.example.com/b?x=1"),
+        ("https://CDN.Example.COM/a", "https://cdn.example.com:443/b#f"),
+        ("HTTPS://cdn.example.com:443", "https://cdn.example.com?q=1"),
+        ("http://localhost/a", "http://LOCALHOST:80/b"),
+        ("https://[::1]/a", "https://[::1]:443/b"),
+        ("https://[2001:DB8::1]/a", "https://[2001:db8::1]/b"),
+    ] {
+        assert!(
+            UreqTransport::same_url_origin_for_test(a, b),
+            "expected same origin for {a:?} and {b:?}"
+        );
+    }
+
+    for (a, b) in [
+        ("https://cdn.example.com/a", "https://other.example.com/a"),
+        ("https://cdn.example.com/a", "https://cdn.example.com:8443/a"),
+        ("https://cdn.example.com/a", "http://cdn.example.com/a"),
+        ("https://cdn.example.com/a", "http://cdn.example.com:443/a"),
+        ("https://cdn.example.com/a", "https://cdn.example.com./a"),
+        ("https://[::1]/a", "https://[::1]:8443/a"),
+        ("https://[::1]/a", "https://::1/a"),
+        ("https://user@cdn.example.com/a", "https://cdn.example.com/a"),
+        ("https://user@cdn.example.com/a", "https://user@cdn.example.com/b"),
+        ("https://cdn.example.com:/a", "https://cdn.example.com/a"),
+        ("https://cdn.example.com:0/a", "https://cdn.example.com/a"),
+        ("not-a-url", "https://cdn.example.com/a"),
+        ("https://cdn.example.com/a", ""),
+        ("ftp://cdn.example.com/a", "ftp://cdn.example.com/b"),
+    ] {
+        assert!(
+            !UreqTransport::same_url_origin_for_test(a, b),
+            "expected different origin for {a:?} and {b:?}"
+        );
+    }
+
+    let mk = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let mut headers = mk(&[
+        ("Authorization", "Bearer tok"),
+        ("proxy-authorization", "Basic xyz"),
+        ("Cookie", "sid=1"),
+        ("COOKIE", "sid=2"),
+        ("Accept", "*/*"),
+        ("If-None-Match", "\"v1\""),
+        ("Range", "bytes=0-15"),
+    ]);
+    UreqTransport::strip_sensitive_redirect_headers_for_test(&mut headers);
+    assert_eq!(
+        headers,
+        mk(&[
+            ("Accept", "*/*"),
+            ("If-None-Match", "\"v1\""),
+            ("Range", "bytes=0-15"),
+        ])
+    );
+
+    let mut active = mk(&[
+        ("Authorization", "Bearer secret"),
+        ("Cookie", "c=1"),
+        ("Accept", "*/*"),
+    ]);
+    let mut crossed = false;
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://a.example/1",
+        "https://A.EXAMPLE:443/2",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(!crossed);
+    assert_eq!(active.len(), 3);
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://A.EXAMPLE:443/2",
+        "https://b.example/3",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(crossed);
+    assert_eq!(active, mk(&[("Accept", "*/*")]));
+    UreqTransport::advance_redirect_headers_for_test(
+        "https://b.example/3",
+        "https://a.example/4",
+        &mut crossed,
+        &mut active,
+    );
+    assert!(crossed);
+    assert_eq!(active, mk(&[("Accept", "*/*")]));
+}

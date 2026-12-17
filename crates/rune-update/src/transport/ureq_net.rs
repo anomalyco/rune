@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use rune_http::{Client, ClientConfig, ProxyConfig, Request, Response};
+use rune_http::{Client, ClientConfig, ProxyConfig, Request, Response, Url};
 
 #[cfg(debug_assertions)]
 use super::loopback;
@@ -144,6 +144,68 @@ pub(super) fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Returns `true` when `a` and `b` parse as `http://` or `https://` URLs with matching
+/// ASCII-lowercased scheme, ASCII-lowercased host (including bracketed IPv6 literals, without
+/// collapsing trailing dots), and effective TCP port (`80` for `http`, `443` for `https`).
+///
+/// Fails closed (`false`) on unparseable URLs, unsupported schemes, or embedded userinfo.
+pub(crate) fn same_url_origin(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (Url::parse(a), Url::parse(b)) else {
+        return false;
+    };
+    a.scheme() == b.scheme()
+        && a.is_ipv6() == b.is_ipv6()
+        && a.host() == b.host()
+        && a.port() == b.port()
+}
+
+/// Removes `authorization`, `proxy-authorization`, and `cookie` request headers (ASCII
+/// case-insensitively).
+pub(crate) fn strip_sensitive_redirect_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("authorization")
+            && !name.eq_ignore_ascii_case("proxy-authorization")
+            && !name.eq_ignore_ascii_case("cookie")
+    });
+}
+
+fn advance_redirect_headers(
+    current_url: &str,
+    next_url: &str,
+    crossed_origin: &mut bool,
+    headers: &mut Vec<(String, String)>,
+) {
+    if !*crossed_origin && !same_url_origin(current_url, next_url) {
+        *crossed_origin = true;
+        strip_sensitive_redirect_headers(headers);
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "ed25519-sign",
+    feature = "electron-yaml",
+    feature = "in-app"
+))]
+impl UreqTransport {
+    pub(crate) fn same_url_origin_for_test(a: &str, b: &str) -> bool {
+        same_url_origin(a, b)
+    }
+
+    pub(crate) fn strip_sensitive_redirect_headers_for_test(headers: &mut Vec<(String, String)>) {
+        strip_sensitive_redirect_headers(headers);
+    }
+
+    pub(crate) fn advance_redirect_headers_for_test(
+        current_url: &str,
+        next_url: &str,
+        crossed_origin: &mut bool,
+        headers: &mut Vec<(String, String)>,
+    ) {
+        advance_redirect_headers(current_url, next_url, crossed_origin, headers);
+    }
+}
+
 impl Transport for UreqTransport {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError> {
         if !allowed_update_url(&req.url) {
@@ -163,6 +225,8 @@ impl Transport for UreqTransport {
 
         let deadline = monotonic_now().checked_add(total_timeout);
         let mut current_url = req.url.clone();
+        let mut active_headers = req.headers.clone();
+        let mut crossed_origin = false;
         for _ in 0..=MAX_HTTPS_REDIRECTS {
             if requires_https(&current_url) && !current_url.starts_with("https://") {
                 return Err(TransportError::RedirectRefused(format!(
@@ -181,7 +245,7 @@ impl Transport for UreqTransport {
                 }
                 None => total_timeout,
             };
-            let resp = self.execute_https(&current_url, &req.headers, remaining)?;
+            let resp = self.execute_https(&current_url, &active_headers, remaining)?;
             let status = resp.status();
             if !is_redirect_status(status) {
                 return Ok(Self::into_http_response(resp));
@@ -191,7 +255,9 @@ impl Transport for UreqTransport {
                     "redirect {status} missing Location header"
                 )));
             };
-            current_url = resolve_https_redirect(&current_url, loc)?;
+            let next_url = resolve_https_redirect(&current_url, loc)?;
+            advance_redirect_headers(&current_url, &next_url, &mut crossed_origin, &mut active_headers);
+            current_url = next_url;
         }
         Err(TransportError::RedirectRefused(
             "too many HTTPS redirects".to_owned(),

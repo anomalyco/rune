@@ -237,6 +237,129 @@ fn read_bplist_string(data: &[u8], off: usize, limit: usize) -> Result<Option<St
     Ok(None)
 }
 
+const MAX_DTD_BRACKET_DEPTH: usize = 64;
+
+fn skip_xml_comment(xml: &str, start: usize) -> Option<usize> {
+    let end = xml[start + 4..].find("-->")?;
+    Some(start + 4 + end + 3)
+}
+
+fn skip_xml_cdata(xml: &str, start: usize) -> Option<usize> {
+    let end = xml[start + 9..].find("]]>")?;
+    Some(start + 9 + end + 3)
+}
+
+fn skip_xml_pi(xml: &str, start: usize) -> Option<usize> {
+    let end = xml[start + 2..].find("?>")?;
+    Some(start + 2 + end + 2)
+}
+
+fn skip_xml_decl(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start + 2;
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 && b == b'<' {
+            if bytes[i..].starts_with(b"<!--") {
+                i = skip_xml_comment(xml, i)?;
+                continue;
+            }
+            if bytes[i..].starts_with(b"<?") {
+                i = skip_xml_pi(xml, i)?;
+                continue;
+            }
+        }
+        if b == b'[' {
+            bracket_depth += 1;
+            if bracket_depth > MAX_DTD_BRACKET_DEPTH {
+                return None;
+            }
+        } else if b == b']' {
+            bracket_depth = bracket_depth.checked_sub(1)?;
+        } else if b == b'>' && bracket_depth == 0 {
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'<' {
+            return None;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_xml_closing_tag(xml: &str, start: usize, tag_name: &str) -> Option<usize> {
+    let rest = xml[start..].strip_prefix("</")?;
+    let after_name = rest.strip_prefix(tag_name)?;
+    let trimmed = after_name.trim_start_matches([' ', '\t', '\r', '\n']);
+    if !trimmed.starts_with('>') {
+        return None;
+    }
+    let consumed = 2 + tag_name.len() + (after_name.len() - trimmed.len()) + 1;
+    Some(start + consumed)
+}
+
+fn read_xml_leaf_text(xml: &str, start: usize, closing_tag: &str) -> Option<(String, usize)> {
+    let mut i = start;
+    let mut out = String::new();
+    loop {
+        let rel_lt = xml[i..].find('<')?;
+        let lt = i + rel_lt;
+        let chunk = &xml[i..lt];
+        if chunk.contains('&') {
+            out.push_str(&unescape_xml(chunk));
+        } else {
+            out.push_str(chunk);
+        }
+        if xml[lt..].starts_with("<!--") {
+            i = skip_xml_comment(xml, lt)?;
+            continue;
+        }
+        if let Some(after_cdata) = xml[lt..].strip_prefix("<![CDATA[") {
+            let end = after_cdata.find("]]>")?;
+            out.push_str(&after_cdata[..end]);
+            i = lt + 9 + end + 3;
+            continue;
+        }
+        if let Some(after) = match_xml_closing_tag(xml, lt, closing_tag) {
+            return Some((out, after));
+        }
+        return None;
+    }
+}
+
 /// Minimal top-level `<dict>` string reader for Apple XML property lists.
 fn extract_xml_plist_string(xml: &str, wanted_key: &str) -> Option<String> {
     let bytes = xml.as_bytes();
@@ -251,20 +374,29 @@ fn extract_xml_plist_string(xml: &str, wanted_key: &str) -> Option<String> {
         };
         i += rel_lt;
         if xml[i..].starts_with("<!--") {
-            let end = xml[i + 4..].find("-->")?;
-            i += 4 + end + 3;
+            i = skip_xml_comment(xml, i)?;
             continue;
         }
-        if xml[i..].starts_with("<?") || xml[i..].starts_with("<!") {
-            let end = xml[i + 2..].find('>')?;
-            i += 2 + end + 1;
+        if xml[i..].starts_with("<![CDATA[") {
+            i = skip_xml_cdata(xml, i)?;
             continue;
         }
-        let close_gt = xml[i + 1..].find('>')?;
-        let tag_raw = xml[i + 1..i + 1 + close_gt].trim();
-        let after_tag = i + 1 + close_gt + 1;
+        if xml[i..].starts_with("<?") {
+            i = skip_xml_pi(xml, i)?;
+            continue;
+        }
+        if xml[i..].starts_with("<!") {
+            i = skip_xml_decl(xml, i)?;
+            continue;
+        }
+        let close_gt = find_xml_tag_end(xml, i)?;
+        let tag_raw = xml[i + 1..close_gt].trim();
+        let after_tag = close_gt + 1;
         let self_closing = tag_raw.ends_with('/');
         let closing = tag_raw.starts_with('/');
+        if closing && self_closing {
+            return None;
+        }
         let tag_name = tag_raw
             .trim_start_matches('/')
             .trim_end_matches('/')
@@ -277,6 +409,9 @@ fn extract_xml_plist_string(xml: &str, wanted_key: &str) -> Option<String> {
                 "dict" => {
                     dict_depth = dict_depth.saturating_sub(1);
                     container_depth = container_depth.saturating_sub(1);
+                    if container_depth == 0 {
+                        matched_key = false;
+                    }
                 }
                 "array" => container_depth = container_depth.saturating_sub(1),
                 _ => {}
@@ -298,23 +433,33 @@ fn extract_xml_plist_string(xml: &str, wanted_key: &str) -> Option<String> {
         }
 
         if dict_depth == 1 && container_depth == 1 {
-            if tag_name == "key" && !self_closing {
-                let end_rel = xml[after_tag..].find("</key>")?;
-                let key_text = unescape_xml(xml[after_tag..after_tag + end_rel].trim());
-                matched_key = key_text == wanted_key;
-                i = after_tag + end_rel + "</key>".len();
+            if tag_name == "key" {
+                if self_closing {
+                    matched_key = false;
+                    i = after_tag;
+                    continue;
+                }
+                let (key_text, end) = read_xml_leaf_text(xml, after_tag, "key")?;
+                matched_key = key_text.trim() == wanted_key;
+                i = end;
                 continue;
             }
             if matched_key {
+                matched_key = false;
                 if tag_name == "string" {
                     if self_closing {
                         return Some(String::new());
                     }
-                    let end_rel = xml[after_tag..].find("</string>")?;
-                    let val = unescape_xml(&xml[after_tag..after_tag + end_rel]);
+                    let (val, _) = read_xml_leaf_text(xml, after_tag, "string")?;
                     return Some(val.trim().to_owned());
                 }
-                matched_key = false;
+            }
+            if !self_closing
+                && matches!(tag_name, "string" | "data" | "date" | "integer" | "real")
+            {
+                let (_, end) = read_xml_leaf_text(xml, after_tag, tag_name)?;
+                i = end;
+                continue;
             }
         }
         i = after_tag;
