@@ -57,7 +57,7 @@ impl Tool {
         }
         self.size = size;
         let painted = self.painter.paint(&scene, &mut Target::with_stride(&mut self.buf, size.0, size.1, self.stride));
-        let total = super::ns(started.elapsed());
+        let total = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut out = json!({ "k": k, "vendor": self.vendor, "update_ns": update_ns, "cpu_ns": total, "instances": rt.instances.len(), "threads": self.threads,
             "fill": { "masks": fills.masks, "texels": fills.texels, "cover_ns": fills.cover_ns, "copy_ns": fills.copy_ns } });
         match &painted {

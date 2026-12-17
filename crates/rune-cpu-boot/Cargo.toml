@@ -1,0 +1,34 @@
+[package]
+name = "rune-cpu-boot"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Software CPU rasterizer for Rune's first-frame startup, GPU-less fallback, permanent CPU overlays, and synchronous subtree captures."
+
+[lib]
+# The moved `Scene::degraded` doc example references the top-level `rune` facade crate, which
+# `rune-cpu-boot` cannot depend on without a cycle. Cargo's explicit `--doc` overrides this flag,
+# so CI doc-test steps also exclude `rune-cpu-boot`.
+doctest = false
+
+[features]
+# Coalesce disjoint opted-in `El::effect_backdrop(true)` slots via `rune_paint::plan_effect_backdrop_batches`
+# instead of the singleton-batch fallback (forwarded from `rune/layer-effects`).
+layer-effects = []
+# Internal test hooks consumed by `rune`'s `[dev-dependencies]` unit tests.
+test-hooks = ["layer-effects"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+rune-image = { workspace = true }
+rune-paint = { workspace = true }
+rune-text = { workspace = true, features = ["lite-api"] }
+
+[dev-dependencies]
+rune-image = { workspace = true, features = ["png", "runtime"] }
+rune-text = { workspace = true, features = ["embedded-fonts"] }
+
+[lints]
+workspace = true
