@@ -192,3 +192,56 @@ fn windowed_and_table_plan_keep_sparse_wide_tables_bounded() {
     prt.frame(0.0);
     assert_eq!(prt.elements().iter().filter(|e| e.role == "cell").count(), 1);
 }
+
+#[test]
+fn sparse_row_keeps_leading_column_divider_and_matches_header_under_constrained_flex() {
+    let rule_color = Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
+    for (scroll_wide, style) in [
+        (false, MarkdownStyle::neutral(true).table_column_rules(Some(rule_color))),
+        (true, MarkdownStyle::neutral(true).text_width(400.0).table_column_rules(Some(rule_color))),
+    ] {
+        let rt = run_eager("| A | B | C |\n|---|---|---|\n| a |\n", style, 400.0, scroll_wide);
+        let els = rt.elements();
+        let th1 = els.iter().find(|e| e.path.ends_with("/th/c1")).expect("th/c1");
+        let rule = els.iter().find(|e| e.path.ends_with("/r0/ct/rule")).expect("trailing divider rule");
+        assert_eq!(rule.fill, rule_color);
+        assert!(
+            (rule.rect[0] - th1.rect[0]).abs() <= 0.5,
+            "trailing divider must align with column 1 (scroll_wide={scroll_wide}): {:?} vs {:?}",
+            rule.rect,
+            th1.rect
+        );
+        assert!((rule.rect[2] - 0.5).abs() <= 0.05);
+        if scroll_wide {
+            assert!(!els.iter().any(|e| e.path.ends_with("/r0/ct1")), "fixed widths use one spacer");
+        }
+    }
+
+    let constrained = concat!(
+        "| Medium Header | S | A Very Long Column Header That Needs Wrapping |\n",
+        "|---|---|---|\n",
+        "| Medium content value | x | Long body text that stretches the third column well past the container width |\n",
+        "| Medium content value |\n",
+    );
+    for (label, style) in [
+        ("widest_first", MarkdownStyle::neutral(true).table_shrink(TableShrink::WidestFirst)),
+        ("widest_first_full", MarkdownStyle::neutral(true).table_shrink(TableShrink::WidestFirst).table_full_width(true)),
+        ("proportional", MarkdownStyle::neutral(true).table_shrink(TableShrink::Proportional)),
+        ("proportional_full", MarkdownStyle::neutral(true).table_shrink(TableShrink::Proportional).table_full_width(true)),
+    ] {
+        let rt = run_eager(constrained, style, 260.0, false);
+        let els = rt.elements();
+        let th0 = els.iter().find(|e| e.path.ends_with("/th/c0")).expect("th/c0");
+        let r0c0 = els.iter().find(|e| e.path.ends_with("/r0/c0")).expect("r0/c0");
+        let r1c0 = els.iter().find(|e| e.path.ends_with("/r1/c0")).expect("r1/c0");
+        assert!((th0.rect[2] - r0c0.rect[2]).abs() <= 1.0, "{label}: full row matches header");
+        assert!(
+            (th0.rect[2] - r1c0.rect[2]).abs() <= 1.0,
+            "{label}: sparse row c0 must match header c0 width: th={:?} r1={:?}",
+            th0.rect,
+            r1c0.rect
+        );
+        assert!(!els.iter().any(|e| e.path.ends_with("/r1/c1")));
+        assert!(els.iter().any(|e| e.path.ends_with("/r1/ct")));
+    }
+}

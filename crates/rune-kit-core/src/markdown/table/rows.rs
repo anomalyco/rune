@@ -55,7 +55,7 @@ impl Rows<'_> {
                     if round { row.clip_corners([radius, radius, bottom, bottom]) } else { row }
                 }
             },
-            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader").key("th"),
+            || renderer.table_row(&t.head, head_maps, &t.align, geom, font, s.table_head_text, pad, "columnheader", true).key("th"),
         )
     }
 
@@ -143,7 +143,12 @@ impl Renderer<'_> {
                 }
             },
             || {
-                let row = self.table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell").key(key);
+                // Keep all column cells mounted on the single open streaming row so newly arriving
+                // trailing cell values animate smoothly from their existing key path.
+                let keep_trailing = self.streaming && open && last;
+                let row = self
+                    .table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell", keep_trailing)
+                    .key(key);
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
                 match s.hover_motion {
@@ -183,12 +188,15 @@ impl Renderer<'_> {
         col_motion(el().key(key).w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
     }
 
-    /// Reserves the combined width of omitted trailing columns `rendered_len..col_count` with a
-    /// single lightweight spacer (plus one trailing growth gap for full-width `WidestFirst`).
+    /// Reserves the width of omitted trailing columns `rendered_len..col_count`: a single spacer
+    /// when resolved pixel widths are known, or one bare flex spacer per unique `(min, natural)`
+    /// column bucket otherwise so flex freeze ordering matches the header row under constrained
+    /// widths (including `WidestFirst`). When `table_col_rule` is set, pins the leading vertical
+    /// divider immediately after column `rendered_len - 1`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_trailing_cell_spacer(
         &self,
-        r: El,
+        mut r: El,
         geom: &Geometry,
         rendered_len: usize,
         col_count: usize,
@@ -196,36 +204,54 @@ impl Renderer<'_> {
         widest_first: bool,
         live_cols: bool,
     ) -> El {
-        let cols = &geom.cols;
-        let tail_nat: f32 = cols.natural[rendered_len..col_count].iter().sum();
-        let tail_min: f32 = cols.min[rendered_len..col_count].iter().sum();
-        let spacer = el().key("ct").a11y_hidden();
+        let with_leading_rule = |e: El| match self.s.table_col_rule {
+            Some(c) => e.child(col_motion(
+                el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(),
+                live_cols,
+            )),
+            None => e,
+        };
         if let Some(ws) = geom.widths().filter(|ws| ws.len() >= col_count) {
             let tail_w: f32 = ws[rendered_len..col_count].iter().sum();
-            r.child(col_motion(spacer.w(tail_w), live_cols))
-        } else if widest_first {
-            let tail_count = (col_count - rendered_len) as f32;
-            let tail_max: f32 = cols.natural[rendered_len..col_count]
-                .iter()
-                .zip(&cols.min[rendered_len..col_count])
-                .map(|(&nat, &mn)| nat.max(mn))
-                .sum();
-            if full {
-                r.child(col_motion(
-                    spacer.grow(tail_count * WIDEST_FIRST_CELL_GROW).min_w(tail_min).max_w(tail_max),
-                    live_cols,
-                ))
-                .child(col_motion(el().key("gt").grow(tail_nat / geom.total).a11y_hidden(), live_cols))
-            } else {
-                r.child(col_motion(spacer.grow(tail_count).min_w(tail_min).max_w(tail_max), live_cols))
-            }
-        } else if full && !self.scroll_wide {
-            r.child(col_motion(spacer.w_frac(tail_nat / geom.total).shrink().min_w(tail_min), live_cols))
-        } else if full {
-            r.child(col_motion(spacer.w_frac(tail_nat / geom.total).shrink().min_w(tail_nat), live_cols))
-        } else {
-            r.child(col_motion(spacer.w(tail_nat).shrink().min_w(tail_min), live_cols))
+            let spacer = col_motion(el().key("ct").w(tail_w).min_w(tail_w).max_w(tail_w).a11y_hidden(), live_cols);
+            return r.child(with_leading_rule(spacer));
         }
+        let cols = &geom.cols;
+        let mut buckets: Vec<(f32, f32, u32)> = Vec::new();
+        let mut tail_nat = 0.0f32;
+        for (&nat, &mn) in cols.natural[rendered_len..col_count].iter().zip(&cols.min[rendered_len..col_count]) {
+            tail_nat += nat;
+            let eff_min = if full && self.scroll_wide && !widest_first { nat } else { mn };
+            if let Some(b) = buckets
+                .iter_mut()
+                .find(|(bm, bn, _)| bm.to_bits() == eff_min.to_bits() && bn.to_bits() == nat.to_bits())
+            {
+                b.2 += 1;
+            } else {
+                buckets.push((eff_min, nat, 1));
+            }
+        }
+        for (bi, (mn, nat, count)) in buckets.into_iter().enumerate() {
+            let k = count as f32;
+            let b_nat = nat * k;
+            let b_min = mn * k;
+            let base = if bi == 0 { el().key("ct") } else { el().key(format!("ct{bi}")) }.a11y_hidden();
+            let spacer = if widest_first {
+                let b_max = nat.max(mn) * k;
+                let grow = if full { k * WIDEST_FIRST_CELL_GROW } else { k };
+                base.grow(grow).min_w(b_min).max_w(b_max)
+            } else if full {
+                base.w_frac(b_nat / geom.total).shrink().min_w(b_min)
+            } else {
+                base.w(b_nat).shrink().min_w(b_min)
+            };
+            let spacer = col_motion(spacer, live_cols);
+            r = r.child(if bi == 0 { with_leading_rule(spacer) } else { spacer });
+        }
+        if widest_first && full {
+            r = r.child(col_motion(el().key("gt").grow(tail_nat / geom.total).a11y_hidden(), live_cols));
+        }
+        r
     }
 
     /// Subtle footer row indicating how many body rows were omitted by [`MAX_TABLE_RENDERED_CELLS`].

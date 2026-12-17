@@ -44,13 +44,17 @@ impl Options {
         | Self::ENABLE_GFM.0
         | Self::ENABLE_AUTOLINKS.0;
 
+    /// All recognized option bits, including opt-in behavior flags excluded from [`Self::all`].
+    const KNOWN_BITS: u32 = Self::ALL_BITS | Self::NO_TABLE_CELL_PADDING.0;
+
     /// Returns an empty set of options (strict CommonMark).
     #[must_use]
     pub const fn empty() -> Self {
         Self(0)
     }
 
-    /// Returns a set containing every supported option.
+    /// Returns a set containing every supported syntax extension (excluding opt-in modifiers such
+    /// as [`Self::NO_TABLE_CELL_PADDING`]).
     #[must_use]
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
@@ -65,7 +69,7 @@ impl Options {
     /// Constructs an [`Options`] value from raw bits, clearing unknown flags.
     #[must_use]
     pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & Self::ALL_BITS)
+        Self(bits & Self::KNOWN_BITS)
     }
 
     /// Returns `true` if no options are set.
@@ -190,6 +194,23 @@ impl Not for Options {
     type Output = Self;
 
     fn not(self) -> Self {
-        Self(!self.0 & Self::ALL_BITS)
+        Self(!self.0 & Self::KNOWN_BITS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+
+    #[test]
+    fn no_table_cell_padding_round_trips_without_changing_all() {
+        assert!(!Options::all().contains(Options::NO_TABLE_CELL_PADDING));
+        assert_eq!(
+            Options::from_bits_truncate(Options::NO_TABLE_CELL_PADDING.bits()),
+            Options::NO_TABLE_CELL_PADDING,
+        );
+        let combined = Options::ENABLE_TABLES | Options::NO_TABLE_CELL_PADDING;
+        assert_eq!(Options::from_bits_truncate(combined.bits() | (1 << 31)), combined);
+        assert_eq!(combined & !Options::ENABLE_MATH, combined);
     }
 }

@@ -16,7 +16,7 @@ use map::{code_span_content_range, map_code_span};
 use table::pending_table;
 use text::{push_html_text, push_inline_html, push_plain_inline_text, should_break_before_code};
 
-pub(super) use builder::{MAX_TABLE_COLUMNS, build_deep_tail, line_indent_cols};
+pub(super) use builder::{MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, build_deep_tail, line_indent_cols};
 pub(super) use map::{BlockMap, SpanMap};
 #[cfg(test)]
 pub(super) use map::SpanMapEntry;

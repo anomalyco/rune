@@ -11,7 +11,9 @@ use std::mem::size_of;
 use std::rc::Rc;
 
 use super::super::memo;
-use super::super::parser::{BlockMap, Cut, MAX_TABLE_COLUMNS, ParsedDoc, SpanMap};
+use super::super::parser::{
+    BlockMap, Cut, MAX_TABLE_COLUMNS, MAX_TABLE_PARSED_CELLS, ParsedDoc, SpanMap,
+};
 use super::super::{Align, Block, Dialect, Inline};
 #[cfg(test)]
 use super::{PARSES, REPARSED_BLOCKS};
@@ -32,10 +34,9 @@ pub(in crate::markdown) fn table_tail_clones() -> usize {
 }
 use super::{Parsed, bytes, deep_tail, detect_eof_deep_tail, last_newline_after, rc_into_inner, rc_into_vec, ref_def};
 
-/// Conservative cell ceiling matching `pulldown-cmark`'s `MAX_AUTOCOMPLETED_CELLS` (`1 << 18`) so
-/// incremental tail parsing always bails out before a full-document parse could stop padding short
-/// rows.
-const MAX_TABLE_TAIL_CELLS: usize = 1 << 18;
+/// Shared cell ceiling matching [`MAX_TABLE_PARSED_CELLS`] so incremental tail parsing bails out
+/// before a full-document parse can hit its per-table retained-cell cap.
+const MAX_TABLE_TAIL_CELLS: usize = MAX_TABLE_PARSED_CELLS;
 
 /// Metadata for a settled top-level GFM table at EOF that can absorb streamed row appends
 /// without re-parsing earlier rows.
@@ -253,7 +254,7 @@ pub(super) fn detect_table_tail(
     {
         return TableTail::None;
     }
-    if settled_rows.saturating_mul(cols) >= MAX_TABLE_TAIL_CELLS {
+    if settled_rows.saturating_add(1).saturating_mul(cols) >= MAX_TABLE_TAIL_CELLS {
         return TableTail::None;
     }
     TableTail::Open(OpenTableTail { table_start, settled_rows, tail_start, cols: cols as u16 })
@@ -277,7 +278,7 @@ pub(super) fn plan_table_tail(
         return None;
     }
     let cols = open.cols as usize;
-    if open.settled_rows.saturating_mul(cols) >= MAX_TABLE_TAIL_CELLS {
+    if open.settled_rows.saturating_add(1).saturating_mul(cols) >= MAX_TABLE_TAIL_CELLS {
         return None;
     }
     let (Some(Block::Table(t)), Some(BlockMap::Table(tm))) = (base.doc.0.last(), base.doc.4.last())
@@ -386,6 +387,31 @@ pub(super) fn extend_table_tail_owned(
     streaming: bool,
     dialect: Dialect,
 ) -> Option<Parsed> {
+    extend_table_tail_with_limit(
+        base,
+        base_len,
+        open,
+        eof_scan,
+        src,
+        parse,
+        streaming,
+        dialect,
+        MAX_TABLE_TAIL_CELLS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_table_tail_with_limit(
+    base: Parsed,
+    base_len: usize,
+    open: OpenTableTail,
+    eof_scan: ref_def::ScanState,
+    src: &str,
+    parse: fn(&str, Dialect) -> (ParsedDoc, bool, Option<usize>),
+    streaming: bool,
+    dialect: Dialect,
+    max_parsed_cells: usize,
+) -> Option<Parsed> {
     let tail_src = &src[open.tail_start..];
     let tail_bytes = tail_src.as_bytes();
     if has_non_eof_bare_cr(tail_bytes) {
@@ -394,15 +420,23 @@ pub(super) fn extend_table_tail_owned(
 
     let align_len = open.cols as usize;
     let mut mini_src = String::with_capacity(align_len * 6 + 6 + tail_src.len());
-    {
+    let retained_cells = {
         let Some(Block::Table(base_t)) = base.doc.0.last() else {
             return None;
         };
-        if base_t.align.len() != align_len {
+        if base_t.align.len() != align_len || open.settled_rows > base_t.rows.len() {
+            return None;
+        }
+        let retained: usize = base_t
+            .head
+            .len()
+            .saturating_add(base_t.rows[..open.settled_rows].iter().map(Vec::len).sum());
+        if retained >= max_parsed_cells {
             return None;
         }
         write_synthetic_header(&base_t.align, &mut mini_src);
-    }
+        retained
+    };
     let prefix_len = mini_src.len();
     mini_src.push_str(tail_src);
 
@@ -437,6 +471,13 @@ pub(super) fn extend_table_tail_owned(
         || mini_table.rows.len() != mini_row_maps.len()
         || base.doc.0.last().is_none_or(|b| !matches!(b, Block::Table(bt) if bt.align == mini_table.align))
     {
+        return None;
+    }
+    // Bail out to a full parse whenever retained prefix cells plus the appended tail could touch
+    // `max_parsed_cells` (including one row of transient margin before trailing empty-cell
+    // trimming), ensuring incremental tail parsing matches full-document parsing identically.
+    let added_cells: usize = mini_table.rows.iter().map(Vec::len).sum();
+    if retained_cells.saturating_add(added_cells).saturating_add(align_len) > max_parsed_cells {
         return None;
     }
 
@@ -492,7 +533,7 @@ pub(super) fn extend_table_tail_owned(
                     // `stream::close_tail` patched a `\n`-terminated row inside `tail_src`: keep
                     // `open`'s boundary so the next token re-parses the patched row cleanly.
                     TableTail::Open(open)
-                } else if next_settled.saturating_mul(align_len) >= MAX_TABLE_TAIL_CELLS {
+                } else if next_settled.saturating_add(1).saturating_mul(align_len) >= max_parsed_cells {
                     TableTail::None
                 } else {
                     TableTail::Open(OpenTableTail {
@@ -513,7 +554,7 @@ pub(super) fn extend_table_tail_owned(
                         || (streaming && parse(&mini_src[..settled_prefix_end], dialect).2.is_some());
                     if settled_patched {
                         TableTail::Open(open)
-                    } else if next_settled.saturating_mul(align_len) >= MAX_TABLE_TAIL_CELLS {
+                    } else if next_settled.saturating_add(1).saturating_mul(align_len) >= max_parsed_cells {
                         TableTail::None
                     } else {
                         TableTail::Open(OpenTableTail {

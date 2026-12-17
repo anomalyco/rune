@@ -585,6 +585,7 @@ impl Renderer<'_> {
         color: Color,
         [pad_x, pad_y]: [f32; 2],
         cell_role: &'static str,
+        keep_trailing: bool,
     ) -> El {
         let empty = Inline::default();
         let (cols, widths, total) = (&geom.cols, geom.widths(), geom.total);
@@ -601,7 +602,7 @@ impl Renderer<'_> {
             None => e,
         };
         let col_count = cols.natural.len().min(cols.min.len());
-        let rendered_len = if cell_role == "columnheader" {
+        let rendered_len = if keep_trailing {
             col_count
         } else {
             // Skip absent trailing body cells so sparse wide rows do not materialize an empty cell
