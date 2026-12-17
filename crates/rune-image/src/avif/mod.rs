@@ -55,12 +55,12 @@ pub(crate) fn is_codec_unavailable(err: &ImageError) -> bool {
 
 /// Validates decoded dimensions and checked RGBA8 byte size against [`ImageLimits`] before
 /// allocating a conversion buffer.
-#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", any(target_vendor = "apple", unix, windows), not(target_arch = "arm")))), allow(dead_code))]
 pub(super) fn checked_rgba_bytes_with(w: usize, h: usize, limits: ImageLimits) -> Result<(u32, u32, usize), ImageError> {
     checked_rgba_bytes_raw(w, h, limits.max_side(), limits.max_pixels(), limits.max_alloc())
 }
 
-#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", any(target_vendor = "apple", unix, windows), not(target_arch = "arm")))), allow(dead_code))]
 pub(super) fn checked_rgba_bytes_raw(
     w: usize,
     h: usize,
@@ -88,7 +88,7 @@ pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize)
 /// Converts one premultiplied RGBA8 row to straight alpha in place, zeroing RGB on fully
 /// transparent pixels and rounding translucent channels to the nearest byte.
 #[cold]
-#[cfg_attr(not(any(test, all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))), allow(dead_code))]
+#[cfg_attr(not(any(test, all(feature = "avif", any(target_vendor = "apple", unix, windows), not(target_arch = "arm")))), allow(dead_code))]
 pub(super) fn unpremultiply_row(row: &mut [u8]) {
     for px in row.as_chunks_mut::<4>().0 {
         let a = px[3];

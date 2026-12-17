@@ -491,7 +491,7 @@ fn diff_shadow_spans_from(
         join_shadow_span(held, instances, &mut open, shared..instances.len(), scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
     }
     if let Some(span) = open {
-        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, tracked.as_deref_mut(), flush_span);
+        write_shadow_span(held, instances, span, scopes, &mut outcome, &mut compared, tracked, flush_span);
     }
     if keep_empty_occ {
         outcome.invalidate_occlusion = false;

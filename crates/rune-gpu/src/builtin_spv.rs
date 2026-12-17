@@ -11,8 +11,9 @@
 //! - Effects (`effects_vulkan.spv`): offscreen layer-effects, backdrop-blur, `layer_blur`
 //!   override specializations, and mipmap shaders, registered lazily via
 //!   [`register_effects_spv_library`] so flat-frame binaries dead-strip them under Thin LTO.
-//! - Companion crates (`fx_vulkan.spv`, `light_vulkan.spv`, `video_vulkan.spv`): registered
-//!   lazily via [`register_builtin_spv_library`] when their renderers initialize.
+//! - Companion crates (`fx_vulkan.spv`, `light_vulkan.spv`, `surface_vulkan.spv`,
+//!   `grade_vulkan.spv`): registered lazily via [`register_builtin_spv_library`] when their
+//!   renderers initialize.
 //!
 //! Lookups accept either raw WGSL (LF or CRLF normalized identically) or pre-hashed
 //! `"b3:<64-hex>"` sentinels emitted by `crates/rune-render/build.rs` on WGSL-compiler-free
