@@ -21,11 +21,11 @@ runtime = []
 # enabled) skip the animated playback stack and decode frame 0 through the still paths while
 # keeping `AnimationControl` as a lightweight stateful handle stub.
 animated = ["runtime"]
-# Bodymovin / dotLottie JSON parsing via `rune-core/json`. On by default and implied by `lottie`
+# Bodymovin / dotLottie JSON parsing via `rune-vector/json`. On by default and implied by `lottie`
 # so `LottieCache` decodes Lottie animations out of the box; disable both with
 # `default-features = false` to omit `rune-json` completely. Enabling `json` alone
 # leaves `LottieCache` and `Lottie` as API-identical stubs unless `lottie` is also enabled.
-json = ["runtime", "rune-core/json"]
+json = ["runtime", "rune-vector/json"]
 # Cached, off-UI-thread Lottie (`.json`) and dotLottie (`.lottie`) loading (`LottieCache` and
 # `Lottie`), including bounded LRU caching, embedded/external raster image preflight, and SSRF URL
 # policy checks. On by default; disable with `default-features = false` (and without `lottie`) so
@@ -135,6 +135,7 @@ rune-core = { workspace = true }
 rune-deflate = { workspace = true, default-features = false }
 rune-jpeg = { workspace = true, default-features = false, optional = true }
 rune-svg = { workspace = true, optional = true }
+rune-vector = { workspace = true }
 rune-webp = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]

@@ -1,0 +1,23 @@
+[package]
+name = "rune-vector"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Retained animated vector scene graph, keyframe tracks, path morphing, and Bodymovin/dotLottie loader for Rune."
+
+[features]
+default = ["json"]
+# Bodymovin / dotLottie JSON parsing via `rune-json`. On by default; disable with
+# `default-features = false` so lean builds omit `rune-json` and retain API-identical stubs
+# that return `LottieError::InvalidJson` naming the `json` feature.
+json = ["dep:rune-json"]
+
+[dependencies]
+rune-core = { workspace = true }
+rune-deflate = { workspace = true, default-features = false }
+rune-json = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-shape = { workspace = true }
+
+[lints]
+workspace = true

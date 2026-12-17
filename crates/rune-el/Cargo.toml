@@ -32,7 +32,7 @@ desktop-shell = []
 devtools = ["headless"]
 frame-profile = ["tooling"]
 headless = []
-json = ["dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json"]
+json = ["dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-vector/json"]
 media = []
 native-file-dialog = ["desktop-shell"]
 spellcheck = ["dep:rune-spell"]
@@ -52,9 +52,11 @@ rune-layout = { workspace = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
+rune-shape = { workspace = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text-types = { workspace = true }
 rune-transfer = { workspace = true }
+rune-vector = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 

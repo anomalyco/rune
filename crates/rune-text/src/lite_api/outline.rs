@@ -1,6 +1,6 @@
 //! Inert outline-store and diagram-path ABI stubs implementing `rune_paint::atlas::OutlineSurface`.
 
-use rune_core::shape::{
+use rune_shape::{
     DiagramPathSpec, DiagramPathTransform, PathBackendChoice, PathBudget, PathFallbackReason,
 };
 use rune_paint::atlas::{OUTLINE_MIN_ROWS, OutlineSurface, QueuedFill};

@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rune_core::{DotLottieLimits, LottieError, LottieImageAsset};
+use rune_vector::{DotLottieLimits, LottieError, LottieImageAsset};
 
 use crate::decode::hash_limits;
 

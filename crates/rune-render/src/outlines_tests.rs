@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use rune_core::shape::{DiagramPathSpec, DiagramPathTransform, PathBudget};
+use rune_shape::{DiagramPathSpec, DiagramPathTransform, PathBudget};
 use rune_text::OutlineBacking;
 use rune_text::outline::{DiagramPathResolution, OutlineStore, Support, WIDTH};
 
