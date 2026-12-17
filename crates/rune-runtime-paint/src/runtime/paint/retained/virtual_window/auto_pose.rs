@@ -264,9 +264,26 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                     || self.paint.present.as_deref().is_some_and(|b| {
                         b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
                     }));
-            if !(st_active || keep) || !self.is_auto_pose_virtual_viewport(vi) { continue; }
-            if chosen.is_some() { chosen = None; break; }
-            chosen = Some((vp_id, st_active));
+            let lazy_arm = h.lazy_arm_viewport == Some(vp_id)
+                && self
+                    .paint
+                    .present
+                    .as_deref()
+                    .is_some_and(PresentBridge::wants_lazy_pose_arm);
+            if !(st_active || keep || lazy_arm) || !self.is_auto_pose_virtual_viewport(vi) {
+                continue;
+            }
+            match chosen {
+                None => chosen = Some((vp_id, st_active)),
+                Some((prev_id, false)) if st_active && h.auto_pose_viewport != Some(prev_id) => {
+                    chosen = Some((vp_id, true));
+                }
+                Some((_, true)) if !st_active && h.auto_pose_viewport != Some(vp_id) => {}
+                Some(_) => {
+                    chosen = None;
+                    break;
+                }
+            }
         }
         let Some((vp_id, st_active)) = chosen else {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
