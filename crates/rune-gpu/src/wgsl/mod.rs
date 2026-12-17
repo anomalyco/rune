@@ -197,6 +197,7 @@ fn emit_msl_hook(
     };
     let mut opts = MslOptions {
         immediates_buffer: req.immediates_buffer,
+        sizes_buffer: req.sizes_buffer,
         entry_point: Some(name.clone()),
         ..Default::default()
     };
@@ -207,6 +208,7 @@ fn emit_msl_hook(
                 buffer: b.buffer,
                 texture: b.texture,
                 sampler: b.sampler,
+                external_texture: b.external_texture,
                 mutable: b.mutable,
             },
         );
@@ -220,7 +222,13 @@ fn emit_msl_hook(
         .first()
         .map(|(n, _, wg)| (n.clone(), *wg))
         .unwrap_or((name, [0; 3]));
-    Ok(hooks::MslEmitResponse { source: out.source, function, workgroup })
+    Ok(hooks::MslEmitResponse {
+        source: out.source,
+        function,
+        sized_bindings: out.sized_bindings,
+        workgroup,
+        workgroup_memory: out.workgroup_memory,
+    })
 }
 
 fn emit_hlsl_hook(req: &hooks::HlslEmitRequest<'_>) -> Result<hooks::HlslEmitResponse, String> {

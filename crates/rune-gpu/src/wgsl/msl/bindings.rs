@@ -26,6 +26,14 @@ pub(super) struct ResolvedGlobals {
     /// `Some` when `opts.entry_point` is set (transitively reachable functions from that entry
     /// point); `None` when emitting the full module.
     pub(super) reachable_fns: Option<HashSet<String>>,
+    /// Reachable runtime-sized storage globals in `module.globals()` order (`(group, binding)`).
+    pub(super) sized_bindings: Vec<(u32, u32)>,
+    /// Maps each runtime-sized storage global name to its index in `sized_bindings`.
+    pub(super) sized_indices: HashMap<String, usize>,
+    /// Assigned Metal `[[buffer(N)]]` slot for `_mslBufferSizes` when `sized_bindings` is non-empty.
+    pub(super) sizes_buffer: Option<u8>,
+    /// Helper function names that directly or transitively invoke `arrayLength`.
+    pub(super) array_len_fns: HashSet<String>,
 }
 
 /// Resolves bound and workgroup globals for `module` under `opts`.
@@ -65,6 +73,15 @@ pub(super) fn resolve_globals(
         if let Some(s) = target.sampler {
             occupied_smp.insert(s);
         }
+        if let Some((planes, params)) = target.external_texture {
+            for t in planes {
+                occupied_tex.insert(t);
+            }
+            occupied_buf.insert(params);
+        }
+    }
+    if let Some(slot) = opts.sizes_buffer {
+        occupied_buf.insert(slot);
     }
 
     let mut next_buf = 0u8;
@@ -85,7 +102,7 @@ pub(super) fn resolve_globals(
                     let (Some(gr), Some(bi)) = (g.group, g.binding) else {
                         return false;
                     };
-                    opts.binding_map.get(&(gr, bi)).is_some_and(|t| t.buffer == Some(slot))
+                    opts.binding_map.get(&(gr, bi)).is_some_and(|t| target_uses_buffer(t, slot))
                 });
                 if collides {
                     return Err(WgslError::msg(format!(
@@ -103,6 +120,8 @@ pub(super) fn resolve_globals(
     let mut globals = Vec::new();
     let mut workgroup_globals = Vec::new();
     let mut private_globals = Vec::new();
+    let mut sized_bindings = Vec::new();
+    let mut sized_indices = HashMap::new();
 
     for g in module.globals() {
         if !is_reachable(&g.name) {
@@ -134,6 +153,17 @@ pub(super) fn resolve_globals(
                     sampler: Some(alloc_slot(&mut next_smp, &mut occupied_smp, "sampler")?),
                     ..Default::default()
                 },
+                Type::TextureExternal => MslBindTarget {
+                    external_texture: Some((
+                        [
+                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
+                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
+                            alloc_slot(&mut next_tex, &mut occupied_tex, "texture")?,
+                        ],
+                        alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?,
+                    )),
+                    ..Default::default()
+                },
                 Type::Texture2d(_)
                 | Type::Texture3d(_)
                 | Type::Texture2dArray(_)
@@ -154,6 +184,14 @@ pub(super) fn resolve_globals(
                 }
             }
         };
+        if g.space == AddressSpace::Storage
+            && type_is_runtime_sized(&g.ty, module)
+            && let (Some(gr), Some(bi)) = (g.group, g.binding)
+        {
+            let idx = sized_bindings.len();
+            sized_bindings.push((gr, bi));
+            sized_indices.insert(g.name.clone(), idx);
+        }
         globals.push(GlobalSlot {
             name: g.name.clone(),
             space: g.space,
@@ -163,7 +201,85 @@ pub(super) fn resolve_globals(
         });
     }
 
-    Ok(ResolvedGlobals { globals, workgroup_globals, private_globals, reachable_fns })
+    let sizes_buffer = if sized_bindings.is_empty() {
+        None
+    } else {
+        match opts.sizes_buffer {
+            Some(slot) => {
+                let collides = (has_imm && imm_slot == slot)
+                    || globals
+                        .iter()
+                        .any(|g| g.space != AddressSpace::Immediate && target_uses_buffer(&g.slot, slot));
+                if collides {
+                    return Err(WgslError::msg(format!(
+                        "sizes buffer slot [[buffer({slot})]] collides with an existing buffer binding"
+                    )));
+                }
+                Some(slot)
+            }
+            None => Some(alloc_slot(&mut next_buf, &mut occupied_buf, "buffer")?),
+        }
+    };
+    let array_len_fns =
+        if sizes_buffer.is_some() { collect_array_length_fns(module) } else { HashSet::new() };
+
+    Ok(ResolvedGlobals {
+        globals,
+        workgroup_globals,
+        private_globals,
+        reachable_fns,
+        sized_bindings,
+        sized_indices,
+        sizes_buffer,
+        array_len_fns,
+    })
+}
+
+fn target_uses_buffer(target: &MslBindTarget, slot: u8) -> bool {
+    target.buffer == Some(slot) || target.external_texture.is_some_and(|(_, p)| p == slot)
+}
+
+/// Returns `true` when `ty` is a runtime-sized array or a struct ending in one.
+fn type_is_runtime_sized(ty: &Type, module: &ValidatedModule) -> bool {
+    match ty {
+        Type::Array { len: None, .. } => true,
+        Type::Array { elem, .. } => type_is_runtime_sized(elem, module),
+        Type::Struct(sn) => module
+            .struct_layout(sn)
+            .and_then(|sl| sl.fields.last())
+            .is_some_and(|f| type_is_runtime_sized(&f.ty, module)),
+        _ => false,
+    }
+}
+
+/// Returns the set of helper function names that directly or transitively invoke `arrayLength`.
+fn collect_array_length_fns(module: &ValidatedModule) -> HashSet<String> {
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut needs: HashSet<&str> = HashSet::new();
+    for f in &module.ast.functions {
+        if entry_stage(&f.attrs).is_some() {
+            continue;
+        }
+        let mut calls = Vec::new();
+        collect_fn_calls(&f.body, &mut calls);
+        if calls.contains(&"arrayLength") {
+            needs.insert(f.name.as_str());
+        }
+        edges.insert(f.name.as_str(), calls);
+    }
+    loop {
+        let mut changed = false;
+        for (&fname, calls) in &edges {
+            if !needs.contains(fname) && calls.iter().any(|c| needs.contains(c)) {
+                needs.insert(fname);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    needs.into_iter().map(str::to_owned).collect()
 }
 
 pub(super) fn alloc_slot(

@@ -32,6 +32,7 @@ pub struct MslBindEntry {
     pub buffer: Option<u8>,
     pub texture: Option<u8>,
     pub sampler: Option<u8>,
+    pub external_texture: Option<([u8; 3], u8)>,
     pub mutable: bool,
 }
 
@@ -43,6 +44,7 @@ pub struct MslEmitRequest<'a> {
     pub constants: &'a [(&'a str, f64)],
     pub bindings: &'a [MslBindEntry],
     pub immediates_buffer: Option<u8>,
+    pub sizes_buffer: Option<u8>,
 }
 
 /// Pure-data MSL source and entry-point metadata returned by [`WgslHookTable::emit_msl`].
@@ -50,7 +52,9 @@ pub struct MslEmitRequest<'a> {
 pub struct MslEmitResponse {
     pub source: String,
     pub function: String,
+    pub sized_bindings: Vec<(u32, u32)>,
     pub workgroup: [u32; 3],
+    pub workgroup_memory: Vec<u32>,
 }
 
 /// Pure-data request for translating WGSL source into HLSL SM 5.1.

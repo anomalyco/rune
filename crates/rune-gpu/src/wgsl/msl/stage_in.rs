@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use super::MslWriter;
 use super::helpers::{
-    builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
+    MslIoRole, builtin_attr_name, entry_stage, msl_builtin_attr, msl_field_attr, msl_ident,
     msl_type_from_resolved,
 };
 use crate::wgsl::WgslStage;
@@ -94,12 +94,17 @@ fn parse_flat_attr(attrs: &[Attribute]) -> Option<InterpolationType> {
     })
 }
 
+fn struct_has_invariant(module: &ValidatedModule, name: &str) -> bool {
+    module.struct_layout(name).is_some_and(|sl| sl.fields.iter().any(|f| f.invariant))
+}
+
 /// Entry-point I/O struct classifications and reachable helper function names for one module.
 pub(super) struct IoStructRoles {
     pub(super) io_structs: HashMap<String, WgslStage>,
+    pub(super) vs_out_structs: HashSet<String>,
     pub(super) frag_out_structs: HashSet<String>,
     /// Structs used in two or more incompatible attribute roles (`vs_in` `[[attribute]]`,
-    /// `vs_out`/`fs_in` `[[user(locnN)]]`, and `fs_out` `[[color(N)]]`).
+    /// `vs_out`/`fs_in` `[[user(locnN)]]`, `vs_out`+`fs_in` with `@invariant`, and `fs_out`).
     pub(super) conflicting_io_structs: HashSet<String>,
     pub(super) helper_names: HashSet<String>,
 }
@@ -109,17 +114,19 @@ pub(super) fn collect_io_struct_roles(
     reachable_fns: Option<&HashSet<String>>,
 ) -> IoStructRoles {
     const VS_IN: u8 = 1 << 0;
-    const VARYING: u8 = 1 << 1;
-    const FS_OUT: u8 = 1 << 2;
+    const VS_OUT: u8 = 1 << 1;
+    const FS_IN: u8 = 1 << 2;
+    const FS_OUT: u8 = 1 << 3;
     let mut helper_names = HashSet::new();
     let mut io_structs = HashMap::new();
+    let mut vs_out_structs = HashSet::new();
     let mut frag_out_structs = HashSet::new();
     let mut roles: HashMap<String, u8> = HashMap::new();
     for f in &module.ast.functions {
         if let Some(st) = entry_stage(&f.attrs) {
             let in_bit = match st {
                 WgslStage::Vertex => VS_IN,
-                WgslStage::Fragment => VARYING,
+                WgslStage::Fragment => FS_IN,
                 WgslStage::Compute => 0,
             };
             for p in &f.params {
@@ -135,7 +142,8 @@ pub(super) fn collect_io_struct_roles(
             {
                 match st {
                     WgslStage::Vertex => {
-                        *roles.entry(sn).or_insert(0) |= VARYING;
+                        *roles.entry(sn.clone()).or_insert(0) |= VS_OUT;
+                        vs_out_structs.insert(sn);
                     }
                     WgslStage::Fragment => {
                         *roles.entry(sn.clone()).or_insert(0) |= FS_OUT;
@@ -148,9 +156,20 @@ pub(super) fn collect_io_struct_roles(
             helper_names.insert(f.name.clone());
         }
     }
-    let conflicting_io_structs =
-        roles.into_iter().filter(|(_, bits)| bits.count_ones() > 1).map(|(k, _)| k).collect();
-    IoStructRoles { io_structs, frag_out_structs, conflicting_io_structs, helper_names }
+    let conflicting_io_structs = roles
+        .into_iter()
+        .filter(|(k, bits)| {
+            bits.count_ones() > 1 && (*bits != (VS_OUT | FS_IN) || struct_has_invariant(module, k))
+        })
+        .map(|(k, _)| k)
+        .collect();
+    IoStructRoles {
+        io_structs,
+        vs_out_structs,
+        frag_out_structs,
+        conflicting_io_structs,
+        helper_names,
+    }
 }
 
 /// Synthesized wrapper struct for an entry-point return value.
@@ -264,7 +283,12 @@ impl<'a> MslWriter<'a> {
         match (stage, builtin_attr_name(&f.return_attrs)) {
             (Some(WgslStage::Vertex), Some("position")) => {
                 let wrap = format!("_RuneVsOut_{}", f.name);
-                writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]; }};").ok();
+                let inv = if f.return_attrs.iter().any(|a| a.name == "invariant") {
+                    " [[invariant]]"
+                } else {
+                    ""
+                };
+                writeln!(self.out, "struct {wrap} {{ {ret_ty} _pos [[position]]{inv}; }};").ok();
                 return Some(RetWrap::Bare(wrap));
             }
             (Some(WgslStage::Fragment), Some("frag_depth")) => {
@@ -281,6 +305,7 @@ impl<'a> MslWriter<'a> {
             return None;
         }
         let is_frag_out = st == WgslStage::Fragment;
+        let role = if is_frag_out { MslIoRole::FsOut } else { MslIoRole::VsOut };
         let prefix = if is_frag_out { "_RuneFsOut" } else { "_RuneVsOut" };
         let wrap_name = format!("{prefix}_{}", f.name);
         let decl = module.ast.structs.iter().find(|s| s.name == sn);
@@ -296,7 +321,7 @@ impl<'a> MslWriter<'a> {
             let attr = fl
                 .binding
                 .as_ref()
-                .map(|b| msl_field_attr(b, false, is_frag_out, fl.interpolation, &fl.ty))
+                .map(|b| msl_field_attr(b, role, fl.interpolation, fl.sampling, fl.invariant, &fl.ty))
                 .unwrap_or_default();
             field_defs.push(format!("    {f_msl_ty} {fname}{attr};"));
             fields.push(fname);
@@ -314,7 +339,7 @@ impl<'a> MslWriter<'a> {
         if !needs_stage_in_synthesis(module, &self.conflicting_io_structs, f) {
             return None;
         }
-        let is_vs_in = stage == WgslStage::Vertex;
+        let role = if stage == WgslStage::Vertex { MslIoRole::VsIn } else { MslIoRole::FsIn };
         let ep_info = module.entry_point(&f.name);
         let struct_name = format!("_RuneStageIn_{}", f.name);
         let mut param_name = String::new();
@@ -338,6 +363,8 @@ impl<'a> MslWriter<'a> {
                         .map(|location| FieldBinding::Location { location, blend_src: None })
                 });
                 let interp = io.and_then(|i| i.interpolation).or_else(|| parse_flat_attr(&p.attrs));
+                let sampling = io.and_then(|i| i.sampling);
+                let invariant = io.is_some_and(|i| i.invariant);
                 let resolved_ty = io
                     .map(|i| i.ty.clone())
                     .or_else(|| self.resolve_type_expr(&p.ty))
@@ -345,7 +372,7 @@ impl<'a> MslWriter<'a> {
                 let msl_ty = self.msl_type_expr(&p.ty);
                 let attr = binding
                     .as_ref()
-                    .map(|b| msl_field_attr(b, is_vs_in, false, interp, &resolved_ty))
+                    .map(|b| msl_field_attr(b, role, interp, sampling, invariant, &resolved_ty))
                     .unwrap_or_default();
                 if param_name.is_empty() {
                     param_name = self.alloc_unique("_rune_in");
@@ -365,8 +392,14 @@ impl<'a> MslWriter<'a> {
                             .unwrap_or_else(|| msl_type_from_resolved(&fl.ty));
                         match &fl.binding {
                             Some(b @ FieldBinding::Location { .. }) => {
-                                let attr =
-                                    msl_field_attr(b, is_vs_in, false, fl.interpolation, &fl.ty);
+                                let attr = msl_field_attr(
+                                    b,
+                                    role,
+                                    fl.interpolation,
+                                    fl.sampling,
+                                    fl.invariant,
+                                    &fl.ty,
+                                );
                                 if param_name.is_empty() {
                                     param_name = self.alloc_unique("_rune_in");
                                     self.param_names.insert(param_name.clone());
