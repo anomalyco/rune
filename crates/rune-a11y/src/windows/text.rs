@@ -431,12 +431,41 @@ impl PlatformRange {
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
         if max_length < -1 { return Err(invalid_arg()); }
+        let mask_to_bstr = |count: usize| -> ComResult<BStr> {
+            let cap = if max_length == -1 { count } else { count.min(max_length as usize) };
+            let mut buffer = StringBuffer::acquire();
+            buffer.clear();
+            buffer.extend(core::iter::repeat_n(crate::tree::PASSWORD_MASKING_CHARACTER as u16, cap));
+            BStr::from_wide(&buffer)
+        };
         if self.is_long() {
-            return self.long_read(|text, _, _, start, end| {
-                bstr_from_str_max_utf16(text.slice(start, end), max_length)
+            return self.long_read(|text, node, _, start, end| {
+                let slice = text.slice(start, end);
+                if node.is_password_input() {
+                    return mask_to_bstr(slice.chars().count());
+                }
+                bstr_from_str_max_utf16(slice, max_length)
             });
         }
         self.read(|range| {
+            if range.node().is_password_input() {
+                // Mask unconditionally: `text_runs_need_masking` treats single- and repeated-char
+                // passwords (e.g. "a", "aaa") as already masked, which would leak plaintext.
+                let mut count = 0usize;
+                if !range.is_degenerate() {
+                    let (r_start, r_end) = (range.start, range.end);
+                    range.traverse_text(|run, s| {
+                        if !s.is_empty() {
+                            let len = run.data().character_lengths().len();
+                            let s_idx = if run.id() == r_start.node.id() { r_start.character_index.min(len) } else { 0 };
+                            let e_idx = if run.id() == r_end.node.id() { r_end.character_index.min(len) } else { len };
+                            count += e_idx.saturating_sub(s_idx);
+                        }
+                        None::<()>
+                    });
+                }
+                return mask_to_bstr(count);
+            }
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
             range.write_text(&mut result).unwrap();

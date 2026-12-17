@@ -338,17 +338,24 @@ fn find_text_runs_long_text_case_and_unicode_boundaries() {
     assert_eq!(find_str(&gfull, "ΟΣ", false, true).as_deref(), Some("ος"));
     assert_eq!(find_str(&gfull, "ΛΌΓΟΣ", true, true).as_deref(), Some("λόγος"));
 
-    // Unconditional password masking: single-char "a" and repeated "aaa" must not leak plaintext.
-    for secret in ["a", "aaa", "s3cr3t"] {
+    // Unconditional password masking: single-char "a" and repeated "aaa" must not leak plaintext
+    // via FindText or GetText (including on matched ranges).
+    for (secret, masked) in [
+        ("a", "\u{2022}"),
+        ("aaa", "\u{2022}\u{2022}\u{2022}"),
+        ("s3cr3t", "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"),
+    ] {
         let pctx = make_context(vec![
             (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
             (NodeId(1), container(Role::PasswordInput, "pw", vec![NodeId(2)])),
             (NodeId(2), text_run(secret)),
         ]);
         let pfull = doc_range(&pctx, NodeId(1));
+        assert_eq!(range_text(&pfull), masked, "GetText on password {secret:?} must return bullets");
         assert_eq!(find_str(&pfull, secret, false, false), None, "password {secret:?} must not match plaintext");
         assert_eq!(find_str(&pfull, "a", false, true), None, "password {secret:?} must not match 'a'");
-        assert!(find_str(&pfull, "\u{2022}", false, false).is_some(), "bullet mask still matches");
+        assert_eq!(find_str(&pfull, "\u{2022}", false, false).as_deref(), Some("\u{2022}"));
+        assert_eq!(find_str(&pfull, masked, false, false).as_deref(), Some(masked));
     }
 
     // Empty intermediate run of a different style is skipped by both FindAttribute and GetAttributeValue.
