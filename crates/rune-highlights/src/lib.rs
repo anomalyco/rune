@@ -276,7 +276,8 @@ impl Highlighter {
     /// Like [`Self::highlight`], also returning `true` when the tokens are provisional: either a
     /// temporary [`Lang::AUTO`] fallback on browser `wasm32` while `highlights.wasm` is downloading
     /// or an off-thread Web Worker job is still in flight, or an empty result after a Wasm lexer
-    /// trap (so host caches never permanently pin provisional or faulted results as settled).
+    /// trap (so host caches never permanently pin provisional or faulted results as settled). A
+    /// lexer that runs out of fuel (see `rt::fuel_budget`) returns no tokens, settled.
     pub fn highlight_checked(&mut self, lang: Lang, src: &str) -> (Vec<(Range<usize>, Token)>, bool) {
         if lang == Lang::PLAIN || lang.is_disabled() || src.is_empty() {
             return (Vec::new(), false);
@@ -306,10 +307,12 @@ impl Highlighter {
                 let records = wasm.highlight_records(lang, src);
                 push_runs_bytes(&mut out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             drop(wasm);
             return match result {
                 Ok(()) => (out, false),
-                Err(_) => (Vec::new(), true),
+                // Out of fuel is settled: retrying would only spend the budget again.
+                Err(_) => (Vec::new(), !out_of_fuel),
             };
         }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -320,6 +323,7 @@ impl Highlighter {
                 let records = wasm.highlight_records(lang, src);
                 push_runs_bytes(&mut out, src, records);
             }));
+            let out_of_fuel = result.is_err() && wasm.out_of_fuel();
             if self.wasm.as_ref().is_some_and(|w| w.memory_bytes() > KEEP_PAGES * PAGE) {
                 self.wasm = None;
             }
@@ -327,9 +331,11 @@ impl Highlighter {
                 Ok(()) => (out, false),
                 // A trap is a bug in the lexers; the code draws plain rather than taking the app
                 // down, and marks the result provisional so host caches never pin empty highlights.
+                // A lexer that ran out of fuel (never returns on this input) is settled plain:
+                // retrying would only spend the whole budget again.
                 Err(_) => {
                     self.wasm = None;
-                    (Vec::new(), true)
+                    (Vec::new(), !out_of_fuel)
                 }
             }
         }

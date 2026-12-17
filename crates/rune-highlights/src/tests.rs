@@ -689,8 +689,8 @@ fn generated_highlights_matches_vendored_wasm_and_translator() {
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
 
-    const EXPECTED_GENERATED_INC_SHA256: &str = "58aa38a0c0c41ba2207d49a1137bfedb39ec826190364a2fe4037240acabedea";
-    const EXPECTED_CODEGEN_TREE_SHA256: &str = "3abbe51709681798019bee25e37ca42b7d103709abe97d03650d8c950453ff5c";
+    const EXPECTED_GENERATED_INC_SHA256: &str = "76f21adf789099d771373ed1d09c3bac7d73d61f119a7ba5300c90ffaa1a702e";
+    const EXPECTED_CODEGEN_TREE_SHA256: &str = "31a18be655cef79e7a46e2e5ca53a4cb8c7f92cbc8c1c89e724028828d705ebe";
 
     fn sha256_hex(data: &[u8]) -> String {
         #[rustfmt::skip]
@@ -923,4 +923,91 @@ fn disabled_lexers_are_plain_and_do_not_stall() {
             let _ = h.highlight(lang, src);
         }
     }
+}
+
+/// Runs `id`'s lexer on `src` without the disabled-language guard (so tests can reach the lexers
+/// that never return), returning whether it trapped and whether it ran out of fuel.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn run_raw_lexer(wasm: &mut Wasm, id: u8, src: &str) -> (bool, bool) {
+    let input = wasm.input_ptr() as u32 as usize;
+    let need = (input + src.len() + SLACK).div_ceil(PAGE) * PAGE;
+    if wasm.mem.len() < need {
+        wasm.mem.resize(need, 0);
+    }
+    wasm.mem[input..input + src.len()].copy_from_slice(src.as_bytes());
+    wasm.mem[input + src.len()] = 0;
+    wasm.mem[0] = id;
+    wasm.mem[1] = RECORDS;
+    wasm.mem[2..6].copy_from_slice(&(src.len() as u32).to_le_bytes());
+    let trapped = catch_unwind(AssertUnwindSafe(|| wasm.highlight())).is_err();
+    (trapped, trapped && wasm.out_of_fuel())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn fuel_budget_stops_lexers_that_never_return() {
+    // A 1 MB file gets a budget far above what real lexing spends (at most ~8 units per byte
+    // across this repository and opencode's), while a small input stops within ~8.4M units.
+    assert!(rt::fuel_budget(1 << 20) >= 30 << 20);
+    assert!(rt::fuel_budget(2 * PAGE) <= 9_000_000);
+
+    // imba and marko, on raw instances where they are not disabled.
+    for (id, src) in [(80u8, "<[----"), (105u8, "<a ==\x0c"), (80u8, "x\n<[----\n"), (105u8, "<a ==\x0c\n")] {
+        let mut raw = Wasm::new();
+        assert_eq!(run_raw_lexer(&mut raw, id, src), (true, true), "lang {id} on {src:?} must run out of fuel");
+    }
+
+    // Running out of fuel settles plain, and the highlighter recovers with fresh memory.
+    let rust = Lang::from_name("rust").unwrap();
+    let src = "fn main() { let x = 1; }\n".repeat(64);
+    let mut h = Highlighter::new();
+    rt::FUEL_OVERRIDE_FOR_TEST.set(Some(200));
+    assert_eq!(h.highlight_checked(rust, &src), (Vec::new(), false), "out of fuel is settled plain");
+    assert_eq!(h.heap_bytes(), 0, "the faulted instance is dropped");
+    let mut s = HighlightSession::new(rust, &src);
+    s.flush();
+    assert!(s.is_faulted(), "a session that runs out of fuel faults instead of hanging");
+    rt::FUEL_OVERRIDE_FOR_TEST.set(None);
+    let (runs, provisional) = h.highlight_checked(rust, &src);
+    assert!(!provisional);
+    assert!(!runs.is_empty());
+    s.reset(&src);
+    s.flush();
+    assert!(!s.is_faulted());
+}
+
+/// Short inputs that made upstream lexers loop forever (`<[----` for imba, `<a ==` + FF for marko,
+/// VT/FF-led lines for rst and asciidoc) and their neighbours. Every active lexer must finish
+/// each one well within its fuel budget, so a new hanging lexer fails CI here.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn no_active_lexer_runs_out_of_fuel_on_adversarial_inputs() {
+    let base = [
+        "<[----", "<a ==\x0c", "<", "<[", "<a", "<a =", "<a ==", "\x0c", "\x0b", "\x0ca\n", "\x0ba\n",
+        "<!", "<!-", "<!--", "<?", "</", "<%", "{{", "{%", "{#", "\"", "'", "`", "/*", "(*", "#|", "[[",
+        "\\", "${", "@", "<<", "<<<EOF\n", "#", "--", "{-", "%{", "[", "(", "{", "]]", ")", "=", "==",
+        "= =", "- -", "----", "<[--", "\r", "\r\n", "\t", "\0", "\x7f", "\u{a0}", "\u{2028}", "é", "😀",
+    ];
+    let joiners = ["\x0c", "\x0b", "\n", "\r", " ", "\0", "-", "=", "<", "[", "\""];
+    let mut inputs: Vec<String> = base.iter().map(|s| s.to_string()).collect();
+    for a in base {
+        for b in joiners {
+            inputs.push(format!("{a}{b}"));
+            inputs.push(format!("{b}{a}"));
+        }
+    }
+    let mut wasm = Wasm::new_patched();
+    let mut hung = Vec::new();
+    for lang in Lang::all() {
+        for src in &inputs {
+            let (trapped, out_of_fuel) = run_raw_lexer(&mut wasm, lang.0, src);
+            if trapped {
+                if out_of_fuel {
+                    hung.push(format!("{} on {src:?}", lang.name()));
+                }
+                wasm = Wasm::new_patched();
+            }
+        }
+    }
+    assert!(hung.is_empty(), "lexers that never return (disable them like imba/marko): {hung:?}");
 }

@@ -85,7 +85,7 @@ mod host_state {
 
     /// Bitmask requiring all 15 exported functions (`bits 0..15`), exported `"memory"` (`bit 15`),
     /// and exported `"inputPtr"` global (`bit 16`).
-    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 17) - 1;
+    pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 18) - 1;
 
     /// Four-byte wire framing magic matching `rune::web::WasmWorker` (`RW01` = Rune Worker v1).
     pub(crate) const WIRE_MAGIC: [u8; 4] = *b"RW01";
@@ -157,6 +157,8 @@ mod host_state {
             ("highlightStream", "function") => 1 << 14,
             ("memory", "memory") => 1 << 15,
             ("inputPtr", "global") => 1 << 16,
+            // Added by `instrumentHighlightsFuel` (`web.js`) before compilation.
+            ("fuel", "global") => 1 << 17,
             _ => 0,
         }
     }

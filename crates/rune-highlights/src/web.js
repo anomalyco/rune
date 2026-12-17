@@ -91,6 +91,245 @@ export function disableEmbeddedAliases(bytes) {
     return true;
 }
 
+// Fuel: `instrumentHighlightsFuel` rewrites `highlights.wasm` before it is compiled so a lexer that
+// never returns traps instead of freezing the page or the Worker. It appends one mutable `i32`
+// global exported as `fuel` and, at every function entry and at the top of every `loop`, inserts
+//   global.get $fuel; i32.const 1; i32.sub; global.set $fuel;
+//   global.get $fuel; i32.const 0; i32.lt_s; if; unreachable; end
+// Branches in wasm are structured (relative block depths, never byte offsets), so inserting this
+// stack-neutral, self-contained sequence leaves every other instruction's meaning unchanged.
+// Hosts refill the global before every call (`highlightsFuelBudget`), and a trap with a negative
+// `fuel` value means the call ran out of fuel. This mirrors the native translation's `m.tick()` /
+// `refuel()` (`codegen/translate.rs`, `src/rt.rs`) with the same budget constants.
+export const FUEL_BASE = 1 << 22;
+export const FUEL_PER_BYTE = 32;
+export const FUEL_EXPORT = 'fuel';
+
+// Budget of one call whose linear memory is `memBytes` bytes, clamped to the `i32` global.
+export function highlightsFuelBudget(memBytes) {
+    return Math.min(FUEL_BASE + FUEL_PER_BYTE * memBytes, 0x7fffffff);
+}
+
+// Returns the instrumented module bytes, or `null` when `bytes` uses anything this rewriter does
+// not understand (fail closed: the caller then treats the module as unavailable).
+export function instrumentHighlightsFuel(bytes) {
+    try {
+        return instrumentFuelUnchecked(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+    } catch (_) {
+        return null;
+    }
+}
+
+function fuelFail(what) {
+    throw new Error(`instrumentHighlightsFuel: ${what}`);
+}
+
+function instrumentFuelUnchecked(src) {
+    if (src.length < 8 || src[0] !== 0 || src[1] !== 0x61 || src[2] !== 0x73 || src[3] !== 0x6d
+        || src[4] !== 1 || src[5] !== 0 || src[6] !== 0 || src[7] !== 0) fuelFail('header');
+    let p = 0;
+    const u32 = () => {
+        let result = 0;
+        let shift = 0;
+        for (;;) {
+            if (p >= src.length) fuelFail('eof');
+            const b = src[p++];
+            if (shift < 28) result |= (b & 0x7f) << shift;
+            else if (shift === 28) result += (b & 0x0f) * 2 ** 28;
+            else fuelFail('leb');
+            if ((b & 0x80) === 0) return result >>> 0 === result ? result : result >>> 0;
+            shift += 7;
+        }
+    };
+    const skipLeb = () => {
+        for (let i = 0; i < 10; i++) {
+            if (p >= src.length) fuelFail('eof');
+            if ((src[p++] & 0x80) === 0) return;
+        }
+        fuelFail('leb');
+    };
+    const sections = [];
+    p = 8;
+    while (p < src.length) {
+        const id = src[p++];
+        const size = u32();
+        const start = p;
+        if (start + size > src.length) fuelFail('section size');
+        sections.push({ id, start, end: start + size });
+        p = start + size;
+    }
+    const find = (id) => {
+        const found = sections.filter((s) => s.id === id);
+        if (found.length > 1) fuelFail(`duplicate section ${id}`);
+        return found[0] || null;
+    };
+    const importSec = find(2);
+    const funcSec = find(3);
+    const globalSec = find(6);
+    const exportSec = find(7);
+    const codeSec = find(10);
+    if (!funcSec || !globalSec || !exportSec || !codeSec) fuelFail('missing section');
+
+    let importedGlobals = 0;
+    if (importSec) {
+        p = importSec.start;
+        const n = u32();
+        for (let i = 0; i < n; i++) {
+            const ml = u32(); p += ml;
+            const nl = u32(); p += nl;
+            const kind = src[p++];
+            if (kind === 0) skipLeb();
+            else if (kind === 1) { p++; const f = src[p++]; skipLeb(); if (f & 1) skipLeb(); }
+            else if (kind === 2) { const f = src[p++]; skipLeb(); if (f & 1) skipLeb(); }
+            else if (kind === 3) { p += 2; importedGlobals++; }
+            else fuelFail('import kind');
+        }
+    }
+    p = globalSec.start;
+    const definedGlobals = u32();
+    const globalBodyStart = p;
+    const fuelIndex = importedGlobals + definedGlobals;
+
+    p = exportSec.start;
+    const exportCount = u32();
+    const exportBodyStart = p;
+    for (let i = 0; i < exportCount; i++) {
+        const nl = u32();
+        const name = String.fromCharCode(...src.subarray(p, p + nl));
+        p += nl + 1;
+        skipLeb();
+        if (name === FUEL_EXPORT) fuelFail('already instrumented');
+    }
+
+    const out = [];
+    const pushLeb = (arr, v) => {
+        do {
+            let b = v & 0x7f;
+            v = Math.floor(v / 128);
+            if (v !== 0) b |= 0x80;
+            arr.push(b);
+        } while (v !== 0);
+    };
+    const tick = [];
+    tick.push(0x23); pushLeb(tick, fuelIndex);
+    tick.push(0x41, 0x01, 0x6b, 0x24); pushLeb(tick, fuelIndex);
+    tick.push(0x23); pushLeb(tick, fuelIndex);
+    tick.push(0x41, 0x00, 0x48, 0x04, 0x40, 0x00, 0x0b);
+
+    const skipBlockType = () => {
+        const b = src[p];
+        if (b === 0x40 || b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c || b === 0x7b
+            || b === 0x70 || b === 0x6f) { p++; return; }
+        skipLeb();
+    };
+    const skipMemarg = () => {
+        const align = u32();
+        if (align & 0x40) skipLeb();
+        skipLeb();
+    };
+    // Copies one function body's expression from `p` to `end`, inserting `tick` after every
+    // `loop` header. Throws on any opcode it does not know.
+    const copyExpr = (body, end) => {
+        let from = p;
+        while (p < end) {
+            const op = src[p++];
+            switch (true) {
+                case op === 0x03:
+                    skipBlockType();
+                    for (let i = from; i < p; i++) body.push(src[i]);
+                    for (const b of tick) body.push(b);
+                    from = p;
+                    continue;
+                case op === 0x02 || op === 0x04: skipBlockType(); break;
+                case op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f
+                    || op === 0x1a || op === 0x1b || op === 0xd1: break;
+                case op === 0x0c || op === 0x0d || op === 0x10 || op === 0xd2
+                    || (op >= 0x20 && op <= 0x26): skipLeb(); break;
+                case op === 0x0e: { const n = u32(); for (let i = 0; i <= n; i++) skipLeb(); break; }
+                case op === 0x11: skipLeb(); skipLeb(); break;
+                case op === 0x1c: { const n = u32(); p += n; break; }
+                case op >= 0x28 && op <= 0x3e: skipMemarg(); break;
+                case op === 0x3f || op === 0x40: skipLeb(); break;
+                case op === 0x41 || op === 0x42: skipLeb(); break;
+                case op === 0x43: p += 4; break;
+                case op === 0x44: p += 8; break;
+                case op >= 0x45 && op <= 0xc4: break;
+                case op === 0xd0: p++; break;
+                case op === 0xfc: {
+                    const sub = u32();
+                    if (sub <= 7) break;
+                    if (sub === 8 || sub === 10 || sub === 12 || sub === 14) { skipLeb(); skipLeb(); break; }
+                    if (sub === 9 || sub === 11 || sub === 13 || (sub >= 15 && sub <= 17)) { skipLeb(); break; }
+                    fuelFail(`0xfc ${sub}`);
+                    break;
+                }
+                case op === 0xfd: {
+                    const sub = u32();
+                    if (sub <= 11) skipMemarg();
+                    else if (sub === 12 || sub === 13) p += 16;
+                    else if (sub >= 21 && sub <= 34) p += 1;
+                    else if (sub >= 84 && sub <= 91) { skipMemarg(); p += 1; }
+                    else if (sub === 92 || sub === 93) skipMemarg();
+                    else if (sub > 0x113) fuelFail(`0xfd ${sub}`);
+                    break;
+                }
+                default: fuelFail(`opcode 0x${op.toString(16)}`);
+            }
+        }
+        if (p !== end) fuelFail('body overrun');
+        for (let i = from; i < end; i++) body.push(src[i]);
+    };
+
+    p = funcSec.start;
+    const funcCount = u32();
+    p = codeSec.start;
+    const bodyCount = u32();
+    if (bodyCount !== funcCount) fuelFail('function count');
+    const code = [];
+    pushLeb(code, bodyCount);
+    for (let f = 0; f < bodyCount; f++) {
+        const size = u32();
+        const end = p + size;
+        if (end > codeSec.end) fuelFail('body size');
+        const bodyStart = p;
+        const groups = u32();
+        for (let g = 0; g < groups; g++) { skipLeb(); p++; }
+        const body = [];
+        for (let i = bodyStart; i < p; i++) body.push(src[i]);
+        for (const b of tick) body.push(b);
+        copyExpr(body, end);
+        pushLeb(code, body.length);
+        for (const b of body) code.push(b);
+    }
+    if (p !== codeSec.end) fuelFail('code section trailing bytes');
+
+    const globals = [];
+    pushLeb(globals, definedGlobals + 1);
+    for (let i = globalBodyStart; i < globalSec.end; i++) globals.push(src[i]);
+    globals.push(0x7f, 0x01, 0x41, 0x00, 0x0b);
+
+    const exportsOut = [];
+    pushLeb(exportsOut, exportCount + 1);
+    for (let i = exportBodyStart; i < exportSec.end; i++) exportsOut.push(src[i]);
+    pushLeb(exportsOut, FUEL_EXPORT.length);
+    for (let i = 0; i < FUEL_EXPORT.length; i++) exportsOut.push(FUEL_EXPORT.charCodeAt(i));
+    exportsOut.push(0x03);
+    pushLeb(exportsOut, fuelIndex);
+
+    for (let i = 0; i < 8; i++) out.push(src[i]);
+    const emit = (id, payload) => {
+        out.push(id);
+        pushLeb(out, payload.length);
+        for (let i = 0; i < payload.length; i++) out.push(payload[i]);
+    };
+    for (const s of sections) {
+        if (s === globalSec) emit(6, globals);
+        else if (s === exportSec) emit(7, exportsOut);
+        else if (s === codeSec) emit(10, code);
+        else emit(s.id, src.subarray(s.start, s.end));
+    }
+    return new Uint8Array(out);
+}
 // Exact 23 `ID_Start` supplemental codepoints from `crates/rune-highlights/src/env.rs`.
 export const ID_START_ONLY = Object.freeze([
     0x037a, 0x0e33, 0x0eb3, 0x309b, 0x309c,
@@ -188,6 +427,8 @@ const RECYCLE_MEMORY_BYTES = ${WORKER_RECYCLE_MEMORY_BYTES};
 const MAX_MEMORY_BYTES = ${WORKER_MAX_MEMORY_BYTES};
 const MAX_REPLY_BYTES = ${MAX_WORKER_REPLY_BYTES};
 const DISABLED_LANG_IDS = new Set([${DISABLED_LANG_IDS.join(',')}]);
+const FUEL_BASE = ${FUEL_BASE};
+const FUEL_PER_BYTE = ${FUEL_PER_BYTE};
 const ID_START_ONLY = new Set([${startList}]);
 const ID_CONTINUE_ONLY = new Set([${contList}]);
 const RE_ID_START = /^\\p{ID_Start}/u;
@@ -302,9 +543,27 @@ async function instantiateIsolated() {
   const instance = instantiated && instantiated.exports ? instantiated : instantiated.instance;
   const e = instance && instance.exports;
   if (!validateExports(e)) return null;
+  if (!(e.fuel instanceof WebAssembly.Global)) return null;
   if (!disableEmbeddedAliases(new Uint8Array(e.memory.buffer))) return null;
   memRef = e.memory;
-  return e;
+  return withFuel(e);
+}
+
+// The module was instrumented by instrumentHighlightsFuel on the main thread: refill its fuel
+// before every call so a lexer that never returns traps (ERR_TRAPPED) instead of hanging.
+function withFuel(e) {
+  const fuel = e.fuel;
+  const memory = e.memory;
+  const out = { memory, inputPtr: e.inputPtr, fuel };
+  for (const name of Object.keys(e)) {
+    const f = e[name];
+    if (typeof f !== 'function') continue;
+    out[name] = function () {
+      fuel.value = Math.min(FUEL_BASE + FUEL_PER_BYTE * memory.buffer.byteLength, 0x7fffffff);
+      return f.apply(undefined, arguments);
+    };
+  }
+  return out;
 }
 
 async function maybeRecycleOneShot(force) {

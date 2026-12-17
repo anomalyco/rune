@@ -11,6 +11,25 @@ pub fn trap() -> ! {
     panic!("highlights: wasm trap")
 }
 
+/// Fuel every entry point starts with regardless of size.
+pub(crate) const FUEL_BASE: i64 = 1 << 22;
+/// Fuel per byte of linear memory (which always holds the whole input).
+pub(crate) const FUEL_PER_BYTE: i64 = 32;
+
+/// The fuel budget of one call into `highlights.wasm` whose linear memory is `mem_len` bytes:
+/// one unit per function entry or loop iteration. Linear memory always holds the call's entire
+/// input, so the budget grows with the input.
+#[inline]
+pub(crate) const fn fuel_budget(mem_len: usize) -> i64 {
+    FUEL_BASE.saturating_add(FUEL_PER_BYTE.saturating_mul(mem_len as i64))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces [`fuel_budget`] on this thread while set, so tests can run a call on a small budget.
+    pub(crate) static FUEL_OVERRIDE_FOR_TEST: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Linear-memory offset of `@pierre/highlights` 0.7.0's embedded fence-alias lookup table
 /// (20 little-endian `u16` bucket offsets covering tag lengths `0..19`, where bucket `len`
 /// holds `(lang_id: u8, tag: [u8; len])` entries of stride `len + 1`).
@@ -128,6 +147,12 @@ mod native_rt {
         std::array::from_fn(|i| f(a[i], b[i]))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn out_of_fuel() -> ! {
+        trap()
+    }
+
     #[inline(always)]
     fn at(addr: i32, offset: u64) -> usize {
         usize::try_from(offset)
@@ -155,6 +180,34 @@ mod native_rt {
     }
 
     impl crate::Wasm {
+        /// Spends one unit of fuel: called by the translated code at every function entry and loop
+        /// iteration. Traps once the budget [`refuel`](Self::refuel) set is spent.
+        #[inline(always)]
+        pub fn tick(&mut self) {
+            self.fuel -= 1;
+            if self.fuel < 0 {
+                out_of_fuel();
+            }
+        }
+
+        /// Refills the fuel budget from the current linear memory size; called by every exported
+        /// entry point before it runs.
+        #[inline(always)]
+        pub fn refuel(&mut self) {
+            self.fuel = super::fuel_budget(self.mem.len());
+            #[cfg(test)]
+            if let Some(fuel) = super::FUEL_OVERRIDE_FOR_TEST.get() {
+                self.fuel = fuel;
+            }
+        }
+
+        /// True right after a call trapped because it ran out of fuel (until the next entry point
+        /// refuels).
+        #[inline(always)]
+        pub(crate) fn out_of_fuel(&self) -> bool {
+            self.fuel < 0
+        }
+
         pub(crate) fn new_patched() -> Self {
             let mut wasm = Self::new();
             assert!(
