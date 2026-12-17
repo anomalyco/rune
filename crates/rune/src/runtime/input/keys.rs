@@ -730,6 +730,7 @@ impl RuntimeCore {
         tx.commit = tx.commit.snap(!animate_layout);
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
+        let mut ran_cb = false;
         if let Some(change) = change
             && access(app.states()).is_some_and(|e| {
                 if use_rev_change {
@@ -741,11 +742,13 @@ impl RuntimeCore {
         {
             tx.with_input_cause(cause, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
+            ran_cb = true;
         }
         let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
         if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
-                selection_change(app.states(), tx);
+                if ran_cb { tx.chain_step(|tx| selection_change(app.states(), tx)); } else { selection_change(app.states(), tx); }
+                ran_cb = true;
             }
             #[cfg(any(target_os = "linux", test))]
             if !secure && _has_sel {
@@ -756,6 +759,8 @@ impl RuntimeCore {
             tx.copy(c);
         }
         if out.blur {
+            if let Some(c) = tx.cold.as_deref_mut() { c.retained_only = false; }
+            ran_cb = true;
             if self.kbd.preserve_host_focus {
                 let _ = self.exit_host_focus(app, crate::FocusExit::Escape, tx);
             } else {
@@ -768,11 +773,14 @@ impl RuntimeCore {
         {
             log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
-            tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
+            let run = |tx: &mut Tx| tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
+            if ran_cb { tx.chain_step(run); } else { run(tx); }
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
             let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
+            let prev = ran_cb.then(|| crate::el::take_chain_flags(tx));
             delegated_default = tx.with_physical_key(submit_key, |tx| self.press_default_button_in(app, tx, layer_scope));
+            if let Some(prev) = prev { if delegated_default { crate::el::merge_chain_flags(tx, prev); } else { crate::el::handlers::restore_chain_flags(tx, prev); } }
             if !delegated_default && layer_scope.is_some() {
                 tx.commit = prev_commit;
                 return false;

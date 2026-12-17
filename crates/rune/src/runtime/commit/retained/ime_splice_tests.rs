@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::frame::stage::FrameExecPath;
 use crate::{
     Clause, Color, Cx, El, Env, Ime, Key, KeyEvent, Keymap, Mods, PhysicalInput, PhysicalKeyCode,
-    RetainedFallbackReason, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, row, text,
+    RetainedFallbackReason, RetainedRegion, Runtime, TextEdit, TextStyle, Tx, col, el, row, text,
     text_input,
 };
 
@@ -505,6 +505,7 @@ fn phys_press(key: PhysicalKeyCode, mods: Mods) -> PhysicalInput {
     }
 }
 
+#[cfg(feature = "text-edit")]
 #[test]
 fn retained_region_physical_keystrokes_splice_and_mixed_handlers_rebuild() {
     struct State {
@@ -773,4 +774,194 @@ fn retained_region_split_commit_reports_commit_exec_path() {
         FrameExecPath::Commit,
         "split-commit frame with both retained splice and root view() rebuild must report Commit",
     );
+}
+
+#[cfg(feature = "text-edit")]
+#[test]
+fn retained_region_input_change_and_selection_mixed_rebuilds() {
+    struct State {
+        edit: TextEdit,
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+        ext_sel: usize,
+        ext_change: usize,
+        change_retained: bool,
+        sel_retained: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col()
+            .key("root")
+            .size(320.0, 160.0)
+            .child(
+                s.region
+                    .view("editor-region", |a: &State, _| {
+                        text_input(&a.edit, editor_font())
+                            .key("editor")
+                            .size(280.0, 32.0)
+                            .on_edit(|a: &mut State| &mut a.edit)
+                            .on_input_change(|a: &mut State, tx| {
+                                if a.change_retained { tx.retained_only(a.region.token()); } else { a.ext_change += 1; }
+                            })
+                            .on_input_selection(|a: &mut State, tx| {
+                                if a.sel_retained { tx.retained_only(a.region.token()); } else { a.ext_sel += 1; }
+                            })
+                    })
+                    .size(300.0, 40.0),
+            )
+            .child(text(format!("c:{} s:{}", s.ext_change, s.ext_sel)).key("ext"))
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut edit = TextEdit::new("hi");
+    edit.focused = true;
+    edit.set_caret(2);
+    let mut rt = Runtime::new(
+        State { edit, region: RetainedRegion::new(), root_views: Arc::clone(&views), ext_sel: 0, ext_change: 0, change_retained: true, sel_retained: false },
+        view,
+        (320.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let base_views = views.load(Ordering::Relaxed);
+
+    // 1. `on_input_change` calls `retained_only`, `on_input_selection` updates exterior sibling.
+    rt.physical_then(phys_press(PhysicalKeyCode::KeyA, Mods::default()), Some(KeyEvent::from(Key::Text("a".into()))), Some('a'), None);
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), base_views + 1);
+    assert_eq!(rt.retained_stats().splices, 0);
+    assert_eq!(node_text(&rt, "ext"), "c:0 s:1");
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::Commit);
+
+    // 2. `on_input_change` updates exterior sibling, `on_input_selection` calls `retained_only`.
+    rt.state.change_retained = false;
+    rt.state.sel_retained = true;
+    rt.physical_then(phys_press(PhysicalKeyCode::KeyB, Mods::default()), Some(KeyEvent::from(Key::Text("b".into()))), Some('b'), None);
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), base_views + 2);
+    assert_eq!(rt.retained_stats().splices, 0);
+    assert_eq!(node_text(&rt, "ext"), "c:1 s:1");
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::Commit);
+
+    // 3. Both declare `retained_only` -> splices without rebuilding root `view()`.
+    rt.state.change_retained = true;
+    rt.state.sel_retained = true;
+    rt.physical_then(phys_press(PhysicalKeyCode::KeyC, Mods::default()), Some(KeyEvent::from(Key::Text("c".into()))), Some('c'), None);
+    rt.frame(DT);
+    assert_eq!(views.load(Ordering::Relaxed), base_views + 2);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.state.edit.text.as_str(), "hiabc");
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::RetainedSplice);
+}
+
+#[test]
+fn retained_region_space_release_mixed_pressing_and_press_rebuilds() {
+    struct State {
+        region: RetainedRegion,
+        root_views: Arc<AtomicUsize>,
+        pressing: bool,
+        pressed_inside: usize,
+        ext_press: usize,
+        ext_pressing: usize,
+        pressing_retained: bool,
+        press_retained: bool,
+        leaked_retained: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.fetch_add(1, Ordering::Relaxed);
+        col()
+            .key("root")
+            .size(240.0, 120.0)
+            .child(
+                s.region
+                    .view("btn-region", |a: &State, _| {
+                        el().key("btn")
+                            .role("button")
+                            .size(100.0, 32.0)
+                            .focusable(true)
+                            .press_on_space_release()
+                            .on_pressing_change(|a: &mut State, on, tx| {
+                                a.pressing = on;
+                                if a.pressing_retained { tx.retained_only(a.region.token()); } else { a.ext_pressing += 1; }
+                            })
+                            .on_press(|a: &mut State, tx: &mut Tx| {
+                                a.leaked_retained |= tx.cold().is_some_and(|c| c.retained_only);
+                                if a.press_retained {
+                                    a.pressed_inside += 1;
+                                    tx.retained_only(a.region.token());
+                                } else {
+                                    a.ext_press += 1;
+                                }
+                            })
+                            .child(text(format!("in:{} p:{}", a.pressed_inside, a.pressing)).key("btn-lbl"))
+                    })
+                    .size(120.0, 40.0),
+            )
+            .child(text(format!("p:{} r:{}", s.ext_press, s.ext_pressing)).key("ext"))
+    }
+
+    let views = Arc::new(AtomicUsize::new(0));
+    let mut rt = Runtime::new(
+        State {
+            region: RetainedRegion::new(),
+            root_views: Arc::clone(&views),
+            pressing: false,
+            pressed_inside: 0,
+            ext_press: 0,
+            ext_pressing: 0,
+            pressing_retained: true,
+            press_retained: false,
+            leaked_retained: false,
+        },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("btn", true));
+    rt.frame(DT);
+    if rt.stale() { rt.frame(DT); }
+
+    let release_space = |rt: &mut Runtime<State>| {
+        let space = KeyEvent::from(Key::Text(" ".into()));
+        rt.physical_then(phys_press(PhysicalKeyCode::Space, Mods::default()), Some(space.clone()), Some(' '), None);
+        rt.frame(DT);
+        let before = (rt.state.root_views.load(Ordering::Relaxed), rt.retained_stats().splices);
+        rt.physical_then(
+            PhysicalInput::Key { key: PhysicalKeyCode::Space, mods: Mods::default(), pressed: false, repeat: false, text: None, consumed_mods: Default::default() },
+            Some(space),
+            Some(' '),
+            None,
+        );
+        rt.frame(DT);
+        before
+    };
+
+    // 1. `on_pressing_change(false)` is `retained_only`, `on_press` is not -> must rebuild.
+    let (v0, s0) = release_space(&mut rt);
+    assert!(!rt.state.leaked_retained, "retained_only must not leak from on_pressing_change into on_press");
+    assert_eq!(views.load(Ordering::Relaxed), v0 + 1);
+    assert_eq!(rt.retained_stats().splices, s0);
+    assert_eq!(node_text(&rt, "ext"), "p:1 r:0");
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::Commit);
+
+    // 2. `on_pressing_change(false)` is not `retained_only`, `on_press` is -> must rebuild.
+    rt.state.pressing_retained = false;
+    rt.state.press_retained = true;
+    let (v1, s1) = release_space(&mut rt);
+    assert_eq!(views.load(Ordering::Relaxed), v1 + 1);
+    assert_eq!(rt.retained_stats().splices, s1);
+    assert_eq!(rt.state.pressed_inside, 1);
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::Commit);
+
+    // 3. Both `on_pressing_change(false)` and `on_press` are `retained_only` -> splices.
+    rt.state.pressing_retained = true;
+    rt.state.press_retained = true;
+    let (v2, s2) = release_space(&mut rt);
+    assert_eq!(views.load(Ordering::Relaxed), v2);
+    assert_eq!(rt.retained_stats().splices, s2 + 1);
+    assert_eq!(rt.state.pressed_inside, 2);
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::RetainedSplice);
 }

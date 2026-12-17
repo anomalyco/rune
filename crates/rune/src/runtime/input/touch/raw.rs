@@ -420,8 +420,7 @@ impl RuntimeCore {
                                         if node_local { one.local_only = true; }
                                         crate::el::merge_chain_flags(one, prev);
                                     } else {
-                                        one.live_only = prev.0;
-                                        one.local_only = !prev.0 && prev.1;
+                                        crate::el::handlers::restore_chain_flags(one, prev);
                                     }
                                 }
                                 return true;
