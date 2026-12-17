@@ -669,5 +669,30 @@ mod tests {
         let _a4 = ts.layout_rich(&clean3, &[], style, 1.0, Some(300.0));
         assert_eq!(take_incremental_hits().0, 0);
         assert_eq!(take_old_certify_scan_bytes(), dirty2.len(), "post-reject edit must recheck old_text");
+
+        // Inserting `->` rejects certification; removing `->` rechecks full `old_text` and re-certifies.
+        let clean4 = format!("{clean3} z");
+        note_hint(&clean4, m2, 6);
+        let _a5 = ts.layout_rich(&clean4, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1);
+        assert_eq!(take_old_certify_scan_bytes(), 0);
+
+        let dirty_arrow = format!("{clean4} ->");
+        note_hint(&dirty_arrow, m2, 7);
+        let _a6 = ts.layout_rich(&dirty_arrow, &[], style, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0, "inserting -> must reject incremental");
+        let _ = take_old_certify_scan_bytes();
+
+        let clean5 = format!("{clean4} ");
+        note_hint(&clean5, m2, 8);
+        let _a7 = ts.layout_rich(&clean5, &[], style, 1.0, Some(300.0));
+        assert_eq!(take_incremental_hits().0, 0, "removing -> must reject incremental on dirty old");
+        assert_eq!(take_old_certify_scan_bytes(), dirty_arrow.len(), "removing -> must recheck full old_text");
+
+        let clean6 = format!("{clean5}ok");
+        note_hint(&clean6, m2, 9);
+        let _a8 = ts.layout_rich(&clean6, &[], style, 1.0, Some(300.0));
+        assert!(take_incremental_hits().0 >= 1, "edit after removing -> must hit incremental again");
+        assert_eq!(take_old_certify_scan_bytes(), 0, "re-certified text after removing -> must skip old_text scan");
     }
 }

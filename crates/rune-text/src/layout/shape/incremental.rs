@@ -695,6 +695,7 @@ impl TextSystem {
         };
 
         let window_has_notdef = s1.window_has_notdef;
+        let certified_ascii_table = s1.certified_ascii_table;
         // Drop `s1.shaped` before caching so `Arc::strong_count` is 1 and `layout_cost` counts Stage-1 bytes.
         drop(s1);
         if !self.font_state.has_unresolved_fallback && window_has_notdef {
@@ -721,7 +722,7 @@ impl TextSystem {
             slot.shape_key = shape_key;
             slot.last_key = key;
             slot.layout_id = new_layout_id;
-            slot.certified_ascii_table = s1.certified_ascii_table;
+            slot.certified_ascii_table = certified_ascii_table;
             if cache && max_width == Some(0.0) && matched.old_was_definite
                 && let Some(prev_def_key) = old_cache_key
             {
