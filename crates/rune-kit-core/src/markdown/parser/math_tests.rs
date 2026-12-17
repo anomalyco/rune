@@ -760,6 +760,7 @@ fn math_allow_suffix_cache_keys_and_dialect_search_stay_isolated() {
 fn inline_math_is_opaque_to_emphasis_strong_and_strikethrough() {
     for (src, expected) in [
         ("$a^*$ and $b^*$", vec!["$a^*$", "$b^*$"]),
+        ("$a^{**}$ and $b^{**}$", vec!["$a^{**}$", "$b^{**}$"]),
         (r"$\dot{x}_i$ and $u_{nj}$", vec![r"$\dot{x}_i$", "$u_{nj}$"]),
         (r"see \(a^*\) and \(b^*\)", vec![r"\(a^*\)", r"\(b^*\)"]),
         ("$$a^*$$ and $$b^*$$", vec!["$$a^*$$", "$$b^*$$"]),
@@ -816,6 +817,57 @@ fn inline_math_is_opaque_to_emphasis_strong_and_strikethrough() {
     let BlockMap::Inline(m) = &maps[0] else { panic!("{maps:?}") };
     let second = utf8.find("$β").unwrap();
     assert!(m.0.iter().any(|e| e.src().contains(&second) && e.out().contains(&second)), "{m:?}");
+
+    // Link/image destinations and titles stay verbatim (not scanned or masked), while link labels
+    // containing math still render as math.
+    let link_src = "[go](https://example.org/$a^*$) and $b^*$ and $c^*$";
+    assert_eq!(maths(link_src), ["$b^*$", "$c^*$"]);
+    let link_p = para(link_src);
+    assert_eq!(link_p.text, "go and $b^*$ and $c^*$");
+    assert!(link_p.links.iter().any(|(_, _, url)| url == "https://example.org/$a^*$"), "{:?}", link_p.links);
+
+    let labeled_src = "[label $a^*$](https://example.org/$b^*$) and $c^*$ and $d^*$";
+    assert_eq!(maths(labeled_src), ["$a^*$", "$c^*$", "$d^*$"]);
+    let labeled_p = para(labeled_src);
+    assert_eq!(labeled_p.text, "label $a^*$ and $c^*$ and $d^*$");
+    assert!(labeled_p.links.iter().any(|(_, _, url)| url == "https://example.org/$b^*$"), "{:?}", labeled_p.links);
+
+    let img_src = "![alt](https://example.org/$a^*$ \"$b^*$\")\n\n$c^*$ and $d^*$";
+    assert_eq!(maths(img_src), ["$c^*$", "$d^*$"]);
+    let img_blocks = parse(img_src);
+    assert!(
+        img_blocks.iter().any(|b| matches!(
+            b,
+            Block::Image { src, alt, title }
+                if src == "https://example.org/$a^*$" && alt == "alt" && title == "$b^*$"
+        )),
+        "{img_blocks:?}"
+    );
+
+    let img_x_blocks = parse("![alt](https://example.org/$x$)\n\n$a^*$ and $b^*$");
+    assert!(
+        img_x_blocks.iter().any(|b| matches!(
+            b,
+            Block::Image { src, alt, .. } if src == "https://example.org/$x$" && alt == "alt"
+        )),
+        "{img_x_blocks:?}"
+    );
+
+    // Masking only `*`, `_`, `~` preserves `$` so `<$x$>` and `<$a^*$>` never become raw HTML tags.
+    for (src, expected) in [
+        ("see <$x$> and $a^*$ and $b^*$", vec!["$x$", "$a^*$", "$b^*$"]),
+        ("see <$a^*$> and $b^*$", vec!["$a^*$", "$b^*$"]),
+    ] {
+        assert_eq!(maths(src), expected, "{src:?}");
+        assert_eq!(para(src).text, src, "{src:?}");
+    }
+
+    // NUL bytes replaced with U+FFFD by `rune-markdown` must not bypass `Math::claim` and leak masks.
+    let nul_src = "hi\0$a^*$ and $b^*$";
+    assert_eq!(maths(nul_src), ["$a^*$", "$b^*$"]);
+    let nul_p = para(nul_src);
+    assert_eq!(nul_p.text, "hi\u{FFFD}$a^*$ and $b^*$");
+    assert!(!nul_p.spans.iter().any(|&(_, _, st)| st == Style::Em), "{:?}", nul_p.spans);
 
     // Normal emphasis outside math remains unaffected.
     let normal = para("$a$ *b* $c$");

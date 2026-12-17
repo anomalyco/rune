@@ -9,10 +9,12 @@
 //! found first and masked in-place (exact byte length preserved) before rune-markdown parses the
 //! document, so TeX lines like `=`, `---`, `- x`, or `> 0` cannot split an equation into Setext
 //! headings, lists, or quotes. A second pass over the masked parse finds single-line `$$…$$`
-//! paragraphs and inline math runs (less code spans, raw HTML, and autolinks, and never across a
-//! link or image's edge). Inline math is opaque to emphasis, strong, and strikethrough delimiters:
-//! when any span crosses one, kept inline spans are masked in-place in `parse_src` (exact byte
-//! length preserved) before the final walk, which hands [`Math::claim`] each event before its own
+//! paragraphs and inline math runs (less code spans, raw HTML, autolinks, and link/image
+//! destinations or reference tails, and never across a link or image's edge). Inline math is
+//! opaque to emphasis, strong, and strikethrough delimiters: when any span crosses one, `*`, `_`,
+//! and `~` bytes inside kept inline spans (excluding collapsed/shortcut reference link labels) are
+//! replaced with `a` in `parse_src` (preserving exact byte length and surrounding punctuation such
+//! as `<$x$>`) before the final walk, which hands [`Math::claim`] each event before its own
 //! handling.
 
 mod display;
@@ -72,22 +74,50 @@ impl Math {
                     false
                 }
                 _ if code > 0 => continue,
-                Event::Code(_)
-                | Event::InlineHtml(_)
-                | Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => {
+                Event::Code(_) | Event::InlineHtml(_) => {
+                    found.advance_link_label(r.end);
+                    found.opaque.push(r.clone());
+                    true
+                }
+                Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => {
+                    found.advance_link_label(r.end);
+                    found.open_links.push(None);
                     found.opaque.push(r.clone());
                     true
                 }
                 Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                    found.advance_link_label(r.end);
                     found.emph.push(r.clone());
                     true
                 }
-                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+                    found.advance_link_label(r.end);
+                    let open_len = if matches!(ev, Event::Start(Tag::Image { .. })) { 2 } else { 1 };
+                    let label_start = r.start.saturating_add(open_len).min(r.end);
+                    found.open_links.push(Some((label_start, r.end)));
+                    if matches!(link_type, LinkType::Collapsed | LinkType::Shortcut) {
+                        found.self_refs.push(r.clone());
+                    }
                     found.links.push(r.clone());
                     true
                 }
-                Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => true,
-                Event::Text(_) | Event::SoftBreak | Event::HardBreak | Event::FootnoteReference(_) => true,
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    if let Some(Some((label_end, full_end))) = found.open_links.pop()
+                        && label_end < full_end
+                    {
+                        found.opaque.push(label_end..full_end);
+                    }
+                    found.advance_link_label(r.end);
+                    true
+                }
+                Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough)
+                | Event::Text(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::FootnoteReference(_) => {
+                    found.advance_link_label(r.end);
+                    true
+                }
                 Event::Start(Tag::Paragraph) => {
                     found.para = Some(Vec::new());
                     false
@@ -113,7 +143,7 @@ impl Math {
             }
         }
         found.end_run();
-        let Found { runs, opaque, links, emph, blocks: single_blocks, .. } = found;
+        let Found { runs, opaque, links, self_refs, emph, blocks: single_blocks, .. } = found;
         let mut spans = Vec::new();
         for run in runs {
             if !single_blocks.iter().any(|b| b.opener.start <= run.start && run.end <= b.opener.end) {
@@ -121,20 +151,30 @@ impl Math {
             }
         }
         blocks.extend(single_blocks);
-        // Never across a link or image's edge: only around one, or inside one.
+        // Never across a link or image's edge: only around one, or inside one. Keep collapsed and
+        // shortcut reference link labels unmasked so their reference lookup keys stay intact.
         let apart = |a: &Range<usize>, b: &Range<usize>| a.end <= b.start || b.end <= a.start;
         let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
-        spans.retain(|m| links.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m)));
-        let mask_inline = spans
-            .iter()
-            .any(|m| emph.iter().any(|e| !apart(e, m) && !holds(m, e) && !holds(e, m)));
+        let in_self_ref = |m: &Range<usize>| self_refs.iter().any(|s| holds(s, m));
+        let crosses_emph = |m: &Range<usize>| emph.iter().any(|e| !apart(e, m) && !holds(m, e) && !holds(e, m));
+        spans.retain(|m| {
+            links.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m))
+                && (!in_self_ref(m) || !crosses_emph(m))
+        });
+        let mask_inline = spans.iter().any(|m| !in_self_ref(m) && crosses_emph(m));
         let parse_src = if mask_inline {
             let mut bytes = parse_src.into_owned().into_bytes();
             for m in &spans {
-                debug_assert!(src.is_char_boundary(m.start) && src.is_char_boundary(m.end));
-                bytes[m.clone()].fill(b'a');
+                if in_self_ref(m) {
+                    continue;
+                }
+                for b in &mut bytes[m.clone()] {
+                    if matches!(*b, b'*' | b'_' | b'~') {
+                        *b = b'a';
+                    }
+                }
             }
-            Cow::Owned(String::from_utf8(bytes).expect("masked inline math spans lie on UTF-8 boundaries"))
+            Cow::Owned(String::from_utf8(bytes).expect("masked delimiter bytes are ASCII"))
         } else {
             parse_src
         };
@@ -202,6 +242,18 @@ impl Math {
                     r.start
                 } else if shown.ends_with(&**t) {
                     r.end - t.len()
+                } else if shown.as_bytes().contains(&0) {
+                    // `rune-markdown` replaces `\0` with `U+FFFD` (CommonMark §2.3); match after
+                    // the same replacement so masked delimiter bytes never leak via `t`.
+                    if shown.replace('\0', "\u{FFFD}") == &**t {
+                        r.start
+                    } else if let Some(rest) = shown.strip_prefix('\\')
+                        && rest.replace('\0', "\u{FFFD}") == &**t
+                    {
+                        r.start + 1
+                    } else {
+                        return false;
+                    }
                 } else {
                     return false;
                 };
@@ -239,6 +291,10 @@ struct Found {
     runs: Vec<Range<usize>>,
     opaque: Vec<Range<usize>>,
     links: Vec<Range<usize>>,
+    self_refs: Vec<Range<usize>>,
+    /// Open links/images: `None` for autolinks/emails, `Some((label_end, full_end))` otherwise so
+    /// `label_end..full_end` (destination, title, or `[ref]` tail) is recorded as opaque on close.
+    open_links: Vec<Option<(usize, usize)>>,
     emph: Vec<Range<usize>>,
     /// The paragraph being read: each event's range and whether it breaks a line.
     para: Option<Vec<(bool, Range<usize>)>>,
@@ -250,6 +306,13 @@ impl Found {
         if let Some(run) = self.run.take() {
             self.runs.push(run);
         }
+        self.open_links.clear();
+    }
+
+    fn advance_link_label(&mut self, end: usize) {
+        if let Some(Some((label_end, _))) = self.open_links.last_mut() {
+            *label_end = (*label_end).max(end);
+        }
     }
 }
 
@@ -257,7 +320,17 @@ impl Found {
 fn push_text(b: &mut Builder, src: &str, r: Range<usize>) -> Range<usize> {
     let inl = b.inline();
     let start = inl.1.text.len();
-    inl.1.text.push_str(&src[r.clone()]);
+    let slice = &src[r.clone()];
+    if slice.as_bytes().contains(&0) {
+        for (k, part) in slice.split('\0').enumerate() {
+            if k > 0 {
+                inl.1.text.push('\u{FFFD}');
+            }
+            inl.1.text.push_str(part);
+        }
+    } else {
+        inl.1.text.push_str(slice);
+    }
     let end = inl.1.text.len();
     inl.3.push_checked(r, start..end, src.as_bytes(), inl.1.text.as_bytes());
     start..end
