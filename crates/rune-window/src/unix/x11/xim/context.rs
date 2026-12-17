@@ -156,25 +156,28 @@ impl ImeContext {
                     ptr::null::<c_void>(),
                 )
             };
-            // SAFETY: Valid `im`, attribute names, window XID, and NULL terminator.
-            let preedit_ic = unsafe {
-                (xlib.XCreateIC)(
-                    im,
-                    c"inputStyle".as_ptr(),
-                    style,
-                    c"clientWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    c"focusWindow".as_ptr(),
-                    ffi::Window::from(window),
-                    c"preeditAttributes".as_ptr(),
-                    preedit_attrs,
-                    ptr::null::<c_void>(),
-                )
-            };
-            if !preedit_attrs.is_null() {
-                // SAFETY: `preedit_attrs` was allocated by `XVaCreateNestedList`.
+            let preedit_ic = if !preedit_attrs.is_null() {
+                // SAFETY: Valid `im`, attribute names, window XID, non-null `preedit_attrs`, and NULL terminator.
+                let ic = unsafe {
+                    (xlib.XCreateIC)(
+                        im,
+                        c"inputStyle".as_ptr(),
+                        style,
+                        c"clientWindow".as_ptr(),
+                        ffi::Window::from(window),
+                        c"focusWindow".as_ptr(),
+                        ffi::Window::from(window),
+                        c"preeditAttributes".as_ptr(),
+                        preedit_attrs,
+                        ptr::null::<c_void>(),
+                    )
+                };
+                // SAFETY: `preedit_attrs` is non-null and was allocated by `XVaCreateNestedList`.
                 unsafe { (xlib.XFree)(preedit_attrs) };
-            }
+                ic
+            } else {
+                ptr::null_mut()
+            };
             if !preedit_ic.is_null() {
                 (preedit_ic, true)
             } else {

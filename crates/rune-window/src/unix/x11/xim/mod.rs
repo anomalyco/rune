@@ -131,17 +131,27 @@ impl XimInner {
         };
         let cb_ptr = self.cb_state_ptr();
         // SAFETY: `modifier` is NUL-terminated, `self.display` is live, and `cb_state` is
-        // heap-pinned for the lifetime of `XimManager` and unregistered before drop.
+        // heap-pinned for the lifetime of `XimManager` and unregistered before drop. Skip
+        // registration when `XSetLocaleModifiers` returns NULL so we never bind to a stale
+        // previously active modifier.
         let ok = unsafe {
-            (self.xlib.XSetLocaleModifiers)(modifier.as_ptr());
-            (self.xlib.XRegisterIMInstantiateCallback)(
-                self.display,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                Some(im_instantiate_cb),
-                cb_ptr,
-            )
+            if (self.xlib.XSetLocaleModifiers)(modifier.as_ptr()).is_null() {
+                crate::diag_log!(
+                    warn,
+                    "X11 XIM: XSetLocaleModifiers rejected {:?}; skipping instantiate callback",
+                    modifier
+                );
+                0
+            } else {
+                (self.xlib.XRegisterIMInstantiateCallback)(
+                    self.display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    Some(im_instantiate_cb),
+                    cb_ptr,
+                )
+            }
         };
         if ok != 0 {
             self.instantiate_registered = true;
@@ -154,28 +164,39 @@ impl XimInner {
         }
         let cb_ptr = self.cb_state_ptr();
         // SAFETY: Restore the same locale modifier used during registration (if present) so Xlib
-        // unregisters the matching callback while `self.display` and `cb_state` remain live.
-        unsafe {
-            if let Some(ref modifier) = self.primary_modifier {
-                (self.xlib.XSetLocaleModifiers)(modifier.as_ptr());
+        // unregisters the matching callback while `self.display` and `cb_state` remain live. Skip
+        // unregistering if `XSetLocaleModifiers` returns NULL rather than targeting a stale modifier.
+        let unregistered = unsafe {
+            let modifier_ok = match self.primary_modifier {
+                Some(ref modifier) => !(self.xlib.XSetLocaleModifiers)(modifier.as_ptr()).is_null(),
+                None => true,
+            };
+            if modifier_ok {
+                (self.xlib.XUnregisterIMInstantiateCallback)(
+                    self.display,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    Some(im_instantiate_cb),
+                    cb_ptr,
+                );
             }
-            (self.xlib.XUnregisterIMInstantiateCallback)(
-                self.display,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                Some(im_instantiate_cb),
-                cb_ptr,
-            );
+            modifier_ok
+        };
+        if unregistered {
+            self.instantiate_registered = false;
         }
-        self.instantiate_registered = false;
     }
 
     fn try_open_modifier(&self, modifier: &str) -> Option<XIM> {
         let cmod = CString::new(modifier).ok()?;
-        // SAFETY: `cmod` is a valid NUL-terminated C string and `self.display` is live.
+        // SAFETY: `cmod` is a valid NUL-terminated C string and `self.display` is live. Return
+        // `None` when `XSetLocaleModifiers` returns NULL so Xlib's previous modifier is not opened
+        // and misclassified as `modifier`.
         unsafe {
-            (self.xlib.XSetLocaleModifiers)(cmod.as_ptr());
+            if (self.xlib.XSetLocaleModifiers)(cmod.as_ptr()).is_null() {
+                return None;
+            }
             let im = (self.xlib.XOpenIM)(
                 self.display,
                 ptr::null_mut(),
