@@ -110,7 +110,8 @@ jobs:
           --config 'profile.test.package.rune-runtime-a11y.opt-level="s"'
           --config 'profile.test.package.rune-runtime-paint.opt-level="s"'
           --config 'profile.test.package.rune-host.opt-level="s"'
-          -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune
+          --config 'profile.test.package.rune-shell.opt-level="s"'
+          -p rune-runtime -p rune-runtime-paint -p rune-runtime-a11y -p rune-host -p rune-shell -p rune
           --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   macos-kit-and-web-apps:

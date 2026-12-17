@@ -1,11 +1,5 @@
 //! Main-thread AppKit menu assertions, without opening a window or running an event loop.
-#[allow(dead_code)]
-#[path = "../../src/native_menu/default_macos.rs"]
-mod default_macos;
-#[allow(dead_code)]
-#[path = "../../src/native_menu/standard.rs"]
-mod standard;
-
+use rune_shell::native_menu::default_macos;
 
 #[allow(unsafe_code)]
 pub fn main() {

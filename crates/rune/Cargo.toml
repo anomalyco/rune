@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", 
 # `Runtime::accessibility_json`, `Runtime::a11y_json`, `tooling::set_tree_hook`, and
 # `PassTimings::to_json_value`). On by default and implied by `devtools`, `tooling`, `hot`, and
 # `text-compare`. Disable with `default-features = false` so lean native apps omit `rune-json`.
-json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-runtime-a11y/json", "rune-runtime-paint/json", "rune-host/json", "rune-vector/json"]
+json = ["full-runtime", "dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-runtime-a11y/json", "rune-runtime-paint/json", "rune-host/json", "rune-shell/json", "rune-vector/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -103,8 +103,8 @@ webgl = []
 # lean native and `wasm32` builds skip compiling the snapshot recorder, headless stepper/shutter
 # backends, and static HTML exporter while keeping public data types and no-op/empty stubs.
 headless = ["full-runtime", "rune-el/headless", "rune-runtime/headless", "rune-runtime-a11y/headless", "rune-runtime-paint/headless", "rune-host/headless"]
-devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools"]
-tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling"]
+devtools = ["dep:rune-preview", "headless", "json", "rune-el/devtools", "rune-runtime/devtools", "rune-runtime-a11y/devtools", "rune-runtime-paint/devtools", "rune-host/devtools", "rune-shell/devtools"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling", "rune-runtime-a11y/tooling", "rune-runtime-paint/tooling", "rune-host/tooling", "rune-shell/tooling"]
 # `--keys` and `--pointer` (keycaps and click ripples over headless frames and videos).
 # They draw with a second `Runtime`, about 1.46 MB of an app's exe and extra generic codegen on
 # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
@@ -125,10 +125,10 @@ alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-rend
 # sheets, URL-scheme registration, single-instance handoff, and native file dialogs. Enabled by
 # `default`; disable with `default-features = false` so lean builds compile thin no-op stubs
 # instead (while keeping `rune-transfer`, clipboard, drag-out, and overlays intact).
-desktop-shell = ["full-runtime", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell"]
+desktop-shell = ["full-runtime", "rune-el/desktop-shell", "rune-runtime/desktop-shell", "rune-runtime-paint/desktop-shell", "rune-host/desktop-shell", "rune-shell/desktop-shell"]
 # Native Open, Save and folder dialogs: AppKit NSOpenPanel/NSSavePanel on macOS, Win32 IFileDialog on Windows, the XDG desktop portal over rune-dbus on Linux.
-native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog"]
-hot = ["dep:subsecond", "devtools", "rune-preview/hot", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog", "rune-shell/native-file-dialog"]
+hot = ["dep:subsecond", "devtools", "rune-preview/hot", "rune-runtime/hot", "rune-runtime-paint/hot", "rune-host/hot", "rune-shell/hot"]
 # macOS: let an overlay set its element's cursor while its app isn't frontmost. macOS ignores
 # `[NSCursor set]` from a background app; this sets WindowServer's private per-connection
 # `SetsCursorInBackground` property, looked up at run time. Private API: App Store review may
@@ -140,13 +140,13 @@ macos-background-cursor = ["desktop-shell", "rune-host/macos-background-cursor"]
 # brightness, lift, and highlight/shadow shaping. Private API: App Store review may reject an app
 # built with it. Off by default: no private QuartzCore class or selector names are compiled in, and
 # `SystemMaterial::Backdrop` falls back cleanly to `SystemMaterial::Popover`.
-macos-backdrop = ["desktop-shell"]
+macos-backdrop = ["desktop-shell", "rune-shell/macos-backdrop"]
 # Windows 11 Build 22000+: opt-in per-element behind-window blur for `El::system_material` on
 # transparent DirectComposition windows and overlays using documented `DWMWA_USE_HOSTBACKDROPBRUSH`
 # and `Windows.UI.Composition` (`Compositor::CreateHostBackdropBrush`). Off by default while live
 # Windows 11 hardware checks confirm unfocused overlay blur and spring tracking; off, no
 # `Windows.UI.Composition` types or WinRT composition features are compiled in.
-windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material", "rune-runtime-paint/windows-system-material", "rune-host/windows-system-material"]
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material", "rune-runtime-paint/windows-system-material", "rune-host/windows-system-material", "rune-shell/windows-system-material"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
 # `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media-surface` and
@@ -215,7 +215,7 @@ animated = ["rune-image/animated"]
 # naming `png` on any target, `ClipboardImage::from_rgba`, `DragImage::from_rgba`, and 8-bit
 # `write_png` keep working via the dependency-free stored-block PNG writer, browser `wasm32`
 # decodes PNG/ICNS through `createImageBitmap`, and native PNG decode paths return unsupported.
-png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png"]
+png = ["text-full", "rune-image/png", "rune-text/png", "rune-transfer/png", "dep:rune-codecs", "rune-host/png", "rune-shell/png"]
 # Native JPEG decoding (`zune-jpeg`). Off on native targets, JPEG bytes resolve
 # to `Image::error` naming `jpeg`. No effect on web, where the browser decodes JPEG.
 jpeg = ["rune-image/jpeg"]
@@ -305,7 +305,7 @@ spellcheck = ["full-runtime", "dep:rune-spell", "rune-el/spellcheck", "rune-runt
 # `default-features = false` so lean builds omit `rune-edit`, leave `EDIT_HOOK` unregistered,
 # and compile a minimal stub module while keeping `Key`, `KeyEvent`, `Mods`, and `KeyPlatform`
 # from `rune-core`.
-text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit", "rune-runtime-a11y/text-edit", "rune-runtime-paint/text-edit", "rune-host/text-edit"]
+text-edit = ["full-runtime", "text-selection", "dep:rune-edit", "rune-el/text-edit", "rune-runtime/text-edit", "rune-runtime-a11y/text-edit", "rune-runtime-paint/text-edit", "rune-host/text-edit", "rune-shell/text-edit"]
 # Selectable text, caret browsing, inline text links, image/link/selection context menus,
 # touch selection handles, highlight layout queries, `Cx::mark_texts`, `positioned_text`
 # selection/highlight painting, and bounded incremental virtual-selection copy
@@ -338,14 +338,14 @@ wayland-csd-title = ["wayland-csd-frame"]
 # Wayland session's global shortcuts return `ShortcutError::Unsupported` (X11 shortcuts keep
 # working with the `x11` feature) and `Credentials::system` returns `CredentialError::Unsupported`.
 # No effect on other platforms.
-dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus", "rune-host/dbus"]
+dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus", "rune-host/dbus", "rune-shell/dbus"]
 # Linux and the BSDs: X11 windows (winit's X11 backend), the XWayland overlay fallback, X11 global
 # shortcuts, X11 window menus, WM state, aspect-ratio hints and pointer/display queries (libxcb),
 # and the clipboard through arboard. Off, none of them are built and no X library is linked:
 # windows and overlays are Wayland only, and the clipboard and primary-selection fallback go
 # through Wayland's data-control protocol (`ext_data_control_v1` / `zwlr_data_control_v1`: text, HTML, files and PNG images).
 # No effect on other platforms.
-x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11"]
+x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11", "rune-shell/x11"]
 # macOS and iOS: Rune's direct native Metal backend (no wgpu dependency; implies `uber-shaders`
 # until `rect_fast.wgsl` is precompiled into `builtin_native*.metallib`). Enabled by `default`;
 # `default-features = false` leaves it off so library crates stay backend-neutral, so Apple GPU
@@ -436,6 +436,7 @@ rune-runtime = { workspace = true }
 rune-runtime-a11y = { workspace = true }
 rune-runtime-paint = { workspace = true }
 rune-shape = { workspace = true }
+rune-shell = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-split-macro = { workspace = true, optional = true }
@@ -503,6 +504,7 @@ rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headles
 rune-runtime-a11y = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime-paint = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection"] }
 rune-host = { workspace = true, features = ["test-hooks"] }
+rune-shell = { workspace = true, features = ["test-hooks"] }
 # Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
 rune-font = { workspace = true }
 rune-svg = { workspace = true }

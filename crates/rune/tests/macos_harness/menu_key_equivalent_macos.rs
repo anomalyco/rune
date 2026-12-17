@@ -2,9 +2,7 @@
 //! each item holds, what it shows, and that the key typing its character fires it on the
 //! machine's own layout. Key events are built from key codes and handed to the menu, never
 //! posted.
-#[allow(dead_code)]
-#[path = "../../src/native_menu/key_equivalent.rs"]
-mod key_equivalent;
+use rune_shell::native_menu::key_equivalent;
 use rune::Shortcut;
 
 #[cfg(target_os = "macos")]

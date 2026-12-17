@@ -17,17 +17,6 @@ mod harness_support;
 #[path = "../macos_support/mod.rs"]
 mod macos_support;
 
-// Shared crate-root items required by `#[path = "../../src/native_menu/..."]` modules included in
-// `default_menu_macos` and `menu_key_equivalent_macos`.
-#[cfg(target_os = "macos")]
-#[allow(dead_code)]
-#[path = "../../src/labels.rs"]
-mod labels;
-#[cfg(target_os = "macos")]
-use labels::Label;
-#[cfg(target_os = "macos")]
-use rune::{Direction, PhysicalKeyCode, Shortcut, ensure_el_hooks};
-
 #[cfg(target_os = "macos")]
 mod accessibility_macos;
 #[cfg(target_os = "macos")]

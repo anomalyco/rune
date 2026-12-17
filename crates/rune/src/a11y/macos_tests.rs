@@ -13,7 +13,7 @@ const MACOS_NODE_TEXT_RS: &str = include_str!("../../../rune-a11y/src/macos/node
 const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
 const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/macos/a11y.rs");
 const RUNE_WINDOW_MACOS_VIEW_RS: &str = include_str!("../../../rune-window/src/macos/view.rs");
-const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
+const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../../../rune-shell/src/system_material/macos.rs");
 
 #[path = "../a11y_host/macos/roles_tests.rs"]
 mod roles_tests;
@@ -174,7 +174,7 @@ fn macos_material_host_hides_backdrop_views_from_accessibility() {
     ] {
         assert!(
             SYSTEM_MATERIAL_MACOS_RS.contains(selector),
-            "RuneMaterialHost in crates/rune/src/system_material/macos.rs must override {selector} so native backdrop views stay invisible to VoiceOver and hit tests"
+            "RuneMaterialHost in crates/rune-shell/src/system_material/macos.rs must override {selector} so native backdrop views stay invisible to VoiceOver and hit tests"
         );
     }
 }

@@ -1,0 +1,86 @@
+[package]
+name = "rune-shell"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Desktop and platform shell integrations (clipboard, credentials, desktop pointer, drag-out, file dialogs, handoff, jump lists, login items, message dialogs, native menus, hosted native views, open path/URL, anchored popups, popup menus, power, printing, session lock, share sheets, global shortcuts, Spotlight, system materials, taskbar, and system tray) for Rune."
+
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which `rune-shell`
+# cannot depend on without a cycle. CI doc-test filters honor Cargo target `doctest` flags
+# directly (#9167).
+doctest = false
+
+[features]
+default = [
+    "dbus",
+    "desktop-shell",
+    "devtools",
+    "json",
+    "png",
+    "text-edit",
+    "x11",
+]
+dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-host/dbus"]
+desktop-shell = ["rune-el/desktop-shell", "rune-host/desktop-shell"]
+devtools = ["json", "rune-el/devtools", "rune-host/devtools"]
+hot = ["devtools", "rune-host/hot"]
+json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-host/json"]
+macos-backdrop = ["desktop-shell"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog", "rune-host/native-file-dialog"]
+png = ["rune-image/png", "rune-transfer/png", "rune-host/png"]
+# Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
+test-hooks = ["dep:rune-json", "rune-el/test-helpers", "rune-host/test-hooks"]
+text-edit = ["rune-el/text-edit", "rune-host/text-edit"]
+tooling = ["devtools", "rune-el/tooling", "rune-host/tooling"]
+windows-system-material = ["desktop-shell", "rune-host/windows-system-material"]
+x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11"]
+
+[dependencies]
+raw-window-handle = { workspace = true }
+rune-core = { workspace = true }
+rune-el = { workspace = true }
+rune-gpu = { workspace = true }
+rune-host = { workspace = true }
+rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-staging = { workspace = true }
+rune-transfer = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+rune-json = { workspace = true }
+rune-window = { workspace = true, features = ["web"] }
+wasm-bindgen = { workspace = true }
+web-sys = { workspace = true, features = ["CssStyleDeclaration", "Document", "Element", "HtmlElement", "Node", "Window", "console"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rune-objc = { workspace = true, features = ["core-graphics", "foundation", "metal", "quartz-core"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { workspace = true, features = ["app-kit"] }
+rune-window = { workspace = true, features = ["macos"] }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+rune-wayland = { workspace = true, features = ["wayland"] }
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
+rune-x11 = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+rune-window = { workspace = true, features = ["windows"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune-dbus = { workspace = true, optional = true }
+
+[dev-dependencies]
+rune-el = { workspace = true, features = ["test-helpers"] }
+rune-host = { workspace = true, features = ["test-hooks"] }
+rune-json = { workspace = true }
+
+[lints]
+workspace = true

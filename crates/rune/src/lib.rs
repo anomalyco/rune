@@ -59,8 +59,8 @@ mod native_menu;
 mod open_path;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/open_path.rs"]
-mod open_path;
+#[allow(unused_imports)]
+use rune_shell::open_path;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 mod open_url;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -104,15 +104,15 @@ pub mod compose;
 pub mod credentials;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/credentials.rs"]
-pub(crate) mod credentials;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::credentials;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "desktop-shell")]
 pub mod desktop_pointer;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/desktop_pointer.rs"]
-pub(crate) mod desktop_pointer;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::desktop_pointer;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod drag_out;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -128,8 +128,8 @@ pub mod file_dialog;
 pub mod handoff;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/handoff.rs"]
-pub(crate) mod handoff;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::handoff;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "hot")]
 pub mod hot;
@@ -150,8 +150,8 @@ pub mod memo;
 pub mod message_dialog;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/message_dialog.rs"]
-pub(crate) mod message_dialog;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::message_dialog;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(any(feature = "devtools", test))]
 pub mod motion_gate;
@@ -182,8 +182,8 @@ pub mod popup;
 pub mod power;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/power.rs"]
-pub(crate) mod power;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::power;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod present;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -191,8 +191,8 @@ pub mod present;
 pub mod print;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/print.rs"]
-pub(crate) mod print;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::print;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod render;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -216,15 +216,15 @@ pub mod split;
 pub mod spotlight;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/spotlight.rs"]
-pub(crate) mod spotlight;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::spotlight;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(feature = "desktop-shell")]
 pub mod taskbar;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/taskbar.rs"]
-pub(crate) mod taskbar;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::taskbar;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod text;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
@@ -234,8 +234,8 @@ pub mod tooling;
 pub mod tray;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 #[cfg(not(feature = "desktop-shell"))]
-#[path = "desktop_shell_stubs/tray.rs"]
-pub(crate) mod tray;
+#[allow(unused_imports)]
+pub(crate) use rune_shell::tray;
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
 pub mod user_presence;
 

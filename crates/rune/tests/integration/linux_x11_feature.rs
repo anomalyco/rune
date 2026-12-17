@@ -14,7 +14,7 @@ fn x11_feature_is_default_on_and_opt_out_drops_rune_window_x11_and_rune_core_x11
     .expect("read crates/rune-window/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11"]"#),
+        rune_manifest.contains(r#"x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11", "rune-host/x11", "rune-shell/x11"]"#),
         "rune must define x11 feature enabling dep:rune-x11, rune-window/x11, and rune-transfer/x11"
     );
 

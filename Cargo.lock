@@ -1303,6 +1303,7 @@ dependencies = [
  "rune-runtime-a11y",
  "rune-runtime-paint",
  "rune-shape",
+ "rune-shell",
  "rune-speech",
  "rune-spell",
  "rune-split-macro",
@@ -1982,6 +1983,32 @@ name = "rune-shape"
 version = "0.0.1"
 dependencies = [
  "rune-core",
+]
+
+[[package]]
+name = "rune-shell"
+version = "0.0.1"
+dependencies = [
+ "js-sys",
+ "libc",
+ "raw-window-handle",
+ "rune-core",
+ "rune-dbus",
+ "rune-el",
+ "rune-gpu",
+ "rune-host",
+ "rune-image",
+ "rune-json",
+ "rune-motion",
+ "rune-objc",
+ "rune-staging",
+ "rune-transfer",
+ "rune-wayland",
+ "rune-win32",
+ "rune-window",
+ "rune-x11",
+ "wasm-bindgen",
+ "web-sys",
 ]
 
 [[package]]
