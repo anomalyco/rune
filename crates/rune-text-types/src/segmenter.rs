@@ -108,3 +108,123 @@ pub fn word_starts_for_lengths(text: &str, lengths: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Default non-ASCII-space byte radius on each side of a cursor or click for [`word_window`].
+#[doc(hidden)]
+pub const WORD_WINDOW_HALF: usize = 256;
+
+#[inline]
+fn is_visible_ascii(b: u8) -> bool {
+    b < 0x80 && !b.is_ascii_whitespace()
+}
+
+/// Whether contiguous `b' '` run `bytes[sp_start..sp_end]` sits strictly between two visible
+/// ASCII bytes (`< 0x80` and non-whitespace). Cutting at an outer edge of such a run never splits
+/// a `WSegSpace` run (UAX #29 WB3d) and cannot be crossed by WB4 combining marks/format/ZWJ,
+/// WB6/7/11/12, WB15/16 `Regional_Indicator` parity, `tailor_word_ends` digit-`.` joins,
+/// non-ASCII whitespace coalescing, or dictionary segmenters.
+#[inline]
+fn is_safe_space_run(bytes: &[u8], sp_start: usize, sp_end: usize) -> bool {
+    sp_start > 0
+        && sp_end < bytes.len()
+        && is_visible_ascii(bytes[sp_start - 1])
+        && is_visible_ascii(bytes[sp_end])
+}
+
+/// Returns a safe UTF-8 subslice `(start, end)` of `line` covering `at` with at least `half`
+/// non-ASCII-space bytes on each side whenever a safe cut exists, falling back directly to `0` /
+/// `line.len()` when none does.
+///
+/// Cuts land only at `0`, `line.len()`, or the outer edge of a `b' '` run strictly between
+/// visible ASCII bytes (never inside a `b' '` run). Counting `half` across non-space bytes skips
+/// arbitrarily long ASCII space runs in one window so callers segment a line once.
+#[doc(hidden)]
+pub fn word_window(line: &str, at: usize, half: usize) -> (usize, usize) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let at = line.floor_char_boundary(at.min(len));
+
+    let mut left = at;
+    let mut non_space = 0usize;
+    let mut win_start = 0usize;
+    while left > 0 {
+        if bytes[left - 1] == b' ' {
+            let sp_end = left;
+            while left > 0 && bytes[left - 1] == b' ' {
+                left -= 1;
+            }
+            if non_space >= half && sp_end < at && is_safe_space_run(bytes, left, sp_end) {
+                win_start = sp_end;
+                break;
+            }
+        } else {
+            left -= 1;
+            non_space += 1;
+        }
+    }
+
+    let mut right = at;
+    let mut non_space = 0usize;
+    let mut win_end = len;
+    while right < len {
+        if bytes[right] == b' ' {
+            let sp_start = right;
+            while right < len && bytes[right] == b' ' {
+                right += 1;
+            }
+            if non_space >= half && sp_start > at && is_safe_space_run(bytes, sp_start, right) {
+                win_end = sp_start;
+                break;
+            }
+        } else {
+            right += 1;
+            non_space += 1;
+        }
+    }
+
+    (win_start, win_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_window_cuts_at_safe_outer_ascii_space_edges() {
+        assert_eq!(word_window("", 0, 8), (0, 0));
+        assert_eq!(word_window("", 99, 8), (0, 0));
+        assert_eq!(word_window("hello world", 5, 256), (0, 11));
+
+        // Outer edges exclude the bordering space runs without splitting them.
+        assert_eq!(word_window("aa bb cc dd", 6, 1), (3, 8));
+        assert_eq!(word_window("aa   bb   cc", 3, 0), (0, 7));
+
+        // Never cut at spaces adjacent to non-ASCII (e.g. WB4 combining mark, accented letters).
+        let wb4 = "aa \u{0301} bb cc";
+        assert_eq!(word_window(wb4, 0, 1), (0, wb4.find(" cc").unwrap()));
+        let non_ascii = "xx yy é bb cc";
+        assert_eq!(
+            word_window(non_ascii, non_ascii.len(), 4),
+            (non_ascii.find("yy").unwrap(), non_ascii.len()),
+        );
+
+        // Never cut adjacent to tabs; fall back to full line on spaceless scripts.
+        let tabs = "aa \t bb";
+        assert_eq!(word_window(tabs, 0, 1), (0, tabs.len()));
+        let thai = "ภาษาไทยทดสอบ".repeat(40);
+        assert_eq!(word_window(&thai, thai.len() / 2, 8), (0, thai.len()));
+
+        // Non-space budget skips arbitrarily long ASCII space runs in one window.
+        let wide = format!("alpha{}omega", " ".repeat(10_000));
+        assert_eq!(word_window(&wide, 5_000, 16), (0, wide.len()));
+
+        // Non-char-boundary `at` snaps safely without panicking.
+        let accented = "aa café bb";
+        let (s, e) = word_window(accented, 7, 1);
+        assert!(accented.is_char_boundary(s) && accented.is_char_boundary(e));
+        assert!(s <= 6 && 6 <= e);
+    }
+}

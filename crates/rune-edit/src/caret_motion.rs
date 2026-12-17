@@ -69,33 +69,55 @@ fn line_start_in(s: &str, j: usize) -> usize {
     s[..j].rfind('\n').map_or(0, |k| k + 1)
 }
 
-/// Cached word-run segmentation for the active `\n`-bounded line so multi-step word motion
-/// segments each visited line at most once.
+/// Cached word-run segmentation for a safe window inside the active `\n`-bounded line so
+/// multi-step word motion reuses nearby runs without segmenting an entire long paragraph.
 struct CachedLine {
+    line_start: usize,
+    line_end: usize,
     start: usize,
     end: usize,
     runs: Vec<(usize, usize, Run)>,
 }
 
-fn ensure_cached_line<'a>(s: &str, j: usize, cache: &'a mut Option<CachedLine>) -> &'a CachedLine {
-    let reuse = cache.as_ref().is_some_and(|c| c.start <= j && j <= c.end);
+fn ensure_cached_line<'a>(
+    s: &str,
+    j: usize,
+    backward: bool,
+    half: usize,
+    cache: &'a mut Option<CachedLine>,
+) -> &'a CachedLine {
+    let reuse = cache.as_ref().is_some_and(|c| {
+        c.start <= j
+            && j <= c.end
+            && if backward {
+                c.start < j || c.start == c.line_start
+            } else {
+                j < c.end || c.end == c.line_end
+            }
+    });
     if !reuse {
-        let start = line_start_in(s, j);
-        let end = super::input::str_line_edge(s, j, true);
-        *cache = Some(CachedLine { start, end, runs: runs(&s[start..end]) });
+        let (line_start, line_end) = match cache.as_ref() {
+            Some(c) if c.line_start <= j && j <= c.line_end => (c.line_start, c.line_end),
+            _ => (line_start_in(s, j), super::input::str_line_edge(s, j, true)),
+        };
+        let (rel_start, rel_end) =
+            rune_text_types::segmenter::word_window(&s[line_start..line_end], j - line_start, half);
+        let start = line_start + rel_start;
+        let end = line_start + rel_end;
+        *cache = Some(CachedLine { line_start, line_end, start, end, runs: runs(&s[start..end]) });
     }
     cache.as_ref().expect("cached line populated")
 }
 
 /// The run ending at byte `j` in `s` (a line break is a run of its own): its start, and what it is.
-fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
+fn run_before_in(s: &str, j: usize, half: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
     if j == 0 {
         return None;
     }
     if s.as_bytes()[j - 1] == b'\n' {
         return Some((prev_char(s, j), Run::Break));
     }
-    let c = ensure_cached_line(s, j, cache);
+    let c = ensure_cached_line(s, j, true, half, cache);
     let rel = j - c.start;
     let idx = c.runs.partition_point(|r| r.1 < rel);
     c.runs
@@ -105,7 +127,7 @@ fn run_before_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(u
 }
 
 /// The run starting at or holding byte `j` in `s`: its end, and what it is.
-fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
+fn run_after_in(s: &str, j: usize, half: usize, cache: &mut Option<CachedLine>) -> Option<(usize, Run)> {
     let b = s.as_bytes();
     if j >= b.len() {
         return None;
@@ -113,7 +135,7 @@ fn run_after_in(s: &str, j: usize, cache: &mut Option<CachedLine>) -> Option<(us
     if b[j] == b'\n' || (b[j] == b'\r' && b.get(j + 1) == Some(&b'\n')) {
         return Some((next_char(s, j), Run::Break));
     }
-    let c = ensure_cached_line(s, j, cache);
+    let c = ensure_cached_line(s, j, false, half, cache);
     let rel = j - c.start;
     let idx = c.runs.partition_point(|r| r.1 <= rel);
     c.runs
@@ -134,6 +156,10 @@ fn clamp_pill(s: &str, (pa, pb): (usize, usize)) -> Option<(usize, usize)> {
 /// Shared by `TextEdit` and selectable-text caret browsing.
 #[doc(hidden)]
 pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
+    prev_word_in_with_half(s, i, pills, rune_text_types::segmenter::WORD_WINDOW_HALF)
+}
+
+pub(super) fn prev_word_in_with_half(s: &str, i: usize, pills: &[(usize, usize)], half: usize) -> usize {
     let pill_before = |at: usize| {
         pills.iter().find_map(|&p| {
             let (a, b) = clamp_pill(s, p)?;
@@ -148,7 +174,7 @@ pub fn prev_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
         if let Some(start) = pill_before(j) {
             break start;
         }
-        let Some((start, run)) = run_before_in(s, j, &mut cache) else { break 0 };
+        let Some((start, run)) = run_before_in(s, j, half, &mut cache) else { break 0 };
         match run {
             // Spaces back to the line's start stop there, as Chromium's caret does.
             Run::Space if start > 0 && bytes[start - 1] == b'\n' => break start,
@@ -186,6 +212,16 @@ pub fn next_word_in(s: &str, i: usize, pills: &[(usize, usize)]) -> usize {
 /// [`next_word_in`] evaluated under `platform`'s word-landing conventions.
 #[doc(hidden)]
 pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: super::KeyPlatform) -> usize {
+    next_word_in_on_with_half(s, i, pills, platform, rune_text_types::segmenter::WORD_WINDOW_HALF)
+}
+
+pub(super) fn next_word_in_on_with_half(
+    s: &str,
+    i: usize,
+    pills: &[(usize, usize)],
+    platform: super::KeyPlatform,
+    half: usize,
+) -> usize {
     let pill_after = |at: usize| {
         pills.iter().find_map(|&p| {
             let (a, b) = clamp_pill(s, p)?;
@@ -210,7 +246,7 @@ pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: su
     let out = if !platform.mac() {
         match pill_after(j) {
             Some(end) => j = end,
-            None => match run_after_in(s, j, &mut cache) {
+            None => match run_after_in(s, j, half, &mut cache) {
                 Some((end, Run::Word | Run::Punct)) => j = clip_to_pill_start(j, end),
                 // From spaces (or a line's end), the next word's start (or the next line's).
                 Some((end, Run::Space | Run::Break)) => return snap_fwd(end),
@@ -218,8 +254,8 @@ pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: su
             },
         }
         // Past the spaces after it when a word or pill follows on the line.
-        if let Some((end, Run::Space)) = run_after_in(s, j, &mut cache)
-            && (pill_after(end).is_some() || matches!(run_after_in(s, end, &mut cache), Some((_, Run::Word | Run::Punct))))
+        if let Some((end, Run::Space)) = run_after_in(s, j, half, &mut cache)
+            && (pill_after(end).is_some() || matches!(run_after_in(s, end, half, &mut cache), Some((_, Run::Word | Run::Punct))))
         {
             j = end;
         }
@@ -229,7 +265,7 @@ pub fn next_word_in_on(s: &str, i: usize, pills: &[(usize, usize)], platform: su
             if let Some(end) = pill_after(j) {
                 break end;
             }
-            let Some((end, run)) = run_after_in(s, j, &mut cache) else { break len };
+            let Some((end, run)) = run_after_in(s, j, half, &mut cache) else { break len };
             match run {
                 Run::Space | Run::Break => j = end,
                 Run::Word | Run::Punct => break clip_to_pill_start(j, end),
