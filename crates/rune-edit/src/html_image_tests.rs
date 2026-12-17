@@ -577,4 +577,19 @@ fn self_closing_and_void_html_tags_do_not_leak_block_or_mark_state() {
     assert_eq!(edit.text, "ok");
     assert_eq!(edit.blocks(), &[Block::Paragraph]);
     assert_eq!(TextEdit::from_html("a<style>hidden</StYlE/>b").text, "ab");
+
+    // Unquoted attribute ending in `/` is part of the attribute value, not a self-closing slash.
+    let link = TextEdit::from_html("<a href=https://example.com/>link</a>");
+    assert_eq!(link.text, "link");
+    assert_eq!(link.marks(), &[MarkRange::new(0..4, Mark::Link("https://example.com/".to_owned()))]);
+
+    // Quoted attribute followed by `/` and unquoted attribute separated by whitespace before `/` are self-closing.
+    for html in [
+        r#"<a href="https://example.com/"/>after"#,
+        "<a href=https://example.com/ />after",
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, "after", "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
 }

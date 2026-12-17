@@ -164,7 +164,11 @@ pub(crate) fn parse_html_with(
                 continue;
             }
             let is_closing = raw_tag.starts_with('/');
-            let body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+            let body = if is_closing {
+                raw_tag.trim_start_matches('/').trim_end_matches('/').trim()
+            } else {
+                raw_tag
+            };
             let tag_end = body
                 .find(|c: char| c.is_whitespace() || c == '/')
                 .unwrap_or(body.len());
@@ -182,12 +186,19 @@ pub(crate) fn parse_html_with(
                 tag_owned = raw_name.to_ascii_lowercase();
                 &tag_owned
             };
-            let attrs = &body[tag_end..];
-            let self_closing = raw_tag.ends_with('/')
-                || matches!(
-                    tag,
-                    "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
-                );
+            let is_void = matches!(
+                tag,
+                "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
+            );
+            let raw_attrs = &body[tag_end..];
+            let (attrs, has_trailing_slash) = if is_closing {
+                (raw_attrs, false)
+            } else if is_void {
+                (raw_attrs.trim_end_matches('/').trim_end(), true)
+            } else {
+                split_trailing_slash(raw_attrs)
+            };
+            let self_closing = is_void || has_trailing_slash;
 
             if !is_closing
                 && let Some(pat) = match tag {
@@ -542,4 +553,70 @@ pub(crate) fn parse_html_with(
     }
 
     TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
+}
+
+/// Splits a trailing self-closing `/` (outside quoted or unquoted attribute values) from `attrs`.
+/// Follows HTML5 §13.2.5.38: a `/` at the end of an unquoted attribute value (such as
+/// `<a href=https://example.com/>`) stays part of the attribute value instead of closing the tag.
+fn split_trailing_slash(attrs: &str) -> (&str, bool) {
+    if !attrs.ends_with('/') {
+        return (attrs, false);
+    }
+    let bytes = attrs.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut trailing_slash = None;
+    while i < len {
+        trailing_slash = None;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'/' {
+            let start = i;
+            while i < len && bytes[i] == b'/' {
+                i += 1;
+            }
+            if i == len {
+                trailing_slash = Some(start);
+            }
+            continue;
+        }
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+        } else {
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+    }
+    match trailing_slash {
+        Some(start) => (attrs[..start].trim_end(), true),
+        None => (attrs, false),
+    }
 }
