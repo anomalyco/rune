@@ -289,7 +289,7 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
         let text = if self.secure
-            || self.last_edit().is_none()
+            || !self.content_rev.reserve_slack()
             || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
         {
             self.text.clone()

@@ -163,6 +163,7 @@ impl DragAnchor {
         new_mid: usize,
         secure: bool,
         rev: u64,
+        next_hash: Option<u64>,
     ) {
         self.origin.0 = map_offset(old, new, pre, old_mid, new_mid, self.origin.0);
         self.origin.1 = map_offset(old, new, pre, old_mid, new_mid, self.origin.1);
@@ -184,7 +185,7 @@ impl DragAnchor {
         }
         self.rev = rev;
         self.text_len = new.len();
-        self.text_hash = Self::text_hash(new, secure);
+        self.text_hash = if secure { None } else { next_hash.or_else(|| Self::text_hash(new, false)) };
     }
 }
 
@@ -246,15 +247,17 @@ impl TextEdit {
     }
 
     fn amend_text_inner(&mut self, mut next: String) {
-        if self
-            .drag_anchor
-            .0
-            .as_deref()
-            .is_some_and(|g| !g.matches_live(&self.text, self.secure, self.content_rev.get()))
+        let unchanged = next == self.text;
+        if (self.secure || unchanged)
+            && self
+                .drag_anchor
+                .0
+                .as_deref()
+                .is_some_and(|g| !g.matches_live(&self.text, self.secure, self.content_rev.get()))
         {
             self.drag_anchor.clear();
         }
-        if next == self.text {
+        if unchanged {
             if self.secure {
                 wipe(&mut next);
             }
@@ -270,7 +273,7 @@ impl TextEdit {
             let mut old = std::mem::replace(&mut self.text, next);
             self.content_rev.bump();
             if let Some(g) = self.drag_anchor.0.as_deref_mut() {
-                g.remap(&old, &self.text, pre, old_mid, new_mid, true, self.content_rev.get());
+                g.remap(&old, &self.text, pre, old_mid, new_mid, true, self.content_rev.get(), None);
             }
             wipe(&mut old);
             self.column = Column::Free;
@@ -279,12 +282,40 @@ impl TextEdit {
             return;
         }
 
+        let verified_hashes = if let Some((rev, text_len, text_hash)) =
+            self.drag_anchor.0.as_deref().map(|g| (g.rev, g.text_len, g.text_hash))
+        {
+            let pair = if rev == self.content_rev.get() && text_len == self.text.len() {
+                text_hash.and_then(|expected_old| {
+                    let (old_hash, new_hash) = replace::fx_hash_splice_pair(
+                        self.text.as_bytes(),
+                        pre,
+                        old_end,
+                        &next.as_bytes()[pre..pre + new_mid],
+                    );
+                    (old_hash == expected_old).then_some((old_hash, new_hash))
+                })
+            } else {
+                None
+            };
+            if pair.is_none() {
+                self.drag_anchor.clear();
+            }
+            pair
+        } else {
+            None
+        };
+
         let all_collapsed =
             self.anchor == self.focus && self.secondary.iter().all(|c| c.anchor == c.focus);
         let recorded = self.recording().then(|| (self.meta_now(), self.prior(&self.text, all_collapsed)));
 
         let old = std::mem::replace(&mut self.text, next);
-        self.content_rev.bump();
+        if let Some((old_hash, new_hash)) = verified_hashes {
+            self.content_rev.bump_amend(old_hash, new_hash, pre, old_mid, new_mid, self.text.len());
+        } else {
+            self.content_rev.bump();
+        }
 
         // Remap primary and secondary carets.
         self.anchor = map_offset(&old, &self.text, pre, old_mid, new_mid, self.anchor);
@@ -296,7 +327,16 @@ impl TextEdit {
             c.affinity = Affinity::Downstream;
         }
         if let Some(g) = self.drag_anchor.0.as_deref_mut() {
-            g.remap(&old, &self.text, pre, old_mid, new_mid, false, self.content_rev.get());
+            g.remap(
+                &old,
+                &self.text,
+                pre,
+                old_mid,
+                new_mid,
+                false,
+                self.content_rev.get(),
+                verified_hashes.map(|(_, new_hash)| new_hash),
+            );
         }
 
         // Remap inline marks; drop any pill whose own bytes were modified.
